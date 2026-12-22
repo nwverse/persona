@@ -36,36 +36,49 @@ export class StartupTtiTracker {
   private warmMs = 0;
   private warmCount = 0;
 
-  private advance(nowMs: number): number {
-    if (Number.isFinite(nowMs)) this.lastMs = Math.max(this.lastMs, nowMs);
+  private advance(nowMs: number | undefined): number | undefined {
+    if (nowMs === undefined || !Number.isFinite(nowMs) || nowMs < 0) return undefined;
+    this.lastMs = Math.max(this.lastMs, nowMs);
     return this.lastMs;
   }
 
-  markAbilityCreate(nowMs: number): void {
-    if (this.created === undefined) this.created = this.advance(nowMs);
+  // A missing milestone invalidates this launch. A duplicate callback with a
+  // working clock cannot reconstruct the original time.
+  private coldMilestone(nowMs: number | undefined): number | undefined {
+    if (this.interrupted) return undefined;
+    const time = this.advance(nowMs);
+    if (time === undefined) this.interrupted = true;
+    return time;
   }
 
-  markWindowStageCreate(nowMs: number): void {
-    if (this.created !== undefined && this.window === undefined) this.window = this.advance(nowMs);
+  markAbilityCreate(nowMs: number | undefined): void {
+    if (this.created === undefined) this.created = this.coldMilestone(nowMs);
   }
 
-  markFirstPaint(nowMs: number): void {
-    if (this.window !== undefined && this.painted === undefined) this.painted = this.advance(nowMs);
+  markWindowStageCreate(nowMs: number | undefined): void {
+    if (this.created !== undefined && this.window === undefined) this.window = this.coldMilestone(nowMs);
   }
 
-  markInteractive(nowMs: number): void {
-    if (!this.interrupted && this.painted !== undefined && this.interactive === undefined) this.interactive = this.advance(nowMs);
+  markFirstPaint(nowMs: number | undefined): void {
+    if (this.window !== undefined && this.painted === undefined) this.painted = this.coldMilestone(nowMs);
   }
 
-  markForeground(nowMs: number): void {
+  markInteractive(nowMs: number | undefined): void {
+    if (this.painted !== undefined && this.interactive === undefined) this.interactive = this.coldMilestone(nowMs);
+  }
+
+  markForeground(nowMs: number | undefined): void {
     if (this.foreground === undefined) this.foreground = this.advance(nowMs);
   }
 
-  markWarmInteractive(nowMs: number): void {
+  markWarmInteractive(nowMs: number | undefined): void {
     if (this.foreground === undefined) return;
-    this.warmMs = this.advance(nowMs) - this.foreground;
-    this.warmCount++;
+    const start = this.foreground;
     this.foreground = undefined;
+    const end = this.advance(nowMs);
+    if (end === undefined) return;
+    this.warmMs = end - start;
+    this.warmCount++;
   }
 
   markBackground(): void {
@@ -128,6 +141,8 @@ export interface FrameSample {
   atMs: number;
 }
 
+// DisplaySync samples UI-thread callback cadence, not compositor presentation.
+// Here fps is callbacks per second; slow/jank/frozen count callback intervals.
 export interface FrameSnapshot {
   refreshHz: number;
   budgetMs: number;
@@ -150,15 +165,25 @@ export class FrameJankTracker {
   private readonly samples = new SampleRing<FrameSample>(300);
   private readonly hitches = new SampleRing<number>(50);
   private anchorNs?: number;
+  private configuredHz = 60;
   private refreshHz = 60;
+  private expectedIntervalMs = 0;
 
   constructor(refreshHz: number = 60) { this.setRefreshHz(refreshHz); }
 
   setRefreshHz(refreshHz: number): void {
-    if (Number.isFinite(refreshHz) && refreshHz >= 24 && refreshHz <= 240) this.refreshHz = refreshHz;
+    if (!Number.isFinite(refreshHz) || refreshHz <= 0 || refreshHz > 240 || !Number.isFinite(1000 / refreshHz)) return;
+    this.configuredHz = refreshHz;
+    this.refreshHz = refreshHz;
+    this.expectedIntervalMs = 0;
   }
 
-  onBackground(): void { this.anchorNs = undefined; }
+  private get budgetMs(): number { return Math.max(1000 / this.refreshHz, this.expectedIntervalMs); }
+
+  onBackground(): void {
+    this.anchorNs = undefined;
+    this.setRefreshHz(this.configuredHz);
+  }
 
   onFrame(timestampNs: number, targetTimestampNs?: number): void {
     if (!Number.isFinite(timestampNs) || timestampNs < 0 ||
@@ -168,21 +193,26 @@ export class FrameJankTracker {
     }
     this.anchorNs = timestampNs;
     // The SDK predicts the NEXT interval. Never infer a slower display from a missed vsync.
-    if (targetTimestampNs !== undefined && targetTimestampNs > timestampNs) {
-      const rate = 1e9 / (targetTimestampNs - timestampNs);
-      this.setRefreshHz(Math.round(rate));
+    if (targetTimestampNs !== undefined && Number.isFinite(targetTimestampNs) && targetTimestampNs > timestampNs) {
+      this.expectedIntervalMs = (targetTimestampNs - timestampNs) / 1e6;
+      const rate = 1000 / this.expectedIntervalMs;
+      // Keep fractional LTPO idle rates. At normal rates the exact target still
+      // bounds the budget even when the nominal Hz rounds up.
+      const hz = rate < 24 ? rate : Math.round(rate);
+      if (hz <= 240) this.refreshHz = hz;
     }
   }
 
   recordFrameDurationMs(durationMs: number, nowMs: number = 0): void {
     if (!Number.isFinite(durationMs) || durationMs <= 0) return;
-    const budgetMs = 1000 / this.refreshHz;
+    const budgetMs = this.budgetMs;
     // Inclusive counters: every frozen frame is also jank and slow. Count only
     // the excess over one vsync for a hitch, not the whole slow frame.
     const slowFrame = durationMs > 1.5 * budgetMs;
+    const jankFrame = durationMs > 2 * budgetMs;
     const sample: FrameSample = {
-      durationMs, budgetMs, slowFrame, jankFrame: durationMs > 2 * budgetMs,
-      frozenFrame: durationMs >= 700, hitchMs: slowFrame ? durationMs - budgetMs : 0,
+      durationMs, budgetMs, slowFrame, jankFrame,
+      frozenFrame: jankFrame && durationMs >= 700, hitchMs: slowFrame ? durationMs - budgetMs : 0,
       atMs: nonnegative(nowMs)
     };
     this.samples.push(sample);
@@ -207,7 +237,7 @@ export class FrameJankTracker {
     durations.sort((a: number, b: number): number => a - b);
     const n = durations.length;
     return {
-      refreshHz: this.refreshHz, budgetMs: 1000 / this.refreshHz, sampleCount: n,
+      refreshHz: this.refreshHz, budgetMs: this.budgetMs, sampleCount: n,
       nominalFrames: n - slow, slowFrames: slow, jankFrames: jank, frozenFrames: frozen,
       fps: total > 0 ? 1000 * n / total : 0, meanMs: n ? total / n : 0,
       p95Ms: n ? durations[Math.ceil(n * 0.95) - 1] : 0,
@@ -224,7 +254,7 @@ function nonnegative(value: number): number {
 
 export interface MemorySample {
   rssKb: number;
-  pssKb: number;
+  pssKb?: number;
   vmHeapUsedKb: number;
   vmHeapTotalKb: number;
   nativeHeapKb: number;
@@ -259,49 +289,62 @@ export class MemoryWatermarkTracker {
   private readonly samples = new SampleRing<MemorySample>(120);
   private readonly warningWindows: number;
   private readonly windowMs: number;
+  private readonly minStepGrowthKb: number;
   private peakRssKb = 0;
   private peakPssKb = 0;
   private peakVmHeapUsedKb = 0;
   private peakNativeHeapKb = 0;
   private trimCount = 0;
   private lastTrim?: TrimMetrics;
-  private trendBase?: MemorySample;
+  private vmTrendBase?: MemorySample;
+  private pssTrendBase?: MemorySample;
   private vmGrowth = 0;
   private rssGrowth = 0;
   private pssGrowth = 0;
   private nativeGrowth = 0;
 
-  constructor(warningWindows: number = 3, windowMs: number = 30000) {
+  constructor(warningWindows: number = 3, windowMs: number = 30000, minStepGrowthKb: number = 1024) {
+    this.minStepGrowthKb = Math.max(1, nonnegative(minStepGrowthKb));
     this.warningWindows = Math.max(1, Math.floor(nonnegative(warningWindows)));
     this.windowMs = Math.max(1, nonnegative(windowMs));
   }
 
   recordSample(input: MemorySample): void {
+    const pss = input.pssKb;
+    const measured = pss !== undefined && Number.isFinite(pss) && pss > 0;
     const sample: MemorySample = {
-      rssKb: nonnegative(input.rssKb), pssKb: nonnegative(input.pssKb),
+      rssKb: nonnegative(input.rssKb), pssKb: measured ? pss : this.samples.latest()?.pssKb,
       vmHeapUsedKb: nonnegative(input.vmHeapUsedKb), vmHeapTotalKb: nonnegative(input.vmHeapTotalKb),
       nativeHeapKb: nonnegative(input.nativeHeapKb), atMs: nonnegative(input.atMs)
     };
     this.samples.push(sample);
     this.peakRssKb = Math.max(this.peakRssKb, sample.rssKb);
-    this.peakPssKb = Math.max(this.peakPssKb, sample.pssKb);
+    this.peakPssKb = Math.max(this.peakPssKb, sample.pssKb ?? 0);
     this.peakVmHeapUsedKb = Math.max(this.peakVmHeapUsedKb, sample.vmHeapUsedKb);
     this.peakNativeHeapKb = Math.max(this.peakNativeHeapKb, sample.nativeHeapKb);
-    const base = this.trendBase;
+    const base = this.vmTrendBase;
     if (!base) {
-      this.trendBase = sample;
+      this.vmTrendBase = sample;
     } else if (sample.atMs - base.atMs >= this.windowMs) {
       // Keep independent streaks: a missing VM counter cannot hide a rising RSS.
       this.vmGrowth = this.growth(this.vmGrowth, base.vmHeapUsedKb, sample.vmHeapUsedKb);
       this.rssGrowth = this.growth(this.rssGrowth, base.rssKb, sample.rssKb);
-      this.pssGrowth = this.growth(this.pssGrowth, base.pssKb, sample.pssKb);
       this.nativeGrowth = this.growth(this.nativeGrowth, base.nativeHeapKb, sample.nativeHeapKb);
-      this.trendBase = sample;
+      this.vmTrendBase = sample;
+    }
+    // Carried-forward PSS is for display only, never a new trend observation.
+    if (!measured) return;
+    const previous = this.pssTrendBase;
+    if (!previous) {
+      this.pssTrendBase = sample;
+    } else if (sample.atMs - previous.atMs >= this.windowMs) {
+      this.pssGrowth = this.growth(this.pssGrowth, previous.pssKb ?? 0, sample.pssKb ?? 0);
+      this.pssTrendBase = sample;
     }
   }
 
   private growth(streak: number, before: number, after: number): number {
-    return before > 0 && after > before ? streak + 1 : 0;
+    return before > 0 && after - before >= this.minStepGrowthKb ? streak + 1 : 0;
   }
 
   recordTrim(level: MemoryPressureTier, files: number, modules: number,
@@ -314,15 +357,21 @@ export class MemoryWatermarkTracker {
       level: safeLevel, evictedFilesCount: nonnegative(files), evictedModulesCount: nonnegative(modules),
       reclaimedVmKb: reclaimed
     };
-    if (reclaimed > 0) this.resetTrend();
+    // A VM drop says nothing about process PSS until its next real reading.
+    if (reclaimed > 0) this.resetVmTrend();
+  }
+
+  private resetVmTrend(): void {
+    this.vmGrowth = 0;
+    this.rssGrowth = 0;
+    this.nativeGrowth = 0;
+    this.vmTrendBase = undefined;
   }
 
   resetTrend(): void {
-    this.vmGrowth = 0;
-    this.rssGrowth = 0;
+    this.resetVmTrend();
     this.pssGrowth = 0;
-    this.nativeGrowth = 0;
-    this.trendBase = undefined;
+    this.pssTrendBase = undefined;
   }
 
   snapshot(): MemorySnapshot {
@@ -337,15 +386,24 @@ export class MemoryWatermarkTracker {
       trimCount: this.trimCount, risingWindows,
       slopeWarning: risingWindows >= this.warningWindows
     };
-    if (this.lastTrim) result.lastTrim = { ...this.lastTrim };
+    const trim = this.lastTrim;
+    if (trim) {
+      result.lastTrim = {
+        level: trim.level, evictedFilesCount: trim.evictedFilesCount,
+        evictedModulesCount: trim.evictedModulesCount, reclaimedVmKb: trim.reclaimedVmKb
+      };
+    }
     return result;
   }
 }
 
 export interface PerfDiagnosticsSnapshot {
   startup: StartupSnapshot;
+  // Main-thread DisplaySync callbacks are not compositor frame presentations.
+  cadenceSource: 'display_callback';
   frames: FrameSnapshot;
   memory: MemorySnapshot;
+  // Independent OS reports from hiAppEvent, not inferred from callback gaps.
   appFreezes: number;
   mainThreadJanks: number;
   resourceOverlimits: number;

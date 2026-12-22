@@ -101,6 +101,29 @@ test('nanosecond targets govern the following interval, not the previous one or 
   assert.equal(frames.snapshot().totalWindowMs, 67);
 });
 
+test('LTPO idle callbacks use the predicted interval even below one Hz; real overruns still count', () => {
+  const frames = new FrameJankTracker(120);
+  frames.onFrame(0, 100e6);
+  frames.onFrame(100e6, 1.1e9);
+  frames.onFrame(1.1e9, 2.7e9);
+  near(frames.snapshot().budgetMs, 1600);
+  frames.onFrame(2.7e9, 2.8e9);
+  const idle = frames.snapshot();
+  assert.equal(idle.nominalFrames, 3);
+  assert.equal(idle.hitchMs, 0);
+  assert.equal(idle.frozenFrames, 0);
+  frames.onFrame(3.5e9, 4.5e9);
+  assert.equal(frames.snapshot().jankFrames, 1);
+  assert.equal(frames.snapshot().frozenFrames, 1);
+  near(frames.snapshot().hitchMs, 700);
+  frames.onBackground();
+  assert.equal(frames.snapshot().refreshHz, 120);
+  frames.setRefreshHz(1);
+  frames.recordFrameDurationMs(1000);
+  assert.equal(frames.snapshot().nominalFrames, 4);
+  assert.equal(frames.snapshot().frozenFrames, 1);
+});
+
 test('nearest-rank percentiles, FPS and hitch ratio use the full rolling window, not the 50-event history', () => {
   const frames = new FrameJankTracker();
   for (let ms = 1; ms <= 100; ms++) frames.recordFrameDurationMs(ms, ms * 100);
@@ -127,7 +150,7 @@ test('nearest-rank percentiles, FPS and hitch ratio use the full rolling window,
 });
 
 test('memory peaks survive ring wrap and invalid readings; trim drops reset only sustained growth', () => {
-  const memory = new MemoryWatermarkTracker(3, 100);
+  const memory = new MemoryWatermarkTracker(3, 100, 10);
   const high = sample(0, 1000);
   memory.recordSample(high);
   high.rssKb = 1;
@@ -137,7 +160,7 @@ test('memory peaks survive ring wrap and invalid readings; trim drops reset only
   memory.recordSample(sample(15100, 20));
   memory.recordSample(sample(15200, 30));
   assert.equal(memory.snapshot().slopeWarning, false);
-  memory.recordSample(sample(15300, 40));
+  memory.recordSample({ ...sample(15300, 40), pssKb: 90 }); // only synchronous counters still rising
   memory.recordTrim('low', 2, 0, 40, 44);
   assert.equal(memory.snapshot().slopeWarning, true);
   assert.equal(memory.snapshot().lastTrim.reclaimedVmKb, 0);
@@ -156,6 +179,18 @@ test('memory peaks survive ring wrap and invalid readings; trim drops reset only
   assert.equal(result.peakNativeHeapKb, 500);
   result.lastTrim.level = 'untrusted';
   assert.equal(memory.snapshot().lastTrim.level, 'critical');
+});
+
+test('the default slope threshold rejects 1 KB noise but includes sustained 1 MiB steps', () => {
+  const memory = new MemoryWatermarkTracker();
+  for (let step = 0; step <= 3; step++) {
+    memory.recordSample({ ...sample(step * 30000, 10), pssKb: 2000 + step });
+  }
+  assert.equal(memory.snapshot().risingWindows, 0);
+  for (let step = 1; step <= 3; step++) {
+    memory.recordSample({ ...sample((3 + step) * 30000, 10), pssKb: 2003 + step * 1024 });
+  }
+  assert.equal(memory.snapshot().slopeWarning, true);
 });
 
 // Exercise the real .ets lifecycle and API wrapper. Only the platform modules
@@ -185,8 +220,19 @@ const hooks = registerHooks({
 const { HarmonyPerfMonitor } = await import('../entry/src/main/ets/platform/HarmonyPerfMonitor.ets');
 const { NativeMemoryOptimizer } = await import('../entry/src/main/ets/platform/NativeMemoryOptimizer.ets');
 const { hidebug, hiAppEvent } = await import('@kit.PerformanceAnalysisKit');
+const { systemDateTime } = await import('@kit.BasicServicesKit');
 const { displaySync } = await import('@kit.ArkGraphics2D');
 hooks.deregister();
+
+function stageFor(context) {
+  return { getMainWindowSync: () => ({ getUIContext: () => context }) };
+}
+
+const immediate = { postFrameCallback: cb => cb.onIdle(1) };
+
+function vmOnly(atMs, used = 100) {
+  return { atMs, vmHeapUsedKb: used, vmHeapTotalKb: 1000, rssKb: 0, nativeHeapKb: 0 };
+}
 
 test('foreground ownership fences queued callbacks, interrupted resumes and disposed epochs', async t => {
   let now = 100, used = 400, stops = 0, unwatch = 0, resolvePss;
@@ -219,12 +265,15 @@ test('foreground ownership fences queued callbacks, interrupted resumes and disp
   monitor.onForeground();
   monitor.onBackground();
   now = 8000;
-  monitor.onForeground();
+  let rendered;
+  monitor.onForeground(stageFor({ postFrameCallback: cb => { rendered = cb; } }));
   callbacks[0](5000000000);
   callbacks[1](6000000000);
   now = 8200;
   callbacks[2](8000000000);
   callbacks[2](8010000000);
+  assert.equal(monitor.snapshot().startup.warmCount, 0);
+  rendered.onIdle(1);
   const state = monitor.snapshot();
   assert.equal(state.startup.warm.ttiMs, 200);
   assert.equal(state.startup.warmCount, 1);
@@ -260,7 +309,7 @@ test('adaptive display downshift does not manufacture slow frames', () => {
 });
 
 test('an unavailable VM counter cannot hide sustained process growth', () => {
-  const tracker = new MemoryWatermarkTracker(2, 10);
+  const tracker = new MemoryWatermarkTracker(2, 10, 1);
   tracker.recordSample(sample(0, 10));
   tracker.recordSample(sample(10, 12));
   tracker.recordSample({ ...sample(20, 14), vmHeapUsedKb: 0 });
@@ -274,7 +323,7 @@ test('cold and warm interactivity require a rendered ready frame in the current 
   let now = 0, tick;
   const queue = [];
   const context = { postFrameCallback: callback => queue.push(callback) };
-  const stage = { getMainWindowSync: () => ({ getUIContext: () => context }) };
+  const stage = stageFor(context);
   const monitor = new HarmonyPerfMonitor({
     nowMs: () => now, readMemory: at => sample(at, 100),
     startFrames: callback => { tick = callback; return () => {}; }
@@ -321,11 +370,166 @@ test('cold and warm interactivity require a rendered ready frame in the current 
   assert.equal(monitor.snapshot().startup.warmCount, 1);
 });
 
+test('no stage or failed render registration leaves the resume unmeasured despite ticks', t => {
+  let tick;
+  const monitor = new HarmonyPerfMonitor({ nowMs: () => 42, readMemory: vmOnly,
+    startFrames: callback => { tick = callback; } });
+  t.after(() => monitor.dispose());
+  monitor.markAbilityCreate();
+  monitor.markWindowStageCreate();
+  monitor.onForeground();
+  monitor.onContentLoaded(immediate, true);
+  assert.ok(monitor.snapshot().startup.cold);
+  const unavailable = () => { throw Error('unavailable'); };
+  for (const stage of [undefined, { getMainWindowSync: () => ({ getUIContext: unavailable }) },
+    stageFor({ postFrameCallback: unavailable })]) {
+    monitor.onBackground();
+    monitor.onForeground(stage);
+    tick(0);
+    tick(16e6);
+    monitor.onModelReady(stageFor(immediate));
+    assert.equal(monitor.snapshot().startup.warmCount, 0);
+  }
+  monitor.onBackground();
+  monitor.onForeground(stageFor(immediate));
+  assert.equal(monitor.snapshot().startup.warmCount, 1);
+});
+
+test('replaced content cannot inherit a queued ready render or late load from the same epoch', t => {
+  const queue = [];
+  const context = { postFrameCallback: cb => queue.push(cb) };
+  const monitor = new HarmonyPerfMonitor({ nowMs: () => 100, readMemory: vmOnly });
+  t.after(() => monitor.dispose());
+  monitor.markAbilityCreate();
+  monitor.markWindowStageCreate();
+  monitor.onForeground();
+  monitor.onContentLoaded(context, true);
+  monitor.onContentLoaded(context, false);
+  queue.shift().onIdle(1); // A's ready callback after B replaced it
+  queue.shift().onIdle(1); // B painted but is not ready
+  assert.equal(monitor.snapshot().startup.cold, undefined);
+  monitor.onBackground();
+  monitor.onForeground(stageFor(immediate));
+  assert.equal(monitor.snapshot().startup.warmCount, 0); // B is still not ready
+  monitor.onModelReady(stageFor(context));
+  const stale = monitor.markContentLoading();
+  queue.shift().onIdle(1);
+  monitor.markWindowStageCreate();
+  monitor.onContentLoaded(immediate, true, stale);
+  assert.equal(monitor.snapshot().startup.warmCount, 0);
+  monitor.onContentLoaded(immediate, true, monitor.markContentLoading());
+  assert.equal(monitor.snapshot().startup.warmCount, 1);
+});
+
+test('missing start or completion timestamps never produce passing TTIs', () => {
+  for (const missing of [undefined, -1, NaN, Infinity]) {
+    for (const startMissing of [true, false]) {
+      const tracker = new StartupTtiTracker();
+      tracker.markAbilityCreate(startMissing ? missing : 10);
+      tracker.markWindowStageCreate(20);
+      tracker.markFirstPaint(30);
+      tracker.markInteractive(startMissing ? 40 : missing);
+      tracker.markInteractive(50);
+      tracker.markForeground(startMissing ? missing : 60);
+      tracker.markWarmInteractive(startMissing ? 70 : missing);
+      tracker.markWarmInteractive(80);
+      assert.equal(tracker.snapshot().cold, undefined);
+      assert.equal(tracker.snapshot().warmCount, 0);
+    }
+  }
+});
+
+test('a throwing uptime provider cannot synthesize cold or warm success', t => {
+  let working = false;
+  const monitor = new HarmonyPerfMonitor({ readMemory: vmOnly, nowMs: () => {
+    if (!working) throw Error('unavailable');
+    return 123;
+  } });
+  t.after(() => monitor.dispose());
+  monitor.markAbilityCreate();
+  monitor.markWindowStageCreate();
+  monitor.onForeground();
+  monitor.onContentLoaded(immediate, true);
+  monitor.onBackground();
+  monitor.onForeground(stageFor(immediate));
+  assert.equal(monitor.snapshot().startup.cold, undefined);
+  assert.equal(monitor.snapshot().startup.warmCount, 0);
+  working = true;
+  monitor.onBackground();
+  monitor.onForeground(stageFor(immediate));
+  assert.equal(monitor.snapshot().startup.warmCount, 1);
+});
+
+test('trim and failed PSS reads preserve the measured value and independent PSS streak', async t => {
+  let now = 0, used = 100, pss = 2048;
+  const optimizer = new NativeMemoryOptimizer({ canUseCapability: () => false });
+  const monitor = new HarmonyPerfMonitor({ nowMs: () => now, readMemory: at => vmOnly(at, used),
+    readPssKb: async () => { if (!pss) throw Error('unavailable'); return pss; } }, optimizer);
+  t.after(() => monitor.dispose());
+  monitor.markAbilityCreate();
+  await monitor.sampleMemoryNow();
+  now = 30000;
+  pss = 3072;
+  await monitor.sampleMemoryNow();
+  now = 60000;
+  monitor.onMemoryLevel(1);
+  used = 50;
+  optimizer.handleMemoryLevel(1);
+  assert.equal(monitor.snapshot().memory.pssKb, 3072);
+  assert.equal(monitor.snapshot().memory.risingWindows, 1);
+  pss = undefined;
+  assert.equal((await monitor.sampleMemoryNow()).pssKb, undefined);
+  assert.equal(monitor.snapshot().memory.pssKb, 3072);
+  pss = 4096;
+  await monitor.sampleMemoryNow();
+  assert.equal(monitor.snapshot().memory.risingWindows, 2);
+  now = 90000;
+  pss = 5120;
+  await monitor.sampleMemoryNow();
+  assert.equal(monitor.snapshot().memory.slopeWarning, true);
+});
+
+test('PSS worker latency cannot shorten a scheduled VM trend window', async t => {
+  let now = 0, used = 100;
+  const monitor = new HarmonyPerfMonitor({ nowMs: () => now, readMemory: at => vmOnly(at, used),
+    readPssKb: async () => { now += now % 60000 === 0 ? 500 : 1; return undefined; } });
+  t.after(() => monitor.dispose());
+  monitor.markAbilityCreate();
+  for (let i = 0; i <= 3; i++) {
+    now = i * 30000;
+    used += 1024;
+    assert.equal((await monitor.sampleMemoryNow()).atMs, i * 30000);
+  }
+  assert.equal(monitor.snapshot().memory.slopeWarning, true);
+});
+
+test('an unpaired pre-trim reading expires and never crosses background or disposal', t => {
+  let now = 0, used = 900;
+  const optimizer = new NativeMemoryOptimizer({ canUseCapability: () => false });
+  optimizer.addTrimListener(() => { used -= 10; });
+  const monitor = new HarmonyPerfMonitor({ nowMs: () => now, readMemory: at => vmOnly(at, used) }, optimizer);
+  t.after(() => monitor.dispose());
+  monitor.markAbilityCreate();
+  monitor.onForeground();
+  for (const abandon of [() => { now += 10000; }, () => monitor.onBackground(),
+    () => { monitor.dispose(); monitor.markAbilityCreate(); }]) {
+    monitor.onMemoryLevel(1);
+    abandon();
+    used -= 100;
+    optimizer.handleMemoryLevel(1);
+    assert.equal(monitor.snapshot().memory.lastTrim.reclaimedVmKb, 10);
+  }
+  monitor.onMemoryLevel(1);
+  used -= 100;
+  optimizer.handleMemoryLevel(1);
+  assert.equal(monitor.snapshot().memory.lastTrim.reclaimedVmKb, 110);
+});
+
 function checkSafe(value) {
   if (typeof value === 'object' && value !== null) {
     for (const child of Object.values(value)) checkSafe(child);
   } else if (typeof value === 'string') {
-    assert.ok(['cold', 'warm', 'ok', 'degraded', 'normal', 'moderate', 'low', 'critical'].includes(value));
+    assert.ok(['display_callback', 'cold', 'warm', 'ok', 'degraded', 'normal', 'moderate', 'low', 'critical'].includes(value));
   } else assert.ok(Number.isFinite(value) || typeof value === 'boolean');
 }
 
@@ -334,6 +538,7 @@ test('SDK guards, partial readings, cleanup on failed start and allowlisted diag
   globalThis.canIUse = () => true;
   t.after(() => { globalThis.canIUse = previous; });
   let watcher, removed, frame, off, stopped = 0;
+  Object.assign(systemDateTime, { TimeType: { ACTIVE: 0 }, getUptime: () => 100 });
   const unsupported = () => { throw Error('unavailable'); };
   Object.assign(hidebug, {
     getAppVMMemoryInfo: () => ({ heapUsed: 1024n, totalHeap: 2048n }),
@@ -341,7 +546,7 @@ test('SDK guards, partial readings, cleanup on failed start and allowlisted diag
   });
   Object.assign(hiAppEvent, {
     domain: { OS: 'OS' }, event: { APP_FREEZE: 'a', MAIN_THREAD_JANK: 'b', RESOURCE_OVERLIMIT: 'c' },
-    addWatcher: obj => { watcher = obj; }, removeWatcher: obj => { removed = obj; }
+    addWatcher: obj => { watcher = obj; return {}; }, removeWatcher: obj => { removed = obj; }
   });
   displaySync.create = () => ({ on: (_, fn) => { frame = fn; }, start: unsupported,
     off: (_, fn) => { off = fn; }, stop: () => { stopped++; } });
@@ -363,13 +568,19 @@ test('SDK guards, partial readings, cleanup on failed start and allowlisted diag
   assert.equal(reading.nativeHeapKb, 4);
   hidebug.getAppVMMemoryInfo = unsupported;
   hidebug.getPss = unsupported;
-  assert.equal((await monitor.sampleMemoryNow()).nativeHeapKb, 4);
+  const partial = await monitor.sampleMemoryNow();
+  assert.equal(partial.nativeHeapKb, 4);
+  assert.equal(partial.pssKb, undefined);
+  assert.equal(monitor.snapshot().memory.pssKb, 3000);
   assert.equal(monitor.snapshot().status, 'ok');
   optimizer.handleMemoryLevel(2);
   const payload = { params: { session: '/private/example', timezone: 'UTC', locale: 'en-US', user: 'private' } };
+  watcher.onReceive('OS', [null, { name: 'a' }]);
   watcher.onReceive('OS', ['a', 'b', 'b', 'c', 'private'].map(name => ({ name, appEventInfos: [payload] })));
   const json = monitor.exportDiagnosticsJson();
   const result = JSON.parse(json);
+  assert.equal(result.cadenceSource, 'display_callback');
+  assert.equal(result.memory.pssKb, 3000);
   assert.equal(result.mainThreadJanks, 2);
   assert.equal(result.appFreezes, 1);
   assert.equal(result.resourceOverlimits, 1);
@@ -381,4 +592,29 @@ test('SDK guards, partial readings, cleanup on failed start and allowlisted diag
   monitor.dispose();
   assert.equal(removed, watcher);
   assert.equal(monitor.activeHandleCount, 0);
+});
+
+test('a null watcher holder adds no handle; unavailable SDK capabilities skip native reads', async t => {
+  const previous = globalThis.canIUse;
+  t.after(() => { globalThis.canIUse = previous; });
+  let watches = 0, reads = 0, timeAvailable = false;
+  globalThis.canIUse = cap => cap === 'SystemCapability.HiviewDFX.HiAppEvent' ||
+    (timeAvailable && cap === 'SystemCapability.MiscServices.Time');
+  Object.assign(hiAppEvent, {
+    domain: { OS: 'OS' }, event: { APP_FREEZE: 'a', MAIN_THREAD_JANK: 'b', RESOURCE_OVERLIMIT: 'c' },
+    addWatcher: () => { watches++; return null; }
+  });
+  Object.assign(systemDateTime, { TimeType: { ACTIVE: 0 }, getUptime: () => { reads++; return 42; } });
+  for (const name of ['getAppVMMemoryInfo', 'getRssInfo', 'getNativeHeapAllocatedSize', 'getPss']) {
+    hidebug[name] = () => { reads++; return 0; };
+  }
+  const monitor = new HarmonyPerfMonitor();
+  t.after(() => monitor.dispose());
+  monitor.markAbilityCreate();
+  assert.equal(watches, 1);
+  assert.equal(monitor.activeHandleCount, 1); // only the optimizer observer
+  assert.equal(reads, 0);
+  timeAvailable = true;
+  assert.equal((await monitor.sampleMemoryNow()).pssKb, undefined);
+  assert.equal(reads, 1); // uptime only
 });

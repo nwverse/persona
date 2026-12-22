@@ -611,7 +611,7 @@ export default function performanceAndLeaksTests(): void {
           expect(sample.vmHeapTotalKb >= sample.vmHeapUsedKb).assertTrue();
           expect(sample.nativeHeapKb > 0).assertTrue();
           expect(sample.rssKb > 0).assertTrue();
-          expect(sample.pssKb > 0).assertTrue();
+          expect((sample.pssKb ?? 0) > 0).assertTrue();
           expect(monitor.snapshot().memory.peakVmHeapUsedKb >= sample.vmHeapUsedKb).assertTrue();
         }
       } finally {
@@ -628,7 +628,7 @@ export default function performanceAndLeaksTests(): void {
       const backend: PerfMonitorBackend = {
         nowMs: (): number => Date.now(),
         readMemory: (atMs: number): MemorySample => {
-          return { atMs, rssKb: 0, pssKb: 0, vmHeapUsedKb: used, vmHeapTotalKb: 1000, nativeHeapKb: 0 };
+          return { atMs, rssKb: 0, vmHeapUsedKb: used, vmHeapTotalKb: 1000, nativeHeapKb: 0 };
         },
         startFrames: (frame: (timestampNs: number, targetTimestampNs?: number) => void): () => void => {
           frameHandles++;
@@ -658,7 +658,7 @@ export default function performanceAndLeaksTests(): void {
           expect(frameHandles).assertEqual(0);
           expect(monitor.activeHandleCount).assertEqual(2);
           monitor.onForeground();
-          expect(monitor.snapshot().startup.warmCount).assertEqual(1);
+          expect(monitor.snapshot().startup.warmCount).assertEqual(0);
           used = 500;
           monitor.onMemoryLevel(1);
           used = 400;
