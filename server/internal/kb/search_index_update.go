@@ -274,8 +274,14 @@ func (u *indexUpdate) run(ctx context.Context) error {
 
 // yield waits while a foreground search or host pressure says this background run should stop touching the disk.
 // Callers are at file/chunk boundaries and hold no index mutex. The wait is not an index failure: published batches
-// stay usable and the next run continues from them.
+// stay usable and the next run continues from them. Cancellation observes Done first so test contexts that count
+// Err calls keep their existing stop points.
 func (u *indexUpdate) yield(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
 	start := time.Now()
 	err := u.e.yieldBackground(ctx)
 	if waited := time.Since(start); waited >= time.Millisecond {
@@ -360,11 +366,13 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 	rootPrefix := root + string(filepath.Separator)
 	seen := 0
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil || ctx.Err() != nil {
-			if ctx.Err() != nil {
-				return fs.SkipAll
-			}
+		if walkErr != nil {
 			return nil // an unreadable directory is skipped as the cached walk skipped it
+		}
+		select {
+		case <-ctx.Done():
+			return fs.SkipAll
+		default:
 		}
 		if path == root {
 			return nil
@@ -399,8 +407,10 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
 	}
 	return append(files, days...), nil
 }
