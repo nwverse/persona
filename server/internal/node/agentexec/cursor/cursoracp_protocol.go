@@ -32,6 +32,7 @@ const (
 	codeCursorACPAuthRequired        = "cursor_acp_auth_required"
 	codeCursorACPOpenElsewhere       = "session_open_elsewhere"
 	codeCursorAssistantNeedsRecovery = "cursor_assistant_needs_recovery"
+	codeCursorACPStoreMissing        = "cursor_acp_store_missing"
 
 	cursorACPProtocolVersion = 1
 	cursorACPMaxLineBytes    = 16 << 20 // 16 MiB: available_commands_update and tool outputs can be large

@@ -27,10 +27,11 @@ import (
 )
 
 var (
-	cursorACPScanEvery     = 15 * time.Second
-	cursorACPBridgeRestart = 2 * time.Second
-	cursorACPIdleTimeout   = 5 * time.Minute
-	cursorACPAskTimeout    = 30 * time.Minute
+	cursorACPScanEvery           = 15 * time.Second
+	cursorACPBridgeRestart       = 2 * time.Second
+	cursorACPIdleTimeout         = 5 * time.Minute
+	cursorACPAskTimeout          = 30 * time.Minute
+	cursorACPCancelSettleTimeout = 4 * time.Second
 )
 
 var cursorACPPermissionModes = proto.PermissionModeSetOf(
@@ -73,6 +74,10 @@ type cursorACPBridge struct {
 	hubUp       bool
 	pushed      string
 	pushedPIDs  string
+
+	interruptedMu     sync.Mutex
+	interruptedLoaded bool
+	interruptedStore  map[string]cursorACPInterruptedSession
 }
 
 type cursorACPQueuedPrompt struct {
@@ -148,16 +153,22 @@ type cursorACPSession struct {
 	turnCancel   context.CancelFunc
 	turnDone     chan struct{}
 	busy         bool
+	canceling    bool
+	detaching    bool
 	activeAsks   int
 	pendingPerms map[string]*cursorACPPendingPerm
+	pendingCards map[string]context.CancelFunc
 	watched      bool
 
-	loading    bool
-	loaded     bool
-	historyGen int
-	items      []proto.Item
-	images     map[string]*proto.Image
-	nextSeq    int
+	loading              bool
+	loaded               bool
+	storeMissingRestored bool
+	historyGen           int
+	items                []proto.Item
+	images               map[string]*proto.Image
+	nextSeq              int
+	pendingInterrupted   []cursorACPInterruptedTurn
+	replaySkipImages     map[string]int
 	// Streaming accumulators flushed into items on kind switch or turn end.
 	curUser    strings.Builder
 	curThought strings.Builder
@@ -403,6 +414,7 @@ func (b *cursorACPBridge) notify(method string, params json.RawMessage) {
 
 func (b *cursorACPBridge) refresh(force bool) {
 	disk := scanCursorACPSessions(b.home)
+	interruptedByID := b.listInterruptedSessions()
 	now := time.Now().UTC()
 	cutoff := now.Add(-time.Duration(cursorRecentDays) * 24 * time.Hour)
 
@@ -411,19 +423,24 @@ func (b *cursorACPBridge) refresh(force bool) {
 		s, ok := b.sessions[rec.ID]
 		if !ok {
 			st := readCursorACPState(rec.Dir)
+			var pendingIntr []cursorACPInterruptedTurn
+			if intr, has := interruptedByID[rec.ID]; has {
+				pendingIntr = slices.Clone(intr.Turns)
+			}
 			s = &cursorACPSession{
-				id:        rec.ID,
-				uuid:      rec.UUID,
-				cwd:       rec.Cwd,
-				title:     rec.Title,
-				dir:       rec.Dir,
-				storeDB:   rec.StoreDB,
-				mode:      st.PermissionMode,
-				model:     st.Model,
-				effort:    st.Effort,
-				status:    cursorACPDiskStatus(rec.Modified, now),
-				updatedAt: rec.Modified,
-				toolCalls: make(map[string]*cursorACPToolCall),
+				id:                 rec.ID,
+				uuid:               rec.UUID,
+				cwd:                rec.Cwd,
+				title:              rec.Title,
+				dir:                rec.Dir,
+				storeDB:            rec.StoreDB,
+				mode:               st.PermissionMode,
+				model:              st.Model,
+				effort:             st.Effort,
+				status:             cursorACPDiskStatus(rec.Modified, now),
+				updatedAt:          rec.Modified,
+				toolCalls:          make(map[string]*cursorACPToolCall),
+				pendingInterrupted: pendingIntr,
 			}
 			b.sessions[rec.ID] = s
 			continue
@@ -446,6 +463,36 @@ func (b *cursorACPBridge) refresh(force bool) {
 			s.status = cursorACPDiskStatus(s.updatedAt, now)
 		}
 		s.mu.Unlock()
+	}
+	for sid, intr := range interruptedByID {
+		if _, ok := b.sessions[sid]; ok {
+			continue
+		}
+		uuid, ok := cursorACPUUIDFromID(sid)
+		if !ok {
+			continue
+		}
+		dir := filepath.Join(cursorACPSessionsRoot(b.home), uuid)
+		st := readCursorACPState(dir)
+		mod := intr.UpdatedAt
+		if mod.IsZero() {
+			mod = now
+		}
+		b.sessions[sid] = &cursorACPSession{
+			id:                 sid,
+			uuid:               uuid,
+			cwd:                intr.Cwd,
+			title:              intr.Title,
+			dir:                dir,
+			storeDB:            filepath.Join(dir, "store.db"),
+			mode:               st.PermissionMode,
+			model:              st.Model,
+			effort:             st.Effort,
+			status:             cursorACPDiskStatus(mod, now),
+			updatedAt:          mod,
+			toolCalls:          make(map[string]*cursorACPToolCall),
+			pendingInterrupted: slices.Clone(intr.Turns),
+		}
 	}
 
 	list := make([]*cursorACPSession, 0, len(b.sessions))
@@ -1086,39 +1133,139 @@ func (b *cursorACPBridge) handleSend(ctx context.Context, params json.RawMessage
 	return agentjson.Object{"ok": true}, nil
 }
 
-func (b *cursorACPBridge) cancelActiveTurn(s *cursorACPSession) {
+func (b *cursorACPBridge) cancelActiveTurn(ctx context.Context, s *cursorACPSession) bool {
 	s.mu.Lock()
 	proc := s.proc
 	uuid := s.uuid
 	cancel := s.turnCancel
 	done := s.turnDone
+	busy := s.busy
+	hasCards := len(s.pendingCards) > 0
+	if !busy && done == nil && !hasCards {
+		s.mu.Unlock()
+		return true
+	}
+	s.canceling = true
+	var flushed []proto.Item
+	if !s.loading {
+		flushed = s.flushAllLocked(false)
+	}
+	history := s.historyTokenLocked()
 	s.mu.Unlock()
+
+	if len(flushed) > 0 {
+		b.pushItems(s.id, flushed, history)
+	}
+	// Immediately clear live streaming preview so clients stop showing "Generating…".
+	b.pushDelta(s.id, "")
+
+	// Cancel any pending permission / question / plan cards and withdraw them on the hub.
+	b.cancelPendingCards(s)
+
 	if proc != nil && proc.Alive() {
 		_ = proc.Notify("session/cancel", agentjson.Object{"sessionId": uuid})
+	}
+	if done == nil {
 		if cancel != nil {
-			// Give the ACP subprocess a brief grace window to finish the active
-			// session/prompt cleanly with stopReason=cancelled so the next queued
-			// prompt never races with an in-flight cancel.
-			if done != nil {
-				go func() {
-					select {
-					case <-done:
-					case <-time.After(300 * time.Millisecond):
-						cancel()
-					}
-				}()
-			} else {
-				cancel()
-			}
+			cancel()
 		}
-		return
+		s.mu.Lock()
+		stillBusy := s.busy
+		if !stillBusy {
+			s.canceling = false
+		}
+		s.mu.Unlock()
+		return !stillBusy
 	}
-	if cancel != nil {
-		cancel()
+
+	timeout := cursorACPCancelSettleTimeout
+	if timeout <= 0 {
+		timeout = 4 * time.Second
 	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return true
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+	}
+
+	// Grace window expired without session/prompt settling: reclaim the stuck worker
+	// synchronously under opMu while preserving s.queued, s.busy, assistantSessionID, and items.
+	return b.reclaimStuckWorker(s, proc, cancel, done)
 }
 
-func (b *cursorACPBridge) handleInterrupt(_ context.Context, params json.RawMessage) (any, error) {
+func (b *cursorACPBridge) reclaimStuckWorker(
+	s *cursorACPSession,
+	stuckProc *cursorACPProc,
+	turnCancel context.CancelFunc,
+	turnDone chan struct{},
+) bool {
+	// Cancel turnCtx BEFORE closing the subprocess so session/prompt returns context.Canceled
+	// instead of a broken-pipe process disconnect error.
+	if turnCancel != nil {
+		turnCancel()
+	}
+
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.mu.Lock()
+	if stuckProc == nil || s.proc != stuckProc {
+		s.mu.Unlock()
+		if turnDone != nil {
+			select {
+			case <-turnDone:
+				return true
+			case <-time.After(time.Second):
+				return false
+			}
+		}
+		return true
+	}
+	// Mark detaching BEFORE closing the subprocess so onProcExit skips clearing s.busy / s.proc
+	// while runTurnLoop continues draining s.queued.
+	s.detaching = true
+	rootPID := s.assistantRootPID
+	if rootPID <= 1 {
+		rootPID = stuckProc.pid
+	}
+	lock := s.lock
+	s.proc = nil
+	s.assistantRootPID = 0
+	s.lock = nil
+	s.acpMode = ""
+	s.cancelIdleTimerLocked()
+	s.mu.Unlock()
+
+	b.unbindSessionAssistantRoot(rootPID)
+	stuckProc.Close()
+	if lock != nil {
+		lock.Release()
+	}
+
+	s.mu.Lock()
+	s.detaching = false
+	s.mu.Unlock()
+
+	b.publishSessionPIDs()
+	b.wakeSoon()
+
+	if turnDone != nil {
+		select {
+		case <-turnDone:
+			return true
+		case <-time.After(time.Second):
+			return false
+		}
+	}
+	return true
+}
+
+func (b *cursorACPBridge) handleInterrupt(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		SessionID string `json:"session_id"`
 	}
@@ -1132,8 +1279,8 @@ func (b *cursorACPBridge) handleInterrupt(_ context.Context, params json.RawMess
 	// Interrupt cancels only the active turn and preserves s.queued so queued
 	// follow-ups continue in order once the cancelled turn finishes. Clearing
 	// the queue is an explicit session.queue.edit(keep=[]) action.
-	b.cancelActiveTurn(s)
-	return agentjson.Object{"ok": true}, nil
+	settled := b.cancelActiveTurn(ctx, s)
+	return agentjson.Object{"ok": true, "settled": settled}, nil
 }
 
 func (b *cursorACPBridge) handleQueueEdit(_ context.Context, params json.RawMessage) (any, error) {
@@ -1185,7 +1332,7 @@ func (b *cursorACPBridge) handleQueueEdit(_ context.Context, params json.RawMess
 	return answer, nil
 }
 
-func (b *cursorACPBridge) handleQueueSendNow(_ context.Context, params json.RawMessage) (any, error) {
+func (b *cursorACPBridge) handleQueueSendNow(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		SessionID string `json:"session_id"`
 	}
@@ -1214,7 +1361,7 @@ func (b *cursorACPBridge) handleQueueSendNow(_ context.Context, params json.RawM
 	}
 	s.mu.Unlock()
 	if busy {
-		b.cancelActiveTurn(s)
+		b.cancelActiveTurn(ctx, s)
 		return agentjson.Object{"sent": true}, nil
 	}
 	b.mu.Lock()
@@ -1287,6 +1434,14 @@ func (b *cursorACPBridge) prepareAssistantBindingForColdLoad(s *cursorACPSession
 	return nil
 }
 
+func (s *cursorACPSession) restoreMissingStoreItemsLocked() {
+	if len(s.items) > 0 || len(s.pendingInterrupted) == 0 || s.storeMissingRestored {
+		return
+	}
+	s.appendInterruptedTurnsLocked(s.pendingInterrupted, false)
+	s.storeMissingRestored = true
+}
+
 func (b *cursorACPBridge) handleItems(ctx context.Context, params json.RawMessage) (any, error) {
 	var p struct {
 		SessionID string `json:"session_id"`
@@ -1306,7 +1461,13 @@ func (b *cursorACPBridge) handleItems(ctx context.Context, params json.RawMessag
 			return nil, err
 		}
 		if err := b.ensureLoaded(ctx, s); err != nil {
-			return nil, mapCursorACPError(err)
+			if errors.Is(err, errCursorACPStoreDBMissing) {
+				s.mu.Lock()
+				s.restoreMissingStoreItemsLocked()
+				s.mu.Unlock()
+			} else {
+				return nil, mapCursorACPError(err)
+			}
 		}
 	}
 
@@ -1341,7 +1502,13 @@ func (b *cursorACPBridge) handleItem(ctx context.Context, params json.RawMessage
 			return nil, err
 		}
 		if err := b.ensureLoaded(ctx, s); err != nil {
-			return nil, mapCursorACPError(err)
+			if errors.Is(err, errCursorACPStoreDBMissing) {
+				s.mu.Lock()
+				s.restoreMissingStoreItemsLocked()
+				s.mu.Unlock()
+			} else {
+				return nil, mapCursorACPError(err)
+			}
 		}
 	}
 	wantID := cmp.Or(strings.TrimSpace(p.ItemID), strings.TrimSpace(p.ID))
@@ -1449,7 +1616,13 @@ func (b *cursorACPBridge) handleImage(ctx context.Context, params json.RawMessag
 			return nil, err
 		}
 		if err := b.ensureLoaded(ctx, s); err != nil {
-			return nil, mapCursorACPError(err)
+			if errors.Is(err, errCursorACPStoreDBMissing) {
+				s.mu.Lock()
+				s.restoreMissingStoreItemsLocked()
+				s.mu.Unlock()
+			} else {
+				return nil, mapCursorACPError(err)
+			}
 		}
 	}
 	wantID := cmp.Or(strings.TrimSpace(p.ItemID), strings.TrimSpace(p.ID))
@@ -1686,7 +1859,37 @@ func (b *cursorACPBridge) getOrDiscoverSession(id string) (*cursorACPSession, er
 	dir := filepath.Join(cursorACPSessionsRoot(b.home), uuid)
 	rec, ok := readCursorACPDiskSession(dir, uuid)
 	if !ok {
-		return nil, &rpc.Error{Code: codeNotFound, Message: "cursor ACP session not found: " + id}
+		intr, hasIntr := b.getInterruptedSession(id)
+		if !hasIntr {
+			return nil, &rpc.Error{Code: codeNotFound, Message: "cursor ACP session not found: " + id}
+		}
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if s := b.sessions[id]; s != nil {
+			return s, nil
+		}
+		st := readCursorACPState(dir)
+		mod := intr.UpdatedAt
+		if mod.IsZero() {
+			mod = time.Now().UTC()
+		}
+		s := &cursorACPSession{
+			id:                 id,
+			uuid:               uuid,
+			cwd:                intr.Cwd,
+			title:              intr.Title,
+			dir:                dir,
+			storeDB:            filepath.Join(dir, "store.db"),
+			mode:               st.PermissionMode,
+			model:              st.Model,
+			effort:             st.Effort,
+			status:             cursorACPDiskStatus(mod, time.Now().UTC()),
+			updatedAt:          mod,
+			toolCalls:          make(map[string]*cursorACPToolCall),
+			pendingInterrupted: slices.Clone(intr.Turns),
+		}
+		b.sessions[id] = s
+		return s, nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -1694,19 +1897,24 @@ func (b *cursorACPBridge) getOrDiscoverSession(id string) (*cursorACPSession, er
 		return s, nil
 	}
 	st := readCursorACPState(rec.Dir)
+	var pendingIntr []cursorACPInterruptedTurn
+	if intr, hasIntr := b.getInterruptedSession(rec.ID); hasIntr {
+		pendingIntr = slices.Clone(intr.Turns)
+	}
 	s := &cursorACPSession{
-		id:        rec.ID,
-		uuid:      rec.UUID,
-		cwd:       rec.Cwd,
-		title:     rec.Title,
-		dir:       rec.Dir,
-		storeDB:   rec.StoreDB,
-		mode:      st.PermissionMode,
-		model:     st.Model,
-		effort:    st.Effort,
-		status:    cursorACPDiskStatus(rec.Modified, time.Now().UTC()),
-		updatedAt: rec.Modified,
-		toolCalls: make(map[string]*cursorACPToolCall),
+		id:                 rec.ID,
+		uuid:               rec.UUID,
+		cwd:                rec.Cwd,
+		title:              rec.Title,
+		dir:                rec.Dir,
+		storeDB:            rec.StoreDB,
+		mode:               st.PermissionMode,
+		model:              st.Model,
+		effort:             st.Effort,
+		status:             cursorACPDiskStatus(rec.Modified, time.Now().UTC()),
+		updatedAt:          rec.Modified,
+		toolCalls:          make(map[string]*cursorACPToolCall),
+		pendingInterrupted: pendingIntr,
 	}
 	b.sessions[rec.ID] = s
 	return s, nil
@@ -1736,6 +1944,19 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 
 	if asstSID != "" && (!b.assistantEnabled() || b.bindAssistantRoot == nil) {
 		return &rpc.Error{Code: "unsupported", Message: errCursorAssistantDisabled.Error()}
+	}
+
+	s.mu.Lock()
+	hasPendingIntr := len(s.pendingInterrupted) > 0
+	s.mu.Unlock()
+	storeMissing := storeDB == ""
+	if !storeMissing {
+		if _, statErr := os.Stat(storeDB); errors.Is(statErr, os.ErrNotExist) {
+			storeMissing = true
+		}
+	}
+	if storeMissing && hasPendingIntr {
+		return errCursorACPStoreDBMissing
 	}
 
 	// Cross-process guard 1: check whether an external process already has store.db open.
@@ -1818,12 +2039,14 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	}
 	s.lock = lock
 	s.loading = true
+	s.storeMissingRestored = false
 	s.items = nil
 	s.nextSeq = 0
 	s.curUser.Reset()
 	s.curThought.Reset()
 	s.curText.Reset()
 	s.toolCalls = make(map[string]*cursorACPToolCall)
+	s.replaySkipImages = make(map[string]int)
 	s.closedExplicitly = false
 	s.stopping = false
 	s.mu.Unlock()
@@ -1840,6 +2063,7 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	if err != nil {
 		s.mu.Lock()
 		s.loading = false
+		s.replaySkipImages = nil
 		if s.proc == proc {
 			s.proc = nil
 		}
@@ -1856,11 +2080,18 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 		proc.Close()
 		lock.Release()
 		b.publishSessionPIDs()
+		if storeMissing {
+			return errCursorACPStoreDBMissing
+		}
 		return err
 	}
 
 	s.mu.Lock()
 	s.flushAllLocked(false)
+	s.replaySkipImages = nil
+	if len(s.pendingInterrupted) > 0 {
+		s.appendInterruptedTurnsLocked(s.pendingInterrupted, false)
+	}
 	s.loading = false
 	s.loaded = true
 	s.historyGen++
@@ -2619,6 +2850,12 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 		return
 	}
 
+	s.mu.Lock()
+	turnStartLen := len(s.items)
+	injectedTurns := slices.Clone(s.pendingInterrupted)
+	s.mu.Unlock()
+
+	var turnUserImages []cursorACPInterruptedImage
 	if appendUserItem && (strings.TrimSpace(msg.text) != "" || len(msg.images) > 0) {
 		var appended []proto.Item
 		var toPersist []*proto.Image
@@ -2636,10 +2873,11 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 			}
 			mime := cmp.Or(strings.TrimSpace(img.Mime), "image/png")
 			full := &proto.Image{Mime: mime, Data: img.Data}
+			ph := full.Placeholder()
 			it := s.appendItemLocked(proto.Item{
 				Role:  "user",
 				Kind:  proto.KindImage,
-				Image: full.Placeholder(),
+				Image: ph,
 			})
 			if s.images == nil {
 				s.images = make(map[string]*proto.Image)
@@ -2647,6 +2885,14 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 			s.images[it.ID] = full
 			toPersist = append(toPersist, full)
 			appended = append(appended, it)
+			if ph != nil && ph.Version != "" {
+				turnUserImages = append(turnUserImages, cursorACPInterruptedImage{
+					Mime:    ph.Mime,
+					Version: ph.Version,
+					Width:   ph.Width,
+					Height:  ph.Height,
+				})
+			}
 		}
 		history := s.historyTokenLocked()
 		s.updatedAt = time.Now().UTC()
@@ -2668,11 +2914,40 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 			promptText = turnCtx
 		}
 	}
+	if len(injectedTurns) > 0 {
+		injectedBlock := renderCursorACPInterruptedPrompt(injectedTurns)
+		if strings.TrimSpace(promptText) != "" {
+			promptText = injectedBlock + "\n\n" + promptText
+		} else {
+			promptText = injectedBlock
+		}
+	}
 	if strings.TrimSpace(promptText) != "" {
 		blocks = append(blocks, agentjson.Object{
 			"type": "text",
 			"text": promptText,
 		})
+	}
+	if len(injectedTurns) > 0 {
+		for _, t := range injectedTurns {
+			if t.AfterCompletedTools {
+				continue
+			}
+			for _, imgMeta := range t.UserImages {
+				if imgMeta.Version == "" {
+					continue
+				}
+				full, ok := b.loadSessionImage(s, imgMeta.Version)
+				if !ok || full == nil || full.Data == "" {
+					continue
+				}
+				blocks = append(blocks, agentjson.Object{
+					"type":     "image",
+					"data":     full.Data,
+					"mimeType": cmp.Or(strings.TrimSpace(full.Mime), "image/png"),
+				})
+			}
+		}
 	}
 	for _, img := range msg.images {
 		if img.Data == "" {
@@ -2702,6 +2977,7 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 	s.turnCtx = turnCtx
 	s.turnCancel = cancel
 	s.turnDone = turnDone
+	s.canceling = false
 	s.turnError = ""
 	s.turnErrorKind = ""
 	s.turnErrorCode = ""
@@ -2720,28 +2996,51 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 	close(turnDone)
 	cancel()
 
+	var persistInterrupted bool
+	var persistCwd, persistTitle string
+	var persistTurns []cursorACPInterruptedTurn
+
 	s.mu.Lock()
 	s.turnCtx = nil
 	s.turnCancel = nil
 	s.turnDone = nil
+	wasCanceling := s.canceling
+	s.canceling = false
 	flushed := s.flushAllLocked(false)
 	didWork := len(s.items) > startItemsLen
-	if err != nil {
-		if errors.Is(err, context.Canceled) || s.closedExplicitly || s.stopping {
-			if s.status != proto.StatusOffline {
-				s.status = proto.StatusIdle
-			}
-			s.stopCause = proto.StopUser
-			s.turnErrorKind = proto.TurnErrorStopped
-		} else {
-			b.logf("cursor-acp %s: session/prompt: %v", s.id, err)
-			flushed = append(flushed, s.recordTurnErrorLocked(err, didWork))
+	cancelled := (err != nil && (errors.Is(err, context.Canceled) || s.closedExplicitly || s.stopping || wasCanceling)) ||
+		(err == nil && res.StopReason == "cancelled")
+	if cancelled {
+		if s.status != proto.StatusOffline {
+			s.status = proto.StatusIdle
 		}
-		s.rev++
-	} else if res.StopReason == "cancelled" {
-		s.status = proto.StatusIdle
 		s.stopCause = proto.StopUser
 		s.turnErrorKind = proto.TurnErrorStopped
+		s.rev++
+
+		if appendUserItem && !s.closedExplicitly && !s.stopping {
+			sliceStart := min(turnStartLen, len(s.items))
+			turn, toolCompleted, ok := buildCursorACPInterruptedTurn(s.items[sliceStart:], msg.text, turnUserImages)
+			if toolCompleted {
+				if ok {
+					s.pendingInterrupted = []cursorACPInterruptedTurn{turn}
+				} else {
+					s.pendingInterrupted = nil
+				}
+			} else if ok {
+				s.pendingInterrupted = append(s.pendingInterrupted, turn)
+				if len(s.pendingInterrupted) > cursorACPInterruptedMaxTurns {
+					s.pendingInterrupted = s.pendingInterrupted[len(s.pendingInterrupted)-cursorACPInterruptedMaxTurns:]
+				}
+			}
+			persistInterrupted = true
+			persistCwd = s.cwd
+			persistTitle = s.title
+			persistTurns = slices.Clone(s.pendingInterrupted)
+		}
+	} else if err != nil {
+		b.logf("cursor-acp %s: session/prompt: %v", s.id, err)
+		flushed = append(flushed, s.recordTurnErrorLocked(err, didWork))
 		s.rev++
 	} else {
 		s.turnError = ""
@@ -2749,6 +3048,12 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 		s.turnErrorCode = ""
 		s.turnErrorAfterWork = false
 		s.stopCause = proto.StopUnknown
+		if len(s.pendingInterrupted) > 0 {
+			s.pendingInterrupted = nil
+			persistInterrupted = true
+			persistCwd = s.cwd
+			persistTitle = s.title
+		}
 	}
 	if warn, ok := s.maybeEmitContextWarningLocked(b.contextWindowLookup); ok {
 		flushed = append(flushed, warn)
@@ -2757,6 +3062,9 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 	s.updatedAt = time.Now().UTC()
 	s.mu.Unlock()
 
+	if persistInterrupted {
+		b.persistInterruptedSession(s.id, persistCwd, persistTitle, persistTurns)
+	}
 	if len(flushed) > 0 {
 		b.pushItems(s.id, flushed, history)
 	}
@@ -2801,6 +3109,13 @@ func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, ra
 				toPush = append(toPush, s.flushAllLocked(false)...)
 				for _, img := range imgs {
 					full := &proto.Image{Mime: cmp.Or(strings.TrimSpace(img.Mime), "image/png"), Data: img.Data}
+					if ver := full.ContentVersion(); ver != "" && s.replaySkipImages[ver] > 0 {
+						s.replaySkipImages[ver]--
+						if s.replaySkipImages[ver] == 0 {
+							delete(s.replaySkipImages, ver)
+						}
+						continue
+					}
 					it := s.appendItemLocked(proto.Item{
 						Role:  "user",
 						Kind:  proto.KindImage,
@@ -3121,12 +3436,30 @@ func (s *cursorACPSession) flushNonUserLocked() []proto.Item {
 	return out
 }
 
+func (s *cursorACPSession) flushUserLocked() []proto.Item {
+	if s.curUser.Len() == 0 {
+		return nil
+	}
+	raw := s.curUser.String()
+	s.curUser.Reset()
+	if s.loading {
+		if turns, cleanText, found := parseCursorACPInterruptedBlocks(raw); found {
+			var out []proto.Item
+			if len(turns) > 0 {
+				out = append(out, s.appendInterruptedTurnsLocked(turns, true)...)
+			}
+			if strings.TrimSpace(cleanText) != "" {
+				out = append(out, s.appendItemLocked(proto.Item{Role: "user", Kind: "text", Text: cleanText}))
+			}
+			return out
+		}
+	}
+	return []proto.Item{s.appendItemLocked(proto.Item{Role: "user", Kind: "text", Text: raw})}
+}
+
 func (s *cursorACPSession) flushExceptThoughtLocked() []proto.Item {
 	var out []proto.Item
-	if s.curUser.Len() > 0 {
-		out = append(out, s.appendItemLocked(proto.Item{Role: "user", Kind: "text", Text: s.curUser.String()}))
-		s.curUser.Reset()
-	}
+	out = append(out, s.flushUserLocked()...)
 	if s.curText.Len() > 0 {
 		out = append(out, s.appendItemLocked(proto.Item{Role: "assistant", Kind: "text", Text: s.curText.String()}))
 		s.curText.Reset()
@@ -3136,10 +3469,7 @@ func (s *cursorACPSession) flushExceptThoughtLocked() []proto.Item {
 
 func (s *cursorACPSession) flushExceptTextLocked() []proto.Item {
 	var out []proto.Item
-	if s.curUser.Len() > 0 {
-		out = append(out, s.appendItemLocked(proto.Item{Role: "user", Kind: "text", Text: s.curUser.String()}))
-		s.curUser.Reset()
-	}
+	out = append(out, s.flushUserLocked()...)
 	if s.curThought.Len() > 0 {
 		out = append(out, s.appendItemLocked(proto.Item{Role: "assistant", Kind: "thinking", Text: s.curThought.String()}))
 		s.curThought.Reset()
@@ -3149,10 +3479,7 @@ func (s *cursorACPSession) flushExceptTextLocked() []proto.Item {
 
 func (s *cursorACPSession) flushAllLocked(_ bool) []proto.Item {
 	var out []proto.Item
-	if s.curUser.Len() > 0 {
-		out = append(out, s.appendItemLocked(proto.Item{Role: "user", Kind: "text", Text: s.curUser.String()}))
-		s.curUser.Reset()
-	}
+	out = append(out, s.flushUserLocked()...)
 	if s.curThought.Len() > 0 {
 		out = append(out, s.appendItemLocked(proto.Item{Role: "assistant", Kind: "thinking", Text: s.curThought.String()}))
 		s.curThought.Reset()
@@ -3196,7 +3523,7 @@ func (b *cursorACPBridge) armIdleTimer(s *cursorACPSession) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.cancelIdleTimerLocked()
-	if s.proc == nil || s.busy || s.activeAsks > 0 {
+	if s.proc == nil || s.busy || s.activeAsks > 0 || (!s.hasCheckpointOnDiskLocked() && len(s.pendingInterrupted) > 0) {
 		return
 	}
 	timeout := cursorACPIdleTimeout
@@ -3212,7 +3539,7 @@ func (b *cursorACPBridge) reclaimIfIdle(s *cursorACPSession) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.mu.Lock()
-	if s.proc == nil || s.busy || s.activeAsks > 0 {
+	if s.proc == nil || s.busy || s.activeAsks > 0 || (!s.hasCheckpointOnDiskLocked() && len(s.pendingInterrupted) > 0) {
 		s.mu.Unlock()
 		return
 	}
@@ -3270,6 +3597,10 @@ func (s *cursorACPSession) stopWorker() int {
 
 func (b *cursorACPBridge) onProcExit(s *cursorACPSession, _ error) {
 	s.mu.Lock()
+	if s.detaching {
+		s.mu.Unlock()
+		return
+	}
 	rootPID := s.assistantRootPID
 	if rootPID <= 1 && s.proc != nil {
 		rootPID = s.proc.pid
@@ -3444,6 +3775,10 @@ func (b *cursorACPBridge) askPermissionCard(
 		s.pendingPerms = make(map[string]*cursorACPPendingPerm)
 	}
 	s.pendingPerms[cardID] = pending
+	if s.pendingCards == nil {
+		s.pendingCards = make(map[string]context.CancelFunc)
+	}
+	s.pendingCards[cardID] = cancel
 	s.activeAsks++
 	s.cancelIdleTimerLocked()
 	s.mu.Unlock()
@@ -3452,6 +3787,7 @@ func (b *cursorACPBridge) askPermissionCard(
 	defer func() {
 		s.mu.Lock()
 		delete(s.pendingPerms, cardID)
+		delete(s.pendingCards, cardID)
 		if s.activeAsks > 0 {
 			s.activeAsks--
 		}
@@ -3475,7 +3811,18 @@ func (b *cursorACPBridge) askPermissionCard(
 }
 
 func (b *cursorACPBridge) askCard(ctx context.Context, s *cursorACPSession, req agentjson.Object) (proto.Resolution, error) {
+	askCtx, cancel := context.WithTimeout(ctx, cursorACPAskTimeout)
+	defer cancel()
+
+	cardID, _ := req["id"].(string)
+
 	s.mu.Lock()
+	if cardID != "" {
+		if s.pendingCards == nil {
+			s.pendingCards = make(map[string]context.CancelFunc)
+		}
+		s.pendingCards[cardID] = cancel
+	}
 	s.activeAsks++
 	s.cancelIdleTimerLocked()
 	s.mu.Unlock()
@@ -3483,6 +3830,9 @@ func (b *cursorACPBridge) askCard(ctx context.Context, s *cursorACPSession, req 
 
 	defer func() {
 		s.mu.Lock()
+		if cardID != "" {
+			delete(s.pendingCards, cardID)
+		}
 		if s.activeAsks > 0 {
 			s.activeAsks--
 		}
@@ -3490,14 +3840,38 @@ func (b *cursorACPBridge) askCard(ctx context.Context, s *cursorACPSession, req 
 		b.refresh(true)
 	}()
 
-	askCtx, cancel := context.WithTimeout(ctx, cursorACPAskTimeout)
-	defer cancel()
-
 	var res proto.Resolution
 	if err := b.peer.Call(askCtx, "interaction.create", agentjson.Object{"interaction": req}, &res); err != nil {
 		return proto.Resolution{Dismiss: true}, err
 	}
 	return res, nil
+}
+
+func (b *cursorACPBridge) cancelPendingCards(s *cursorACPSession) {
+	s.mu.Lock()
+	if len(s.pendingCards) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	cards := make(map[string]context.CancelFunc, len(s.pendingCards))
+	for id, cancel := range s.pendingCards {
+		cards[id] = cancel
+		delete(s.pendingCards, id)
+	}
+	s.mu.Unlock()
+
+	b.mu.Lock()
+	peer := b.peer
+	b.mu.Unlock()
+
+	for id, cancel := range cards {
+		if cancel != nil {
+			cancel()
+		}
+		if peer != nil && id != "" {
+			_ = peer.Notify("interaction.cancel", agentjson.Object{"id": id})
+		}
+	}
 }
 
 func (b *cursorACPBridge) pushDelta(sessionID, text string) {
@@ -3674,6 +4048,11 @@ func mapCursorACPError(err error) error {
 	case errors.Is(err, errCursorACPHandshakeFailed):
 		return &rpc.Error{
 			Code:    codeCursorACPHandshakeFailed,
+			Message: err.Error(),
+		}
+	case errors.Is(err, errCursorACPStoreDBMissing):
+		return &rpc.Error{
+			Code:    codeCursorACPStoreMissing,
 			Message: err.Error(),
 		}
 	default:

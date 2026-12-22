@@ -40,6 +40,17 @@ func SetACPIdleTimeoutForTest(d time.Duration) func() {
 	return func() { cursorACPIdleTimeout = orig }
 }
 
+func SetACPCancelSettleTimeoutForTest(d time.Duration) func() {
+	orig := cursorACPCancelSettleTimeout
+	cursorACPCancelSettleTimeout = d
+	return func() { cursorACPCancelSettleTimeout = orig }
+}
+
+const (
+	ECodeCursorACPStoreMissing = codeCursorACPStoreMissing
+	ECursorACPInterruptedFile  = cursorACPInterruptedFile
+)
+
 func SetApprovalWaitForTest(d time.Duration) func() {
 	orig := cursorApprovalWait
 	cursorApprovalWait = d
