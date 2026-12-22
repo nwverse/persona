@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -110,7 +111,7 @@ func (s *Service) memorySources(ctx context.Context, ledger []proto.AssistantEnt
 }
 
 func (s *Service) supervisionRecallOn() bool {
-	cfg, err := readOwnConfig(s.repositoryConfig)
+	cfg, err := ownconfig.Read(s.repositoryConfig, maxSupervisionBatchMinutes)
 	return err == nil && cfg.Assistant != nil && cfg.Assistant.SupervisionRecall
 }
 
