@@ -227,7 +227,9 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 				Origin:    OriginTask,
 				OriginRef: string(watch.ID),
 				MachineID: machine,
-				Space:     watch.Space, Visitor: watch.CreatorVisitor, DMVisitor: watch.CreatorDMVisitor,
+				Space:     watch.Space,
+				Visitor:   watch.CreatorVisitor,
+				DMVisitor: watch.CreatorDMVisitor,
 			})
 		})
 	if sess.SessionID != "" {

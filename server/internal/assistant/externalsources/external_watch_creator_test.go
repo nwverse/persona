@@ -32,6 +32,27 @@ func TestWatchSourceCreateRecordsCreatorRole(t *testing.T) {
 		}
 	})
 
+	t.Run("not-owner without a DM root (Lark /agent / extension)", func(t *testing.T) {
+		store := newWatchFakeStore()
+		h := newWatchHost(t, store)
+		h.fleetOK = true
+		// The tool dispatch marks NotOwner for an outward conversation but no private-DM visitor root.
+		ctx := requestrole.WithNotOwner(t.Context(), true)
+		call := w.ToolCall{Name: WatchTool, MachineID: "server", SessionID: "outward"}
+
+		res := New(h).RunWatchTool(ctx, call, args)
+		if res.IsError {
+			t.Fatalf("create failed: %+v", res)
+		}
+		if len(store.created) != 1 {
+			t.Fatalf("created %d rules, want 1", len(store.created))
+		}
+		got := store.created[0]
+		if !got.CreatorVisitor || got.CreatorDMVisitor != "" {
+			t.Fatalf("not-owner mark = (%v, %q), want (true, \"\")", got.CreatorVisitor, got.CreatorDMVisitor)
+		}
+	})
+
 	t.Run("owner", func(t *testing.T) {
 		store := newWatchFakeStore()
 		h := newWatchHost(t, store)

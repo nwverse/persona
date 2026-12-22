@@ -34,7 +34,7 @@ var visitorStarts = map[string]string{
 	"A2ALaunch":                "startResolved",            // started from the session that sent the task (a2ahop, its Host's StartResolved)
 	"runTaskOnce":              "taskStartParams",          // a scheduled run: its task's DMVisitor
 	"StartGuest":               "StartGuest",               // the visitor's own full session: its DMVisitor
-	"deliverExternalWatchWake": "deliverExternalWatchWake", // a watch rule's creator mark: its stored DMVisitor/Visitor
+	"deliverExternalWatchWake": "deliverExternalWatchWake", // the rule's stored creator mark (Visitor/DMVisitor); tool-created rules reach non-owner outward conversations, while a private-DM visitor root is only stored directly because DM visitors cannot call watch_source
 }
 
 // visitorOutOfReach are the start entries through which no visitor's tree makes a new session, with why.
