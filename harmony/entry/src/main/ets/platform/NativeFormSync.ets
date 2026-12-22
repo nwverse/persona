@@ -9,6 +9,7 @@ import {
   serializeWidgetSnapshot
 } from '../core/WidgetSnapshot';
 import {
+  WIDGET_FORM_LIMIT,
   WIDGET_STORE_CARDS_KEY,
   WIDGET_STORE_FORM_NAMES_KEY,
   WIDGET_STORE_PENDING_TOGGLES_KEY,
@@ -48,12 +49,52 @@ import type { WidgetStoreMutation } from './WidgetSharedStore';
 
 const WIDGET_SYNC_DEBOUNCE_MS: number = 600;
 
-interface WidgetApplyBatch {
+interface WidgetFormRegistry {
   formIds: string[];
   dims: Record<string, string>;
   names: Record<string, WidgetFormName>;
+}
+
+interface WidgetApplyBatch {
+  registry: WidgetFormRegistry;
   effectiveCards: WidgetCardsSnapshot;
   aborted: boolean;
+}
+
+function parseRegistry(raw: Record<string, string>, rendered?: WidgetFormRegistry): WidgetFormRegistry {
+  const formIds = parseFormIds(raw[WIDGET_FORM_IDS_KEY] || '');
+  const dims = parseFormDims(raw[WIDGET_FORM_DIMS_KEY] || '');
+  const names = parseFormNames(raw[WIDGET_STORE_FORM_NAMES_KEY] || '');
+  if (rendered) {
+    for (const id of rendered.formIds) {
+      if (!formIds.includes(id) && formIds.length < WIDGET_FORM_LIMIT) formIds.push(id);
+      if (!dims[id] && rendered.dims[id]) dims[id] = rendered.dims[id];
+      if (!names[id] && rendered.names[id]) names[id] = rendered.names[id];
+    }
+  }
+  return { formIds: formIds, dims: dims, names: names };
+}
+
+async function publishWidgetBindings(registry: WidgetFormRegistry, snapshot: WidgetSnapshot,
+  cards: WidgetCardsSnapshot, isCurrent: () => boolean): Promise<string[]> {
+  const staleIds: string[] = [];
+  for (const formId of registry.formIds) {
+    if (!isCurrent()) break;
+    try {
+      const dim = registry.dims[formId] || '2*4';
+      const formName = registry.names[formId] || 'PersonaWidgetCard';
+      const payload = formName === 'PersonaWidgetCard'
+        ? toOverviewWidgetBindingObject(snapshot, cards, dim)
+        : toCardFormBindingObject(formName, cards, dim, Date.now(),
+          widgetRecordingClock.startFor(cards.profileId, cards.managerId));
+      const binding = formBindingData.createFormBindingData(payload);
+      await formProvider.updateForm(formId, binding);
+    } catch (err) {
+      // Prune ONLY permanent FormKit errors (16501001 non-existent, 16501003 not owned).
+      if (isPermanentFormUpdateError(err as Object)) staleIds.push(formId);
+    }
+  }
+  return staleIds;
 }
 
 interface ResolvedTodoToggle {
@@ -64,9 +105,10 @@ interface ResolvedTodoToggle {
 async function applyWidgetSnapshot(
   context: common.Context,
   snapshot: WidgetSnapshot,
-  cardsSnapshot?: WidgetCardsSnapshot,
-  isCurrent: () => boolean = (): boolean => true,
-  persist: boolean = true
+  cardsSnapshot: WidgetCardsSnapshot | undefined,
+  isCurrent: () => boolean,
+  persist: boolean,
+  remember: (registry: WidgetFormRegistry) => void
 ): Promise<boolean> {
   if (!isCurrent()) return false;
   try {
@@ -84,9 +126,7 @@ async function applyWidgetSnapshot(
           return {
             writes: {},
             result: {
-              formIds: [],
-              dims: {},
-              names: {},
+              registry: { formIds: [], dims: {}, names: {} },
               effectiveCards: defaultWidgetCardsSnapshot(),
               aborted: true
             }
@@ -101,9 +141,7 @@ async function applyWidgetSnapshot(
         return {
           writes: writes,
           result: {
-            formIds: parseFormIds(current[WIDGET_FORM_IDS_KEY] || ''),
-            dims: parseFormDims(current[WIDGET_FORM_DIMS_KEY] || ''),
-            names: parseFormNames(current[WIDGET_STORE_FORM_NAMES_KEY] || ''),
+            registry: parseRegistry(current),
             effectiveCards: effectiveCards,
             aborted: false
           }
@@ -117,25 +155,8 @@ async function applyWidgetSnapshot(
 
     if (batch.aborted || !isCurrent()) return false;
 
-    const staleIds: string[] = [];
-    for (const formId of batch.formIds) {
-      if (!isCurrent()) return false;
-      try {
-        const dim = batch.dims[formId] || '2*4';
-        const formName = batch.names[formId] || 'PersonaWidgetCard';
-        const payload = formName === 'PersonaWidgetCard'
-          ? toOverviewWidgetBindingObject(snapshot, batch.effectiveCards, dim)
-          : toCardFormBindingObject(formName, batch.effectiveCards, dim, Date.now(),
-            widgetRecordingClock.startFor(batch.effectiveCards.profileId, batch.effectiveCards.managerId));
-        const binding = formBindingData.createFormBindingData(payload);
-        await formProvider.updateForm(formId, binding);
-      } catch (err) {
-        // Prune ONLY permanent FormKit errors (16501001 non-existent, 16501003 not owned).
-        if (isPermanentFormUpdateError(err as Object)) {
-          staleIds.push(formId);
-        }
-      }
-    }
+    remember(batch.registry);
+    const staleIds = await publishWidgetBindings(batch.registry, snapshot, batch.effectiveCards, isCurrent);
 
     if (!isCurrent()) return false;
     if (staleIds.length > 0) {
@@ -179,12 +200,25 @@ class NativeFormSyncController {
   private lastSerialized: string = '';
   private syncSeq: number = 0;
   private applying: Promise<boolean> = Promise.resolve(true);
+  private rendered: WidgetFormRegistry | undefined;
 
   // A submitted FormKit update cannot be cancelled. Submit the newest batch only after it settles.
   apply(context: common.Context, legacy: WidgetSnapshot, cards: WidgetCardsSnapshot | undefined,
-    seq: number, persist: boolean = true): Promise<boolean> {
+    seq: number, mode: 'sync' | 'refresh' | 'clear' = 'sync'): Promise<boolean> {
     const current = (): boolean => seq === this.syncSeq;
-    this.applying = this.applying.then((): Promise<boolean> => applyWidgetSnapshot(context, legacy, cards, current, persist));
+    this.applying = this.applying.then(async (): Promise<boolean> => {
+      const ok = await applyWidgetSnapshot(context, legacy, cards, current, mode !== 'refresh',
+        (registry: WidgetFormRegistry): void => { this.rendered = registry; });
+      if (!ok && mode === 'clear' && current()) {
+        // Do not retry through the failed WAL or mark an uncommitted clear as persisted.
+        await widgetSharedStore.suppressSnapshots(context, current);
+        if (!current()) return false;
+        const mirror = await widgetSharedStore.readFormRegistryMirror(context);
+        await publishWidgetBindings(parseRegistry(mirror, this.rendered), defaultWidgetSnapshot(),
+          defaultWidgetCardsSnapshot(), current);
+      }
+      return ok;
+    });
     return this.applying;
   }
 
@@ -275,11 +309,7 @@ class NativeFormSyncController {
       );
     } catch (_) {}
     if (seq !== this.syncSeq) return;
-    let ok = await this.apply(context, empty, emptyCards, seq);
-    if (!ok && seq === this.syncSeq) {
-      await widgetSharedStore.suppressSnapshots(context, (): boolean => seq === this.syncSeq);
-      if (seq === this.syncSeq) ok = await this.apply(context, empty, emptyCards, seq);
-    }
+    const ok = await this.apply(context, empty, emptyCards, seq, 'clear');
     if (ok && seq === this.syncSeq) {
       this.lastSerialized = serializeWidgetSnapshot(empty) + '|' + serializeWidgetCardsSnapshot(emptyCards);
     }
@@ -665,6 +695,6 @@ export async function refreshWidgetFromModelNow(context: common.Context, model: 
     const rawCards = data[WIDGET_STORE_CARDS_KEY] || '';
     const snap = buildWidgetSnapshot(raw ? JSON.parse(raw) as Record<string, Object> : defaultWidgetSnapshot());
     const cards = parseWidgetCardsSnapshot(rawCards);
-    await formSyncController.apply(context, snap, cards, seq, false);
+    await formSyncController.apply(context, snap, cards, seq, 'refresh');
   } catch (_) {}
 }

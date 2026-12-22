@@ -140,6 +140,14 @@ function resetLiveMocks() {
   liveState.storage = new Map();
 }
 
+test('fleet elapsed time is finite even when the sampled clock is not', () => {
+  const state = { ...emptyFleetState(false), phase: 'working', working: 1, workingSince: 1700000000 };
+  for (const now of [NaN, Infinity, -Infinity]) {
+    assert.equal(buildFleetLiveViewSpec(state, strings, now).timerElapsedMs, 0);
+  }
+  assert.equal(buildFleetLiveViewSpec(state, strings, 1700000001500).timerElapsedMs, 1500);
+});
+
 test('FleetState decoding, privacy masking, single-vs-multi deep-link routing, and background progress match iOS spec', () => {
   const hubFrame = {
     type: 'fleet',

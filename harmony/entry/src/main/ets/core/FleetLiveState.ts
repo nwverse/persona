@@ -13,10 +13,11 @@ export { MeetingEventFence } from './LockScreenLiveFormState.ts';
 interface LivePrivacy {
   locked?: boolean;
   lockScreenRedacted?: boolean;
+  redacted?: boolean;
 }
 
 export function allowLiveDetails(state: LivePrivacy): boolean {
-  return state.locked !== true && state.lockScreenRedacted !== true;
+  return state.locked !== true && state.lockScreenRedacted !== true && state.redacted !== true;
 }
 
 export type FleetPhase = 'needsYou' | 'working' | 'done' | 'none';
@@ -592,7 +593,7 @@ export function buildFleetLiveViewSpec(state: FleetLiveState, strings: FleetStri
   }
 
   const progressPct = first ? fleetItemProgressPercent(first) : -1;
-  const elapsedMs = state.workingSince > 0 ? Math.max(0, Math.floor(nowMs - state.workingSince * 1000)) : 0;
+  const elapsedMs = elapsedSinceMs(state.workingSince * 1000, nowMs);
 
   let capsuleKind: 'text' | 'timer' | 'progress' = 'text';
   let layoutKind: 'default' | 'progress' | 'pickup' = 'default';
@@ -1209,7 +1210,7 @@ export function deriveMeetingLiveStateFromSchedule(
       provider: livePick.provider,
       startsAtMs: startMs,
       endsAtMs: Math.floor(liveEffectiveEndMs),
-      elapsedMs: Math.max(0, Math.floor(nowMs - startMs)),
+      elapsedMs: elapsedSinceMs(startMs, nowMs),
       autoJoinEnabled: livePick.autoJoinEnabled,
       participantCount: 0,
       lockDetails: lockDetails && livePick.isPrivate === false && !restrictedIds.has(livePick.id)
@@ -1273,7 +1274,7 @@ export function reconcileMeetingStateAtTime(
         provider: state.provider,
         startsAtMs: state.startsAtMs,
         endsAtMs: state.endsAtMs,
-        elapsedMs: Math.max(0, Math.floor(effectiveNow - state.startsAtMs)),
+        elapsedMs: elapsedSinceMs(state.startsAtMs, effectiveNow),
         autoJoinEnabled: state.autoJoinEnabled,
         participantCount: state.participantCount,
         lockDetails: state.lockDetails && allowLiveDetails(state)

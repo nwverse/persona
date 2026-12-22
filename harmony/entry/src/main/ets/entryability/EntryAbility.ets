@@ -429,7 +429,8 @@ export default class EntryAbility extends UIAbility {
         }).catch(() => {});
         return;
       }
-      const homeRoute = parseHomeLaunchWant(want.action, params, cachedRecents);
+      const homeRoute = parseHomeLaunchWant(want.action, params, cachedRecents,
+        (): boolean => nativeHomeShortcuts.verifiedQuickRecordLaunch(this.context, uri, params));
       if (homeRoute) {
         this.pendingXiaoYiRoute = encodeHomeShortcutRoute(homeRoute);
         return;

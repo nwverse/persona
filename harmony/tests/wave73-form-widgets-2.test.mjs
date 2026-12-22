@@ -483,7 +483,7 @@ test('Wave 73: HomeShortcuts meetings routing, secret rejection & NativeFormSync
     personaWidgetDest: 'meetings',
     meetingId: '{"password":"secretValue123"}'
   });
-  assert.equal(badRoute.meetingId, '');
+  assert.equal(badRoute, undefined, 'meeting identifiers require a profile before any fallback');
   const badScopeRoute = parseHomeLaunchWant('', {
     personaWidgetDest: 'meetings',
     meetingId: 'mtg-42',
@@ -689,6 +689,8 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   assert.ok(dStart > 0 && dEnd > dStart);
   const wireMock = {
     parse: (raw) => JSON.parse(raw),
+    bool: (obj, key) => obj[key] === true,
+    payload: (keys, values) => Object.fromEntries(keys.map((k, i) => [k, values[i]])),
     text: (obj, key) => (typeof obj[key] === 'string' ? obj[key] : '')
   };
   const dispatchFn = new Function(
@@ -705,7 +707,12 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
         pendingXiaoYiRoute: encodeHomeShortcutRoute(routeObj),
         profile: currentProfile,
         scope: () => `${currentProfile.id}:${currentProfile.manager}`,
-        prepareShareHandoffTarget: async (p, m) => { switchCalls.push([p, m]); return switchOk; }
+        openNotification: async target => switchCalls.push([target.profile, target.manager]),
+        prepareShareHandoffTarget: async (p, m) => {
+          switchCalls.push([p, m]);
+          if (switchOk) host.model.profile = { id: p, manager: m || currentProfile.manager };
+          return switchOk;
+        }
       },
       navigationRestoredScope: `${currentProfile.id}:${currentProfile.manager}`,
       closeOverlays: () => {},
@@ -756,6 +763,18 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   const crossAccepted = await runDispatch(validRoute, { id: 'hub-b', manager: 'mgr-2' }, true);
   assert.deepEqual(crossAccepted.switchCalls, [['hub-a', 'mgr-1']]);
   assert.deepEqual(crossAccepted.spaces, ['recordings']);
+
+  const defaultSession = parseHomeLaunchWant('', { personaWidgetDest: 'session', profile: 'hub-a', machine: 'm', session: 's' });
+  const session = await runDispatch(defaultSession, { id: 'hub-a', manager: 'named' }, true);
+  assert.deepEqual(session.switchCalls, [['hub-a', '']], 'the session handoff must not inherit the active manager');
+  const defaultMeeting = parseHomeLaunchWant('', { personaWidgetDest: 'meetings', profile: 'hub-a', meetingId: 'mtg' });
+  const wrongManager = await runDispatch(defaultMeeting, { id: 'hub-a', manager: 'named' }, true);
+  assert.deepEqual(wrongManager.spaces, [], 'a successful handoff must still match the exact manager');
+  const scopedAgents = parseHomeLaunchWant('', { personaWidgetDest: 'agents', profile: 'hub-a' });
+  const otherManager = await runDispatch(scopedAgents, { id: 'hub-a', manager: 'named' }, true);
+  assert.deepEqual(otherManager.spaces, []);
+  const defaultManager = await runDispatch(scopedAgents, { id: 'hub-a', manager: '' }, true);
+  assert.deepEqual(defaultManager.spaces, ['agents']);
 
   // 3. Runtime execution of AgentsPulseWidget openAgents/openTopAgent 4-case routing
   const apSrc = readText('ets/widget/pages/AgentsPulseWidget.ets');

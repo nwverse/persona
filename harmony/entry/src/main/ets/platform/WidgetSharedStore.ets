@@ -1,6 +1,9 @@
 import { common } from '@kit.AbilityKit';
 import { preferences, relationalStore } from '@kit.ArkData';
-import { WIDGET_STORE_NAME, WIDGET_STORE_CARDS_KEY, WIDGET_STORE_SNAPSHOT_KEY } from '../core/WidgetCards';
+import {
+  WIDGET_STORE_NAME, WIDGET_STORE_CARDS_KEY, WIDGET_STORE_SNAPSHOT_KEY,
+  WIDGET_STORE_FORM_IDS_KEY, WIDGET_STORE_FORM_DIMS_KEY, WIDGET_STORE_FORM_NAMES_KEY
+} from '../core/WidgetCards';
 
 export const WIDGET_SHARED_DB_NAME: string = 'persona_widget_shared.db';
 
@@ -34,8 +37,8 @@ function isSnapshotKey(key: string): boolean {
  * `EntryAbility`, `PersonaFormAbility`, and `PersonaWorkSchedulerAbility`.
  *
  * Avoids multi-process `@ohos.data.preferences` cache staleness & file clobbering.
- * Also maintains a cache-invalidated preferences read mirror ONLY for synchronous
- * `FormExtensionAbility.onAddForm()` initial render when an async DB read cannot block.
+ * A cache-invalidated preferences mirror supports synchronous initial renders,
+ * clear suppression, and blanking rendered forms when the WAL is unavailable.
  */
 class WidgetSharedStoreController {
   private stores: Map<string, relationalStore.RdbStore> = new Map();
@@ -95,20 +98,15 @@ class WidgetSharedStoreController {
     }
   }
 
-  private invalidatePrefsCacheSync(context: common.Context, prefsName: string): void {
-    try {
-      if (typeof preferences.removePreferencesFromCacheSync === 'function') {
-        preferences.removePreferencesFromCacheSync(context, { name: prefsName });
-      }
-    } catch (_) {}
-  }
-
-  private async invalidatePrefsCache(context: common.Context, prefsName: string): Promise<void> {
+  private async invalidatePrefsCache(context: common.Context, prefsName: string): Promise<boolean> {
     try {
       if (typeof preferences.removePreferencesFromCache === 'function') {
         await preferences.removePreferencesFromCache(context, { name: prefsName });
       }
-    } catch (_) {}
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   private async mirrorToPreferences(
@@ -136,24 +134,40 @@ class WidgetSharedStoreController {
 
   // A failed WAL clear must not let a cold form redisplay the previous owner's snapshot.
   async suppressSnapshots(context: common.Context, isCurrent: () => boolean): Promise<void> {
+    const epoch = this.resetEpoch;
+    const current = (): boolean => epoch === this.resetEpoch && isCurrent();
     await this.queue(WIDGET_SHARED_DB_NAME, async (): Promise<void> => {
+      if (!current()) return;
       const empty: Record<string, string> = {};
       empty[CLEAR_PENDING] = '1';
       empty[WIDGET_STORE_SNAPSHOT_KEY] = '';
       empty[WIDGET_STORE_CARDS_KEY] = '';
-      await this.mirrorToPreferences(context, WIDGET_STORE_NAME, empty, isCurrent);
+      await this.mirrorToPreferences(context, WIDGET_STORE_NAME, empty, current);
     });
+  }
+
+  // Only registry metadata is safe to recover independently of the WAL during a clear.
+  async readFormRegistryMirror(context: common.Context): Promise<Record<string, string>> {
+    const registry: Record<string, string> = {};
+    try {
+      await this.invalidatePrefsCache(context, WIDGET_STORE_NAME);
+      const pref = await preferences.getPreferences(context, WIDGET_STORE_NAME);
+      for (const key of [WIDGET_STORE_FORM_IDS_KEY, WIDGET_STORE_FORM_DIMS_KEY, WIDGET_STORE_FORM_NAMES_KEY]) {
+        registry[key] = boundedValue(pref.getSync(key, '') as string, WIDGET_STORE_NAME);
+      }
+    } catch (_) {}
+    return registry;
   }
 
   private async suppressed(context: common.Context, name: string, keys: readonly string[]): Promise<boolean> {
     if (name !== WIDGET_STORE_NAME || !keys.some(isSnapshotKey)) return false;
     try {
-      await this.invalidatePrefsCache(context, name);
+      if (!await this.invalidatePrefsCache(context, name)) return true;
       const pref = await preferences.getPreferences(context, name);
-      return pref.getSync(CLEAR_PENDING, '0') === '1';
+      return pref.getSync(CLEAR_PENDING, '0') !== '0';
     } catch (_) {
-      // The WAL is still authoritative on devices without a preferences mirror.
-      return false;
+      // A failed clear can leave the previous owner's snapshots in the WAL.
+      return true;
     }
   }
 
@@ -359,8 +373,8 @@ class WidgetSharedStoreController {
   }
 
   /**
-   * Synchronous cold-render read helper ONLY for `FormExtensionAbility.onAddForm()`, always
-   * invalidating preferences cache first and followed immediately by an async WAL refresh.
+   * Cold-render and launch-time registry reads must invalidate the preferences cache first.
+   * FormExtensionAbility follows its initial binding with an authoritative async WAL refresh.
    */
   readSyncMirror(
     context: common.Context,
@@ -368,9 +382,11 @@ class WidgetSharedStoreController {
     prefsMirrorName: string = WIDGET_STORE_NAME
   ): string {
     try {
-      this.invalidatePrefsCacheSync(context, prefsMirrorName);
+      if (typeof preferences.removePreferencesFromCacheSync === 'function') {
+        preferences.removePreferencesFromCacheSync(context, { name: prefsMirrorName });
+      }
       const pref = preferences.getPreferencesSync(context, { name: prefsMirrorName });
-      if (isSnapshotKey(key) && pref.getSync(CLEAR_PENDING, '0') === '1') return '';
+      if (prefsMirrorName === WIDGET_STORE_NAME && isSnapshotKey(key) && pref.getSync(CLEAR_PENDING, '0') !== '0') return '';
       return boundedValue(pref.getSync(key, '') as string, prefsMirrorName);
     } catch (_) {
       return '';

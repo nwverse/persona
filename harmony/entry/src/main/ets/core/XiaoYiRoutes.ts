@@ -190,11 +190,6 @@ function parseQueryParams(query: string): Map<string, string> | undefined {
   return params;
 }
 
-function boolParam(value: string): boolean {
-  const lowered = value.trim().toLowerCase();
-  return lowered === '1' || lowered === 'true' || lowered === 'yes';
-}
-
 export function createXiaoYiRoute(dest: XiaoYiDestination): XiaoYiRoute {
   return {
     dest: dest,
@@ -230,7 +225,7 @@ export function parseXiaoYiUri(uri: string): XiaoYiRoute | undefined {
     route.session = parsed.session;
     route.meetingId = parsed.meetingId;
     route.todoId = parsed.todoId;
-    route.autoStart = parsed.autoStart;
+    // A public link can open the recording screen, never authorize microphone capture.
     return route;
   }
   const params = parseQueryParams(match[3] || '');
@@ -273,7 +268,6 @@ export function parseXiaoYiUri(uri: string): XiaoYiRoute | undefined {
   route.manager = sanitizeId(rawManager);
   route.machine = sanitizeId(rawMachine);
   route.session = sanitizeId(rawSession);
-  route.autoStart = boolParam(params.get('autoStart') || '');
   route.text = sanitizeText(params.get('text') || '', MAX_TEXT_LENGTH);
   route.title = sanitizeText(params.get('title') || '', MAX_TITLE_LENGTH);
   route.url = sanitizeHttpUrl(params.get('url') || '');
@@ -289,27 +283,24 @@ function readParamString(parameters: Record<string, Object> | undefined, key: st
   return typeof value === 'string' ? value : '';
 }
 
-function readParamBool(parameters: Record<string, Object> | undefined, key: string): boolean {
-  if (!parameters) return false;
-  const value = parameters[key];
-  if (typeof value === 'boolean') return value;
-  if (typeof value === 'string') return boolParam(value);
-  return false;
+function isCardUri(uri: string): boolean {
+  return /^persona:\/\/open\/+(widget|liveview)/i.test(uri.trim());
 }
 
 /** Parse a XiaoYi route from Want URI or explicit Want parameters. */
 export function parseXiaoYiWant(uri: string, parameters?: Record<string, Object>): XiaoYiRoute | undefined {
   // Already handled or rejected by the dedicated FormKit/LiveViewKit Want decoders.
   if (parameters?.['personaCardUri'] !== undefined || parameters?.['personaWidgetDest'] !== undefined) return undefined;
-  if (uri) {
-    if (/^persona:\/\/open\/+(widget|liveview)/i.test(uri)) return parseXiaoYiUri(uri);
-    const parsed = parseXiaoYiUri(uri);
-    if (parsed) return parsed;
+  // Never reinterpret a rejected or conflicting card link as a generic personaDest.
+  for (const key of ['uri', 'deep_link']) {
+    const alias = readParamString(parameters, key);
+    if (isCardUri(alias) && alias !== uri) return undefined;
   }
   const paramUri = readParamString(parameters, 'personaXiaoYiUri');
-  if (paramUri) {
-    const parsed = parseXiaoYiUri(paramUri);
-    if (parsed) return parsed;
+  for (const candidate of [uri, paramUri]) {
+    if (!candidate) continue;
+    const parsed = parseXiaoYiUri(candidate);
+    if (parsed || isCardUri(candidate)) return parsed;
   }
   const rawDest = readParamString(parameters, 'personaDest');
   if (!rawDest) return undefined;
@@ -334,7 +325,6 @@ export function parseXiaoYiWant(uri: string, parameters?: Record<string, Object>
   route.manager = sanitizeId(rawManager);
   route.machine = sanitizeId(rawMachine);
   route.session = sanitizeId(rawSession);
-  route.autoStart = readParamBool(parameters, 'autoStart');
   route.text = sanitizeText(readParamString(parameters, 'text'), MAX_TEXT_LENGTH);
   route.title = sanitizeText(readParamString(parameters, 'title'), MAX_TITLE_LENGTH);
   route.url = sanitizeHttpUrl(readParamString(parameters, 'url'));

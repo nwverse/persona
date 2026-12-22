@@ -811,7 +811,8 @@ test('B3+B6: HomeShortcuts enforces <=4 simultaneous visible shortcuts, scopes f
   assert.equal(openSlot0?.dest, 'session');
   assert.equal(JSON.parse(encodeHomeShortcutRoute(openSlot0)).session, 'c-newest');
   assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_NEW_CHAT, {})?.dest, 'new_chat');
-  assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_QUICK_RECORD, {})?.autoStart, true);
+  assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_QUICK_RECORD, {})?.autoStart, false);
+  assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_QUICK_RECORD, {}, [], () => true)?.autoStart, true);
   assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_OPEN_TODOS, { personaTodoId: 'todo-42' })?.todoId, 'todo-42');
   assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_NEEDS_YOU, {})?.dest, 'agents');
   assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_OPEN_MACHINES, {})?.dest, 'machines');

@@ -54,8 +54,9 @@ function validatedRoute(source: string, fields: Record<string, string>): CardRou
   if (dest !== 'session' && (machine || session)) return undefined;
   if ((dest !== 'meetings' && meetingId) || (dest !== 'todos' && todoId)) return undefined;
   if (fields['autoStart'] && (fields['autoStart'] !== '1' || source !== 'QuickRecordWidget' || dest !== 'recording')) return undefined;
+  // Accept legacy Quick Record links for navigation only. Capture is a separate native action.
   return { dest: dest as CardDestination, cardRoute: true, profile: profile, manager: manager, machine: machine,
-    session: session, meetingId: meetingId, todoId: todoId, autoStart: fields['autoStart'] === '1' };
+    session: session, meetingId: meetingId, todoId: todoId, autoStart: false };
 }
 
 /** Only the small, typed routing vocabulary crosses the process boundary. */
@@ -103,8 +104,8 @@ export function widgetRouteParams(source: WidgetFormName, dest: string, profile:
   fields['session'] = session;
   if (itemId && dest === 'todos') fields['todoId'] = itemId;
   if (itemId && dest === 'meetings' && validCardId(itemId, 'meetingId')) fields['meetingId'] = itemId;
-  if (autoStart) fields['autoStart'] = '1';
   const params: Record<string, Object> = {};
   params['personaCardUri'] = buildCardUri(source, fields);
+  if (autoStart && source === 'QuickRecordWidget' && dest === 'recording') params['personaWidgetAction'] = 'quick_record';
   return params;
 }

@@ -7,7 +7,7 @@ import { buildCardUri, parseCardUri, widgetRouteParams } from '../entry/src/main
 import { buildMeetingLiveViewSpec, parseLiveViewOpenRoute, reconcileMeetingStateAtTime } from '../entry/src/main/ets/core/FleetLiveState.ts';
 import { encodeHomeShortcutRoute, parseHomeLaunchWant } from '../entry/src/main/ets/core/HomeShortcuts.ts';
 import { parseXiaoYiWant } from '../entry/src/main/ets/core/XiaoYiRoutes.ts';
-import { parseLockScreenState } from '../entry/src/main/ets/core/LockScreenLiveFormState.ts';
+import { MeetingEventFence, parseLockScreenState } from '../entry/src/main/ets/core/LockScreenLiveFormState.ts';
 import { buildWidgetCardsSnapshot, toCardFormBindingObject, WIDGET_FORM_LIMIT } from '../entry/src/main/ets/core/WidgetCards.ts';
 import { buildWidgetSnapshot, countdownMs, elapsedSinceMs } from '../entry/src/main/ets/core/WidgetSnapshot.ts';
 
@@ -30,6 +30,8 @@ const db = {
 };
 globalThis.__wave104 = {
   db, mirror, updates, views,
+  start(view) { views.push(view); },
+  stop() {},
   open() { if (failOpen) throw new Error('unavailable'); return db; },
   update(view) { if (rejectUpdates) throw new Error('denied'); views.push(view); },
   async want(info) { if (beforeWant) await beforeWant(); return info.wants[0]; }
@@ -41,10 +43,12 @@ const kits = new Map([
   ['@kit.LiveViewKit', `export class LiveViewLockScreenExtensionAbility {} export class LiveViewCardExtensionAbility {}
     export const liveViewManager = { LayoutType: { LAYOUT_TYPE_CUSTOM: 100 }, ExtensionType: {}, LineType: {}, IndicatorType: {},
       CapsuleType: {}, LifeCycleMode: {}, isLiveViewEnabled: async () => true,
-      startLiveView: async view => mock.views.push(view), updateLiveView: async view => mock.update(view), stopLiveView: async () => {} };`],
+      startLiveView: async view => (await mock.start(view)) ?? { resultCode: 0 },
+      updateLiveView: async view => (await mock.update(view)) ?? { resultCode: 0 },
+      stopLiveView: async () => (await mock.stop()) ?? { resultCode: 0 } };`],
   ['@kit.ArkData', `export const relationalStore = { SecurityLevel: {}, getRdbStore: async () => mock.open() },
-    preferences = { getPreferences: async () => ({ getSync: k => mock.mirror.get(k) ?? '', put: async (k,v) => mock.mirror.set(k,v), flush: async () => {} }),
-      getPreferencesSync: () => ({ getSync: k => mock.mirror.get(k) ?? '' }) };`],
+    preferences = { getPreferences: async () => ({ getSync: (k, fallback) => mock.mirror.get(k) ?? fallback, put: async (k,v) => mock.mirror.set(k,v), flush: async () => {} }),
+      getPreferencesSync: () => ({ getSync: (k, fallback) => mock.mirror.get(k) ?? fallback }) };`],
   ['@kit.PushKit', 'export const pushService = {};'],
   ['@kit.FormKit', `export class FormExtensionAbility {} export const formInfo = {}, formBindingData = { createFormBindingData: o => o },
     formProvider = { updateForm: async (id, data) => mock.updates.push({ id, data }) };`],
@@ -103,6 +107,10 @@ test('jitter, suspended refresh, repeated samples and clock rollback never accum
     assert.equal(quick.recordingElapsedMs, Math.max(0, offset));
     assert.equal(binding.nextMeetingCountdown, offset >= 0 ? 'LIVE' : offset === -301019 ? '5m' : offset === -204100 ? '3m' : '<1m');
   }
+  for (const clock of [NaN, Infinity, -Infinity]) {
+    const upcoming = { ...live('one', start), phase: 'upcoming', endsAtMs: undefined, elapsedMs: 0 };
+    assert.equal(reconcileMeetingStateAtTime(upcoming, clock).elapsedMs, 0);
+  }
   assert.equal(countdownMs(NaN, base), 0);
   assert.equal(elapsedSinceMs(base, Infinity), 0);
   assert.equal(countdownMs(start, start + 1), 0);
@@ -142,7 +150,8 @@ test('late calendar responses, direct edits and end events cannot replace pendin
   gate.resolve();
   assert.equal(await publishing, true);
   assert.deepEqual(await Promise.all(attempts), [false, false, false]);
-  assert.equal(await sync([a], lv.reserveMeetingRevision()), false);
+  assert.equal(await sync([a], late), false);
+  assert.equal(await sync([a]), false, 'unversioned schedule is not proof of cancellation');
   assert.equal(await send(stale), false);
   assert.equal(lv.meetingState.meetingId, 'b');
   assert.equal(views.length, 2);
@@ -151,7 +160,177 @@ test('late calendar responses, direct edits and end events cannot replace pendin
   assert.equal(JSON.parse(parseLiveViewOpenRoute(params).routeJson).meetingId, 'b');
   assert.equal(parseLiveViewOpenRoute({ ...params, manager: 'foreign' }).kind, 'none');
   assert.equal(await send({ ...live('b', b.startMs), revision: late }), false);
-  assert.equal(await send({ ...live('a', base + 50), revision: 9 }), true, 'a recurring ID with a fresh start is a new occurrence');
+  assert.equal(await send({ ...live('a', base + 50), revision: lv.reserveMeetingRevision() }), true, 'a recurring ID with a fresh start is a new occurrence');
+});
+
+test('a newer authoritative cancellation restores the displaced live meeting, not a delayed callback', async t => {
+  const lv = controller(t);
+  const a = meeting('a', base - 30_000), b = meeting('b', base - 5_000);
+  const sync = (entries, rev) => lv.syncMeetingsFromSchedule(entries, base, 'hub', 'mgr', rev);
+  assert.equal(await sync([a], 1), true);
+  assert.equal(await sync([a, b], 3), true);
+  assert.equal(await sync([a], 2), false);
+  assert.equal(await lv.startOrUpdateMeeting(live('a', a.startMs), base, 'hub', 'mgr'), false);
+  assert.equal(lv.meetingState.meetingId, 'b');
+  assert.equal(await sync([a], 5), true);
+  assert.equal(lv.meetingState.meetingId, 'a');
+  assert.equal(await sync([a, b], 4), false);
+  assert.equal(await lv.startOrUpdateMeeting(live('b', b.startMs), base, 'hub', 'mgr'), false);
+  assert.equal(views.length, 3);
+});
+
+test('failed native start, replacement and stop leave the last committed occurrence and revision usable', async t => {
+  const lv = controller(t);
+  const a = live('a', base - 30_000), b = live('b', base - 3_000);
+  const send = (state, rev) => lv.startOrUpdateMeeting(state, base, 'hub', 'mgr', rev);
+  const fail = () => { throw new Error('unavailable'); };
+  t.mock.method(globalThis.__wave104, 'start', fail, { times: 1 });
+  assert.equal(await send(a, 1), false);
+  assert.equal(await send(a, 1), true);
+  t.mock.method(globalThis.__wave104, 'update', fail, { times: 1 });
+  assert.equal(await send(b, 3), false);
+  assert.equal(await send({ ...a, title: 'Updated A' }, 2), true);
+  assert.equal(lv.meetingState.title, 'Updated A');
+  t.mock.method(globalThis.__wave104, 'stop', fail, { times: 1 });
+  assert.equal(await send({ ...a, phase: 'ended' }, 3), false);
+  assert.equal(lv.meetingActive, true);
+  assert.equal(await send({ ...a, phase: 'ended' }, 3), true);
+  assert.equal(lv.meetingActive, false);
+  assert.equal(await send(a, 4), false);
+});
+
+test('a resolved LiveViewKit partial failure is not a successful start, update or stop', async t => {
+  const lv = controller(t);
+  const a = live('a', base - 30_000);
+  const send = (state, rev) => lv.startOrUpdateMeeting(state, base, 'hub', '', rev);
+  for (const method of ['start', 'update', 'stop']) {
+    t.mock.method(globalThis.__wave104, method, () => ({ resultCode: 4 }), { times: 1 });
+  }
+  assert.equal(await send(a, 1), false);
+  assert.equal(await send(a, 1), true);
+  assert.equal(await send(live('b', base - 3000), 2), false);
+  assert.equal(lv.meetingState.meetingId, 'a');
+  assert.equal(await send({ ...a, phase: 'ended' }, 2), false);
+  assert.equal(lv.meetingActive, true);
+  assert.equal(await send({ ...a, phase: 'ended' }, 2), true);
+});
+
+test('successful cleanup retry commits a failed calendar clear before rearming rollover', async t => {
+  const lv = controller(t);
+  const a = meeting('a', base - 30_000);
+  assert.equal(await lv.syncMeetingsFromSchedule([a], base, 'hub', '', 1), true);
+  t.mock.method(globalThis.__wave104, 'stop', () => { throw new Error('unavailable'); }, { times: 1 });
+  assert.equal(await lv.syncMeetingsFromSchedule([], base, 'hub', '', 3), false);
+  assert.equal(lv.meetingEvents.isFresh(base, 2), true);
+  await lv.runMeetingCleanupRetry(lv.meetingCleanupRetryEpoch);
+  assert.equal(lv.meetingActive, false);
+  assert.equal(lv.meetingEvents.isFresh(base, 2), false);
+  assert.deepEqual(lv.meetingRolloverSchedule, []);
+  assert.equal(lv.meetingRolloverWakeTimer, -1);
+  assert.equal(await lv.startOrUpdateMeeting(live('a', a.startMs), base, 'hub'), false);
+});
+
+test('a queued direct callback cannot republish the occurrence retired by a suspended stop', async t => {
+  const lv = controller(t);
+  const a = live('a', base - 30_000);
+  const send = state => lv.startOrUpdateMeeting(state, base, 'hub');
+  await send(a);
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  t.mock.method(globalThis.__wave104, 'stop', () => { entered.resolve(); return gate.promise; });
+  const stopping = send({ ...a, phase: 'ended' });
+  await entered.promise;
+  const queued = send(a);
+  gate.resolve();
+  assert.deepEqual(await Promise.all([stopping, queued]), [true, false]);
+  assert.equal(lv.meetingActive, false);
+  assert.equal(views.length, 1);
+});
+
+test('a matching end cancels a pending initial Want without publishing or stopping a different meeting', async t => {
+  const lv = controller(t);
+  const a = live('a', base - 30_000);
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  beforeWant = () => { entered.resolve(); return gate.promise; };
+  const starting = lv.startOrUpdateMeeting(a, base, 'hub');
+  await entered.promise;
+  const ending = lv.startOrUpdateMeeting({ ...a, phase: 'ended' }, base, 'hub');
+  gate.resolve();
+  assert.deepEqual(await Promise.all([starting, ending]), [false, true]);
+  assert.equal(views.length, 0);
+  assert.equal(lv.meetingActive, false);
+});
+
+test('a superseded native start cannot reinstall rollover or retain ownership after stop', async t => {
+  const lv = controller(t);
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  t.mock.method(globalThis.__wave104, 'start', () => { entered.resolve(); return gate.promise; });
+  const starting = lv.syncMeetingsFromSchedule([meeting('a', base - 100)], base, 'hub', '', 1);
+  await entered.promise;
+  const stopping = lv.stopMeeting('hub');
+  gate.resolve();
+  await Promise.all([starting, stopping]);
+  assert.equal(lv.meetingActive, false);
+  assert.deepEqual(lv.meetingRolloverSchedule, []);
+  assert.equal(await lv.syncMeetingsFromSchedule([], base, 'other', '', 2), true);
+  assert.equal(lv.meetingEvents.isFresh(base, 2), false);
+});
+
+test('foreign empty schedules and empty direct states cannot retire an owner or lose its rollover', async t => {
+  const lv = controller(t);
+  const a = meeting('a', base - 30_000);
+  const send = (state, rev) => lv.startOrUpdateMeeting(state, base, 'hub', 'mgr', rev);
+  await lv.syncMeetingsFromSchedule([a], base, 'hub', 'mgr', 1);
+  for (const [owner, manager] of [['other', 'mgr'], ['hub', 'other']]) {
+    await lv.syncMeetingsFromSchedule([], base, owner, manager, 10);
+    await lv.startOrUpdateMeeting({ phase: 'none', meetingId: '', startsAtMs: 0 }, base, owner, manager, 11);
+    assert.equal(lv.meetingState.meetingId, 'a');
+    assert.equal(lv.meetingRolloverSchedule[0].id, 'a');
+  }
+  assert.equal(await send(live('a', a.startMs), 2), true);
+  assert.equal(await send({ ...live('a', a.startMs), phase: 'ended' }, 3), true);
+  assert.equal(lv.meetingActive, false);
+});
+
+test('future retirements cannot poison live occurrences or other owners on chronological eviction', () => {
+  const fence = new MeetingEventFence();
+  fence.accept('hub', 'future', base + 90_000, false, base, 1);
+  for (let i = 0; i < 129; i++) {
+    assert.equal(fence.accept('hub', `m${i}`, base - 5000 + i, false, base, i + 2), true);
+  }
+  assert.equal(fence.isRetired('hub', 'future', base + 90_000), true);
+  assert.equal(fence.accept('hub', 'live', base - 10, false, base, 131), true);
+  assert.equal(fence.accept('other', 'live', base - 30_000, false, base, 132), true);
+  assert.equal(fence.accept('hub', '', 0, true, base, 133), false);
+  assert.equal(fence.accept('other', 'live', base - 30_000, true, base, 133), true);
+});
+
+test('direct events and calendar requests share a sequence independent of wall-clock rollback', async t => {
+  const lv = controller(t);
+  const a = live('a', base - 30_000);
+  const oldRequest = lv.reserveMeetingRevision();
+  assert.equal(await lv.startOrUpdateMeeting(a, base, 'hub'), true);
+  assert.equal(await lv.syncMeetingsFromSchedule([], base + 900, 'hub', '', oldRequest), false);
+  assert.equal(await lv.startOrUpdateMeeting({ ...a, title: 'Still live' }, base - 1000, 'hub'), true);
+  assert.equal(lv.meetingState.title, 'Still live');
+  assert.equal(lv.meetingEvents.isFresh(base - 1), false, 'rollback never lowers the wall-clock watermark');
+  assert.equal(await lv.syncMeetingsFromSchedule([meeting('b', base - 100)], base, 'hub', '', 20), true);
+  assert.equal(lv.reserveMeetingRevision(), 21);
+});
+
+test('a rollback or stale revision cannot defer same-occurrence lock redaction', async t => {
+  const lv = controller(t);
+  const a = live('a', base - 30_000);
+  for (const downgrade of [{ locked: true }, { redacted: true }, { lockScreenRedacted: true }]) {
+    const rev = lv.reserveMeetingRevision();
+    assert.equal(await lv.startOrUpdateMeeting(a, base, 'hub', 'mgr', rev), true);
+    assert.match(JSON.stringify(views.at(-1)), /Private planning/);
+    assert.equal(await lv.startOrUpdateMeeting({ ...a, ...downgrade }, base - 5000, 'hub', 'mgr', rev), false);
+    assert.doesNotMatch(JSON.stringify(views.at(-1)), /Private planning/);
+    assert.equal(lv.meetingState.lockDetails, false);
+  }
+  assert.equal(await lv.startOrUpdateMeeting(a, base, 'hub', 'mgr'), true);
+  await lv.startOrUpdateMeeting({ ...a, locked: true }, base - 3000, 'hub', 'mgr');
+  assert.doesNotMatch(JSON.stringify(views.at(-1)), /Private planning/);
 });
 
 test('a failed replacement cannot prevent a fresh revocation of the still-visible meeting', async t => {
@@ -232,7 +411,7 @@ test('all five cards preserve scoped routes through cold and warm Want ingestion
   ]) {
     const params = launch(form, method, args, extra);
     for (const action of [undefined, 'ohos.want.action.home']) {
-      const route = JSON.parse(encodeHomeShortcutRoute(parseHomeLaunchWant(action, params)));
+      const route = JSON.parse(encodeHomeShortcutRoute(parseHomeLaunchWant(action, params, [], () => true)));
       assert.deepEqual([route.dest, route.profile, route.manager], [dest, 'hub', 'mgr']);
       const deep = parseXiaoYiWant(params.personaCardUri, {});
       assert.equal(deep.dest, route.dest);
@@ -241,7 +420,10 @@ test('all five cards preserve scoped routes through cold and warm Want ingestion
       if (dest === 'session') assert.equal(route.session, 's/1');
       if (dest === 'meetings') assert.equal(route.meetingId, 'm-1');
       if (dest === 'todos') assert.equal(route.todoId, 't-1');
-      if (dest === 'recording') assert.equal(route.autoStart, true);
+      if (dest === 'recording') {
+        assert.equal(route.autoStart, true);
+        assert.equal(deep.autoStart, false);
+      }
     }
   }
 });

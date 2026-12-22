@@ -2,7 +2,9 @@ import { WorkSchedulerExtensionAbility, workScheduler } from '@kit.BackgroundTas
 import { formBindingData, formProvider } from '@kit.FormKit';
 import {
   WIDGET_STORE_CARDS_KEY,
+  parseFormDims,
   parseFormIds,
+  parseFormNames,
   WIDGET_STORE_FORM_DIMS_KEY,
   WIDGET_STORE_FORM_IDS_KEY,
   WIDGET_STORE_FORM_NAMES_KEY,
@@ -12,7 +14,6 @@ import {
   WIDGET_STORE_RECONCILE_FLAG_KEY,
   WIDGET_STORE_SNAPSHOT_KEY,
   isPermanentFormUpdateError,
-  normalizeWidgetFormName,
   parsePendingTodoToggles,
   parseWidgetCardsSnapshot,
   reconcileWidgetMeetingAtTime,
@@ -41,25 +42,6 @@ import { LocalStore } from '../platform/LocalStore';
 import { widgetSharedStore } from '../platform/WidgetSharedStore';
 import type { WidgetStoreMutation } from '../platform/WidgetSharedStore';
 
-function parseStringRecord(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!raw) return out;
-  try {
-    const parsed = JSON.parse(raw) as Object;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return out;
-    const rec = parsed as Record<string, Object>;
-    const keys = Object.keys(rec);
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
-      const val = rec[key];
-      if (typeof val === 'string' && val.trim().length > 0) {
-        out[key] = val.trim();
-      }
-    }
-  } catch (_) {}
-  return out;
-}
-
 interface MutationScanResult {
   ok: boolean;
   count: number;
@@ -73,7 +55,7 @@ interface BackgroundMaintenanceSnapshot {
   updatedCards: WidgetCardsSnapshot;
   formIds: string[];
   dims: Record<string, string>;
-  names: Record<string, string>;
+  names: Record<string, WidgetFormName>;
   needsDelivery: boolean;
 }
 
@@ -375,8 +357,8 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
               legacyRaw: current[WIDGET_STORE_SNAPSHOT_KEY] || '',
               updatedCards: updatedCards,
               formIds: parseFormIds(current[WIDGET_STORE_FORM_IDS_KEY] || ''),
-              dims: parseStringRecord(current[WIDGET_STORE_FORM_DIMS_KEY] || ''),
-              names: parseStringRecord(current[WIDGET_STORE_FORM_NAMES_KEY] || ''),
+              dims: parseFormDims(current[WIDGET_STORE_FORM_DIMS_KEY] || ''),
+              names: parseFormNames(current[WIDGET_STORE_FORM_NAMES_KEY] || ''),
               needsDelivery: needsDelivery
             }
           };
@@ -393,7 +375,7 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
         if (this.isStaleRun(generation)) break;
         const formId = prepared.formIds[i];
         const dim = prepared.dims[formId] || '2*4';
-        const formName: WidgetFormName = normalizeWidgetFormName(prepared.names[formId]);
+        const formName: WidgetFormName = prepared.names[formId] || 'PersonaWidgetCard';
         try {
           const payload = formName === 'PersonaWidgetCard'
             ? toOverviewWidgetBindingObject(legacySnapshot, prepared.updatedCards, dim, nowMs)
@@ -444,8 +426,8 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
             writes[WIDGET_STORE_BG_HEALTH_KEY] = serializeWorkSchedulerHealth(nextHealth);
             if (staleIds.length > 0) {
               const curIds = parseFormIds(current[WIDGET_STORE_FORM_IDS_KEY] || '');
-              const curDims = parseStringRecord(current[WIDGET_STORE_FORM_DIMS_KEY] || '');
-              const curNames = parseStringRecord(current[WIDGET_STORE_FORM_NAMES_KEY] || '');
+              const curDims = parseFormDims(current[WIDGET_STORE_FORM_DIMS_KEY] || '');
+              const curNames = parseFormNames(current[WIDGET_STORE_FORM_NAMES_KEY] || '');
               const remaining = curIds.filter((id: string) => !staleIds.includes(id));
               const nextDims: Record<string, string> = {};
               const nextNames: Record<string, string> = {};

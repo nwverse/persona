@@ -8,19 +8,17 @@ import { containsRootEscalationText, containsSecretOrCredentialText } from './Xi
 export type LockScreenPhase = 'needsYou' | 'working' | 'done' | 'none';
 export type LockScreenMeetingPhase = 'upcoming' | 'live' | 'none';
 
-/** Admission precedes intent mutation. A timer rollover also retires the previous occurrence,
- * so a delayed source callback cannot win simply because it arrived last. */
+/** Only the published occurrence belongs here. Queued native intents are speculative. */
 export class MeetingEventFence {
   private revision: number = 0;
   private sampledAt: number = 0;
   private current: string = '';
+  private currentOwner: string = '';
   private currentStart: number = 0;
   private retired: Map<string, number> = new Map();
-  private evictedThrough: number = -1;
 
   isRetired(owner: string, id: string, start: number): boolean {
-    const key = JSON.stringify([owner, id, start]);
-    return key !== this.current && (this.retired.has(key) || start <= this.evictedThrough);
+    return this.retired.has(JSON.stringify([owner, id, start]));
   }
 
   isFresh(sampledAt: number, revision?: number): boolean {
@@ -28,35 +26,58 @@ export class MeetingEventFence {
     return revision === undefined ? sampledAt >= this.sampledAt : Number.isSafeInteger(revision) && revision > this.revision;
   }
 
-  accept(owner: string, id: string, start: number, ended: boolean, sampledAt: number, revision?: number): boolean {
+  canAccept(owner: string, id: string, start: number, ended: boolean, sampledAt: number,
+    revision?: number, restoreOverlap: boolean = false): boolean {
     if (!this.isFresh(sampledAt, revision) || !Number.isFinite(start)) return false;
-    const key = JSON.stringify([owner, id, start]);
-    if (ended && id && key !== this.current) return false;
-    if (!ended && this.isRetired(owner, id, start)) return false;
+    if (ended) {
+      return id ? JSON.stringify([owner, id, start]) === this.current : !this.current || owner === this.currentOwner;
+    }
+    return !this.isRetired(owner, id, start) ||
+      (restoreOverlap && revision !== undefined && this.current !== '' && this.currentOwner === owner);
+  }
+
+  /** Commit after the OS accepts the change, never while preparing a Want or awaiting IPC. */
+  accept(owner: string, id: string, start: number, ended: boolean, sampledAt: number,
+    revision?: number, restoreOverlap: boolean = false): boolean {
+    if (!this.canAccept(owner, id, start, ended, sampledAt, revision, restoreOverlap)) return false;
     if (revision !== undefined) this.revision = revision;
-    this.sampledAt = sampledAt;
-    this.switchTo(ended ? '' : key, start);
+    this.sampledAt = Math.max(this.sampledAt, sampledAt);
+    this.switchTo(owner, ended ? '' : JSON.stringify([owner, id, start]), start);
     return true;
   }
 
-  rollover(owner: string, id: string, start: number): void {
-    this.switchTo(JSON.stringify([owner, id, start]), start);
+  // A system dismissal or disabling Live View releases ownership without ending the calendar event.
+  release(): void {
+    this.current = '';
+    this.currentOwner = '';
+    this.currentStart = 0;
   }
 
-  private switchTo(key: string, start: number): void {
+  rollover(owner: string, id: string, start: number): void {
+    this.switchTo(owner, JSON.stringify([owner, id, start]), start);
+  }
+
+  private switchTo(owner: string, key: string, start: number): void {
     if (this.current === key) return;
+    this.retired.delete(key);
     if (this.current) {
       this.retired.set(this.current, this.currentStart);
       if (this.retired.size > 128) {
-        const oldest = this.retired.keys().next();
-        if (!oldest.done) {
-          this.evictedThrough = Math.max(this.evictedThrough, this.retired.get(oldest.value) || 0);
-          this.retired.delete(oldest.value);
-        }
+        // Insertion order is not chronological: an upcoming occurrence can precede a live one.
+        // Expire only the oldest identity, never a range of unrelated meetings or owners.
+        let oldest = this.current;
+        let earliest = this.currentStart;
+        this.retired.forEach((time: number, identity: string): void => {
+          if (time < earliest) {
+            oldest = identity;
+            earliest = time;
+          }
+        });
+        this.retired.delete(oldest);
       }
     }
-    this.retired.delete(key);
     this.current = key;
+    this.currentOwner = owner;
     this.currentStart = start;
   }
 }
