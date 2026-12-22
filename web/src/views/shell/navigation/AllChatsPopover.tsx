@@ -92,9 +92,11 @@ export function AllChatsPopover({ open, onClose, anchor, main, chats, background
   // Filter first, then separate Pinned (and legacy Directions) ahead of date groups.
   const groups = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const shown = chats.filter((s) => (!originFilters || matchesOrigin(s, filter, effectiveBackground, resolvedTaskChats))
+    const matches = (s: Session, title: string) => (!originFilters || matchesOrigin(s, filter, effectiveBackground, resolvedTaskChats))
       && (!orthogonal || !directionsOnly || leaderSet.has(s.session_id))
-      && (!q || `${conversationTitle(s)}\n${s.last_text ?? ""}`.toLowerCase().includes(q)));
+      && (!q || `${title}\n${s.last_text ?? ""}`.toLowerCase().includes(q));
+    const shown = chats.filter((s) => matches(s, conversationTitle(s)));
+    const mainShown = main && matches(main, t("sidebar.main_chat")) ? [main] : [];
     const byId = new Map(shown.map((s) => [s.session_id, s]));
     const directions = orthogonal
       ? []
@@ -114,15 +116,11 @@ export function AllChatsPopover({ open, onClose, anchor, main, chats, background
     });
     for (const chat of pinned) byId.delete(chat.session_id);
     const days = groupByDay([...byId.values()], new Date());
-    const out: { title: string; items: Session[]; untitled?: boolean }[] = [];
-    if (main && !directionsOnly && (!originFilters || matchesOrigin(main, filter, effectiveBackground, resolvedTaskChats))
-      && (!q || `${t("sidebar.main_chat")}\n${main.last_text ?? ""}`.toLowerCase().includes(q))) {
-      out.push({ title: t("sidebar.main_chat"), items: [main], untitled: true });
-    }
+    const out: { title: string; items: Session[]; untitled?: boolean }[] = [{ title: t("sidebar.main_chat"), items: mainShown, untitled: true }];
     if (directions.length) out.push({ title: t("sidebar.directions"), items: directions });
     if (pinned.length) out.push({ title: t("sidebar.pinned_section"), items: pinned });
     out.push(...days);
-    return out;
+    return out.filter((g) => g.items.length > 0);
   }, [main, chats, query, originFilters, filter, effectiveBackground, resolvedTaskChats, assistant, orthogonal, directionsOnly, leaderIds, leaderSet]);
   const flat = useMemo(() => groups.flatMap((g) => g.items), [groups]);
 
