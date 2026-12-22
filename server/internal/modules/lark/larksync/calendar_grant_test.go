@@ -14,17 +14,223 @@ import (
 
 const calendarScope = "calendar:calendar:readonly"
 
+var calendarAskSets = [][]string{{calendarScope}, {"calendar:calendar:read", "calendar:calendar.event:read"}}
+
+func TestCalendarGrantSelectsAppScopes(t *testing.T) {
+	coarse, fine := calendarAskSets[0], calendarAskSets[1]
+	both := slices.Concat(coarse, fine)
+	for _, tc := range []struct {
+		name                 string
+		opened, held         []string
+		wantDevice, wantWeb  []string
+		unreadable, skipList bool
+	}{
+		{name: "fine only", opened: fine, wantDevice: fine, wantWeb: fine},
+		{name: "coarse only", opened: coarse, wantDevice: coarse, wantWeb: coarse},
+		{name: "both", opened: both, wantDevice: fine, wantWeb: fine},
+		{name: "neither", wantDevice: coarse, wantWeb: fine},
+		{name: "unreadable", unreadable: true, wantDevice: coarse, wantWeb: coarse},
+		{name: "owner coarse", opened: fine, held: coarse, wantDevice: coarse, wantWeb: coarse, skipList: true},
+		{name: "owner fine", opened: coarse, held: fine, wantDevice: fine, wantWeb: fine, skipList: true},
+		{name: "owner partial can be completed", opened: slices.Concat(coarse, fine[1:]), held: fine[:1], wantDevice: fine, wantWeb: fine},
+		{name: "owner partial cannot be completed", opened: coarse, held: fine[:1], wantDevice: coarse, wantWeb: coarse},
+	} {
+		for _, mode := range []string{"device", "browser"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				w, _, deviceScopes, _ := newOwnerWorld(t)
+				w.svc.ownerPoll = time.Hour
+				w.ua.openedScopes = tc.opened
+				if tc.unreadable {
+					w.ua.scopeListErr = errors.New("scope list unavailable")
+				}
+				key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_owner", "acc", "ref", time.Hour)
+				held := append(slices.Clone(tc.held), MeetingScope)
+				setBindingGranted(t, w, key, held, "")
+				want := tc.wantDevice
+				var got []string
+				if mode == "device" {
+					if _, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarAskSets, nil); err != nil {
+						t.Fatal(err)
+					}
+					got = *deviceScopes
+				} else {
+					w.host.primaryApp = larksyncwire.App{AppID: "cli_primary", Domain: "feishu", Tokens: &primaryTokens{}}
+					w.ua.configure = larksyncwire.RedirectReport{Configured: true}
+					if _, err := w.svc.AskOwnerInBrowser(t.Context(), "ou_owner", testRedirect, calendarAskSets); err != nil {
+						t.Fatal(err)
+					}
+					got, want = lastAuthReq(t, w).Scopes, tc.wantWeb
+					if tc.name == "neither" && !coversScopes(w.ua.configuredScopes, fine) {
+						t.Fatalf("ConfigureRedirect received %v, want the fine set", w.ua.configuredScopes)
+					}
+				}
+				expect := appendUnique(append(slices.Clone(want), scopeOffline), held)
+				if !slices.Equal(got, expect) {
+					t.Fatalf("asked for %v, want %v", got, expect)
+				}
+				if n := w.ua.scopesListed.Load(); (tc.skipList && n != 0) || (!tc.skipList && n != 1) {
+					t.Fatalf("scope list read %d times (skip=%v)", n, tc.skipList)
+				}
+			})
+		}
+	}
+}
+
+func TestCalendarGrantReusesPendingScopeSets(t *testing.T) {
+	for _, set := range calendarAskSets {
+		for _, mode := range []string{"device", "browser"} {
+			t.Run(set[0]+"/"+mode, func(t *testing.T) {
+				w, auth := newTwoCodeWorld(t)
+				w.svc.ownerPoll = time.Hour
+				browser := mode == "browser"
+				if browser {
+					w.host.primaryApp = larksyncwire.App{AppID: "cli_primary", Domain: "feishu", Tokens: &primaryTokens{}}
+					w.ua.configure = larksyncwire.RedirectReport{Configured: true}
+				}
+				w.ua.openedScopes = set
+				ask := func(s *Service, sets [][]string, done func()) (string, error) {
+					if browser {
+						return s.AskOwnerInBrowser(t.Context(), "ou_owner", testRedirect, sets)
+					}
+					return s.AskOwner(t.Context(), "ou_owner", sets, done)
+				}
+				link, err := ask(w.svc, [][]string{set}, nil)
+				if err != nil || link == "" {
+					t.Fatalf("start = %q, %v", link, err)
+				}
+				again := NewService(w.host)
+				again.userAuth, again.now, again.ownerPoll = w.svc.userAuth, w.now, 10*time.Millisecond
+				told := make(chan struct{}, 1)
+				for _, svc := range []*Service{w.svc, again} {
+					before := w.ua.scopesListed.Load()
+					if got, ok := svc.OwnerAskLink(t.Context(), "ou_owner", calendarAskSets); !ok || got != link {
+						t.Fatalf("pending page = %q, %v, want %q", got, ok, link)
+					}
+					if w.ua.scopesListed.Load() != before {
+						t.Fatal("reading a pending page read the app's scopes")
+					}
+					if got, err := ask(svc, calendarAskSets, func() { told <- struct{}{} }); err != nil || got != link {
+						t.Fatalf("joined page = %q, %v, want %q", got, err, link)
+					}
+				}
+				var wantReads int32
+				if slices.Contains(set, CalendarScope) {
+					wantReads = 2 // Each explicit ask checks whether the coarse page needs replacement.
+				}
+				if n := w.ua.scopesListed.Load(); n != wantReads {
+					t.Fatalf("scope list read %d times, want %d", n, wantReads)
+				}
+				if browser {
+					if len(w.ua.authorized) != 1 {
+						t.Fatal("started a second browser authorization")
+					}
+					req := lastAuthReq(t, w)
+					w.ua.exchange["calendar-code"] = larksyncwire.Token{AccessToken: "acc", RefreshToken: "ref",
+						OpenID: "ou_owner", TenantKey: "t1", ExpiresAt: w.now().Add(time.Hour), Scopes: req.Scopes}
+					if purpose, err := again.callbackWithPurpose(t.Context(), req.State, "calendar-code"); err != nil || purpose != "calendar" {
+						t.Fatalf("restarted browser callback = %q, %v", purpose, err)
+					}
+				} else {
+					if auth.begunCount() != 1 {
+						t.Fatal("started a second device authorization")
+					}
+					auth.complete("device_1")
+					select {
+					case <-told:
+					case <-time.After(5 * time.Second):
+						t.Fatal("the restarted poll did not complete the pending authorization")
+					}
+				}
+				if !grantHolds(t, w, set...) {
+					t.Fatal("the completed authorization did not grant the set")
+				}
+			})
+		}
+	}
+}
+
+func TestCalendarDeviceAskReplacesNearExpiry(t *testing.T) {
+	w, auth := newTwoCodeWorld(t)
+	w.svc.ownerPoll = time.Hour
+	w.ua.openedScopes = calendarAskSets[1]
+	before, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarAskSets, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.advance(4 * time.Minute) // One minute remains.
+	if got, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", calendarAskSets); !ok || got != before {
+		t.Fatalf("pending page = %q, %v, want %q", got, ok, before)
+	}
+	if got, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarAskSets, nil); err != nil || got == before || auth.begunCount() != 2 {
+		t.Fatalf("fresh ask near expiry = %q, %v (%d pages), want a new page", got, err, auth.begunCount())
+	}
+}
+
+func TestCalendarDeviceAskReplacesUnavailableCoarseScope(t *testing.T) {
+	w, auth := newTwoCodeWorld(t)
+	ctx := t.Context()
+	told := make(chan struct{}, 1)
+	old, err := w.svc.AskOwner(ctx, "ou_owner", [][]string{{CalendarScope, MeetingScope}}, func() { told <- struct{}{} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.advance(time.Second)
+	w.ua.scopeListErr = errors.New("scope list unavailable")
+	if got, err := w.svc.AskOwner(ctx, "ou_owner", calendarAskSets, nil); err != nil || got != old {
+		t.Fatalf("ask without evidence = %q, %v, want the pending page", got, err)
+	}
+	w.ua.scopeListErr = nil
+	w.ua.openedScopes = calendarAskSets[1]
+	link, err := w.svc.AskOwner(ctx, "ou_owner", calendarAskSets, nil)
+	if err != nil || link == old || auth.begunCount() != 2 {
+		t.Fatalf("replacement = %q, %v (%d pages), want a new page", link, err, auth.begunCount())
+	}
+	want := append(slices.Clone(calendarAskSets[1]), scopeOffline, MeetingScope)
+	if got := auth.asked("device_2"); !slices.Equal(got, want) {
+		t.Fatalf("replacement scopes = %v, want %v", got, want)
+	}
+	auth.complete("device_2")
+	select {
+	case <-told:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the meeting waiting on the old page did not receive the new grant")
+	}
+}
+
+func TestCalendarDeviceReplacementKeepsBothRequestedSets(t *testing.T) {
+	for i, first := range calendarAskSets {
+		t.Run(first[0], func(t *testing.T) {
+			w, auth := newTwoCodeWorld(t)
+			w.svc.ownerPoll = time.Hour
+			second := calendarAskSets[1-i]
+			if coversScopes(first, second) || coversScopes(second, first) {
+				t.Fatal("a replacement requires literal coverage of the old page")
+			}
+			if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{first}, nil); err != nil {
+				t.Fatal(err)
+			}
+			w.advance(time.Second)
+			if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{second}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := auth.asked("device_2"); !coversScopes(got, slices.Concat(first, second)) {
+				t.Fatalf("replacement asks for %v, want both sets", got)
+			}
+		})
+	}
+}
+
 // The calendar's ask and the meeting's share the owner's one grant: an ask under way for one scope is not shared by a
 // caller that needs another (its page would not grant it), a new ask carries the scopes of the one under way, so
 // whichever completes last leaves both granted, and a restart finds each by its scopes.
 func TestOwnerAskIsSharedOnlyForItsScopes(t *testing.T) {
 	w, begun, scopes, _ := newOwnerWorld(t)
 	w.svc.ownerPoll = time.Hour
-	meetingLink, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil)
+	meetingLink, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	calendarLink, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, nil)
+	calendarLink, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{calendarScope}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,17 +241,17 @@ func TestOwnerAskIsSharedOnlyForItsScopes(t *testing.T) {
 		t.Fatalf("the calendar's ask = %v, want the calendar's scope with the meeting's under way and offline_access", *scopes)
 	}
 	// A meeting now shares the calendar's ask, which asks for its scope too; another calendar ask shares it as well.
-	if link, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil); err != nil || link != calendarLink {
+	if link, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, nil); err != nil || link != calendarLink {
 		t.Fatalf("meeting ask after the calendar's = %q, %v; want the calendar's page", link, err)
 	}
-	if link, _ := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, nil); link != calendarLink || begun.Load() != 2 {
+	if link, _ := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{calendarScope}}, nil); link != calendarLink || begun.Load() != 2 {
 		t.Fatalf("second calendar ask = %q (%d begun), want the same page", link, begun.Load())
 	}
 
 	// After a restart the kept ask still says its scopes: the meeting's AwaitOwner joins it, a scope it lacks does not.
 	again := NewService(w.host)
 	again.userAuth, again.now, again.ownerPoll = w.svc.userAuth, w.now, time.Hour
-	if _, ok := again.joinOwnerAsk(t.Context(), "ou_owner", "im:message:readonly", nil, 0); ok {
+	if _, ok := again.joinOwnerAsk(t.Context(), "ou_owner", [][]string{{"im:message:readonly"}}, nil, 0); ok {
 		t.Fatal("an ask was shared with a caller whose scope it does not ask for")
 	}
 	if !again.AwaitOwner(t.Context(), "ou_owner", nil) {
@@ -57,7 +263,7 @@ func TestOwnerAskIsSharedOnlyForItsScopes(t *testing.T) {
 func TestOwnerAskKeptByAnOlderHubIsTheMeetings(t *testing.T) {
 	w, _, _, _ := newOwnerWorld(t)
 	w.svc.ownerPoll = time.Hour
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, nil); err != nil {
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := w.svc.change(context.Background(), func(st *syncState) error {
@@ -68,7 +274,7 @@ func TestOwnerAskKeptByAnOlderHubIsTheMeetings(t *testing.T) {
 	}
 	again := NewService(w.host)
 	again.userAuth, again.now, again.ownerPoll = w.svc.userAuth, w.now, time.Hour
-	if _, ok := again.joinOwnerAsk(t.Context(), "ou_owner", calendarScope, nil, 0); ok {
+	if _, ok := again.joinOwnerAsk(t.Context(), "ou_owner", [][]string{{calendarScope}}, nil, 0); ok {
 		t.Fatal("the calendar shared an older hub's ask that never asked for it")
 	}
 	if !again.AwaitOwner(t.Context(), "ou_owner", nil) {
@@ -188,11 +394,11 @@ func grantHolds(t *testing.T, w *serviceWorld, scopes ...string) bool {
 func TestNewerOwnerAskReplacesTheOlderOneItCovers(t *testing.T) {
 	w, a := newTwoCodeWorld(t)
 	meetingTold, calendarTold := make(chan struct{}, 1), make(chan struct{}, 1)
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, func() { meetingTold <- struct{}{} }); err != nil {
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, func() { meetingTold <- struct{}{} }); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "the meeting's ask to be polled", func() bool { return a.pollsOf("device_1") > 0 })
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, func() { calendarTold <- struct{}{} }); err != nil {
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{calendarScope}}, func() { calendarTold <- struct{}{} }); err != nil {
 		t.Fatal(err)
 	}
 	if got := a.asked("device_2"); !slices.Contains(got, MeetingScope) || !slices.Contains(got, calendarScope) {
@@ -225,10 +431,10 @@ func TestNewerOwnerAskReplacesTheOlderOneItCovers(t *testing.T) {
 func TestOlderOwnerAskCompletedFirstChangesNothing(t *testing.T) {
 	w, a := newTwoCodeWorld(t)
 	meetingTold, calendarTold := make(chan struct{}, 1), make(chan struct{}, 1)
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, func() { calendarTold <- struct{}{} }); err != nil {
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{calendarScope}}, func() { calendarTold <- struct{}{} }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, func() { meetingTold <- struct{}{} }); err != nil {
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, func() { meetingTold <- struct{}{} }); err != nil {
 		t.Fatal(err)
 	}
 	if got := a.asked("device_2"); !slices.Contains(got, MeetingScope) || !slices.Contains(got, calendarScope) {
@@ -257,29 +463,29 @@ func TestOlderOwnerAskCompletedFirstChangesNothing(t *testing.T) {
 func TestOwnerAskLink(t *testing.T) {
 	w, _ := newTwoCodeWorld(t)
 	w.svc.ownerPoll = time.Hour
-	if _, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", calendarScope); ok {
+	if _, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", [][]string{{calendarScope}}); ok {
 		t.Fatal("open before any ask")
 	}
-	asked, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, nil)
+	asked, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{calendarScope}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if link, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", calendarScope); !ok || link != asked {
+	if link, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", [][]string{{calendarScope}}); !ok || link != asked {
 		t.Fatalf("the owner's open ask = %q %v, want its page %q", link, ok, asked)
 	}
-	if _, ok := w.svc.OwnerAskLink(t.Context(), "ou_other", calendarScope); ok {
+	if _, ok := w.svc.OwnerAskLink(t.Context(), "ou_other", [][]string{{calendarScope}}); ok {
 		t.Fatal("reported for someone else")
 	}
-	if _, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", "im:message:readonly"); ok {
+	if _, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", [][]string{{"im:message:readonly"}}); ok {
 		t.Fatal("open for a scope it does not ask for")
 	}
 	again := NewService(w.host)
 	again.userAuth, again.now = w.svc.userAuth, w.now
-	if link, ok := again.OwnerAskLink(t.Context(), "ou_owner", calendarScope); !ok || link != asked {
+	if link, ok := again.OwnerAskLink(t.Context(), "ou_owner", [][]string{{calendarScope}}); !ok || link != asked {
 		t.Fatalf("a restarted hub reads the kept ask's page as %q %v, want %q", link, ok, asked)
 	}
 	w.advance(6 * time.Minute)
-	if _, ok := again.OwnerAskLink(t.Context(), "ou_owner", calendarScope); ok {
+	if _, ok := again.OwnerAskLink(t.Context(), "ou_owner", [][]string{{calendarScope}}); ok {
 		t.Fatal("still open after it ran out")
 	}
 }
@@ -289,13 +495,13 @@ func TestOwnerAskLink(t *testing.T) {
 func TestOwnerAskLinkInItsLastMinutesStartsNothing(t *testing.T) {
 	w, a := newTwoCodeWorld(t)
 	told := make(chan struct{}, 1)
-	asked, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, func() { told <- struct{}{} })
+	asked, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{calendarScope}}, func() { told <- struct{}{} })
 	if err != nil {
 		t.Fatal(err)
 	}
 	w.advance(4 * time.Minute) // 1 of its 5 minutes left: under ownerShareMin
 	for range 3 {
-		if link, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", calendarScope); !ok || link != asked {
+		if link, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", [][]string{{calendarScope}}); !ok || link != asked {
 			t.Fatalf("reload = %q %v, want the open page %q", link, ok, asked)
 		}
 	}
@@ -323,12 +529,12 @@ func TestOwnerAsksStartedAtOnceCoverEachOther(t *testing.T) {
 	meetingTold, calendarTold := make(chan struct{}, 1), make(chan struct{}, 1)
 	errs := make(chan error, 2)
 	go func() {
-		_, err := w.svc.AskOwner(t.Context(), "ou_owner", MeetingScope, func() { meetingTold <- struct{}{} })
+		_, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, func() { meetingTold <- struct{}{} })
 		errs <- err
 	}()
 	waitFor(t, "the meeting's ask to begin", func() bool { return a.begunCount() == 1 })
 	go func() {
-		_, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarScope, func() { calendarTold <- struct{}{} })
+		_, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{calendarScope}}, func() { calendarTold <- struct{}{} })
 		errs <- err
 	}()
 	// The calendar's ask may not begin while the meeting's has not answered yet.
@@ -376,7 +582,7 @@ func TestCalendarGrantUnreachableViaDeviceWithTokenSource(t *testing.T) {
 	if w.svc.CanAskOwner(t.Context()) {
 		t.Fatal("CanAskOwner = true, want false with tokens from an extension")
 	}
-	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", CalendarScope, nil); !errors.Is(err, errTokensFromExtension) {
+	if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{CalendarScope}}, nil); !errors.Is(err, errTokensFromExtension) {
 		t.Fatalf("AskOwner(calendar) err = %v, want errTokensFromExtension", err)
 	}
 }
@@ -391,11 +597,11 @@ func TestCalendarGrantInBrowserWithTokenSource(t *testing.T) {
 	if !w.svc.CanAskOwnerInBrowser(t.Context()) {
 		t.Fatal("CanAskOwnerInBrowser = false with tokens from an extension")
 	}
-	link, err := w.svc.AskOwnerInBrowser(t.Context(), "ou_owner", testRedirect, CalendarScope)
+	link, err := w.svc.AskOwnerInBrowser(t.Context(), "ou_owner", testRedirect, [][]string{{CalendarScope}})
 	if err != nil || link == "" {
 		t.Fatalf("AskOwnerInBrowser = %q, %v", link, err)
 	}
-	if pending, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", CalendarScope); !ok || pending != link {
+	if pending, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", [][]string{{CalendarScope}}); !ok || pending != link {
 		t.Fatalf("OwnerAskLink while pending = %q %v, want %q", pending, ok, link)
 	}
 	w.ua.mu.Lock()
@@ -415,7 +621,7 @@ func TestCalendarGrantInBrowserWithTokenSource(t *testing.T) {
 	if tok, ok, err := w.svc.OwnerToken(t.Context(), "ou_owner", CalendarScope, ""); !ok || err != nil || tok == "" {
 		t.Fatalf("OwnerToken(calendar) after browser grant = %q %v %v", tok, ok, err)
 	}
-	if pending, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", CalendarScope); ok {
+	if pending, ok := w.svc.OwnerAskLink(t.Context(), "ou_owner", [][]string{{CalendarScope}}); ok {
 		t.Fatalf("OwnerAskLink after callback = %q, want cleared", pending)
 	}
 }
