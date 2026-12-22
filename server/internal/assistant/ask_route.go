@@ -734,8 +734,14 @@ func (s *Service) askTick(now time.Time) {
 		if r == nil || p.claimed {
 			continue
 		}
+		// A rung whose conversation takes no message is passed at once; with none left to go to, the owner decides (#38697).
+		if dead.Has(r.at()) && !cardpolicy.RungLeft(r.step, len(r.ladder), r.onChain, r.parked, func(i int) bool { return dead.Has(r.ladder[i]) }) {
+			p.ix.Delegate = cardpolicy.WithOwnerReason(p.ix.Delegate, why)
+			toOwner[r.todo] = append(toOwner[r.todo], id)
+			continue
+		}
 		if !r.standaloneUntil.IsZero() {
-			if (!now.Before(r.standaloneUntil) || dead.Has(r.at())) && now.Before(p.ix.ExpiresAt) {
+			if !now.Before(r.standaloneUntil) && now.Before(p.ix.ExpiresAt) {
 				p.route = nil
 				p.ix.Delegating = false
 				standalone = append(standalone, p.ix)
@@ -754,12 +760,6 @@ func (s *Service) askTick(now time.Time) {
 			} else {
 				toUser[r.todo] = append(toUser[r.todo], id)
 			}
-			continue
-		}
-		// A rung whose conversation takes no message is passed at once; with none left to go to, the owner decides (#38697).
-		if dead.Has(r.at()) && !cardpolicy.RungLeft(r.step, len(r.ladder), r.onChain, r.parked, func(i int) bool { return dead.Has(r.ladder[i]) }) {
-			p.ix.Delegate = cardpolicy.WithOwnerReason(p.ix.Delegate, why)
-			toOwner[r.todo] = append(toOwner[r.todo], id)
 			continue
 		}
 		ownerOnly := p.ix.Kind == proto.IxPermission || p.ix.Kind == proto.IxPlan
