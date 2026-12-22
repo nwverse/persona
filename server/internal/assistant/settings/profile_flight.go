@@ -3,9 +3,7 @@ package settings
 import (
 	"bytes"
 	"context"
-	"log"
 	"net/http"
-	"runtime/debug"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -102,35 +100,58 @@ func (f *ProfileFlight) Serve(
 		f.entries[key] = call
 		f.mu.Unlock()
 
+		// Run build on the leading caller's HTTP goroutine so outer HTTP panic recovery stays intact.
 		// Strip caller-specific conditional headers so the shared build captures the full 200 body + ETag.
 		sharedReq := r.Clone(flightCtx)
 		sharedReq.Header.Del("If-None-Match")
-		go f.run(key, call, sharedReq, build)
-	} else {
-		call.waiters++
-		f.mu.Unlock()
+		f.runLeader(w, r, key, call, sharedReq, build)
+		return
 	}
+	call.waiters++
+	f.mu.Unlock()
 
 	select {
 	case <-call.done:
 		replayProfileResponse(w, r, call.resp)
 	case <-ctx.Done():
-		f.mu.Lock()
-		call.waiters--
-		if call.waiters == 0 {
-			if f.entries[key] == call {
-				delete(f.entries, key)
-			}
-			call.cancel()
-		}
-		f.mu.Unlock()
+		f.leave(key, call)
 	}
 }
 
-func (f *ProfileFlight) run(key profileFlightKey, call *profileFlightCall, req *http.Request, build func(http.ResponseWriter, *http.Request)) {
+func (f *ProfileFlight) leave(key profileFlightKey, call *profileFlightCall) {
+	f.mu.Lock()
+	call.waiters--
+	if call.waiters == 0 {
+		if f.entries[key] == call {
+			delete(f.entries, key)
+		}
+		call.cancel()
+	}
+	f.mu.Unlock()
+}
+
+func (f *ProfileFlight) runLeader(
+	w http.ResponseWriter,
+	callerReq *http.Request,
+	key profileFlightKey,
+	call *profileFlightCall,
+	sharedReq *http.Request,
+	build func(http.ResponseWriter, *http.Request),
+) {
+	callerCtx := callerReq.Context()
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-callerCtx.Done():
+			f.leave(key, call)
+		case <-call.done:
+		}
+	}()
+
+	completed := false
 	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("assistant: profile flight panic: %v\n%s", r, debug.Stack())
+		if !completed {
 			call.resp = capturedProfileResponse{
 				status: http.StatusInternalServerError,
 				header: http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
@@ -144,9 +165,11 @@ func (f *ProfileFlight) run(key profileFlightKey, call *profileFlightCall, req *
 		f.mu.Unlock()
 		call.cancel()
 		close(call.done)
+		<-watchDone
 	}()
+
 	rec := &profileCaptureWriter{header: make(http.Header)}
-	build(rec, req)
+	build(rec, sharedReq)
 	status := rec.status
 	if status == 0 {
 		status = http.StatusOK
@@ -155,6 +178,10 @@ func (f *ProfileFlight) run(key profileFlightKey, call *profileFlightCall, req *
 		status: status,
 		header: rec.header,
 		body:   rec.body.Bytes(),
+	}
+	completed = true
+	if callerCtx.Err() == nil {
+		replayProfileResponse(w, callerReq, call.resp)
 	}
 }
 

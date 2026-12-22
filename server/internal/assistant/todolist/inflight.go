@@ -5,15 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"log"
 	"net/http"
-	"runtime/debug"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+var errFlightAborted = errors.New("inflight build aborted")
 
 // InFlight coalesces concurrent read builds with identical keys without retaining responses
 // after completion. Invalidate detaches all active flights so reads arriving after a write
@@ -41,9 +40,10 @@ func (g *InFlight[K, V]) Invalidate() {
 	g.mu.Unlock()
 }
 
-// Do runs fn once for concurrent callers sharing key. The shared execution context is canceled
-// immediately if and only if every waiting caller cancels, while an individual canceled caller
-// returns ctx.Err() without aborting other live waiters.
+// Do runs fn once on the leading caller's goroutine for concurrent callers sharing key, so outer
+// HTTP panic recovery (net/http / hub recoverPanics) remains active without detached build goroutines.
+// The shared execution context is canceled immediately if and only if every waiting caller cancels,
+// while sibling canceled waiters return ctx.Err() without aborting other live callers.
 func (g *InFlight[K, V]) Do(ctx context.Context, key K, fn func(context.Context) (V, error)) (V, bool, error) {
 	var zero V
 	if ctx == nil {
@@ -59,8 +59,7 @@ func (g *InFlight[K, V]) Do(ctx context.Context, key K, fn func(context.Context)
 
 	g.mu.Lock()
 	call := g.entries[key]
-	shared := call != nil
-	if !shared {
+	if call == nil {
 		flightCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		call = &inFlightCall[V]{
 			done:    make(chan struct{}),
@@ -72,36 +71,54 @@ func (g *InFlight[K, V]) Do(ctx context.Context, key K, fn func(context.Context)
 		}
 		g.entries[key] = call
 		g.mu.Unlock()
-		go g.run(key, call, flightCtx, fn)
-	} else {
-		call.waiters++
-		g.mu.Unlock()
+		return g.runLeader(ctx, flightCtx, key, call, fn)
 	}
+	call.waiters++
+	g.mu.Unlock()
 
 	select {
 	case <-call.done:
-		return call.val, shared, call.err
+		return call.val, true, call.err
 	case <-ctx.Done():
-		g.mu.Lock()
-		call.waiters--
-		if call.waiters == 0 {
-			if g.entries[key] == call {
-				delete(g.entries, key)
-			}
-			call.cancel()
-		}
-		g.mu.Unlock()
-		return zero, shared, ctx.Err()
+		g.leave(key, call)
+		return zero, true, ctx.Err()
 	}
 }
 
-func (g *InFlight[K, V]) run(key K, call *inFlightCall[V], flightCtx context.Context, fn func(context.Context) (V, error)) {
+func (g *InFlight[K, V]) leave(key K, call *inFlightCall[V]) {
+	g.mu.Lock()
+	call.waiters--
+	if call.waiters == 0 {
+		if g.entries[key] == call {
+			delete(g.entries, key)
+		}
+		call.cancel()
+	}
+	g.mu.Unlock()
+}
+
+func (g *InFlight[K, V]) runLeader(
+	callerCtx, flightCtx context.Context,
+	key K,
+	call *inFlightCall[V],
+	fn func(context.Context) (V, error),
+) (V, bool, error) {
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-callerCtx.Done():
+			g.leave(key, call)
+		case <-call.done:
+		}
+	}()
+
+	completed := false
 	defer func() {
-		if r := recover(); r != nil {
-			log.Printf("assistant: inflight panic: %v\n%s", r, debug.Stack())
+		if !completed {
 			var zero V
 			call.val = zero
-			call.err = fmt.Errorf("inflight panic: %v", r)
+			call.err = errFlightAborted
 		}
 		g.mu.Lock()
 		if g.entries[key] == call {
@@ -110,8 +127,17 @@ func (g *InFlight[K, V]) run(key K, call *inFlightCall[V], flightCtx context.Con
 		g.mu.Unlock()
 		call.cancel()
 		close(call.done)
+		<-watchDone
 	}()
-	call.val, call.err = fn(flightCtx)
+
+	val, err := fn(flightCtx)
+	call.val, call.err = val, err
+	completed = true
+	if callerCtx.Err() != nil {
+		var zero V
+		return zero, false, callerCtx.Err()
+	}
+	return val, false, err
 }
 
 // CollectMissingArchivedRows resolves archive rows missing from list for the requested session IDs.

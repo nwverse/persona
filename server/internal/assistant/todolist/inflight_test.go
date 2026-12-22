@@ -96,7 +96,8 @@ func TestInFlightCancelsSoloWaiterAndKeepsAliveForRemainingWaiters(t *testing.T)
 			t.Fatal("solo flight context was not canceled when its only waiter left")
 		}
 
-		// Case 2: waiter 1 cancels while waiter 2 stays -> waiter 1 exits immediately, waiter 2 succeeds.
+		// Case 2: waiter 2 cancels while leader stays -> waiter 2 exits immediately, leader succeeds;
+		// Case 3: leader cancels while waiter 3 stays -> shared build stays alive for waiter 3.
 		sharedStarted := make(chan struct{})
 		releaseShared := make(chan struct{})
 		ctx1, cancel1 := context.WithCancel(context.Background())
@@ -115,27 +116,44 @@ func TestInFlightCancelsSoloWaiterAndKeepsAliveForRemainingWaiters(t *testing.T)
 		}()
 		<-sharedStarted
 
-		res2Ch := make(chan string, 1)
+		ctx2, cancel2 := context.WithCancel(context.Background())
 		err2Ch := make(chan error, 1)
 		go func() {
-			val, _, err := group.Do(context.Background(), "shared", func(context.Context) (string, error) {
+			_, _, err := group.Do(ctx2, "shared", func(context.Context) (string, error) {
 				return "unexpected-second-build", nil
 			})
-			res2Ch <- val
 			err2Ch <- err
+		}()
+
+		res3Ch := make(chan string, 1)
+		err3Ch := make(chan error, 1)
+		go func() {
+			val, _, err := group.Do(context.Background(), "shared", func(context.Context) (string, error) {
+				return "unexpected-third-build", nil
+			})
+			res3Ch <- val
+			err3Ch <- err
 		}()
 		synctest.Wait()
 
+		// Waiter 2 exits immediately on cancel without aborting shared flight.
+		cancel2()
+		if err := <-err2Ch; !errors.Is(err, context.Canceled) {
+			t.Fatalf("waiter 2 error = %v, want context.Canceled", err)
+		}
+
+		// Leader cancels while waiter 3 remains -> shared flight stays alive for waiter 3.
 		cancel1()
-		if err := <-err1Ch; !errors.Is(err, context.Canceled) {
-			t.Fatalf("waiter 1 error = %v, want context.Canceled", err)
-		}
+		synctest.Wait()
 		close(releaseShared)
-		if err := <-err2Ch; err != nil {
-			t.Fatalf("waiter 2 error = %v, want nil", err)
+		if err := <-err1Ch; !errors.Is(err, context.Canceled) {
+			t.Fatalf("leader error = %v, want context.Canceled", err)
 		}
-		if got := <-res2Ch; got != "fresh-tree" {
-			t.Fatalf("waiter 2 got %q, want fresh-tree", got)
+		if err := <-err3Ch; err != nil {
+			t.Fatalf("waiter 3 error = %v, want nil", err)
+		}
+		if got := <-res3Ch; got != "fresh-tree" {
+			t.Fatalf("waiter 3 got %q, want fresh-tree", got)
 		}
 	})
 }
@@ -213,11 +231,18 @@ func TestInFlightRecoversPanicAndUnblocksWaiters(t *testing.T) {
 		release := make(chan struct{})
 
 		var wg sync.WaitGroup
+		var panics atomic.Int32
 		errs := make([]error, 3)
 		for i := range errs {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
+				// Simulate net/http / hub recoverPanics on each request goroutine.
+				defer func() {
+					if r := recover(); r != nil {
+						panics.Add(1)
+					}
+				}()
 				_, _, err := group.Do(context.Background(), "panic-key", func(context.Context) (string, error) {
 					select {
 					case started <- struct{}{}:
@@ -235,10 +260,17 @@ func TestInFlightRecoversPanicAndUnblocksWaiters(t *testing.T) {
 		close(release)
 		wg.Wait()
 
-		for i, err := range errs {
-			if err == nil || !strings.Contains(err.Error(), "inflight panic") {
-				t.Fatalf("waiter %d err = %v, want recovered inflight panic error", i, err)
+		if panics.Load() != 1 {
+			t.Fatalf("leader panics unwound to caller boundary = %d, want 1", panics.Load())
+		}
+		abortedWaiters := 0
+		for _, err := range errs {
+			if err != nil && strings.Contains(err.Error(), "aborted") {
+				abortedWaiters++
 			}
+		}
+		if abortedWaiters != 2 {
+			t.Fatalf("sibling waiters receiving abort error = %d, want 2 (errs=%v)", abortedWaiters, errs)
 		}
 
 		// Subsequent call must execute fresh without poisoned flight state.

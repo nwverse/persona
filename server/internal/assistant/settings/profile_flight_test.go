@@ -158,12 +158,20 @@ func TestProfileFlightRecoversPanicAndUnblocksWaiters(t *testing.T) {
 		release := make(chan struct{})
 
 		var wg sync.WaitGroup
+		var panics atomic.Int32
 		recs := make([]*httptest.ResponseRecorder, 3)
 		for i := range recs {
 			recs[i] = httptest.NewRecorder()
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
+				// Simulate net/http / hub recoverPanics on each request goroutine.
+				defer func() {
+					if r := recover(); r != nil {
+						panics.Add(1)
+						recs[idx].WriteHeader(http.StatusInternalServerError)
+					}
+				}()
 				req := httptest.NewRequest(http.MethodGet, "/api/v1/assistant?space=health", nil)
 				flight.Serve(recs[idx], req, "health", false, "", "", true, false, "en", func(w http.ResponseWriter, r *http.Request) {
 					select {
@@ -181,9 +189,12 @@ func TestProfileFlightRecoversPanicAndUnblocksWaiters(t *testing.T) {
 		close(release)
 		wg.Wait()
 
+		if panics.Load() != 1 {
+			t.Fatalf("leader panics unwound to HTTP boundary = %d, want 1", panics.Load())
+		}
 		for i, rec := range recs {
 			if rec.Code != http.StatusInternalServerError {
-				t.Fatalf("waiter %d got status %d, want 500 after panic recovery", i, rec.Code)
+				t.Fatalf("waiter %d got status %d, want 500 after panic unwind", i, rec.Code)
 			}
 		}
 
