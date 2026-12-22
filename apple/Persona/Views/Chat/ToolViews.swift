@@ -1290,6 +1290,10 @@ nonisolated enum ToolDiffMemo {
 }
 
 struct DiffView: View {
+    /// Maximum lines expanded inline inside a chat row; larger diffs open in a two-axis `MonoTextView` sheet
+    /// so tapping Show All never lays out thousands of eager SwiftUI rows on the main thread (#38733).
+    static let inlineExpandLimit = 200
+
     var lines: [DiffText.Line]
     /// Until Show All (`ToolDiffMemo.Content.short`), at most `maxLines` of it.
     var short: [DiffText.Line]
@@ -1301,6 +1305,7 @@ struct DiffView: View {
     var pinKey: String
     @Environment(\.chatPin) private var pin
     @State private var full = false
+    @State private var showFullSheet = false
     @State private var moreRight = false
 
     /// Old and new text compared (`LineDiff`): unchanged lines as context, a stretch of more than a few of them folded
@@ -1325,7 +1330,8 @@ struct DiffView: View {
     }
 
     var body: some View {
-        let shown = full ? lines : Array(short.prefix(maxLines))
+        let usesSheet = lines.count > Self.inlineExpandLimit
+        let shown = (full && !usesSheet) ? lines : Array(short.prefix(maxLines))
         // Something is left out: lines past the cap, or a folded stretch (folding always takes away a row).
         let clipped = shown.count < lines.count
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -1348,16 +1354,23 @@ struct DiffView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.codeBackground)
             .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
-            if clipped || full {
+            if clipped || (full && !usesSheet) {
                 // Held in place: the rows it adds would push the diff's top, and the call's head above it, up under the
                 // top bar of the upside-down chat (docs/lessons/ios.md, "Every expander inside a chat row needs the pin").
                 // Show All N Lines / Show Less (3.10.1 `.all`, #23900).
-                DisclosureButton(kind: .all(lines.count, unit: .lines), open: full, identifier: "diff-block.fold") {
-                    toggleInPlace(pin, pinKey, animation: Theme.Motion.standard, closing: full) { full.toggle() }
+                DisclosureButton(kind: .all(lines.count, unit: .lines), open: usesSheet ? false : full, identifier: "diff-block.fold") {
+                    if usesSheet {
+                        showFullSheet = true
+                    } else {
+                        toggleInPlace(pin, pinKey, animation: Theme.Motion.standard, closing: full) { full.toggle() }
+                    }
                 }
             }
         }
         .chatPinned(pinKey)
+        .sheet(isPresented: $showFullSheet) {
+            FullDiffSheet(lines: lines)
+        }
     }
 
     private func line(_ l: DiffText.Line) -> some View {
@@ -1388,6 +1401,54 @@ struct DiffView: View {
             out += run
         }
         return Text(out)
+    }
+}
+
+/// Full diff viewer for oversized chat diffs (`lines.count > DiffView.inlineExpandLimit`, #38733):
+/// reuses GitPane's two-axis `MonoTextView` + `DiffText.attributed` instead of an unbounded SwiftUI `VStack`
+/// inside the chat list (`docs/lessons/ios.md`, two-axis monospaced scrolling).
+private struct FullDiffSheet: View {
+    var lines: [DiffText.Line]
+    @Environment(\.dismiss) private var dismiss
+    @State private var attributed: NSAttributedString?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if let attributed {
+                    MonoTextView(text: attributed, inset: UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 12))
+                } else {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(Theme.codeBackground)
+            .navigationTitle(String(localized: "What changed"))
+            .navigationBarTitleDisplayMode(.inline)
+            .pageToolbar {
+                SheetClose { dismiss() }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        UIPasteboard.general.string = Self.plainText(lines)
+                    } label: {
+                        Label("Copy All [Tool Views 1c5144]", systemImage: Theme.Icon.copy)
+                    }
+                }
+            }
+        }
+        .task {
+            guard attributed == nil else { return }
+            attributed = DiffText.attributed(lines)
+        }
+    }
+
+    private static func plainText(_ lines: [DiffText.Line]) -> String {
+        lines.map { line in
+            switch line.kind {
+            case .add: "+" + line.text
+            case .del: "-" + line.text
+            default: line.text
+            }
+        }.joined(separator: "\n")
     }
 }
 
