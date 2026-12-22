@@ -9,13 +9,13 @@ import type {
   MessageImageGalleryEntry
 } from '../core/MessageImageGallery';
 import {
+  clampedPictureAspect,
   computeMessagePictureBlock,
   MESSAGE_PICTURE_INNER_RADIUS,
   MESSAGE_PICTURE_MOST_SHOWN,
-  MESSAGE_PICTURE_SEAM,
-  PictureBlockPlan,
-  PictureTileRect
+  MESSAGE_PICTURE_SEAM
 } from '../core/MessagePictureLayout';
+import type { PictureBlockPlan } from '../core/MessagePictureLayout';
 import type { ClientModel } from '../models/ClientModel';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { TranscriptImage } from './TranscriptImage';
@@ -47,12 +47,8 @@ export struct MessagePictureBlock {
     this.loneAspect = undefined;
   }
 
-  private visibleSources(): MessageImageGalleryEntry[] {
-    return this.sources.slice(0, MESSAGE_PICTURE_MOST_SHOWN);
-  }
-
-  private blockPlan(): PictureBlockPlan {
-    return computeMessagePictureBlock(this.sources.length, this.loneAspect, this.maxWidth > 0 ? this.maxWidth : undefined);
+  @Computed private get plan(): PictureBlockPlan {
+    return computeMessagePictureBlock(this.sources.length, this.loneAspect, this.maxWidth);
   }
 
   private rowIndices(rowCount: number, plan: PictureBlockPlan): number[] {
@@ -78,7 +74,7 @@ export struct MessagePictureBlock {
       .replace('{total}', String(this.sources.length));
   }
 
-  @Builder private tileView(source: MessageImageGalleryEntry, tile: PictureTileRect, moreCount: number, single: boolean) {
+  @Builder private tileView(source: MessageImageGalleryEntry, index: number, moreCount: number, single: boolean) {
     TranscriptImage({
       model: this.model,
       remotePath: source.remotePath,
@@ -87,18 +83,20 @@ export struct MessagePictureBlock {
       active: this.active,
       galleryEntries: this.galleryEntries,
       galleryIndex: this.galleryIndices.get(source.key) ?? -1,
-      maximumThumbnailWidth: Math.max(1, Math.round(tile.width)),
-      maximumThumbnailHeight: Math.max(1, Math.round(tile.height)),
+      maximumThumbnailWidth: this.plan.tiles[index].width,
+      maximumThumbnailHeight: this.plan.tiles[index].height,
       sourceMachine: source.sourceMachine || '',
       imageVersion: source.imageVersion || '',
-      fillTile: true,
+      fillTile: false,
       tileRadius: single ? Tokens.bubble : MESSAGE_PICTURE_INNER_RADIUS,
       moreOverlayCount: moreCount,
-      hideCornerBadge: single && moreCount === 0 ? false : true,
-      label: this.tileA11yLabel(tile.index, moreCount),
+      hideCornerBadge: !single,
+      label: this.tileA11yLabel(index, moreCount),
       onAspectKnown: (ratio: number): void => {
-        if (this.sources.length === 1 && Number.isFinite(ratio) && ratio > 0 && this.loneAspect !== ratio) {
-          this.loneAspect = ratio;
+        const aspect = clampedPictureAspect(ratio);
+        if (single && this.sources.length === 1 && this.sources[0].key === source.key &&
+          aspect !== undefined && this.loneAspect !== aspect) {
+          this.loneAspect = aspect;
         }
       },
       onPreview: (request: ConversationPhotoRequest): void => this.onPreview(request),
@@ -113,21 +111,26 @@ export struct MessagePictureBlock {
     if (this.sources.length > 0) {
       Row() {
         Column({ space: MESSAGE_PICTURE_SEAM }) {
-          ForEach(this.blockPlan().rows.slice(), (_rowLen: number, rowIdx: number) => {
+          ForEach(this.plan.rows.slice(), (_rowLen: number, rowIdx: number) => {
             Row({ space: MESSAGE_PICTURE_SEAM }) {
-              ForEach(this.rowIndices(rowIdx, this.blockPlan()), (tileIdx: number) => {
-                if (tileIdx < this.visibleSources().length && tileIdx < this.blockPlan().tiles.length) {
-                  this.tileView(
-                    this.visibleSources()[tileIdx],
-                    this.blockPlan().tiles[tileIdx],
-                    tileIdx === MESSAGE_PICTURE_MOST_SHOWN - 1 ? this.blockPlan().more : 0,
-                    this.sources.length === 1
-                  )
+              ForEach(this.rowIndices(rowIdx, this.plan), (tileIdx: number) => {
+                if (tileIdx < this.sources.length && tileIdx < this.plan.tiles.length) {
+                  // Keep the grid fixed while TranscriptImage contains the whole slice, including overlap.
+                  Stack() {
+                    this.tileView(
+                      this.sources[tileIdx],
+                      tileIdx,
+                      tileIdx === MESSAGE_PICTURE_MOST_SHOWN - 1 ? this.plan.more : 0,
+                      this.sources.length === 1
+                    )
+                  }
+                  .width(this.plan.tiles[tileIdx].width)
+                  .height(this.plan.tiles[tileIdx].height)
+                  .backgroundColor(Colors.grouped)
                 }
               }, (tileIdx: number) => {
-                const entry = this.visibleSources()[tileIdx];
-                return (entry ? entry.key : String(tileIdx)) + ':' + String(this.sources.length) + ':' +
-                  String(tileIdx === MESSAGE_PICTURE_MOST_SHOWN - 1 ? this.blockPlan().more : 0);
+                const entry = this.sources[tileIdx];
+                return JSON.stringify([tileIdx, entry?.key, entry?.imageVersion, this.sources.length]);
               })
             }
           }, (rowLen: number, rowIdx: number) => String(rowIdx) + ':' + String(rowLen) + ':' + String(this.sources.length))
