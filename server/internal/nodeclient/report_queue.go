@@ -50,8 +50,11 @@ func ValidReportSubmitRequest(r Request) bool {
 func ReadonlyToolAllowed(kind, name string) bool {
 	switch kind {
 	case "cli.call":
+		if assistantwire.IsReadonlyReportTool(name) {
+			return true
+		}
 		switch name {
-		case "report_to_supervisor", "task_spawn", "todo_decisions", "todo_decision_add":
+		case "task_spawn", "todo_decision_add":
 			return true
 		}
 	case ReportSubmit:
