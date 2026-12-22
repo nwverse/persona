@@ -53,7 +53,8 @@ export function withTrayRunning(entries: AssistantEntries, tray: ConversationTra
 
 /** What the tray says of Finished, applied to the web's own entries: the rows the hub lists, in its order, each drawn
  *  from the web's own Finished item for the same key; a row the hub no longer lists is gone. A row is new while both
- *  say so (opening it here marks it seen before the next tray). A row the web cannot draw is left out: one this
+ *  say so (opening it here marks it seen before the next tray), or on the hub's word alone where the web cannot tell
+ *  (`seenUnknown`). A row the web cannot draw is left out: one this
  *  browser took off with its × (lib/finished-cleared), or a to-do the bounded list lacks, whose id is in `unknown` for
  *  one read by id (lib/todo-lookup); once it arrives the web files it under Finished. The number is the hub's, less
  *  the new rows not drawn. Without a tray, or one that does not sort Finished, the entries are the web's and the
@@ -72,7 +73,7 @@ export function withTrayFinished(entries: AssistantEntries, tray: ConversationTr
       if (row.key.startsWith("task:")) unknown.push(row.key.slice("task:".length));
       continue;
     }
-    const fresh = !!row.fresh && item.fresh;
+    const fresh = !!row.fresh && (item.fresh || !!item.seenUnknown);
     if (row.fresh && !fresh) notNew++;
     finished.push(fresh === item.fresh ? item : { ...item, fresh });
   }
