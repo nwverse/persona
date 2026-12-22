@@ -329,11 +329,10 @@ already rang. Do not infer ownership of an old call without a receipt from a mat
 
 ## Credential action names
 
-- `connectorwire.SensitiveWriteName` reads camelCase words (`createApiToken` is create, api, token), so a caller that
-  lowercases the name first hides them: the autonomous gate once passed `canonicalInnerTool`'s lowercased name and let
-  camelCase token writes through. Hand the check the name as it came. Every caller runs
-  `server/internal/connectorwire/testdata/credential_names.json` (snake_case, camelCase, MCP-namespaced) through its own
-  exit, and `TestCredentialNameExitsRunTheSharedTable` fails for a new caller until it does too.
+- `connectorwire.SensitiveWriteName` reads camelCase words (`createApiToken` is create, api, token): hand it the name as
+  it came, never a lowercased or otherwise normalized copy. Test every exit with the same table,
+  `server/internal/connectorwire/testdata/credential_names.json` (snake_case, camelCase, MCP-namespaced names), in the
+  form that exit is given the name.
 
 ## Machine sections that apply to a subset of computers
 

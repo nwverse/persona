@@ -8,10 +8,10 @@ import (
 	"time"
 )
 
-// TestCredentialNamesAtConnectorExits runs the shared table (connectorwire/testdata/credential_names.json, listed by
-// connectorwire's TestCredentialNameExitsRunTheSharedTable) through the connector's exits of the credential-name rule:
-// no "always allow" rule and no card option for a sensitive name, no persisted batch grant for it, and no write policy
-// applied to it; a plain name passes each of them, everything else being equal.
+// TestCredentialNamesAtConnectorExits runs the shared table (connectorwire/testdata/credential_names.json) through the
+// connector's exits of the credential-name rule: no "always allow" rule and no card option for a sensitive name, no
+// persisted batch grant for it, and no write policy applied to it; a plain name passes each of them, everything else
+// being equal.
 func TestCredentialNamesAtConnectorExits(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "connectorwire", "testdata", "credential_names.json"))
 	if err != nil {

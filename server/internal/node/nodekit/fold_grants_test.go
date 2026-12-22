@@ -292,9 +292,8 @@ func TestFoldGrantTablePersistedConcurrent(t *testing.T) {
 	}
 }
 
-// TestFoldGrantCredentialNamesTable runs the shared table (connectorwire/testdata/credential_names.json, listed by
-// connectorwire's TestCredentialNameExitsRunTheSharedTable) through foldGrantBlocked and the table itself: a sensitive
-// name is never granted, a plain one is.
+// TestFoldGrantCredentialNamesTable runs the shared table (connectorwire/testdata/credential_names.json) through
+// foldGrantBlocked and the grant table itself: a sensitive name is never granted, a plain one is.
 func TestFoldGrantCredentialNamesTable(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "connectorwire", "testdata", "credential_names.json"))
 	if err != nil {

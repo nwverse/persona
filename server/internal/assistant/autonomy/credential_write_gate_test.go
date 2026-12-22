@@ -63,10 +63,10 @@ func TestCredentialOrLockWriteKeepsOwnerCard(t *testing.T) {
 	}
 }
 
-// TestCredentialNamesTableAtAutonomousGates runs the shared table (connectorwire/testdata/credential_names.json, listed
-// by connectorwire's TestCredentialNameExitsRunTheSharedTable) through every autonomous exit with the tool name as the
-// card carries it (snake_case, camelCase, behind an MCP namespace): a sensitive name keeps the owner's card in both
-// gates and is never a low-risk internal action; a plain one runs as an ordinary extension write.
+// TestCredentialNamesTableAtAutonomousGates runs the shared table (connectorwire/testdata/credential_names.json) through
+// every autonomous exit with the tool name as the card carries it (snake_case, camelCase, behind an MCP namespace): a
+// sensitive name keeps the owner's card in both gates and is never a low-risk internal action; a plain one runs as an
+// ordinary extension write.
 func TestCredentialNamesTableAtAutonomousGates(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "connectorwire", "testdata", "credential_names.json"))
 	if err != nil {
