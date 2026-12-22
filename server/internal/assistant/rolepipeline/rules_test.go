@@ -327,39 +327,39 @@ func TestHandoffDraftPreservesBypassAcrossReadonlyRework(t *testing.T) {
 		wantCmp  bool
 	}{
 		{
-			name:     "launcher_default full without provenance or live bypass fails closed",
-			workdir:  "/code/task-1", source: "launcher_default", cap: "full", mode: "bypassPermissions",
-			wantCap:  "workspace", wantMod: "", wantCmp: true,
+			name:    "launcher_default full without provenance or live bypass fails closed",
+			workdir: "/code/task-1", source: "launcher_default", cap: "full", mode: "bypassPermissions",
+			wantCap: "workspace", wantMod: "", wantCmp: true,
 		},
 		{
-			name:     "launcher_default full observed live acceptEdits never escalates to bypass",
-			workdir:  "/code/task-1", source: "launcher_default", cap: "full", mode: "bypassPermissions", liveMode: "acceptEdits",
-			wantCap:  "workspace", wantMod: "", wantCmp: true,
+			name:    "launcher_default full observed live acceptEdits never escalates to bypass",
+			workdir: "/code/task-1", source: "launcher_default", cap: "full", mode: "bypassPermissions", liveMode: "acceptEdits",
+			wantCap: "workspace", wantMod: "", wantCmp: true,
 		},
 		{
-			name:     "launcher_default full with live bypassPermissions observation preserved on rework",
-			workdir:  "/code/task-1", source: "launcher_default", cap: "full", mode: "bypassPermissions", liveMode: "bypassPermissions",
-			wantCap:  "full", wantMod: "bypassPermissions", wantCmp: false,
+			name:    "launcher_default full with live bypassPermissions observation preserved on rework",
+			workdir: "/code/task-1", source: "launcher_default", cap: "full", mode: "bypassPermissions", liveMode: "bypassPermissions",
+			wantCap: "full", wantMod: "bypassPermissions", wantCmp: false,
 		},
 		{
-			name:     "reused workspace explicit bypassPermissions preserved on rework",
-			workdir:  "/code/reused-prior-task", source: "explicit", cap: "full", mode: "bypassPermissions",
-			wantCap:  "full", wantMod: "bypassPermissions", wantCmp: false,
+			name:    "reused workspace explicit bypassPermissions preserved on rework",
+			workdir: "/code/reused-prior-task", source: "explicit", cap: "full", mode: "bypassPermissions",
+			wantCap: "full", wantMod: "bypassPermissions", wantCmp: false,
 		},
 		{
-			name:     "reused workspace configured bypassPermissions preserved on rework",
-			workdir:  "/code/reused-prior-task", source: "preset", cap: "full", mode: "bypassPermissions", cfgMode: "bypassPermissions",
-			wantCap:  "full", wantMod: "bypassPermissions", wantCmp: false,
+			name:    "reused workspace configured bypassPermissions preserved on rework",
+			workdir: "/code/reused-prior-task", source: "preset", cap: "full", mode: "bypassPermissions", cfgMode: "bypassPermissions",
+			wantCap: "full", wantMod: "bypassPermissions", wantCmp: false,
 		},
 		{
-			name:     "explicit acceptEdits writer keeps workspace capability without empty cap",
-			workdir:  "/code/task-1", source: "explicit", cap: "workspace", mode: "acceptEdits",
-			wantCap:  "workspace", wantMod: "acceptEdits", wantCmp: false,
+			name:    "explicit acceptEdits writer keeps workspace capability without empty cap",
+			workdir: "/code/task-1", source: "explicit", cap: "workspace", mode: "acceptEdits",
+			wantCap: "workspace", wantMod: "acceptEdits", wantCmp: false,
 		},
 		{
-			name:     "workspace launcher_default never escalates to full",
-			workdir:  "/code/task-1", source: "launcher_default", cap: "workspace", mode: "acceptEdits",
-			wantCap:  "workspace", wantMod: "", wantCmp: true,
+			name:    "workspace launcher_default never escalates to full",
+			workdir: "/code/task-1", source: "launcher_default", cap: "workspace", mode: "acceptEdits",
+			wantCap: "workspace", wantMod: "", wantCmp: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
