@@ -1,8 +1,10 @@
 package readonlyreport
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // binaryIdentity records the executable injected into a reporting channel at
@@ -51,26 +53,37 @@ func identifyBinary(path string) binaryIdentity {
 }
 
 func (b binaryIdentity) matches(path string) bool {
-	if path == "" {
+	if path == "" || b.info == nil {
 		return false
 	}
-	for _, candidate := range []string{cleanAbs(path)} {
-		for _, stored := range b.paths {
-			if candidate == stored {
+	raw, stripped := path, strings.TrimSuffix(path, " (deleted)")
+	exists := false
+	for _, candidate := range []string{raw, stripped} {
+		fi, err := os.Stat(candidate)
+		if err == nil {
+			exists = true
+			if os.SameFile(b.info, fi) {
 				return true
 			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return false
 		}
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		resolved = cleanAbs(resolved)
-		for _, stored := range b.paths {
-			if resolved == stored {
-				return true
-			}
-		}
+	if exists {
+		return false // a different image now occupies the path
 	}
-	if b.info != nil {
-		if fi, err := os.Stat(path); err == nil && os.SameFile(b.info, fi) {
+	// Linux reports a deleted executable as "<path> (deleted)" and macOS may
+	// still report the original spelling. Keep an already running helper from
+	// the deleted old image valid, but only when that path is one recorded at
+	// issuance and no file currently exists there.
+	return b.recorded(cleanAbs(stripped))
+}
+
+func (b binaryIdentity) recorded(path string) bool {
+	for _, stored := range b.paths {
+		if path == stored {
 			return true
 		}
 	}

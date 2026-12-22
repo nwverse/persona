@@ -4,6 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/mcpserver"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/proto"
 	"net"
 	"os"
 	"os/exec"
@@ -13,13 +19,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/mcpserver"
-	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
-	"github.com/nwverse/persona/server/internal/nodeclient"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func mustNoErr(t *testing.T, err error) {
@@ -27,7 +26,6 @@ func mustNoErr(t *testing.T, err error) {
 		t.Fatal(err)
 	}
 }
-
 func bindReadonlyReport(t *testing.T, n *Node, pane, session string) string {
 	n.panes[pane] = session
 	tok, err := n.issueReadonlyReports()
@@ -35,7 +33,6 @@ func bindReadonlyReport(t *testing.T, n *Node, pane, session string) string {
 	n.bindReadonlyReports(tok, pane, session)
 	return tok
 }
-
 func TestReadOnlyCodexLauncherDiscovery(t *testing.T) {
 	skipPOSIXOnWindows(t, "codex launchers from ~/.zshrc and PATH scripts")
 	t.Run("zshrc", func(t *testing.T) {
@@ -75,7 +72,6 @@ func TestReadOnlyCodexLauncherDiscovery(t *testing.T) {
 		t.Fatalf("no managed conflict advertised: %+v", res)
 	})
 }
-
 func TestReadOnlyCodexTerminalStart(t *testing.T) {
 	for _, tc := range []struct {
 		name, launcher, mode string
@@ -115,7 +111,6 @@ func TestReadOnlyCodexTerminalStart(t *testing.T) {
 		})
 	}
 }
-
 func wantReadonlyReports(argv []string, binary string) []string {
 	if !readonlyreport.SupportedPlatform(runtime.GOOS) || binary == "" {
 		return argv
@@ -129,7 +124,6 @@ func wantReadonlyReports(argv []string, binary string) []string {
 		"-c", `mcp_servers.persona_reports.enabled_tools=`+string(enabledTools),
 		"-c", `shell_environment_policy.set.PERSONA_READONLY_REPORT_TOKEN=""`)
 }
-
 func requireReadonlyReportGrant(t *testing.T, n *Node, token, session, mode string) {
 	t.Helper()
 	if !readonlyreport.SupportedPlatform(runtime.GOOS) || n.bin == "" || !codexModeIsReadOnly(mode) {
@@ -150,14 +144,12 @@ func requireReadonlyReportGrant(t *testing.T, n *Node, token, session, mode stri
 		t.Fatal("the terminal start did not receive a bound reporting grant")
 	}
 }
-
 func runReadonlyReportsMCP() int {
 	if err := mcpserver.Serve(context.Background(), "test", os.Stdin, os.Stdout); err != nil {
 		return 1
 	}
 	return 0
 }
-
 func TestReadonlyReportingWorkerMCP(t *testing.T) {
 	if !readonlyreport.SupportedPlatform(runtime.GOOS) {
 		t.Skip("Unix Codex reporting channel")
@@ -285,7 +277,6 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 		t.Fatal("a pane reused by another identified Codex session kept its old reporting grant")
 	}
 }
-
 func TestReadOnlyCodexArgumentsRejectConflicts(t *testing.T) {
 	n, _, _ := startNode(t)
 	for _, args := range [][]string{
@@ -317,7 +308,6 @@ func TestReadOnlyCodexArgumentsRejectConflicts(t *testing.T) {
 		})
 	}
 }
-
 func TestReadOnlyTerminalStartRefusesUnsupportedLaunchers(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"code-alias": {"codex", "--full-auto"}})
 	n, hh, oh := startNode(t)
@@ -336,7 +326,6 @@ func TestReadOnlyTerminalStartRefusesUnsupportedLaunchers(t *testing.T) {
 		t.Fatalf("a refused start reached an engine: herdr %d, Orca %d", hh.asked(), oh.asked())
 	}
 }
-
 func TestReadOnlyCodexConflictOffersCompatibleLaunchers(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{
 		"codex": {"codex"}, "conflicting": {"codex", "--full-auto"},
@@ -348,7 +337,6 @@ func TestReadOnlyCodexConflictOffersCompatibleLaunchers(t *testing.T) {
 		t.Fatalf("start refusal: %v (%v)", err, data)
 	}
 }
-
 func TestReadOnlyCodexResume(t *testing.T) {
 	for _, tc := range []struct {
 		name, mode, savedMode string
@@ -410,7 +398,6 @@ func TestReadOnlyCodexResume(t *testing.T) {
 		})
 	}
 }
-
 func TestReadOnlyCodexResumeRefusesConflictingLauncherBeforeOpeningATab(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"code-alias": {"codex", "--full-auto"}})
 	n, host, cwd := codexHistoryNode(t)
@@ -424,7 +411,6 @@ func TestReadOnlyCodexResumeRefusesConflictingLauncherBeforeOpeningATab(t *testi
 		t.Fatalf("refused resume reached the terminal: %v", got)
 	}
 }
-
 func TestReadOnlyCodexLiveResumeCannotChangePermissions(t *testing.T) {
 	n, host, cwd := codexHistoryNode(t)
 	listSessions(t, n)
@@ -452,7 +438,6 @@ func TestReadOnlyCodexLiveResumeCannotChangePermissions(t *testing.T) {
 		t.Fatalf("live resume sent a new command: %v", got)
 	}
 }
-
 func TestReadOnlyCodexLiveResumeWithoutLocalRollout(t *testing.T) {
 	n, hh, oh := startNode(t)
 	cwd := t.TempDir()
@@ -470,7 +455,6 @@ func TestReadOnlyCodexLiveResumeWithoutLocalRollout(t *testing.T) {
 		t.Fatal("a refused live resume created a workspace")
 	}
 }
-
 func TestReadOnlyCodexArgumentsKeepOptionValues(t *testing.T) {
 	n, _, _ := startNode(t)
 	n.bin = "/test/persona-node"
@@ -491,7 +475,6 @@ func TestReadOnlyCodexArgumentsKeepOptionValues(t *testing.T) {
 		t.Fatalf("remote launcher received local reporting configuration: %q (%v)", got, err)
 	}
 }
-
 func TestReadOnlyRuntimeStartRefusesEveryProvider(t *testing.T) {
 	n, _ := runtimeNode(t)
 	mustNoErr(t, n.useEngine(context.Background(), proto.EnginePaseo))
@@ -536,7 +519,6 @@ func TestReadOnlyRuntimeStartRefusesEveryProvider(t *testing.T) {
 		t.Fatalf("Claude mode: %s (%v)", got[0], err)
 	}
 }
-
 func TestReadOnlyRuntimeStartRefusesUnverifiedRuntimes(t *testing.T) {
 	for _, agent := range []string{"dsh", "pi", "agy", "claude"} {
 		t.Run(agent, func(t *testing.T) {
@@ -581,5 +563,37 @@ func TestReadOnlyRuntimeStartReachesReadonlyRuntime(t *testing.T) {
 		if err := json.Unmarshal(raw, &start); err != nil || start["permission_mode"] != "plan" {
 			t.Fatalf("start lost the plan mode: %s (%v)", raw, err)
 		}
+	}
+}
+func TestReadonlyWaitPromotionNormalizesNonDefaultHomeAtomically(t *testing.T) {
+	n, _, _, _ := codexWaitHerdr(t)
+	s := startWaiting(t, n)
+	w := n.codexWaitByID(s.SessionID)
+	custom := canonicalCodexHome(filepath.Join(n.home, "custom-codex"), n.home)
+	if w == nil || os.MkdirAll(custom, 0o700) != nil {
+		t.Fatal("waiting row setup failed")
+	}
+	n.codices = newCodexRegistry()
+	n.codices.checked = func() ([]codexProcess, bool) { return nil, true }
+	n.configureCodex(proto.CodexConfig{Homes: []string{custom}})
+	n.codices.mu.Lock()
+	n.codices.byPane = map[string]string{"w1:p2": custom}
+	n.codices.mu.Unlock()
+	token, err := n.issueReadonlyReports()
+	mustNoErr(t, err)
+	n.bindReadonlyReports(token, "w1:p2", w.id)
+	const raw = "01a19a00-0000-7000-8000-0000000000aa"
+	pub := n.codexPublicForPane("w1:p2", raw)
+	if pub == raw || !strings.HasPrefix(pub, "c0de-") || !n.attachCodexWait(t.Context(), w, raw, "first thread") {
+		t.Fatalf("wait row promotion failed: public ID = %q", pub)
+	}
+	n.mu.Lock()
+	_, status, _ := n.readonlyReports.Access(token, n.readonlyPresenceLocked(), "mcp.call")
+	bound, pane, waiting, attached := n.panes["w1:p2"], n.agents[pub].PaneID, n.codexWaiting["w1:p2"], n.codexAttached[w.id].thread
+	n.mu.Unlock()
+	st, ok := n.state.get(pub)
+	old, _ := n.state.get(w.id)
+	if status != readonlyreport.StatusLive || bound != pub || pane != "w1:p2" || waiting != nil || attached != pub || !ok || st.Pane != "w1:p2" || old.Pane != "" {
+		t.Fatalf("promotion not atomic: status=%s bound=%q pane=%q waiting=%v attached=%q ok=%v state=%+v old=%+v", status, bound, pane, waiting, attached, ok, st, old)
 	}
 }

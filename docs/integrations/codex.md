@@ -486,29 +486,41 @@ The remaining Persona overrides serve specific launch paths (#31306):
   and `permissions.persona_readonly_network.{extends,network.enabled}` together: `--sandbox read-only` would disable
   networking. Local read-only reporting on macOS and Linux attaches the sandbox-external
   `mcp_servers.persona_reports` server (`personad mcp`). A direct terminal start is process-scoped: the grant token is
-  handed only to that launched Codex process through `codex-start` (never in argv or the shared daemon environment),
-  `mcp_servers.persona_reports.env_vars` gives `PERSONA_HOME` and `PERSONA_READONLY_REPORT_TOKEN` only to the
-  reporting helper, and `shell_environment_policy.set` clears `PERSONA_READONLY_REPORT_TOKEN` for model shell
-  commands. A prepared shared-daemon thread is thread-scoped instead: it carries the same isolated MCP server and
-  token in that thread's `thread/start` config (`mcp_servers.persona_reports.env`), not in the TUI or shared-daemon
-  process environment, so another thread on the daemon does not inherit it. The node accepts prepared success only
-  after `mcpServerStatus/list` confirms `persona_reports` is loaded and connected, has no tool-discovery error, and
-  exposes the session-independent tools (`report_to_supervisor`, `todo_decisions`, `todo_repositories_get`) with no
-  unauthorized tool. Before the grant is bound to a session, a production Hub omits session-scoped `expand_event` (and
-  may omit scope-gated A2A tools), so those are accepted as absent for readiness; execution still enforces the full
-  eight-tool allowlist and grant-session authentication. If that verification fails or is unsupported after
-  `thread/start` created a thread, the start fails with `readonly_report_channel` rather than falling back.
+  handed only to that launched Codex process through `codex-start` (never in argv or the shared daemon environment);
+  `mcp_servers.persona_reports.env_vars` inherits `PERSONA_HOME` and `PERSONA_READONLY_REPORT_TOKEN` from that
+  process into the reporting helper only, while `shell_environment_policy.set` clears the token for model shell
+  commands. A prepared shared-daemon thread is thread-scoped instead: because it does not inherit the pane's
+  process environment, its `thread/start` config carries `PERSONA_HOME`, the token and the reporting tool-set
+  variables literally in `mcp_servers.persona_reports.env` (not `env_vars`), not in the TUI or shared-daemon
+  process environment, so another thread on the daemon does not inherit it. Both routes enable the same eight
+  reporting tools; the Hub and MCP helper keep only that allowlist, clear deferred/folding marks and skip generic
+  scene folding for the reporting catalog, so `todo_repositories_get` is always advertised to the helper. The node
+  accepts prepared success only after `mcpServerStatus/list` confirms `persona_reports` is loaded and connected, has
+  no tool-discovery error, and exposes the session-independent tools (`report_to_supervisor`, `todo_decisions`,
+  `todo_repositories_get`) with no unauthorized tool. Before the grant is bound to a session, a production Hub omits
+  session-scoped `expand_event` (and may omit scope-gated A2A tools), so those are accepted as absent for readiness;
+  execution still enforces the full eight-tool allowlist and grant-session authentication. If that verification fails
+  or is unsupported after `thread/start` created a thread, the start fails with `readonly_report_channel` rather
+  than falling back.
   The token is a 64-hex session-lifetime reusable credential (an 8-hex Node-process epoch prefix plus random entropy),
   not a one-time token. The local socket accepts it only from the verified `personad mcp` helper process (same user,
-  kernel peer executable and argv[0] matching either the binary identity recorded at issuance or the node's current
-  binary, and exactly the `mcp` argument), so rolling upgrades and symlinked version switches do not reject a
-  legitimate helper. Execution requires the bound session pane to be live; when the pane is identified as a different
-  Codex session that old grant is revoked immediately, while only an unidentified startup window with no identified
-  conflicting session is allowed. A stop or close revokes the grant only after exit/close is confirmed: guard refusal
-  or terminal failure does not revoke early. Transport resume (`rpc.resume`) keeps the same Node and grants; a
-  same-process logical reconnect that creates a new Node generation carries the shared registry through `carry` and
-  re-verifies grants against live presence, so short disconnects keep authorization. Only Node process restart/exit
-  ends all grants and replaces the epoch, making an old token stale. Prepared first-message failure also revokes.
+  exact `mcp` argument, and kernel peer executable and argv[0] resolving by OS file identity to either the binary
+  image recorded at issuance or the node's current binary). Pure path equality never bypasses the image check: a
+  different file installed at the same path is rejected, while a deleted old issued image path remains accepted for
+  its already-running helper; a symlinked rolling upgrade reaches the new image through the current node binary.
+  Execution requires the bound session pane to be live and normalizes a native Codex thread ID to the Persona public
+  session ID (including non-default Codex homes); waiting-row promotion atomically moves pane, state, live row and
+  grant from placeholder to public thread so placeholder/native/public IDs are never mixed. When the pane is
+  identified as a different Codex session that old grant is revoked immediately, while only an unidentified startup
+  window with no identified conflicting session is allowed. A stop or close revokes the grant only after exit/close
+  is confirmed: guard refusal or terminal failure does not revoke early. Transport resume (`rpc.resume`) keeps the
+  same Node and grants; a same-process logical reconnect that creates a new Node generation carries the shared
+  registry through `carry` and re-verifies grants per terminal host: a host whose snapshot has not returned yet keeps
+  its grants pending and unrevoked, while an observed host whose different session now owns the pane revokes the old
+  grant. Only Node process restart/exit ends all grants and replaces the epoch, making an old token stale: after a
+  restart plus version switch a helper running the new current binary reaches the stale-grant response, whereas an
+  old-version helper matching neither the empty new issuance nor the current binary is refused at the peer boundary.
+  Prepared first-message failure also revokes.
   Accepted reports stay in the durable delivery path. Explicit `--remote` app-servers (directly or through a managed
   launcher) only exclude local report authorization (they still use the same sandbox and network flags) and receive
   no local reporting channel. When `PERSONA_LAUNCH_EXEC_HOOK` is active, local reporting is disabled and the

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -96,6 +97,22 @@ var ReadonlyReportToolNames = []string{
 
 func IsReadonlyReportTool(name string) bool {
 	return slices.Contains(ReadonlyReportToolNames, name)
+}
+
+// ReadonlyReportTools keeps only allowlisted reporting tools, canonicalizes their
+// names and clears generic loading/folding marks so the reporting catalog is
+// advertised whole to the sandbox-external MCP helper.
+func ReadonlyReportTools(tools []proto.Tool) []proto.Tool {
+	out := make([]proto.Tool, 0, min(len(tools), len(ReadonlyReportToolNames)))
+	for _, tool := range tools {
+		name := compat.MCPToolIdentity(tool.Name)
+		if !IsReadonlyReportTool(name) {
+			continue
+		}
+		tool.Name, tool.DeferLoading = name, false
+		out = append(out, tool)
+	}
+	return out
 }
 
 // A2AToolNames are the A2A tools every session in scope gets, whatever its harness: the node binds their caller

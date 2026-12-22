@@ -153,7 +153,7 @@ func (n *Node) evictHerdrPane(h *herdrHost, pane string) {
 		}
 	}
 	delete(n.panes, pane)
-	n.readonlyReports.RevokePane(pane)
+	n.readonlyRegistryLocked().RevokePane(pane)
 	for id, alias := range n.idAlias {
 		if alias.pane == pane {
 			delete(n.idAlias, id)
@@ -873,9 +873,11 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		}
 		look, ok := n.codexPaneIdentity(a, bound, w != nil, m, paneDeadline)
 		if w != nil {
-			n.mu.Lock()
-			w.herdr, w.titled = look.named, look.titled
-			n.mu.Unlock()
+			if ok {
+				n.mu.Lock()
+				w.herdr, w.titled = look.named, look.titled
+				n.mu.Unlock()
+			}
 			m[w.id] = a
 			continue
 		}
@@ -940,7 +942,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 		if isCodexWaitID(id) && n.panes[a.PaneID] != id {
 			// The look for threads won a concurrent refresh. Follow the current binding, including a pane that left.
 			delete(m, id)
-			if bound := n.panes[a.PaneID]; bound != "" && !liveTaken(m, bound) {
+			if bound := n.panes[a.PaneID]; bound != "" && !isCodexWaitID(bound) && !liveTaken(m, bound) {
 				m[bound] = a
 			}
 		}
@@ -1110,7 +1112,7 @@ func (n *Node) setAgentsAtGen(agents []host.Agent, epoch, gen uint64, heard map[
 			delete(n.codexManual, pane)
 			if n.panes[pane] == thread {
 				delete(n.panes, pane)
-				n.readonlyReports.RevokePane(pane)
+				n.readonlyRegistryLocked().RevokePane(pane)
 			}
 		}
 	}

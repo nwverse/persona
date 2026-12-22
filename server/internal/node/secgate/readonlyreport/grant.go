@@ -247,7 +247,7 @@ func (r *Registry) RevokeAllOwned() int {
 
 // Prune drops bound grants whose session is no longer live once p is ready.
 func (r *Registry) Prune(p Presence) {
-	if r == nil || !p.ready {
+	if r == nil || (p.hostReady == nil && !p.ready) {
 		return
 	}
 	r.mu.Lock()
@@ -256,11 +256,11 @@ func (r *Registry) Prune(p Presence) {
 }
 
 func (r *Registry) pruneLocked(p Presence) {
-	if !p.ready {
+	if p.hostReady == nil && !p.ready {
 		return
 	}
 	for token, g := range r.grants {
-		if g.pane == "" || g.session == "" {
+		if g.pane == "" || g.session == "" || !p.ReadyFor(g.pane) {
 			continue
 		}
 		if !SessionLive(g.session, g.pane, p) {
@@ -287,7 +287,7 @@ func (r *Registry) Check(token string, p Presence) (GrantView, string) {
 	if g.session == "" {
 		return view, StatusLive
 	}
-	if !p.ready {
+	if !p.ReadyFor(g.pane) {
 		return view, StatusPending
 	}
 	if !SessionLive(g.session, g.pane, p) {
@@ -379,10 +379,14 @@ func PendingGrantMessage() string {
 }
 
 // PeerTrusted authenticates the local socket caller as the same-user personad
-// mcp helper. Both the kernel executable and argv[0] must match the binary
-// recorded at grant issuance or the node's current binary, so an upgrade that
-// changes the version directory does not reject a legitimate helper. argv must
-// be exactly the `mcp` subcommand.
+// mcp helper. Both the kernel executable and argv[0] must resolve to the OS
+// image (same file identity) recorded at grant issuance or the node's current
+// binary; a different file at the same path is rejected. A deleted old issued
+// path still authenticates its already-running helper. On a node restart the
+// registry has a new epoch: a helper matching the new current binary reaches
+// Check and gets the stale restart message, while an old-version helper that
+// matches neither the empty new issuance nor the current binary is refused at
+// this peer boundary. argv must be exactly the `mcp` subcommand.
 func (r *Registry) PeerTrusted(token string, pid int, currentBinary string, execPath func(int) (string, error), argv func(int) ([]string, error)) bool {
 	if pid <= 1 || execPath == nil || argv == nil {
 		return false

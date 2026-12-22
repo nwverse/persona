@@ -22,6 +22,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentexec"
 	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -1652,7 +1653,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// waiting for its first message, a runtime's session (Paseo's too), a stopped omp, an agy or Cursor pane, and
 		// session.send below. Those that read the text from params read it there.
 		if noted := n.withSessionMentions(ctx, p.SessionID, p.Text); noted != p.Text {
-			p.Text, params = noted, withParam(params, "text", noted)
+			p.Text, params = noted, codexask.WithParam(params, "text", noted)
 		}
 	}
 	clearPreviousID := wireids.SessionID(p.SessionID)
@@ -1660,7 +1661,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// A Codex opened with no first message (codex_waiting.go): the thread it became since the client looked, or
 		// what its row answers while it waits.
 		if t := n.codexAttachedThread(p.SessionID); t != "" {
-			p.SessionID, params = t, withSessionID(params, t)
+			p.SessionID, params = t, codexask.WithSessionID(params, t)
 		} else if w := n.codexWaitByID(p.SessionID); w != nil {
 			if method == "session.send" {
 				if hasSelectedSkills {
@@ -1675,10 +1676,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	}
 	if strings.HasPrefix(method, "session.") {
 		if id := n.resolveSessionAlias(method, p.SessionID); p.SessionID != "" && id != p.SessionID {
-			p.SessionID, params = id, withSessionID(params, id)
+			p.SessionID, params = id, codexask.WithSessionID(params, id)
 		}
 		if id := n.resolveAlias(p.ResumeSessionID); p.ResumeSessionID != "" && id != p.ResumeSessionID {
-			p.ResumeSessionID, params = id, withParam(params, "resume_session_id", id)
+			p.ResumeSessionID, params = id, codexask.WithParam(params, "resume_session_id", id)
 		}
 	}
 	if sessionSend || method == "session.start" && p.ResumeSessionID != "" {

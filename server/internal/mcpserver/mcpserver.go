@@ -865,6 +865,17 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 		previous.Revision, previous.Session, previous.OpIDDedup = res.Revision, res.Session.String(), res.OpIDDedup
 		return previous, nil
 	}
+	readonlyReports := toolSet() == assistantwire.ReadonlyReportsToolSet
+	if readonlyReports {
+		// The reporting helper always advertises the allowlisted catalog whole,
+		// even when talking to an older Manager that marks it folded.
+		res.Tools = assistantwire.ReadonlyReportTools(res.Tools)
+		res.Folding = false
+		res.SOTASurface = false
+		res.SOTAScene = ""
+		res.SOTALoading = nil
+		res.ReadHints = nil
+	}
 	tools := []map[string]any{}
 	var work map[string]bool
 	var foldEntries []toolfold.Entry
@@ -873,7 +884,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 	// Its advertisement is exactly the two meta-tools; every permitted tool is kept
 	// in the local fold snapshot (regardless of the manager's folding flag) so
 	// search and persona_tool_call dispatch by the original name still work.
-	aliasMode := foldAliasMode()
+	aliasMode := foldAliasMode() && !readonlyReports
 	compact := res.Folding && res.SOTASurface && !aliasMode
 	scene := toolfold.SceneMain // Compact replies from older managers were main-only.
 	if res.SOTAScene != "" {

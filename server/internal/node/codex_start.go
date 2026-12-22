@@ -247,7 +247,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		}
 		defer func() {
 			if !reportKeep {
-				n.readonlyReports.Revoke(reportToken)
+				n.readonlyRegistry().Revoke(reportToken)
 			}
 		}()
 	}

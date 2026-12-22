@@ -625,7 +625,7 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 		n.state.stopped(id, cause)
 	}
 	if exited {
-		n.readonlyReports.RevokeSession(id)
+		n.readonlyRegistry().RevokeSession(id)
 	}
 	return stopped, nil
 }
@@ -1058,7 +1058,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		argv = append(argv, readonlyReportArgs(n.bin)...)
 		defer func() {
 			if !keepReports {
-				n.readonlyReports.Revoke(reportToken)
+				n.readonlyRegistry().Revoke(reportToken)
 			}
 		}()
 	}

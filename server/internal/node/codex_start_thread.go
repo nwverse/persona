@@ -204,43 +204,13 @@ func (t *codexPreparedThread) discard() {
 
 func codexRolloutExists(path string) bool { return codexstart.RolloutExists(path) }
 
-const codeReadonlyReportChannel = "readonly_report_channel"
+const codeReadonlyReportChannel = readonlyreport.ChannelCode
 
-func readonlyReportChannelRefusal(message string) error {
-	return refusal(codeReadonlyReportChannel, "Codex read-only reporting channel: "+message, map[string]any{"reason": "prepared_channel_unavailable"})
-}
-
-// verifyPreparedReadonlyReportChannel asks the app-server that owns the new
-// thread to prove persona_reports is loaded and exposes the allowed reporting
-// tools. mcpServerStatus/list with a thread id waits for that thread's MCP
-// server startup, so a prepared success cannot silently lose the channel.
 func (n *Node) verifyPreparedReadonlyReportChannel(ctx context.Context, c *codexRemote, thread string) error {
-	var reply readonlyreport.PreparedStatusReply
-	err := c.wire.call(ctx, "mcpServerStatus/list", map[string]any{
-		"threadId": thread, "serverName": readonlyreport.ServerName,
-	}, &reply)
-	if err != nil {
+	return readonlyreport.VerifyPreparedStatus(ctx, thread, c.wire.call, func(err error) bool {
 		var re *codexError
-		if errors.As(err, &re) && codexstart.MethodNotFound(re.Code) {
-			return fmt.Errorf("this app-server does not support mcpServerStatus/list to verify the persona_reports channel: %w", err)
-		}
-		return fmt.Errorf("verify persona_reports channel: %w", err)
-	}
-	return reply.Check()
-}
-
-func readonlyReportRefusal(reportToken string, err error) error {
-	if reportToken == "" {
-		return err
-	}
-	return readonlyReportChannelRefusal(err.Error())
-}
-
-func readonlyReportOptionalRefusal(reportToken, message string) error {
-	if reportToken == "" {
-		return nil
-	}
-	return readonlyReportChannelRefusal(message)
+		return errors.As(err, &re) && codexstart.MethodNotFound(re.Code)
+	})
 }
 
 // A nil thread and nil error allow terminal fallback. An ambiguous creation error
@@ -304,10 +274,10 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		return nil, nil // the server has no thread/start method
 	}
 	if err != nil {
-		return nil, readonlyReportRefusal(reportToken, err)
+		return nil, readonlyreport.Refusal(reportToken, err)
 	}
 	if !validID(reply.Thread.ID) {
-		return nil, readonlyReportRefusal(reportToken, errors.New("Codex thread/start returned no valid thread ID"))
+		return nil, readonlyreport.Refusal(reportToken, errors.New("Codex thread/start returned no valid thread ID"))
 	}
 	t := &codexPreparedThread{server: c, raw: reply.Thread.ID, path: reply.Thread.Path}
 	keep := false
@@ -322,16 +292,16 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		}
 	}
 	if reply.Thread.Ephemeral {
-		return nil, readonlyReportRefusal(reportToken, errors.New("Codex app-server created an ephemeral thread that cannot be resumed"))
+		return nil, readonlyreport.Refusal(reportToken, errors.New("Codex app-server created an ephemeral thread that cannot be resumed"))
 	}
 	// Check effective permissions before resuming so terminal fallback can preserve the flags.
 	if wantApproval, explicit := params["approvalPolicy"].(string); !codexStartPreservesWriteAccess(params, reply.Sandbox) ||
 		explicit && !codexstart.ApprovalPolicyMatches(reply.ApprovalPolicy, wantApproval) {
-		return nil, readonlyReportOptionalRefusal(reportToken, "thread/start did not preserve the requested read-only permissions")
+		return nil, readonlyreport.OptionalRefusal(reportToken, "thread/start did not preserve the requested read-only permissions")
 	}
 	tier := codexServiceTier(reply.ServiceTier)
 	if e.ServiceTier != "" && e.ServiceTier != tier {
-		return nil, readonlyReportOptionalRefusal(reportToken, "thread/start did not preserve the requested service tier")
+		return nil, readonlyreport.OptionalRefusal(reportToken, "thread/start did not preserve the requested service tier")
 	}
 	needsSettingsMaterialize := false
 	if reply.Thread.Path != "" && !codexRolloutExists(reply.Thread.Path) {
@@ -347,7 +317,7 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 				if errors.As(err, &readErr) && codexstart.ListTurnsUnsupported(readErr.Code, readErr.Message) {
 					needsSettingsMaterialize = true
 				} else {
-					return nil, readonlyReportRefusal(reportToken, err)
+					return nil, readonlyreport.Refusal(reportToken, err)
 				}
 			}
 		}
@@ -355,7 +325,7 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 			if endpoint != "" {
 				return nil, errors.New("Codex app-server did not persist the new thread for resume")
 			}
-			return nil, readonlyReportOptionalRefusal(reportToken, "app-server created a thread but did not persist its rollout for resume")
+			return nil, readonlyreport.OptionalRefusal(reportToken, "app-server created a thread but did not persist its rollout for resume")
 		}
 	}
 	effort := reply.Effort
@@ -366,7 +336,7 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 			// Older servers can confirm the start configuration in the creation reply,
 			// unless paginated bootstrap still requires a settings event before resume.
 			if needsSettingsMaterialize {
-				return nil, readonlyReportOptionalRefusal(reportToken, "app-server lacks thread/settings/update needed to materialize the prepared thread")
+				return nil, readonlyreport.OptionalRefusal(reportToken, "app-server lacks thread/settings/update needed to materialize the prepared thread")
 			}
 		case err == nil || (errors.As(err, &re) && re.Code == -32602):
 			// An acknowledgement has no settings. Read the live thread before opening
@@ -375,14 +345,14 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 				Thread remoteThreadData
 			}
 			if err := c.wire.call(ctx, "thread/read", map[string]any{"threadId": t.raw, "includeTurns": false}, &read); err != nil || read.Thread.ID != t.raw {
-				return nil, readonlyReportOptionalRefusal(reportToken, "could not read back the prepared thread after settings update")
+				return nil, readonlyreport.OptionalRefusal(reportToken, "could not read back the prepared thread after settings update")
 			}
 			effort = read.Thread.Effort
 		default:
-			return nil, readonlyReportOptionalRefusal(reportToken, "thread/settings/update failed: "+err.Error())
+			return nil, readonlyreport.OptionalRefusal(reportToken, "thread/settings/update failed: "+err.Error())
 		}
 		if effort != e.Effort {
-			return nil, readonlyReportOptionalRefusal(reportToken, fmt.Sprintf("thread/settings/update left effort %q, want %q", effort, e.Effort))
+			return nil, readonlyreport.OptionalRefusal(reportToken, fmt.Sprintf("thread/settings/update left effort %q, want %q", effort, e.Effort))
 		}
 	} else if needsSettingsMaterialize {
 		// When starting without an explicit effort on a paginated thread whose
@@ -397,21 +367,21 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		case reply.Effort != "":
 			update["effort"] = reply.Effort
 		default:
-			return nil, readonlyReportOptionalRefusal(reportToken, "prepared paginated thread has no model or effort to materialize settings")
+			return nil, readonlyreport.OptionalRefusal(reportToken, "prepared paginated thread has no model or effort to materialize settings")
 		}
 		if err := c.wire.call(ctx, "thread/settings/update", update, nil); err != nil {
-			return nil, readonlyReportOptionalRefusal(reportToken, "materializing prepared thread settings failed: "+err.Error())
+			return nil, readonlyreport.OptionalRefusal(reportToken, "materializing prepared thread settings failed: "+err.Error())
 		}
 	}
 	if reportToken != "" {
 		if err := n.verifyPreparedReadonlyReportChannel(ctx, c, t.raw); err != nil {
-			return nil, readonlyReportRefusal(reportToken, err)
+			return nil, readonlyreport.Refusal(reportToken, err)
 		}
 	}
 	threadPath := stripWinExtendedPath(reply.Thread.Path)
 	t.public = n.registerCodex(c.spec.Home, t.raw, threadPath)
 	if t.public == "" || n.codexBlocked(t.public) {
-		return nil, readonlyReportOptionalRefusal(reportToken, "could not register the prepared thread")
+		return nil, readonlyreport.OptionalRefusal(reportToken, "could not register the prepared thread")
 	}
 	c.mu.Lock()
 	thread := c.threads[t.raw]

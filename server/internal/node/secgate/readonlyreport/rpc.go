@@ -52,6 +52,12 @@ func HandleRPC(ctx context.Context, req RPCRequest, host Host) any {
 			res.Error = assistantwire.MCPDiscoveryFailure(err.Error())
 		}
 		res.Tools = FilterTools(res.Tools)
+		res.Folding = false
+		res.SOTASurface = false
+		res.SOTAScene = ""
+		res.SOTALoading = nil
+		res.SOTABudgets = nil
+		res.ReadHints = nil
 		res.ToolVisibility = nil
 		return assistantwire.MCPLocalToolsReply{MCPToolsReply: res, Session: wireids.SessionID(view.Session()), HideWorkSearch: true}
 	}

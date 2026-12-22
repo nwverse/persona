@@ -6,18 +6,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"slices"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/nodeclient"
-	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestCodexCapabilityMappingCoversUnifiedAndLegacyModes(t *testing.T) {
@@ -71,11 +70,9 @@ func TestCodexCapabilityMappingCoversUnifiedAndLegacyModes(t *testing.T) {
 			}
 		})
 	}
-
 	if _, ok := codexCapabilityOfMode("unknown-mode"); ok || codexModeIsReadOnly("unknown-mode") {
 		t.Fatal("unknown mode matched a capability")
 	}
-
 	wantCLI := []string{
 		"-c", `sandbox_mode="read-only"`,
 		"-c", `default_permissions="persona_readonly_network"`,
@@ -86,7 +83,6 @@ func TestCodexCapabilityMappingCoversUnifiedAndLegacyModes(t *testing.T) {
 	if got := codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs(); !slices.Equal(got, wantCLI) {
 		t.Fatalf("cliReadOnlyArgs() = %q, want %q", got, wantCLI)
 	}
-
 	n := codexTestNode(t)
 	for _, mode := range []string{"readonly", "read-only", proto.ModePlan} {
 		got, err := n.codexReadonlyArgs("codex", []string{"codex"}, mode)
@@ -101,7 +97,6 @@ func TestCodexCapabilityMappingCoversUnifiedAndLegacyModes(t *testing.T) {
 		}
 	}
 }
-
 func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 	for _, tc := range []struct {
 		mode          string
@@ -214,7 +209,6 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 			}
 		})
 	}
-
 	t.Run("aside inherits permission modes", func(t *testing.T) {
 		for _, mode := range []string{proto.ModeBypass, proto.ModeDefault, proto.ModePlan} {
 			t.Run(mode, func(t *testing.T) {
@@ -254,7 +248,6 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 		}
 	})
 }
-
 func TestCodexRemoteReadOnlyTurnAppliesNetworkedReadOnlySandbox(t *testing.T) {
 	for _, mode := range []string{proto.ModePlan, "readonly", "read-only"} {
 		t.Run(mode, func(t *testing.T) {
@@ -276,7 +269,6 @@ func TestCodexRemoteReadOnlyTurnAppliesNetworkedReadOnlySandbox(t *testing.T) {
 			}
 		})
 	}
-
 	t.Run("non-readonly remote session keeps default turn parameters", func(t *testing.T) {
 		n, _, f, _, id := codexRemoteAskFixture(t)
 		n.state.put(id, sessionState{AppMode: proto.ModeDefault})
@@ -294,7 +286,6 @@ func TestCodexRemoteReadOnlyTurnAppliesNetworkedReadOnlySandbox(t *testing.T) {
 			t.Fatalf("non-readonly turn unexpectedly overrode approvalPolicy: %v", turns[0])
 		}
 	})
-
 	t.Run("plan revision keeps networked readonly sandbox", func(t *testing.T) {
 		n, hub, f, c, id := codexRemoteAskFixture(t)
 		n.state.put(id, sessionState{AppMode: proto.ModePlan, PlanThen: proto.ModeDefault})
@@ -326,7 +317,6 @@ func TestCodexRemoteReadOnlyTurnAppliesNetworkedReadOnlySandbox(t *testing.T) {
 		}
 	})
 }
-
 func TestNodeAnnouncesCodexReadOnlyNetworkCapability(t *testing.T) {
 	caps := (&Node{}).capabilities()
 	if !slices.Contains(caps, nodeproto.CodexReadOnlyNetwork) {
@@ -354,7 +344,6 @@ func TestNodeAnnouncesCodexReadOnlyNetworkCapability(t *testing.T) {
 		t.Fatalf("round-tripped NodeInfo lost %q: %+v", nodeproto.CodexReadOnlyNetwork, decoded.Capabilities)
 	}
 }
-
 func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 	t.Run("prepared shared-daemon start merges effort with readonly network profile and enables network on turn 1", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
@@ -384,7 +373,6 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 			}, true
 		}
 		rf.mu.Unlock()
-
 		argv, err := n.codexReadonlyArgs("codex", []string{"codex"}, proto.ModePlan)
 		if err != nil {
 			t.Fatal(err)
@@ -461,7 +449,6 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 			t.Fatalf("rejected start kept %d grants", reg.Len())
 		}
 	})
-
 	t.Run("codexStartParams and codexStartPreservesWriteAccess stay fail-closed", func(t *testing.T) {
 		roArgv := append([]string{"codex"}, codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...)
 		params, _ := codexStartParams(roArgv, "/workspace", modelExecution{})
@@ -492,7 +479,6 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 			}
 		}
 	})
-
 	t.Run("terminal fallback classifies readonly network profile as read-only over writable config.toml", func(t *testing.T) {
 		home := t.TempDir()
 		codexHome := filepath.Join(home, ".codex")
