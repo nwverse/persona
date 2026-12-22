@@ -8,9 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -347,7 +350,8 @@ func TestMirrorCheckedSkipsOriginChannelAfterQueuedImages(t *testing.T) {
 	opening := prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "origin", Text: question})
 	p := &mirrorPort{channels: []string{"origin", "other"}, items: []proto.Item{
 		{Role: "user", Kind: proto.KindText, ClientMsgID: "origin-message", Text: opening},
-		answerItem("partial", "The first job passed."),
+		answerItem("partial", "Checking the first job."),
+		{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "check"},
 		{Role: "user", Kind: proto.KindImage, ID: "image-1", ClientMsgID: "steer", Queued: true},
 		{Role: "user", Kind: proto.KindImage, ID: "image-2", ClientMsgID: "steer", Queued: true},
 		answerItem("final", final),
@@ -358,9 +362,39 @@ func TestMirrorCheckedSkipsOriginChannelAfterQueuedImages(t *testing.T) {
 		p.deliveries[0].id != "other" || !strings.Contains(p.deliveries[0].text, question) {
 		t.Fatalf("want the original question and final answer sent only to the other channel, got asked=%q answer=%q deliveries=%+v", asked, answer, p.deliveries)
 	}
-	p.items = p.items[2:]
+	p.items = p.items[3:]
 	if asked, _, imageTurn, ok := p.LastTurn(t.Context(), "machine", "session"); !ok || asked != "" || imageTurn != turn {
 		t.Fatalf("want the image group's identity on both pages, got asked=%q turn=%q, want %q", asked, imageTurn, turn)
+	}
+}
+
+func TestMirrorCheckedAssemblesReportAcrossQueuedInput(t *testing.T) {
+	const opening = "Check the rollout."
+	const report = "## Rollout\n\nBoth checks passed."
+	const update = "The final check also passed."
+	for _, tc := range []struct {
+		name, kind, input, want string
+		followup                []proto.Item
+	}{
+		{name: "image", kind: proto.KindImage, want: report},
+		{name: "text", kind: proto.KindText, input: "Check the last job too.", want: update, followup: []proto.Item{answerItem("update", update)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &mirrorPort{channels: []string{"chat"}, items: []proto.Item{
+				{Role: "user", Kind: proto.KindText, Text: opening},
+				answerItem("report", report),
+				{Role: "user", Kind: tc.kind, Text: tc.input, Queued: true},
+				{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "check"},
+				{Role: "user", Kind: proto.KindToolResult, ToolUseID: "check"},
+			}}
+			p.items = append(p.items, tc.followup...)
+			p.items = append(p.items, proto.Item{Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."})
+			asked, answer, _, ok := p.LastTurn(t.Context(), "machine", "session")
+			channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+			if !ok || asked != opening || answer != tc.want || len(p.deliveries) != 1 || !strings.HasSuffix(p.deliveries[0].text, "\n\n"+tc.want) {
+				t.Fatalf("want opening prompt and answer %q, got asked=%q answer=%q deliveries=%+v", tc.want, asked, answer, p.deliveries)
+			}
+		})
 	}
 }
 
@@ -382,6 +416,72 @@ func TestLastTurnKeepsRoutinePromptAcrossSteers(t *testing.T) {
 	asked, answer, turn, ok := p.LastTurn(t.Context(), "machine", "session")
 	if !ok || asked != opening || answer != reply.Text || turn != steerTurn || !strings.HasPrefix(turn, "input:") {
 		t.Fatalf("want the routine prompt and the last steer's answer and identity, got asked=%q answer=%q turn=%q", asked, answer, turn)
+	}
+}
+
+func TestLastTurnKeepsBriefingPromptAcrossRetries(t *testing.T) {
+	const opening = "⏰ Prepare the daily briefing."
+	const terminalText = "API Error: 401 authentication required"
+	end := proto.Item{Role: "system", Kind: "turn_duration"}
+	transient := proto.Item{ID: "transient", Role: "assistant", Kind: proto.KindText, Text: "API Error: 503 service unavailable", IsError: true}
+	terminal := proto.Item{ID: "terminal", Role: "assistant", Kind: proto.KindText, Text: terminalText, IsError: true}
+	var runner briefingadapt.Runner
+	runner.SetSessionRun("session", &modapi.BriefRun{Facts: &modapi.BriefSnapshot{At: time.Now()}})
+	for _, tc := range []struct {
+		name       string
+		earlierTry bool
+	}{
+		{name: "one retry"},
+		{name: "repeated retries", earlierTry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &mirrorPort{items: []proto.Item{
+				{Role: "user", Kind: proto.KindText, Text: opening, Injected: &proto.Injected{Kind: proto.InjectedFollowup, State: "daily"}},
+				transient, end,
+			}}
+			if tc.earlierTry {
+				p.items = append(p.items, proto.Item{Role: "user", Kind: proto.KindText, ClientMsgID: channel.AutoResumeClientIDPrefix + "session", Text: "Continue.", Wake: true}, transient, end)
+			}
+			p.items = append(p.items,
+				proto.Item{Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceAutoContinue}}, terminal, end)
+			asked, answer, turn, ok := channelpace.LastTurnMatching(t.Context(), p, "machine", "session", nil)
+			if !ok || asked != opening || answer != terminalText || turn != terminal.ID ||
+				!runner.IsFailure("session", asked, assistantwire.CutOff(answer)) {
+				t.Fatalf("want the briefing prompt and latest failure for briefFailure, got asked=%q answer=%q turn=%q", asked, answer, turn)
+			}
+		})
+	}
+}
+
+func TestMirrorCheckedBoundsPromptAcrossContinuations(t *testing.T) {
+	const opening = "Check the latest job."
+	const final = "The latest job passed."
+	end := proto.Item{Role: "system", Kind: "turn_duration"}
+	for _, tc := range []struct {
+		name, asked string
+		input       proto.Item
+	}{
+		{name: "new question", asked: opening, input: proto.Item{Role: "user", Kind: proto.KindText, Text: opening, ClientMsgID: "ordinary-input"}},
+		{name: "image-only turn", input: proto.Item{Role: "user", Kind: proto.KindImage}},
+		{name: "ordinary wake", input: proto.Item{Role: "system", Kind: proto.KindNotice, Wake: true}},
+		{name: "earlier closed turn", input: end},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &mirrorPort{channels: []string{"chat"}, items: []proto.Item{
+				{Role: "user", Kind: proto.KindText, Text: "Private question."},
+				answerItem("private", "Private answer."),
+				end, tc.input,
+				answerItem("earlier", "Earlier attempt."), end,
+				{Role: "user", Kind: proto.KindText, Source: &proto.MessageSource{Kind: proto.SourceAutoContinue}},
+				answerItem("final", final), end,
+			}}
+			asked, answer, turn, ok := p.LastTurn(t.Context(), "machine", "session")
+			channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+			if !ok || asked != tc.asked || answer != final || turn != "final" || len(p.deliveries) != 1 ||
+				strings.Contains(p.deliveries[0].text, "Private") || !strings.HasSuffix(p.deliveries[0].text, "\n\n"+final) {
+				t.Fatalf("want only the current exchange's prompt and answer, got asked=%q answer=%q turn=%q deliveries=%+v", asked, answer, turn, p.deliveries)
+			}
+		})
 	}
 }
 
@@ -590,7 +690,7 @@ func TestLastTurnRowClasses(t *testing.T) {
 	}{
 		{"queued text", proto.Item{Role: "user", Kind: proto.KindText, Text: nextPrompt, Queued: true}, opening, final, opening, last},
 		{"unqueued text", proto.Item{Role: "user", Kind: proto.KindText, Text: nextPrompt}, nextPrompt, final, "", ""},
-		{"queued image", proto.Item{Role: "user", Kind: proto.KindImage, Queued: true}, opening, final, opening, complete},
+		{"queued image", proto.Item{Role: "user", Kind: proto.KindImage, Queued: true}, opening, continued, opening, complete},
 		{"unqueued image", proto.Item{Role: "user", Kind: proto.KindImage}, "", final, "", ""},
 		{"wake notice", proto.Item{Role: "system", Kind: proto.KindNotice, Wake: true}, "", final, "", ""},
 		{"wake result", proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool", Wake: true}, "", final, "", ""},

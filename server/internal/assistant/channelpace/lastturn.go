@@ -103,46 +103,54 @@ func mirrorTurnItems(items []proto.Item) (turn, answeredInput []proto.Item, aske
 	return nil, nil, ""
 }
 
+// mirrorAnsweredTurn bounds the latest attempt and finds the exchange's opening
+// prompt. Only a recognized continuation can reach across a prior turn end for
+// that prompt. The answer and its identity still come from the latest attempt.
 func mirrorAnsweredTurn(items []proto.Item, classes []int) (turn, answeredInput []proto.Item, asked string) {
+	answerStart := -1
+	crossEnd := false
+scan:
 	for i := len(items) - 1; i >= 0; i-- {
 		switch classes[i] {
 		case mirrorWake, mirrorTurnEnd:
-			return items[i+1:], nil, ""
+			if classes[i] == mirrorTurnEnd && crossEnd {
+				crossEnd = false
+				continue
+			}
+			if answerStart < 0 {
+				answerStart = i + 1
+			}
+			break scan
 		case mirrorQueuedInput, mirrorNewInput:
 			start := mirrorInputStart(items, classes, i)
-			return items[start:], items[start : i+1], mirrorOpeningPrompt(items[:i+1], classes[:i+1], start)
+			if answeredInput == nil {
+				answeredInput = items[start : i+1]
+			}
+			prompt, queued, continuation := "", true, false
+			for j := start; j <= i; j++ {
+				it := items[j]
+				queued = queued && classes[j] == mirrorQueuedInput
+				if it.Kind == proto.KindText {
+					if prompt == "" {
+						prompt = strings.TrimSpace(it.Text)
+					}
+					continuation = continuation || channel.IsContinuationTurnStart(it)
+				}
+			}
+			if continuation || !queued {
+				if answerStart < 0 {
+					answerStart = start
+				}
+				if !continuation {
+					asked = prompt // empty for an unqueued image-only opener
+					break scan
+				}
+				crossEnd = true
+			}
+			i = start
 		}
 	}
-	return items, nil, "" // the page starts inside the answered turn
-}
-
-// mirrorOpeningPrompt walks back from the answered input only across groups
-// marked Queued (absorbed mid-turn), including images. An unqueued image-only
-// group can open a turn even though PageTurns does not count it as a prompt.
-func mirrorOpeningPrompt(items []proto.Item, classes []int, start int) string {
-	for end := len(items); end > 0; {
-		prompt, queued := "", true
-		for i := start; i < end; i++ {
-			if items[i].Kind == proto.KindText && prompt == "" {
-				prompt = strings.TrimSpace(items[i].Text)
-			}
-			queued = queued && classes[i] == mirrorQueuedInput
-		}
-		if !queued {
-			return prompt
-		}
-		end = start
-		for end > 0 && classes[end-1] != mirrorQueuedInput && classes[end-1] != mirrorNewInput {
-			if classes[end-1] == mirrorWake || classes[end-1] == mirrorTurnEnd {
-				return ""
-			}
-			end--
-		}
-		if end > 0 {
-			start = mirrorInputStart(items, classes, end-1)
-		}
-	}
-	return ""
+	return items[max(0, answerStart):], answeredInput, asked
 }
 
 const (
@@ -157,12 +165,12 @@ const (
 
 func mirrorRowClass(it proto.Item) int {
 	switch {
-	case it.Wake:
+	case it.Wake && !channel.IsContinuationTurnStart(it):
 		return mirrorWake
 	case it.TurnDuration != nil || it.Kind == "turn_duration":
 		return mirrorTurnEnd
 	case it.Role == "user" && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage):
-		if it.Queued {
+		if it.Queued && !it.Wake {
 			return mirrorQueuedInput
 		}
 		return mirrorNewInput
