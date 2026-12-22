@@ -211,6 +211,23 @@ func (s *Service) directionTreeScheduleLocked() {
 }
 
 // directionTreeSessions schedules a rebuild when machine d can affect an open task or direction session.
+// directionTreeStop stops the tree's pending timers and waits for a comparison already running.
+func (s *Service) directionTreeStop() {
+	b := &s.dtree
+	b.mu.Lock()
+	if b.timer != nil && b.timer.Stop() {
+		b.runs.Done()
+		b.armed = false
+	}
+	b.timer = nil
+	if b.wakeTimer != nil {
+		b.wakeTimer.Stop()
+	}
+	b.wakeTimer, b.wake = nil, time.Time{}
+	b.mu.Unlock()
+	b.runs.Wait()
+}
+
 func (s *Service) directionTreeSessions(d DeviceSessions) {
 	if s.todoRunsOn(d.MachineID) || s.directionSessionsOn(context.Background(), d.MachineID, d.Sessions) {
 		s.directionTreeSoon()
@@ -560,7 +577,7 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 	}
 	var privacyIDs []string
 	for _, task := range tb.todos {
-		privacyIDs = append(privacyIDs, task.Origin, task.ConversationID)
+		privacyIDs = append(privacyIDs, fleetinventory.TaskPrivacyIDs(task.Origin, task.ConversationID, task.Agents, func(a TodoAgent) string { return a.SessionID })...)
 	}
 	for key := range tb.sessions {
 		privacyIDs = append(privacyIDs, key[1])
@@ -604,7 +621,7 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 			for cid := range closedIDs {
 				if ct := s.todos.todos[cid]; ct != nil {
 					cp := copyTodoLocked(ct)
-					privacyIDs = append(privacyIDs, cp.Origin, cp.ConversationID)
+					privacyIDs = append(privacyIDs, fleetinventory.TaskPrivacyIDs(cp.Origin, cp.ConversationID, cp.Agents, func(a TodoAgent) string { return a.SessionID })...)
 					if _, inTree := tb.todos[cid]; !inTree {
 						tb.index(listedTodo{Todo: cp})
 					}

@@ -51,6 +51,7 @@ type sessionBridgeBackend interface {
 	SessionTurnRunning(ctx context.Context, machine, session string) (bool, error)
 	SessionTurnAgentRunning(ctx context.Context, machine string) (bool, error)
 	SessionJustMeMark(machine, session string) func()
+	SessionJustMeMarkE(machine, session string) (func(), error)
 	GuestOf(ctx context.Context, machine, session string) ([]string, bool, error)
 	RoomOf(ctx context.Context, machine, session string) (string, bool, error)
 	GuestSetRoom(ctx context.Context, machine, id, domain string, tools ...string) error
@@ -73,6 +74,7 @@ type sessionBridge struct {
 	ln        net.Listener
 	srv       *http.Server
 	port      sessionBridgeBackend
+	mux       *http.ServeMux
 	logf      func(string, ...any)
 	consumers bridgeConsumers
 
@@ -128,6 +130,7 @@ func startSessionBridge(path string, port sessionBridgeBackend, logf func(string
 		marks:     map[string]sessionMark{},
 	}
 	mux := http.NewServeMux()
+	b.mux = mux
 	// These are the bridge's own Unix-socket endpoints, not Hub HTTP routes.
 	// A table keeps the independent listener's surface in one place and keeps
 	// the Hub route inventory from listing paths the Hub never serves.
@@ -536,7 +539,11 @@ func (b *sessionBridge) handleJustMeMark(w http.ResponseWriter, r *http.Request)
 	if !decodeSessionRequest(w, r, &req) {
 		return
 	}
-	rollback := b.port.SessionJustMeMark(req.Machine, req.Session)
+	rollback, err := b.port.SessionJustMeMarkE(req.Machine, req.Session)
+	if err != nil {
+		writeSessionBackendError(w, err)
+		return
+	}
 	if rollback == nil {
 		rollback = func() {}
 	}
@@ -548,13 +555,11 @@ func (b *sessionBridge) handleJustMeMark(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	b.markSeq++
-	for id, previous := range b.marks {
-		if previous.grant == g && previous.machine == req.Machine && previous.session == req.Session {
-			// The Service replaced the earlier provisional mark, so its
-			// rollback is already a no-op; forgetting the handle is enough.
-			delete(b.marks, id)
-		}
-	}
+	// Every mark keeps its own handle. Deduplicating by (grant, machine,
+	// session) here races concurrent requests: the backend calls finish before
+	// this lock, so an older request can install after a newer one and delete
+	// the newer handle. Explicit release/rollback and the per-grant bound
+	// converge retained marks instead.
 	b.marks[markID] = sessionMark{
 		grant:    g,
 		rollback: rollback,

@@ -232,13 +232,51 @@ func terminalQuestion(ix proto.Interaction) bool {
 }
 
 // The owner's own cards by what they say (ownercard), and a node's shell card whose command only reads (shellread).
-func userApproval(ix proto.Interaction) string                     { return ownercard.Approval(ix) }
-func permissionClass(ix proto.Interaction) proto.DecisionClass     { return ownercard.PermissionClass(ix) }
-func readOnlyCommand(ix proto.Interaction) bool                    { return shellread.PermissionCard(ix) }
-func userScreen(ix proto.Interaction) string                       { return ownercard.Screen(ix) }
-func screenDecisionClass(ix proto.Interaction) proto.DecisionClass { return ownercard.ScreenClass(ix) }
-func supervisedScreen(ix proto.Interaction) bool                   { return ownercard.SupervisedScreen(ix) }
-func safeScreenDialog(ix proto.Interaction) bool                   { return ownercard.SafeScreenDialog(ix) }
+func userApproval(ix proto.Interaction) string                 { return ownercard.Approval(ix) }
+func permissionClass(ix proto.Interaction) proto.DecisionClass { return ownercard.PermissionClass(ix) }
+func readOnlyCommand(ix proto.Interaction) bool                { return shellread.PermissionCard(ix) }
+func userScreen(ix proto.Interaction) string                   { return ownercard.Screen(ix) }
+func supervisedScreen(ix proto.Interaction) bool               { return ownercard.SupervisedScreen(ix) }
+func safeScreenDialog(ix proto.Interaction) bool               { return ownercard.SafeScreenDialog(ix) }
+
+// screenTrustedStartup reports hub-verified startup trust for ix: the session already runs with
+// bypassPermissions enabled or inside a directory covered by tasks.trust.
+func (s *Service) screenTrustedStartup(ctx context.Context, ix proto.Interaction, live *proto.Session) bool {
+	if ix.Kind != proto.IxScreen || ix.MachineID == "" || ix.SessionID == "" {
+		return false
+	}
+	machine := s.canonical(ix.MachineID)
+	var sess proto.Session
+	hasSess := false
+	if live != nil {
+		sess, hasSess = *live, true
+	} else if c, ok := s.nodeSession(machine, ix.SessionID); ok {
+		sess, hasSess = c, true
+	} else if c, ok := s.session(ctx, machine, ix.SessionID); ok {
+		sess, hasSess = c, true
+	}
+	if hasSess && sess.PermissionMode == proto.ModeBypass {
+		return true
+	}
+	cwd := strings.TrimSpace(ix.Cwd)
+	if cwd == "" && hasSess {
+		cwd = strings.TrimSpace(sess.Cwd)
+	}
+	if cwd == "" {
+		return false
+	}
+	covered := s.trustCover(ctx)
+	return covered(trustFolderKey(PlanTask{Machine: machine, Cwd: cwd})) ||
+		covered(trustFolderKey(PlanTask{Machine: machine, Cwd: cwd, Readonly: true}))
+}
+
+func (s *Service) userScreenFor(ctx context.Context, ix proto.Interaction) string {
+	return ownercard.ScreenForTrusted(ix, s.screenTrustedStartup(ctx, ix, nil))
+}
+
+func (s *Service) screenDecisionClassFor(ctx context.Context, sess proto.Session, ix proto.Interaction) proto.DecisionClass {
+	return ownercard.ScreenClassForTrusted(ix, s.screenTrustedStartup(ctx, ix, &sess))
+}
 
 // dedicatedTaskWorkspaceCard resolves the Persona to-do owning the dedicated
 func (s *Service) dedicatedTaskWorkspaceCard(ctx context.Context, ix proto.Interaction) (Todo, bool) {
@@ -377,18 +415,7 @@ func terminalQuestionText(ix proto.Interaction) string {
 
 // routable: ix is a card a supervisor can decide on or pass up. Unparsed
 func routable(ix proto.Interaction) bool {
-	if orcaOwnerItemCard(ix) || len(ix.Fields) > 0 {
-		return false
-	}
-	switch ix.Kind {
-	case proto.IxQuestion:
-		return len(ix.Questions) > 0 && (ix.ToolName != "ask_user" || questionOwnerSource(ix) == "") && asksForInput(ix)
-	case proto.IxPermission, proto.IxPlan:
-		return true
-	case proto.IxScreen:
-		return supervisedScreen(ix)
-	}
-	return false
+	return cardpolicy.Routable(ix, asksForInput(ix))
 }
 
 // supervisorConversation identifies supervising sessions. Their ordinary internal
@@ -404,8 +431,8 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if cfg.Main == "" || sid == "" || ix.Private {
 		return nil, "", "", false
 	}
-	if ownerAuthLinkQuestion(ix) {
-		return nil, "", "", false // external login / OAuth / SSO authorization links go straight to the owner
+	if s.hardOwnerOnlyDirect(ctx, ix) {
+		return nil, "", "", false // hard owner-only cards go straight to the owner
 	}
 	// The asker is never a rung of its own card: a card that would wait on its own conversation (it supervises its
 	defer func() {
@@ -541,6 +568,16 @@ func ownerAuthLinkQuestion(ix proto.Interaction) bool {
 
 // routeAsk sends new card ix to its supervisor instead of the user (announce); false when it is not one to route.
 func (s *Service) routeAsk(ix proto.Interaction) bool {
+	if !ix.Private {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		direct := s.hardOwnerOnlyDirect(ctx, ix)
+		if direct {
+			s.tellDirectOwner(ctx, ix)
+			cancel()
+			return true
+		}
+		cancel()
+	}
 	if s.activeInternalCard(ix) {
 		return s.handNonOwnerCard(ix)
 	}
@@ -753,6 +790,12 @@ func (s *Service) askTick(now time.Time) {
 	var ups, reminds []up
 	var chained []chainUp
 	var standalone, rehand []proto.Interaction
+	type ownerCandidate struct {
+		id, todo string
+		ix       proto.Interaction
+		parked   bool
+	}
+	var ownerCandidates []ownerCandidate
 	toUser := map[string][]string{}
 	s.fleet.mu.Lock()
 	for id, p := range s.fleet.interactions {
@@ -803,6 +846,21 @@ func (s *Service) askTick(now time.Time) {
 			}
 			continue
 		}
+		if !r.parked && r.step+1 < len(r.ladder) {
+			r.step++
+			r.since, r.held, r.delivered, r.wakeInFlight = now, now, false, false
+			reason := fmt.Sprintf("not handled in %v", askHoldFor)
+			if release {
+				reason = "its supervisor needs the user"
+			}
+			ups = append(ups, up{r.todo, r.at(), p.ix, r.step, reason})
+			continue
+		}
+		if !p.ix.Private && cardpolicy.MayBeHardOwnerOnly(p.ix) {
+			r.since, r.held, r.delivered, r.wakeInFlight = now, now, false, false
+			ownerCandidates = append(ownerCandidates, ownerCandidate{id: id, todo: r.todo, ix: p.ix, parked: r.parked})
+			continue
+		}
 		if r.parked {
 			r.since, r.held = now, now
 			if r.reminders < askRemindMax {
@@ -811,21 +869,38 @@ func (s *Service) askTick(now time.Time) {
 			}
 			continue
 		}
-		r.step++
-		r.since, r.held, r.delivered, r.wakeInFlight = now, now, false, false
-		if to := r.at(); to != "" {
-			reason := fmt.Sprintf("not handled in %v", askHoldFor)
-			if release {
-				reason = "its supervisor needs the user"
-			}
-			ups = append(ups, up{r.todo, to, p.ix, r.step, reason})
-			continue
-		}
 		// Past its last rung: back to the task's supervisor, not the user, and kept there.
 		r.step, r.reminded, r.parked, r.reminders = 0, true, true, 1
+		r.since, r.held, r.delivered, r.wakeInFlight = now, now, false, false
 		reminds = append(reminds, up{r.todo, r.ladder[0], p.ix, 1, ""})
 	}
 	s.fleet.mu.Unlock()
+	if len(ownerCandidates) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		for _, c := range ownerCandidates {
+			if s.hardOwnerOnlyDirect(ctx, c.ix) {
+				s.stampHardOwnerClass(ctx, c.ix)
+				s.workEvent(c.ix.MachineID, c.ix.SessionID, "ask_owner_fallback", map[string]any{"id": c.id, "todo": c.todo, "kind": c.ix.Kind})
+				toUser[c.todo] = append(toUser[c.todo], c.id)
+				continue
+			}
+			s.fleet.mu.Lock()
+			if p := s.fleet.interactions[c.id]; p != nil && !p.claimed && p.route != nil && len(p.route.ladder) > 0 {
+				r := p.route
+				if c.parked {
+					if r.reminders < askRemindMax {
+						r.reminders++
+						reminds = append(reminds, up{r.todo, r.at(), p.ix, r.reminders, ""})
+					}
+				} else {
+					r.step, r.reminded, r.parked, r.reminders = 0, true, true, 1
+					reminds = append(reminds, up{r.todo, r.ladder[0], p.ix, 1, ""})
+				}
+			}
+			s.fleet.mu.Unlock()
+		}
+	}
 	for _, u := range ups {
 		s.logf("ask %s: %s, up to %s", u.ix.ID, u.reason, u.to)
 		s.signalAsk(u.todo, u.to, u.ix, u.step)
