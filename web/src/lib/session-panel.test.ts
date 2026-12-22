@@ -413,6 +413,8 @@ describe("a model picked while the Agent works (capabilities.model_queue, #38181
   it("the pill draws the pick that waits for the turn, not for the next message", () => {
     expect(pendingView(working({ pending_model: { model: "haiku", effort: "low" } }), listOf)).toMatchObject({ provider: "claude", model: "Haiku 5.5", effort: "low", queued: true });
     expect(pendingView(working({ pending_model: { model: "haiku", error: "refused" } }), listOf)).toBeNull();
+    // a runtime's own name for its engine, as the running setup's pill has it
+    expect(pendingView(working({ agent_label: "Antigravity", pending_model: { model: "haiku" } }), listOf)).toMatchObject({ engineLabel: "Antigravity", queued: true });
   });
   it("at rest, picks apply at once as before", () => {
     expect(pickPlan(session({ capabilities: caps }), { provider: "claude", model: "haiku" }, raw)).toEqual([{ model: "haiku" }]);
