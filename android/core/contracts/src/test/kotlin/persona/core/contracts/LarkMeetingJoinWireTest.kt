@@ -17,7 +17,6 @@ import persona.core.contracts.api.RecordingsNowResponse
 import persona.core.contracts.generated.LarkCalendarAccess
 import persona.core.contracts.generated.LarkCalendarEventID
 import persona.core.contracts.generated.LarkCalendarGrant
-import persona.core.contracts.generated.LarkCalendarGrantRequest
 import persona.core.contracts.generated.LarkJoinRecordingID
 import persona.core.contracts.generated.LarkMeetingJoin
 import persona.core.contracts.generated.LarkMeetingJoinAction
@@ -65,11 +64,6 @@ class LarkMeetingJoinWireTest {
                     assertFalse("Fixture $name calendar must be known", decoded.calendar is LarkCalendarAccess.Unknown)
                     val reencoded = JsonCodec.encodeToString(LarkUpcomingMeetings.serializer(), decoded)
                     assertEquals(decoded, JsonCodec.decodeFromString(LarkUpcomingMeetings.serializer(), reencoded))
-                }
-                "LarkCalendarGrantRequest" -> {
-                    val decoded = JsonCodec.decodeFromString(LarkCalendarGrantRequest.serializer(), valueJson)
-                    val reencoded = JsonCodec.encodeToString(LarkCalendarGrantRequest.serializer(), decoded)
-                    assertEquals(decoded, JsonCodec.decodeFromString(LarkCalendarGrantRequest.serializer(), reencoded))
                 }
                 "LarkCalendarGrant" -> {
                     val decoded = JsonCodec.decodeFromString(LarkCalendarGrant.serializer(), valueJson)

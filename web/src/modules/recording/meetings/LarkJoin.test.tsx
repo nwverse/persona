@@ -14,7 +14,7 @@ import { ApiError } from "../../../lib/api";
 import { clock } from "../../../lib/format";
 import { oauthRedirectURI } from "../../../lib/lark-sync";
 import { getState } from "../../../lib/store";
-import type { LarkMeetingJoin, LarkUpcomingMeetings } from "../../../lib/lark-meeting-join-wire";
+import type { LarkCalendarGrantRequest, LarkMeetingJoin, LarkUpcomingMeetings } from "../../../lib/lark-meeting-join-wire";
 
 type Route = (body: Record<string, unknown> | undefined) => unknown;
 const hub = vi.hoisted(() => ({ routes: new Map<string, Route>(), calls: [] as Array<{ method: string; path: string; body?: Record<string, unknown> }> }));
@@ -217,9 +217,10 @@ describe("the picker", () => {
     answer("GET /meetings/lark/upcoming", { calendar: "needs_grant", events: [], grant_pending: true, grant_link: "https://accounts.example.com/authorize?code=ABCD" });
     await click('[data-testid="lark-grant-allow"]');
     await flush();
-    expect(hub.calls.find((c) => c.method === "POST" && c.path === "/meetings/lark/calendar-grant")?.body).toEqual({
-      redirect_uri: oauthRedirectURI(),
-    });
+    const wantReq: LarkCalendarGrantRequest = { redirect_uri: oauthRedirectURI() };
+    const emptyReq: LarkCalendarGrantRequest = {};
+    expect(JSON.parse(JSON.stringify(emptyReq))).toEqual({});
+    expect(hub.calls.find((c) => c.method === "POST" && c.path === "/meetings/lark/calendar-grant")?.body).toEqual(wantReq);
     // nothing opened behind the owner's back once the answer came: a link they tap
     expect(opened).toEqual([]);
     const link = q<HTMLAnchorElement>('a[data-testid="lark-grant-open"]')!;

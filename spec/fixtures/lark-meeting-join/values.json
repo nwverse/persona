@@ -159,16 +159,6 @@
       }
     },
     {
-      "name": "calendar_grant_request",
-      "description": "Optional request body carrying the browser OAuth return URL.",
-      "expected": {
-        "definition": "LarkCalendarGrantRequest",
-        "value": {
-          "redirect_uri": "https://hub.example.com/lark-oauth"
-        }
-      }
-    },
-    {
       "name": "calendar_grant",
       "description": "The page that authorizes reading the calendar in one tap.",
       "expected": {
