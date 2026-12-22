@@ -1271,6 +1271,39 @@ class ServerShardPanicContinuationTests(unittest.TestCase):
         self.assertEqual(len(spawned), 1)
         lister.assert_not_called()
 
+    def test_test_process_replaced_mid_test_fails_and_reruns_remaining_tests(self):
+        # What `go test -json` prints when a test execs a program that exits 0: the final "ok" and "pass" name the test
+        # that was running, the package has no result, and go test exits 0.
+        spawned = []
+        first_events = [
+            '{"Action":"start","Package":"example/server/internal/hub"}',
+            '{"Action":"run","Package":"example/server/internal/hub","Test":"TestA"}',
+            '{"Action":"fail","Package":"example/server/internal/hub","Test":"TestA","Elapsed":0.1}',
+            '{"Action":"run","Package":"example/server/internal/hub","Test":"TestExec"}',
+            '{"Action":"output","Package":"example/server/internal/hub","Test":"TestExec","Output":"ok  \\thub\\t0.2s\\n"}',
+            '{"Action":"pass","Package":"example/server/internal/hub","Test":"TestExec","Elapsed":0.2}',
+        ]
+        second_events = [
+            '{"Action":"run","Package":"example/server/internal/hub","Test":"TestLater"}',
+            '{"Action":"pass","Package":"example/server/internal/hub","Test":"TestLater","Elapsed":0.1}',
+            '{"Action":"pass","Package":"example/server/internal/hub","Elapsed":0.1}',
+        ]
+
+        def fake_spawn(command, **kwargs):
+            spawned.append(command)
+            return self._fake_process(first_events if len(spawned) == 1 else second_events, 0)
+
+        cmd = ["go", "test", "-json", "-run", "^(TestA|TestExec|TestLater)$", "./internal/hub"]
+        results = server.Results()
+        with mock.patch.object(server, "spawn_group", side_effect=fake_spawn), \
+                mock.patch.object(server, "reap_group"), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            status = server.run_commands([cmd], results)
+        self.assertEqual(status, 1)
+        self.assertEqual([command[4] for command in spawned[1:]], ["^(TestLater)$"])
+        self.assertIn("exited 0 without a package result", out.getvalue())
+        self.assertIn("the last test it started: TestExec", out.getvalue())
+
     def test_panic_follow_ups_stop_at_round_cap(self):
         spawned = []
         names = ["TestA", "TestB", "TestC", "TestD", "TestE", "TestF"]

@@ -852,7 +852,11 @@ func TestChildModeProbationExitHaltsRespawnAndRollsBackImmediately(t *testing.T)
 	h := newTestHub(t)
 	h.cfg, h.bus.idents = &Config{Listen: "127.0.0.1:0"}, &memIdents{}
 	upgradetest.RunChildProbationFailFastScenario(t,
-		func(slot *hubedge.Slot, dir string) { h.slot, h.upd = slot, newUpdater(h); h.upd.dir = dir },
+		func(slot *hubedge.Slot, dir string) {
+			h.slot = slot // before newUpdater: it picks the slot's exec only for a hub that has one
+			h.upd = newUpdater(h)
+			h.upd.dir = dir
+		},
 		func(fn func(context.Context) (*exec.Cmd, error)) func() {
 			prev := assistantCommand
 			assistantCommand = fn
