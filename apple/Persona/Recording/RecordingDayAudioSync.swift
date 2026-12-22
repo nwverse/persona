@@ -141,11 +141,14 @@ nonisolated enum RecordingDayAudioPlan {
     /// Computes ordered upload and seal plans for all ready parts of `record`, routing every chunk authoritatively by
     /// `chunk.positions` (splitting boundary chunks at the first sentence placed into the next part).
     static func partPlans(for record: RecordingDayRecord) -> [PartPlan] {
+        // The stable sort keeps equal part numbers in stored order, so the first live copy wins.
+        var seen = Set<Int>()
         let liveParts = record.parts
             .filter { !$0.expired && !$0.deleted }
             .sorted { $0.part < $1.part }
+            .filter { seen.insert($0.part).inserted }
         guard !liveParts.isEmpty else { return [] }
-        let partByNumber = Dictionary(uniqueKeysWithValues: liveParts.map { ($0.part, $0) })
+        let partByNumber = Dictionary(liveParts.map { ($0.part, $0) }, uniquingKeysWith: { first, _ in first })
         let maxLivePartNumber = liveParts.last?.part ?? 1
 
         var pendingByPart: [Int: [ChunkSlice]] = [:]

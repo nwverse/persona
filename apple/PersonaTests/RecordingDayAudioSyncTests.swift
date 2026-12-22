@@ -329,6 +329,32 @@ private final class FakeDayAudioHub: Sendable {
         #expect(h.hub.putCalls[0].wifiOnly == true)
     }
 
+    @Test func duplicatePartNumbersPlanOneUploadForTheFirstLivePart() throws {
+        let first = RecordingDayPart(hubID: UUID(), part: 1, startedAt: audioAnchor, created: true)
+        let duplicate = RecordingDayPart(hubID: UUID(), part: 1, startedAt: audioAnchor.addingTimeInterval(5), created: true)
+        let chunk = RecordingDayChunk(seq: 0, startedAt: audioAnchor, duration: 10, receivedAt: audioAnchor,
+                                      state: .transcribed, sentences: [.init(start: 1, end: 3, text: "Sample")],
+                                      hasAudio: true, positions: [.init(part: 1, pos: 0)])
+        var record = RecordingDayRecord(id: UUID(), day: "2027-01-15", timeZone: "UTC", startedAt: audioAnchor,
+                                        chunks: [0: chunk], parts: [first, duplicate])
+
+        let plans = RecordingDayAudioPlan.partPlans(for: record)
+        #expect(plans.count == 1)
+        let plan = try #require(plans.first)
+        #expect(plan.part == first)
+        #expect(plan.pendingSlices.count == 1)
+        let slice = try #require(plan.pendingSlices.first)
+        #expect(slice.hubID == first.hubID)
+        #expect(slice.partStartedAt == first.startedAt)
+
+        record.parts[0].expired = true
+        let livePlans = RecordingDayAudioPlan.partPlans(for: record)
+        #expect(livePlans.count == 1)
+        let livePlan = try #require(livePlans.first)
+        #expect(livePlan.part == duplicate)
+        #expect(livePlan.pendingSlices.map(\.hubID) == [duplicate.hubID])
+    }
+
     @Test func multiPartRoutesAuthoritativelyByChunkPositionsAndSplitsBoundaryChunk() async throws {
         let h = DayAudioHarness()
         let part1HubID = h.dayID
