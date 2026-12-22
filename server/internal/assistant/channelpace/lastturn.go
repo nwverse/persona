@@ -69,98 +69,132 @@ func LastTurnMatching(ctx context.Context, p LastTurnPort, machine, session stri
 }
 
 // mirrorTurnItems finds the latest reply segment before assembling any text.
-// A trailing notice can be metadata about that reply, while a wake starts
-// separate work. An unanswered input can still trigger channel.Answer's
-// last-part fallback, but it cannot supply the opening of that answer.
 func mirrorTurnItems(items []proto.Item) (turn, answeredInput []proto.Item, asked string) {
-	end := len(items)
-	unansweredInput := false
-	for i := end - 1; i >= 0; i-- {
-		it := items[i]
-		switch {
-		case it.Role == "assistant" && (it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "" ||
-			it.Kind == proto.KindThinking && it.FullSize == 0 && transcript.ReplyPlaceholder(it.Text)):
-			return mirrorAnsweredTurn(items[:end], i)
-		case it.Wake:
+	classes := make([]int, len(items))
+	for i, it := range items {
+		classes[i] = mirrorRowClass(it)
+	}
+	newWork := false
+	for i := len(items) - 1; i >= 0; i-- {
+		switch classes[i] {
+		case mirrorReply:
+			turn, answeredInput, asked = mirrorAnsweredTurn(items[:i+1], classes[:i+1])
+			// Keep same-turn tools and pending inputs for channel.Answer's fallback.
+			// Drop passive tail rows, especially notices, which would reset its answer.
+			turn = turn[:len(turn):len(turn)]
+			for j := i + 1; j < len(items); j++ {
+				if classes[j] == mirrorWork || classes[j] == mirrorQueuedInput {
+					turn = append(turn, items[j])
+				}
+			}
+			return turn, answeredInput, asked
+		case mirrorWake, mirrorNewInput:
+			// The older answer had its own trigger. A new unqueued input or
+			// wake must never send that answer under a different turn.
 			return nil, nil, ""
-		case mirrorUserInput(it):
-			unansweredInput = true
-		case mirrorTurnDuration(it):
-			if i+1 == end {
-				end = i
-			} else if !unansweredInput {
+		case mirrorWork:
+			newWork = true
+		case mirrorTurnEnd:
+			if newWork {
 				return nil, nil, "" // work after a closed turn has no answer yet
 			}
-		case it.Kind == proto.KindNotice && i+1 == end:
-			end = i
 		}
 	}
 	return nil, nil, ""
 }
 
-func mirrorAnsweredTurn(items []proto.Item, reply int) (turn, answeredInput []proto.Item, asked string) {
-	for i := reply; i >= 0; i-- {
-		it := items[i]
-		switch {
-		case it.Wake:
-			return items[i:], nil, ""
-		case mirrorTurnDuration(it):
+func mirrorAnsweredTurn(items []proto.Item, classes []int) (turn, answeredInput []proto.Item, asked string) {
+	for i := len(items) - 1; i >= 0; i-- {
+		switch classes[i] {
+		case mirrorWake, mirrorTurnEnd:
 			return items[i+1:], nil, ""
-		case mirrorUserInput(it):
-			start := mirrorInputStart(items, i)
-			return items[start:], items[start : i+1], mirrorOpeningPrompt(items[:i+1], start)
+		case mirrorQueuedInput, mirrorNewInput:
+			start := mirrorInputStart(items, classes, i)
+			return items[start:], items[start : i+1], mirrorOpeningPrompt(items[:i+1], classes[:i+1], start)
 		}
 	}
 	return items, nil, "" // the page starts inside the answered turn
 }
 
 // mirrorOpeningPrompt walks back from the answered input only across groups
-// whose text is marked Queued (absorbed mid-turn). An image-only group can
-// open a turn even though PageTurns does not count it as a text prompt.
-func mirrorOpeningPrompt(items []proto.Item, start int) string {
+// marked Queued (absorbed mid-turn), including images. An unqueued image-only
+// group can open a turn even though PageTurns does not count it as a prompt.
+func mirrorOpeningPrompt(items []proto.Item, classes []int, start int) string {
 	for end := len(items); end > 0; {
 		prompt, queued := "", true
-		for _, it := range items[start:end] {
-			if it.Kind == proto.KindText {
-				if prompt == "" {
-					prompt = strings.TrimSpace(it.Text)
-				}
-				queued = queued && it.Queued
+		for i := start; i < end; i++ {
+			if items[i].Kind == proto.KindText && prompt == "" {
+				prompt = strings.TrimSpace(items[i].Text)
 			}
+			queued = queued && classes[i] == mirrorQueuedInput
 		}
-		if prompt == "" || !queued {
+		if !queued {
 			return prompt
 		}
-		for end = start; end > 0; end-- {
-			it := items[end-1]
-			if it.Wake || mirrorTurnDuration(it) {
+		end = start
+		for end > 0 && classes[end-1] != mirrorQueuedInput && classes[end-1] != mirrorNewInput {
+			if classes[end-1] == mirrorWake || classes[end-1] == mirrorTurnEnd {
 				return ""
 			}
-			if mirrorUserInput(it) {
-				start = mirrorInputStart(items, end-1)
-				break
-			}
+			end--
+		}
+		if end > 0 {
+			start = mirrorInputStart(items, classes, end-1)
 		}
 	}
 	return ""
 }
 
-func mirrorUserInput(it proto.Item) bool {
-	return it.Role == "user" && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage)
-}
+const (
+	mirrorPassive = iota
+	mirrorWake
+	mirrorTurnEnd
+	mirrorQueuedInput
+	mirrorNewInput
+	mirrorWork
+	mirrorReply
+)
 
-func mirrorTurnDuration(it proto.Item) bool {
-	return it.TurnDuration != nil || it.Kind == "turn_duration"
+func mirrorRowClass(it proto.Item) int {
+	switch {
+	case it.Wake:
+		return mirrorWake
+	case it.TurnDuration != nil || it.Kind == "turn_duration":
+		return mirrorTurnEnd
+	case it.Role == "user" && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage):
+		if it.Queued {
+			return mirrorQueuedInput
+		}
+		return mirrorNewInput
+	case it.Role == "assistant":
+		switch it.Kind {
+		case proto.KindText:
+			if strings.TrimSpace(it.Text) != "" {
+				return mirrorReply
+			}
+		case proto.KindThinking:
+			// channel.Answer can retain a folded whole-reply placeholder.
+			if it.FullSize == 0 && transcript.ReplyPlaceholder(it.Text) {
+				return mirrorReply
+			}
+			return mirrorWork
+		case proto.KindToolUse:
+			return mirrorWork
+		}
+	}
+	// Results (including tool images), notices, recaps, visualizations,
+	// folds and other metadata do not prove a new turn started.
+	return mirrorPassive
 }
 
 // mirrorInputStart keeps adjacent blocks of one input together. A client
 // message ID can span records, and a native record can carry untagged images.
-func mirrorInputStart(items []proto.Item, last int) int {
+func mirrorInputStart(items []proto.Item, classes []int, last int) int {
 	start := last
 	clientID := items[last].ClientMsgID
 	for start > 0 {
 		prev := items[start-1]
-		if !mirrorUserInput(prev) || prev.Wake || mirrorTurnDuration(prev) {
+		if classes[start-1] != mirrorQueuedInput && classes[start-1] != mirrorNewInput {
 			break
 		}
 		if clientID != "" && prev.ClientMsgID != "" {

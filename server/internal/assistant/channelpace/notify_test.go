@@ -341,6 +341,29 @@ func TestMirrorCheckedSkipsOriginChannelAfterSteer(t *testing.T) {
 	}
 }
 
+func TestMirrorCheckedSkipsOriginChannelAfterQueuedImages(t *testing.T) {
+	const question = "Check the first job."
+	const final = "The screenshots confirm both jobs passed."
+	opening := prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "origin", Text: question})
+	p := &mirrorPort{channels: []string{"origin", "other"}, items: []proto.Item{
+		{Role: "user", Kind: proto.KindText, ClientMsgID: "origin-message", Text: opening},
+		answerItem("partial", "The first job passed."),
+		{Role: "user", Kind: proto.KindImage, ID: "image-1", ClientMsgID: "steer", Queued: true},
+		{Role: "user", Kind: proto.KindImage, ID: "image-2", ClientMsgID: "steer", Queued: true},
+		answerItem("final", final),
+	}}
+	asked, answer, turn, ok := p.LastTurn(t.Context(), "machine", "session")
+	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+	if !ok || asked != strings.TrimSpace(opening) || answer != final || len(p.deliveries) != 1 ||
+		p.deliveries[0].id != "other" || !strings.Contains(p.deliveries[0].text, question) {
+		t.Fatalf("want the original question and final answer sent only to the other channel, got asked=%q answer=%q deliveries=%+v", asked, answer, p.deliveries)
+	}
+	p.items = p.items[2:]
+	if asked, _, imageTurn, ok := p.LastTurn(t.Context(), "machine", "session"); !ok || asked != "" || imageTurn != turn {
+		t.Fatalf("want the image group's identity on both pages, got asked=%q turn=%q, want %q", asked, imageTurn, turn)
+	}
+}
+
 func TestLastTurnKeepsRoutinePromptAcrossSteers(t *testing.T) {
 	const opening = "⏰ Run the scheduled check."
 	first := proto.Item{Role: "user", Kind: proto.KindText, Text: opening, Injected: &proto.Injected{
@@ -424,6 +447,33 @@ func TestMirrorCheckedKeepsPrivateExchangeOutOfImageReply(t *testing.T) {
 	}
 }
 
+func TestMirrorCheckedSkipsUnansweredImageTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  []proto.Item
+	}{
+		{name: "without recorded end"},
+		{name: "after recorded end", end: []proto.Item{{Role: "system", Kind: "turn_duration"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &mirrorPort{channels: []string{"chat"}, items: []proto.Item{
+				{Role: "user", Kind: proto.KindText, Text: "Private question.", ClientMsgID: "private"},
+				answerItem("private-first", "Private first part."),
+				answerItem("private-last", "Private last part."),
+			}}
+			p.items = append(p.items, tc.end...)
+			p.items = append(p.items,
+				proto.Item{Role: "user", Kind: proto.KindImage, ClientMsgID: "image"},
+				proto.Item{Role: "system", Kind: proto.KindNotice, Text: "The image request failed."})
+			asked, answer, turn, ok := p.LastTurn(t.Context(), "machine", "session")
+			channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+			if ok || asked != "" || answer != "" || turn != "" || len(p.attempts) != 0 {
+				t.Fatalf("want no answer for the failed image turn, got asked=%q answer=%q turn=%q attempts=%+v", asked, answer, turn, p.attempts)
+			}
+		})
+	}
+}
+
 func TestMirrorCheckedKeepsPrivateExchangeOutOfSteeredImageReply(t *testing.T) {
 	const final = "The landscape shows a lake."
 	p := &mirrorPort{channels: []string{"chat"}, items: []proto.Item{
@@ -469,15 +519,118 @@ func TestLastTurnKeepsFallbackBeforeUnansweredInput(t *testing.T) {
 	last := answerItem("last", "The update is ready.")
 	p := &mirrorPort{items: []proto.Item{question, last}}
 	_, _, fallbackTurn, _ := p.LastTurn(t.Context(), "machine", "session")
-	p.items = []proto.Item{
-		question,
-		answerItem("first", "The checks passed."),
-		last,
-		{Role: "user", Kind: proto.KindText, Text: "What comes next?", ClientMsgID: "unanswered", Queued: true},
+	for _, tc := range []struct {
+		name                string
+		queued              bool
+		asked, answer, turn string
+	}{
+		{name: "queued", queued: true, asked: question.Text, answer: last.Text, turn: fallbackTurn},
+		{name: "unqueued"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &mirrorPort{items: []proto.Item{
+				question,
+				answerItem("first", "The checks passed."),
+				last,
+				{Role: "user", Kind: proto.KindText, Text: "What comes next?", ClientMsgID: "unanswered", Queued: tc.queued},
+			}}
+			asked, answer, turn, ok := p.LastTurn(t.Context(), "machine", "session")
+			if ok != tc.queued || asked != tc.asked || answer != tc.answer || turn != tc.turn {
+				t.Fatalf("got asked=%q answer=%q turn=%q ok=%v, want asked=%q answer=%q turn=%q ok=%v",
+					asked, answer, turn, ok, tc.asked, tc.answer, tc.turn, tc.queued)
+			}
+		})
 	}
+}
+
+func TestMirrorCheckedKeepsAnswerAfterPassiveTail(t *testing.T) {
+	const opening = "What changed?"
+	const first = "The checks passed."
+	const last = "The update is ready."
+	const complete = first + "\n\n" + last
+	p := &mirrorPort{channels: []string{"chat"}, items: []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: opening, ClientMsgID: "input"},
+		answerItem("first", first), answerItem("last", last),
+	}}
+	_, _, originalTurn, _ := p.LastTurn(t.Context(), "machine", "session")
+	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+	p.items = append(p.items,
+		proto.Item{Role: "system", Kind: proto.KindNotice, Text: "The model stopped."},
+		proto.Item{Role: "system", Kind: "turn_duration"},
+		proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool"},
+		proto.Item{Role: "system", Kind: proto.KindRecap, Text: "Summary while away."},
+		proto.Item{Role: "system", Kind: proto.KindNotice, Text: "Context compacted."},
+		proto.Item{Role: "system", Kind: "model_change"})
 	asked, answer, turn, ok := p.LastTurn(t.Context(), "machine", "session")
-	if !ok || asked != question.Text || answer != last.Text || turn != fallbackTurn {
-		t.Fatalf("want the older question and its last answer part, got asked=%q answer=%q turn=%q", asked, answer, turn)
+	channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
+	if !ok || asked != opening || answer != complete || turn != originalTurn || len(p.deliveries) != 1 ||
+		len(p.attempts) != 2 || p.attempts[0] != p.attempts[1] || !strings.HasSuffix(p.deliveries[0].text, complete) {
+		t.Fatalf("passive rows changed the mirror: asked=%q answer=%q turn=%q attempts=%+v deliveries=%+v", asked, answer, turn, p.attempts, p.deliveries)
+	}
+}
+
+func TestLastTurnRowClasses(t *testing.T) {
+	const (
+		opening     = "What changed?"
+		nextPrompt  = "What comes next?"
+		first       = "## Checks\n\nThe checks passed."
+		last        = "## Update\n\nThe update is ready."
+		final       = "The rollout finished."
+		added       = "The review passed."
+		placeholder = "No response requested."
+		complete    = first + "\n\n" + last
+		continued   = complete + "\n\n" + final
+	)
+	end := proto.Item{Role: "system", Kind: "turn_duration"}
+	for _, tc := range []struct {
+		name                     string
+		row                      proto.Item
+		beforeAsked, beforeReply string
+		afterAsked, afterReply   string
+	}{
+		{"queued text", proto.Item{Role: "user", Kind: proto.KindText, Text: nextPrompt, Queued: true}, opening, final, opening, last},
+		{"unqueued text", proto.Item{Role: "user", Kind: proto.KindText, Text: nextPrompt}, nextPrompt, final, "", ""},
+		{"queued image", proto.Item{Role: "user", Kind: proto.KindImage, Queued: true}, opening, final, opening, complete},
+		{"unqueued image", proto.Item{Role: "user", Kind: proto.KindImage}, "", final, "", ""},
+		{"wake notice", proto.Item{Role: "system", Kind: proto.KindNotice, Wake: true}, "", final, "", ""},
+		{"wake result", proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool", Wake: true}, "", final, "", ""},
+		{"turn end", end, "", final, opening, complete},
+		{"turn end field", proto.Item{Role: "system", TurnDuration: &proto.TurnDuration{}}, "", final, opening, complete},
+		{"notice", proto.Item{Role: "system", Kind: proto.KindNotice}, opening, final, opening, complete},
+		{"tool use", proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tool"}, opening, continued, "", ""},
+		{"tool result", proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool"}, opening, continued, opening, complete},
+		{"tool result image", proto.Item{Role: "user", Kind: proto.KindImage, ToolUseID: "tool"}, opening, continued, opening, complete},
+		{"thinking", proto.Item{Role: "assistant", Kind: proto.KindThinking, Text: "Reviewing the checks."}, opening, continued, "", ""},
+		{"folded reply", proto.Item{Role: "assistant", Kind: proto.KindThinking, Text: placeholder}, opening, continued, "", placeholder},
+		{"assistant text", answerItem("added", added), opening, complete + "\n\n" + added + "\n\n" + final, "", added},
+		{"blank assistant text", answerItem("blank", " \n"), opening, continued, opening, complete},
+		{"away summary", proto.Item{Role: "system", Kind: proto.KindRecap}, opening, continued, opening, complete},
+		{"visualization", proto.Item{Role: "assistant", Kind: proto.KindVisualization}, opening, continued, opening, complete},
+		{"fold", proto.Item{Role: "assistant", Kind: proto.KindFold}, opening, continued, opening, complete},
+		{"other metadata", proto.Item{Role: "system", Kind: "model_change"}, opening, continued, opening, complete},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			items := []proto.Item{
+				{Role: "user", Kind: proto.KindText, Text: opening, ClientMsgID: "opening"},
+				answerItem("first", first), answerItem("last", last),
+			}
+			p := &mirrorPort{}
+			check := func(position string, wantAsked, wantAnswer string) {
+				t.Helper()
+				asked, answer, _, ok := p.LastTurn(t.Context(), "machine", "session")
+				if asked != wantAsked || answer != wantAnswer || ok != (wantAnswer != "") {
+					t.Errorf("%s: got asked=%q answer=%q ok=%v, want asked=%q answer=%q", position, asked, answer, ok, wantAsked, wantAnswer)
+				}
+			}
+			p.items = append(items, tc.row, answerItem("final", final))
+			check("before a reply", tc.beforeAsked, tc.beforeReply)
+			p.items = append(items, end, tc.row)
+			check("after a closed reply", tc.afterAsked, tc.afterReply)
+			if tc.afterReply == "" {
+				p.items = append(p.items, proto.Item{Role: "user", Kind: proto.KindText, Text: nextPrompt, Queued: true})
+				check("after a closed reply with a further queued input", "", "")
+			}
+		})
 	}
 }
 
