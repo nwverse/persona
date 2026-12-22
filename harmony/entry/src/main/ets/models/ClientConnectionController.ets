@@ -1,3 +1,5 @@
+import type { ReconnectEpochFence } from '../core/ReconnectEpochFence';
+import type { LinkSwitchReason } from '../core/NetworkTelemetry';
 import { PendingContinuationDraft, PhoneListRead, defaultClientTodosV2Prefs, executeColdStartStages, finalizeColdStartMetrics, parseAssistantLabsSeen } from './ClientBootstrap';
 import type { ClientViewLease } from './ClientBootstrap';
 import { BackgroundSeenStore } from '../core/BackgroundActivity';
@@ -187,6 +189,8 @@ export class ClientConnectionController {
   // Never use a profile ID, credential or endpoint as the telemetry key.
   private static nextConnectionKey: number = 0;
   private connectionKey: number = ++ClientConnectionController.nextConnectionKey;
+  private fence?: ReconnectEpochFence;
+  private liveSocket?: HubTransport;
   private readonly model: ClientModel;
   private readonly host: ClientConnectionHost;
   private readonly sessions: ClientSessionStore;
@@ -214,6 +218,37 @@ export class ClientConnectionController {
     this.model = model;
     this.host = host;
     this.sessions = sessions;
+  }
+
+  private invalidateHistoryBuffer(resume: boolean): void {
+    if (!this.transcript || !this.model.hasMoreMessages) return;
+    // The prefetch promise is owned by the transcript. Closing it synchronously
+    // retires the reducer and flushes its snapshot, leaving displayed rows in place.
+    void this.host.closeTranscript();
+    if (resume && this.foreground && this.model.connected) this.resumeSocketChat(true);
+  }
+
+  private invalidateBufferedPages(): void {
+    const resume = !!this.liveSocket;
+    this.invalidateHistoryBuffer(resume);
+    for (const view of this.host.sideViews()) {
+      if (!this.host.retired(view) && this.host.repository(view) === this.repository) {
+        this.host.peerConnection(view).invalidateHistoryBuffer(resume);
+      }
+    }
+  }
+
+  private disconnect(): void {
+    this.liveSocket = undefined;
+    this.fence?.advance();
+    HubTransport.cancelSocketRecovery?.(this.connectionKey);
+    this.model.connected = false;
+  }
+
+  private replaceLiveSocket(reason: LinkSwitchReason): void {
+    if (!this.model.demo && this.model.connected) this.liveSocket?.beginReplacement?.(reason);
+    this.liveSocket = undefined;
+    this.fence?.advance();
   }
 
   private get centerRecheckTimer(): number { return this.host.centerRecheckTimer(); }
@@ -417,6 +452,7 @@ export class ClientConnectionController {
           return false;
         }
         installed = true;
+        this.replaceLiveSocket('route');
         repository.replaceTransport(replacement);
         this.host.clearPendingDecisions();
         this.model.releaseTerminal();
@@ -448,9 +484,22 @@ export class ClientConnectionController {
     if (this.model.hubCompat === 'appTooOld') return;
     if (!this.foreground || this.model.demo || this.reconnectPaused || this.pairingRequired || !this.model.profile.id || this.host.cleanupProfiles().has(this.model.profile.id) || this.reconnectTimer !== -1 || this.pairingProfiles.size > 0) return;
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), delay = Math.min(30000, 1000 * Math.pow(2, Math.min(5, this.reconnectAttempt++)));
-    this.reconnectTimer = setTimeout((): void => { this.reconnectTimer = -1;
-      if (this.foreground && this.model.owns(generation, scope) && !this.model.connected) this.model.selectProfile(this.model.profile, true).catch((error: Error): void => this.failure(error));
+    const ticket = this.fence?.capture();
+    const timer = setTimeout((): void => {
+      if (this.reconnectTimer !== timer) return;
+      this.reconnectTimer = -1;
+      if (ticket && !this.fence?.current(ticket)) return;
+      if (this.foreground && this.model.owns(generation, scope) && !this.model.connected) this.reconnectNow();
     }, delay);
+    this.reconnectTimer = timer;
+  }
+  private reconnectNow(reason: LinkSwitchReason = 'stalled'): void {
+    if (this.model.connected) this.replaceLiveSocket(reason);
+    const pending = this.model.selectProfile(this.model.profile, true);
+    const generation = this.model.connectionGeneration(), scope = this.model.scope(), ticket = this.fence?.capture();
+    pending.catch((error: Error): void => {
+      if (this.model.owns(generation, scope) && (!ticket || this.fence?.current(ticket))) this.failure(error);
+    });
   }
   /**
    * Reacts immediately to OS network reachability (`netAvailable` / `netCapabilitiesChange`) and
@@ -464,8 +513,9 @@ export class ClientConnectionController {
     const networkChanged = online !== wasOnline || previousTransport !== this.routeTransport() || kind === 'handover_complete';
     if (networkChanged) {
       this.networkRouteRevision++;
+      this.fence?.advance();
       this.stopCenterRecheck();
-      if (this.model.connected || !online) this.closePendingRoute();
+      this.closePendingRoute();
     }
     for (const view of this.host.views().values()) {
       view.handleNetworkResilienceEvent(kind, online, shouldReconnect, shouldProbeDirect, bearer);
@@ -482,9 +532,11 @@ export class ClientConnectionController {
       this.model.error !== 'cloudflare_access_required' && this.model.error !== 'cloudflare_access_rejected' &&
       !this.host.cleanupProfiles().has(this.model.profile.id) && this.pairingProfiles.size === 0) {
       this.reconnectAttempt = 0;
-      if (!this.model.connected) {
+      // A socket that outlived a lost path may never get an OS close callback.
+      const stalled = !wasOnline && shouldReconnect && !!this.liveSocket && !this.hasInFlightRouteWrites();
+      if (!this.model.connected || stalled) {
         this.host.stopReconnect();
-        this.model.selectProfile(this.model.profile, true).catch((error: Error): void => this.failure(error));
+        this.reconnectNow();
       } else if (kind === 'handover_complete') {
         this.host.queueRefresh();
       }
@@ -568,6 +620,7 @@ export class ClientConnectionController {
   }
 
   async initialize(context: common.UIAbilityContext): Promise<void> {
+    if (!this.model.isDetached()) HubTransport.setDemoModeSource?.((): boolean => this.model.demo);
     const bootStart = Date.now();
     this.context = context;
     dictationPreference.load(context);
@@ -815,7 +868,13 @@ export class ClientConnectionController {
     if (profile.hubId && profile.hubId !== profile.id) this.model.localAiBridge.allowHub(profile.hubId);
     this.host.offlineOutbox().allowScope(scopeKey({ groupId: profile.id, managerId: profile.manager }));
     this.model.ssh.stop(); this.host.stopReconnect(); this.host.cancelDraftTimer(); this.host.clearPendingSeen(); const keep = preserve && profile.id === this.model.profile.id && profile.manager === this.model.profile.manager;
-    const routeProfileKey = JSON.stringify([profile.id, profile.hubId, profile.pin]);
+    const sameHub = !this.model.demo && profile.id === this.model.profile.id && profile.hubId === this.model.profile.hubId;
+    if (!sameHub || profile.manager !== this.model.profile.manager) {
+      this.disconnect();
+      if (!sameHub) this.fence?.advance('');
+    } else if (this.liveSocket) this.replaceLiveSocket('config');
+    const routeProfileKey = JSON.stringify([profile.id, profile.hubId, profile.manager]);
+    if (profile.pin !== this.model.profile.pin) this.routePreferences = new HubRoutePreferences();
     if (this.routeProfileKey !== routeProfileKey) {
       this.connectionKey = ++ClientConnectionController.nextConnectionKey;
       this.routeProfileKey = routeProfileKey;
@@ -839,6 +898,8 @@ export class ClientConnectionController {
     const previousHub = this.sessions.activeHubKey();
     this.model.profile = profile; this.model.activeUrl = profile.baseUrl; this.model.activeRouteVia = false; this.activeRouteProxied = false;
     const scope = this.model.scope(); this.model.connected = false;
+    const selectionTicket = this.fence?.advance(scope);
+    const selected = (): boolean => this.model.owns(generation, scope) && (!selectionTicket || this.fence?.current(selectionTicket) === true);
     this.host.resetCollaborationRoles();
     this.host.clearPendingDecisions();
     this.model.unresolvedWrites = []; this.model.operationState = '';
@@ -903,7 +964,7 @@ export class ClientConnectionController {
     if (!keep) { this.model.sessionsReady = false; this.model.sessions = []; this.model.machines = []; this.model.conversations = []; this.model.todos = []; this.model.inbox = []; this.model.knowledge = []; this.model.messages = []; } this.model.selected = keep ? selection : new ResourceRow(); this.model.draftLoading = false;
     if (!keep && !this.model.isDetached()) { this.model.directoryReady = false; this.model.directoryLoading = false; this.model.directoryUnavailable = 0; this.model.directoryUnavailableHubs = []; this.host.publishDirectory(); }
     if (!keep) { this.model.draft = ''; this.model.sourceContext = ''; this.model.draftRevision = ''; this.host.clearLocalMessages(); this.model.offlineQueueItems = []; this.model.offlineQueueOptIn = false; this.model.offlineQueueBusy = false; }
-    await Promise.all([saved, flushed]); if (!this.model.owns(generation, scope)) return;
+    await Promise.all([saved, flushed]); if (!selected()) return;
     const ownerId = profile.id;
     const displayRevAtStart = this.sessions.agentsDisplayRevision;
     const hubKey = this.sessions.activeHubKey();
@@ -914,7 +975,7 @@ export class ClientConnectionController {
       this.host.local().get('agents-introduced-unread-hint-dismissed'),
       this.host.local().get(this.host.agentsDisplayKey(ownerId))
     ]);
-    if (!this.model.owns(generation, scope) || ownerId !== this.model.profile.id) return;
+    if (!selected() || ownerId !== this.model.profile.id) return;
     const displayRes = profileReads[3] as PromiseSettledResult<string>;
     if (displayRes.status === 'fulfilled' && displayRes.value &&
         !this.sessions.anyDisplaySettingSaving() && displayRevAtStart === this.sessions.agentsDisplayRevision) {
@@ -976,10 +1037,10 @@ export class ClientConnectionController {
     if (hintRes.status === 'fulfilled' && hintRes.value === '1') {
       this.model.agentIntroducedUnreadHintDismissed = true;
     }
-    await this.host.saveProfiles(); if (!this.model.owns(generation, scope) || !this.foreground) return;
+    await this.host.saveProfiles(); if (!selected() || !this.foreground) return;
     let access: HubAccess | undefined;
     const token = await this.vault?.get(profile.id, (value: HubAccess | undefined): void => { access = value; });
-    if (!this.model.owns(generation, scope)) return;
+    if (!selected()) return;
     if (!token) { this.model.error = 'workspace_pair_again'; this.pairingRequired = true; this.reconnectPaused = true; return; }
     const restore = !keep || !this.model.sessionsReady;
     if (profile.manager && restore) await this.host.restoreSnapshot(generation, scope);
@@ -990,7 +1051,7 @@ export class ClientConnectionController {
     let activeIsVia = false;
     let automaticRoute = false;
     const ownsSelection = (): boolean => this.model.owns(generation, scope) && this.foreground;
-    const current = (): boolean => ownsSelection() && this.networkRouteRevision === networkRevision;
+    const current = (): boolean => selected() && this.foreground && this.networkRouteRevision === networkRevision;
     try {
       await this.model.ssh.bind(this.model, (): boolean => this.foreground && !this.host.retired() && !this.host.forgettingProfiles().has(profile.id));
       if (!current()) return;
@@ -1024,7 +1085,7 @@ export class ClientConnectionController {
             const route = await direct(true, (): boolean => ownsSelection() && this.networkRouteRevision === revision, this.routeTransport());
             return route.url;
           }, (): void => {
-            if (ownsSelection()) this.model.selectProfile(profile,true).catch((failure: Error): void => this.failure(failure));
+            if (ownsSelection()) this.reconnectNow('route');
           });
         }
       } else {
@@ -1103,12 +1164,24 @@ export class ClientConnectionController {
       automaticRoute ? confirm : undefined, (error: Error): void => {
         if (current()) dialFailure(error);
       });
-    if (this.model.owns(generation, scope)) await this.host.flushNotification();
+    if (selected()) await this.host.flushNotification();
   }
   connectHubSocket(transport: HubTransport, hubId: string, owns: () => boolean,
     confirm: (() => boolean) | undefined, dialFailure: (cause: Error) => void): Promise<boolean> {
     return new Promise<boolean>((resolve: (value: boolean | PromiseLike<boolean>) => void): void => {
+      const scope = this.model.scope();
+      if (!this.fence) {
+        this.fence = transport.reconnectFence;
+        this.fence?.advance(scope);
+        if (this.fence) this.fence.onInvalidateBuffer = (): void => this.invalidateBufferedPages();
+      } else transport.reconnectFence = this.fence;
+      const fence = this.fence;
+      let ticket = fence?.capture();
       let confirmed = !confirm, closed = false, onlineSince = 0, readyPublished = false, timer = -1;
+      // A path observation retires pending dials and reads, not the still-live
+      // admitted socket. Its next frame is new work, unlike a queued dial result.
+      const current = (): boolean => owns() && scope === this.model.scope() &&
+        (readyPublished ? this.liveSocket === transport : !ticket || fence?.current(ticket) === true);
       let socketRejectedCompat: HubCompatState | undefined = undefined;
       const cancel = (): void => {
         closed = true;
@@ -1125,7 +1198,11 @@ export class ClientConnectionController {
         if (closed) return;
         closed = true;
         finish(false);
-        if (!owns()) return;
+        if (!current()) return;
+        if (this.liveSocket === transport) {
+          this.liveSocket = undefined;
+          fence?.advance();
+        }
         const traceKey = this.host.transcriptKey() || this.model.target();
         chatTrace.noteLink(traceKey, 'failed', false, false, cause.message);
         const causeCode = cause instanceof HttpFailure ? cause.code : cause.message;
@@ -1166,7 +1243,9 @@ export class ClientConnectionController {
         }
       };
       const ready = (): void => {
-        if (readyPublished || !owns()) return;
+        if (closed || readyPublished) return;
+        if (!current()) { cancel(); return; }
+        this.liveSocket = transport;
         readyPublished = true;
         onlineSince = Date.now();
         finish(true);
@@ -1175,16 +1254,23 @@ export class ClientConnectionController {
         this.hubSocketReady();
         chatTrace.noteLinkShown(traceKey, 'connected');
       };
+      this.cancelPendingRoute = cancel;
       if (confirm) {
-        this.cancelPendingRoute = cancel;
         timer = setTimeout((): void => {
           failed(new Error('hub_unavailable'));
           transport.close();
         }, 10000);
       }
       transport.connect((payload: string): void => {
-        if (closed || !owns()) return;
+        if (closed) return;
+        if (!current()) { cancel(); return; }
         const parsedFrame = Wire.parse(payload);
+        const writer = parsedFrame['writer_epoch'];
+        if (readyPublished) ticket = fence?.capture();
+        if (ticket && !fence?.accepts(ticket, writer)) {
+          if (parsedFrame['type'] === 'hello') { failed(new Error('request_updated')); transport.close(); }
+          return;
+        }
         const frameType = Wire.text(parsedFrame, 'type');
         const frameErrorCompat = frameType === 'error' ? hubCompatFromErrorCode(Wire.text(parsedFrame, 'code')) : undefined;
         let frameHelloCompat: HubCompatState | undefined = undefined;
@@ -1209,14 +1295,16 @@ export class ClientConnectionController {
           }
           if (!confirm?.()) { cancel(); return; }
           confirmed = true;
+          ticket = fence?.capture();
           ready();
         }
+        if (ticket && !fence?.admit(ticket, writer)) return;
         this.host.event(payload);
       }, (state: string, cause?: Error): void => {
         if (state === 'offline' || state === 'closed') failed(cause || new Error('offline'));
-        else if (state === 'connecting' && owns() && !closed) chatTrace.noteLink(this.host.transcriptKey() || this.model.target(), 'connecting');
+        else if (state === 'connecting' && current() && !closed) chatTrace.noteLink(this.host.transcriptKey() || this.model.target(), 'connecting');
         else if (confirmed && (state === 'ready' || state === 'online')) ready();
-      }, undefined, this.connectionKey).catch((error: Error): void => failed(error));
+      }, undefined, this.model.demo ? undefined : this.connectionKey).catch((error: Error): void => failed(error));
     });
   }
   private hubSocketReady(): void {
@@ -1229,19 +1317,21 @@ export class ClientConnectionController {
     this.publishConnectionState();
   }
   resumeSocketChat(replacedRoute: boolean): void {
+    const ticket = this.fence?.capture(), generation = this.model.connectionGeneration(), scope = this.model.scope();
+    const current = (): boolean => this.model.owns(generation, scope) && (!ticket || this.fence?.current(ticket) === true);
     if (this.model.isChat() && (this.host.chatVisible() || this.host.decisionsVisible())) {
       const row = this.model.selected;
       if (this.host.chatVisible()) {
         if (this.transcript && this.host.transcriptKey() === this.model.target(row) && (replacedRoute || !this.transcript.anchored)) {
           this.transcript.onSocketReconnected().catch((error: Error): void => {
-            if (!this.model.itemsPageError) this.failure(error);
+            if (current() && !this.model.itemsPageError) this.failure(error);
           });
           this.model.refreshDecisions().catch((): void => {});
         } else {
-          this.model.loadChat(row).catch((error: Error): void => this.failure(error));
+          this.model.loadChat(row).catch((error: Error): void => { if (current()) this.failure(error); });
         }
       }
-      else this.model.refreshDecisions().catch((error: Error): void => this.failure(error));
+      else this.model.refreshDecisions().catch((error: Error): void => { if (current()) this.failure(error); });
     }
   }
   private publishConnectionState(): void {
@@ -1304,6 +1394,8 @@ export class ClientConnectionController {
     this.host.forgetShareTargets(id);
     try {
     if (this.model.profile.id === id) {
+      this.disconnect();
+      this.fence?.advance('');
       this.model.ssh.stop();
       this.host.stopReconnect(); this.host.cancelDraftTimer(); this.host.clearPendingSeen(); this.host.closeTranscript(); this.model.releaseTerminal();
       this.repository?.close(); this.repository = undefined; this.host.advanceConnection();
@@ -1587,7 +1679,11 @@ export class ClientConnectionController {
         }
         this.repository?.transport.hello(this.model.helloFeaturesList());
         const generation = this.model.connectionGeneration(), scope = this.model.scope();
-        const repo = this.repository;
+        // Path changes cancel reads, but do not abandon the surviving socket's
+        // notification and outbox work. A handoff changes the transport itself.
+        const repo = this.repository, admitted = repo?.transport;
+        const helloCurrent = (): boolean => this.model.owns(generation, scope) && this.repository === repo &&
+          repo?.transport === admitted && this.model.connected;
         if (repo && this.model.viewerRole === 'full') {
           const transport = repo.transport;
           const current = (): boolean => this.model.owns(generation, scope) && this.repository === repo &&
@@ -1606,8 +1702,8 @@ export class ClientConnectionController {
           this.model.publicPlacementRead = undefined;
         }
         this.model.reconcileWrites().then(async (): Promise<void> => {
-          if (this.model.owns(generation, scope)) await this.host.hydrateSessionListAfterHello(generation, scope);
-        }).then(async (): Promise<void> => { if (this.model.owns(generation, scope)) await this.host.flushNotification(); }).then((): void => { if (this.model.owns(generation, scope)) void this.model.drainAutoSendOfflineQueue(); }).catch((error: Error): void => { if (this.model.owns(generation, scope)) this.failure(error); });
+          if (helloCurrent()) await this.host.hydrateSessionListAfterHello(generation, scope);
+        }).then(async (): Promise<void> => { if (helloCurrent()) await this.host.flushNotification(); }).then((): void => { if (helloCurrent()) void this.model.drainAutoSendOfflineQueue(); }).catch((error: Error): void => { if (helloCurrent()) this.failure(error); });
       } else if (type === 'counts') {
         this.sessions.applyCountsFrame(payload);
       } else if (type === 'push_grading') {
@@ -1778,6 +1874,7 @@ export class ClientConnectionController {
   }
   async background(keepTransportAlive: boolean = false): Promise<void> {
     this.foreground = false;
+    if (!keepTransportAlive && !this.model.demo) this.disconnect();
     this.stopCenterRecheck();
     this.closePendingRoute();
     if (!this.model.isDetached()) { nativeLiveView.setForeground(false, this.model.hasPushRoute(), this.model.demo); replyTranslationStore.pauseAll(); }
@@ -1794,6 +1891,7 @@ export class ClientConnectionController {
   /** Tears down background SSH/WS transport once a background VOIP continuous task ends or is cancelled. */
   suspendBackgroundTransport(): void {
     if (this.foreground) return;
+    if (!this.model.demo) this.disconnect();
     this.model.ssh.stop();
     this.host.stopReconnect();
     const repository = this.repository;
@@ -1801,6 +1899,7 @@ export class ClientConnectionController {
     for (const view of this.host.views().values()) view.suspendBackgroundTransport();
   }
   activateForeground(): void {
+    if (!this.foreground) this.fence?.advance();
     this.foreground = true;
     this.model.memoryPressureTier = 'normal';
     this.host.resetMemoryTrimLevel();
@@ -1816,8 +1915,9 @@ export class ClientConnectionController {
   async foregrounded(): Promise<void> {
     if (this.host.retired()) return;
     this.model.activateForeground();
+    const generation = this.model.connectionGeneration(), scope = this.model.scope(), ticket = this.fence?.capture();
     await this.model.retryCleanup();
-    if (this.host.retired() || !this.foreground) return;
+    if (this.host.retired() || !this.foreground || !this.model.owns(generation, scope) || (ticket && !this.fence?.current(ticket))) return;
     if (this.model.profile.id && !this.model.demo && !this.model.connected && this.model.hubCompat !== 'appTooOld') {
       await this.model.selectProfile(this.model.profile, true);
     }
