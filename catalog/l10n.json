@@ -2924,5 +2924,15 @@
       "name": "クイックメモ",
       "description": "会話を開始せずに、メモやリンクをすぐに保存できます。"
     }
+  },
+  "health": {
+    "en": {
+      "name": "Health",
+      "description": "A home for health intake, strength training, archived records and authorized phone sync."
+    },
+    "ja": {
+      "name": "ヘルス",
+      "description": "健康の摂取、筋力トレーニング、保存済み記録、許可されたスマートフォン同期のためのホーム。"
+    }
   }
 }
