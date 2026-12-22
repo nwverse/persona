@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -93,6 +94,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			nodekit.DefaultMainToolOutput(ctx, cwd, config, c.call)
 		}
 		params["config"] = config
+		c.startup.Arm(identity.InSpace(c.p.cwd) && c.p.codexRoutine == "" && c.p.origin != originInbox && !c.p.guest, n.logf)
 	}
 	if writeBoundary && !codexModeIsReadOnly(mode) {
 		params["approvalPolicy"], params["approvalsReviewer"] = "on-request", "user"
@@ -382,7 +384,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	c.policy.EndTurn()
 	c.mu.Unlock()
 	sentAt := time.Now()
-	if err := c.call(ctx, "turn/start", params, &res); err != nil {
+	if err := c.startup.StartTurn(ctx, thread, c.call, params, &res); err != nil {
 		return err
 	}
 	if c.p != nil {

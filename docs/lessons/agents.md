@@ -1,5 +1,12 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Codex starts MCP servers after `thread/start` returns (#38637)
+
+A `turn/start` sent right away runs with none of that server's tools. Wait with `mcpServerStatus/list`, which answers
+once the server has finished starting. A failed `tools/list` makes Codex drop the server and report it only through
+`mcpServer/startupStatus/updated`; `config/mcpServer/reload` brings it back. A fake app-server must answer the list,
+or a send in a test waits for the timeout.
+
 ## An Antigravity input box can follow an eligibility refusal (#36447)
 
 Check a fresh terminal start separately from a working ACP session. A resident terminal server has its own

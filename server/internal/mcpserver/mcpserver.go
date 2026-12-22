@@ -624,7 +624,7 @@ func checkCallParams(name *string, args *json.RawMessage) *rpcError {
 var (
 	dialNode             = nodeclient.DialInterruptible
 	retryEvery           = 500 * time.Millisecond
-	toolsListTimeout     = 15 * time.Second
+	toolsListTimeout     = 45 * time.Second
 	afterInflightCleanup func(key string)
 	watchStarted         func()
 )

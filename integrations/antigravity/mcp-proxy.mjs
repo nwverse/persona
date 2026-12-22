@@ -183,8 +183,11 @@ const AGENT_CORE = /^(?:task_|report_to_supervisor$|todo_|dispatch_|resource_|fi
 const AGENT_BUDGET = 26e3;
 const ASST_GATE = /_api$/;
 const ASST_CORE = /^(?:ask_user|notify_user|agents_list)$/;
-const ASST_HOT = /^(?:agent_read|todo_list|todo_get|kb_search|kb_get|conversations_list|conversation_read|interaction_answer)$/;
+const ASST_HOT = /^(?:agent_read|todo_list|todo_get|kb_search|kb_get|decisions_query|conversations_list|conversation_read|interaction_answer)$/;
 const ASST_BUDGET = 16e3;
+// Only a Space conversation's catalog lists space_state_update; it must start with these.
+const SPACE_MARKER = "space_state_update";
+const SPACE_REQUIRED = ["kb_search", "kb_get", "decisions_query"];
 const LEADER_PRIORITY = [
   "supervision_finish", "agent_read", "todo_create", "agent_send",
   "task_plan", "task_review", "leader_progress", "todo_update",
@@ -721,7 +724,12 @@ createInterface({ input: child.stdout, crlfDelay: 1 / 0 }).on("line", (line) => 
       }
       msg.result.tools = advertised;
       line = JSON.stringify(msg);
-      reportDiscovery(process.pid);
+      const missing = !AGENT_MODE && names.includes(SPACE_MARKER) ? SPACE_REQUIRED.filter((n) => !names.includes(n)) : [];
+      if (missing.length) {
+        process.stderr.write(`persona mcp proxy: event=persona_mcp_unavailable runtime=agy space=true reason=missing_tools missing=${missing.join(",")}\n`);
+      }
+      // The companion refuses prompts on discovery_failed, so the model never runs without them.
+      reportDiscovery(missing.length ? "discovery_failed" : process.pid);
     }
   }
   process.stdout.write(line + "\n");
