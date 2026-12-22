@@ -761,6 +761,8 @@ func automaticStartFailureText(lang i18n.Lang, err error) string {
 	var overlap dispatchOverlap
 	var message *i18n.Message
 	switch {
+	case permconfirm.IsUnstartable(err): // task_plan's refusal says what the computer takes
+		return err.Error()
 	case errors.As(err, &overlap):
 		return i18n.T(lang, "assistant-tasks.automatic_start_overlap")
 	case errors.Is(err, context.DeadlineExceeded):
@@ -1679,8 +1681,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		return
 	}
 	var holdErr *standingLaunchHoldError
-	if errors.As(err, &holdErr) {
-		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release)
+	if errors.As(err, &holdErr) && s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release, &err) {
 		return
 	}
 	var blocked *todoStartBlocked
@@ -1735,8 +1736,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 		}
 	}
-	if errors.As(err, &holdErr) {
-		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release)
+	if errors.As(err, &holdErr) && s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release, &err) {
 		return
 	}
 	if !t.reconnectReplay && err != nil && autoRetryableStart(err) {
@@ -1748,8 +1748,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 		}()
 	}
-	if errors.As(err, &holdErr) {
-		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release)
+	if errors.As(err, &holdErr) && s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release, &err) {
 		return
 	}
 	mid, sid, err = s.reconcileUnconfirmedAttempt(ctx, &t, mid, sid, err)
