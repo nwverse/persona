@@ -28,14 +28,15 @@ export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, p
   const home = useHomeShells();
   const publicPlacements = usePublicUIPlacements();
   const formFactor = useMedia(PHONE) ? "compact" : "regular";
-  const projected = useMemo(() => projectAgentsDirectory(publicPlacements, formFactor), [publicPlacements, formFactor]);
+  const projected = useMemo(() => {
+    const directory = projectAgentsDirectory(publicPlacements, formFactor);
+    if (!staged) return directory;
+    return { ...directory, addMenuOrder: directory.addMenuOrder.filter((id) => id === AGENTS_DIR_NEW_AGENT) };
+  }, [publicPlacements, formFactor, staged]);
 
-  const addOrder = useMemo(() => staged
-    ? projected.addMenuOrder.filter((id) => id === AGENTS_DIR_NEW_AGENT)
-    : projected.addMenuOrder, [staged, projected.addMenuOrder]);
   const items = useMemo<MenuItem[]>(() => {
     const out: MenuItem[] = [];
-    for (const id of addOrder) {
+    for (const id of projected.addMenuOrder) {
       if (id === AGENTS_DIR_NEW_AGENT) {
         out.push(
           // projected core/agents.directory-new-agent menu row
@@ -62,7 +63,7 @@ export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, p
       }
     }
     return out;
-  }, [addOrder, onNewAgent, panes, home, onNavigate]);
+  }, [projected.addMenuOrder, onNewAgent, panes, home, onNavigate]);
 
   return <>
     {items.length > 0 && (header
