@@ -10,15 +10,18 @@ The existing conversation-start API accepts `task: true`; `conversation_new` acc
 creation remains unchanged. A successful task start includes `task_id` beside `session`.
 
 The manager starts an empty conversation, creates the managed task and saves its session link before delivering the
-first instruction. The existing task links retain that identity after a manager restart or a worker release. The task
+first instruction. Its origin records the task conversation; main supervision and overview follow the source space's
+privacy policy. Private tasks do not gain a main supervisor or publish a task feed there. The existing task links
+retain that identity after a manager restart, a worker release or a normal membership update. The task
 ID and first-message delivery key are deterministic for that conversation, so an uncertain start can be reconciled
 without creating another task. Follow up through that conversation; a missing task execution does not fall back to
 the main conversation.
 
 Automatic task context contains only that task's request and state. It reuses the existing shared-memory assembler
 with the task and project coordinates, including applicability, provenance and byte budgets. General published rules
-can serve several tasks; unrelated task histories and global work snapshots are not automatically copied. Ordinary
-memory settings and other conversation types keep their existing behavior. The main conversation's existing task
+can serve several tasks; unrelated task histories and global work snapshots are not automatically copied. A
+space configured with `context: none` receives no automatic task or memory context. Ordinary memory settings and
+other conversation types keep their existing behavior. The main conversation's existing task
 and workbench projections provide the overview; a delivery topic is optional.
 
 ## Proposing a priority change
@@ -354,7 +357,8 @@ own outside wait (`waiting_kind` `external`, which `todo_create`, `todo_update`,
 /api/v1/todos/{id}` save) puts an open task that nothing else places (an Agent at work, an ask, a park, a prerequisite,
 a queued start, Someday) in `waiting`, with wait `kind` `external` and the saved `waiting_on` text as its `reason`, so
 clients say "Waiting · the deploy" (#27352). A wait on the owner (`owner_decision`, `owner_action`) changes no phase:
-the owner's decisions reach them as asks. An idle task also carries `idle: {reason, since?}` when the manager knows why it is idle (#24266): `not_started`, `queued`, `start_failed` (a failed start past its 48 hours, which todos-redesign 6.3 keeps open in To do), `finished` (a finished turn nobody closed), `stopped` (its Agents stopped; nobody is working on it) or `computer_offline`; `since` comes from stored facts only and is absent when none says. A client that does not know the field shows the phase alone. A child
+the owner's decisions reach them as asks. An idle task also carries `idle: {reason, since?}` when the manager knows why it is idle (#24266): `not_started`, `queued`, `start_failed` (a failed start past its 48 hours, which todos-redesign 6.3 keeps open in To do), `finished` (a finished turn nobody closed), `stopped` (its Agents stopped; nobody is working on it) or `computer_offline`; `since` comes from stored facts only and is absent when none says. A client that does not know the field shows the phase alone.
+A working task likewise carries `working: {reason, since?}` (#38669): `starting` (its Agent is being started), `running` (an Agent, or Persona itself, works on it now), `background` (its Agent waits on its own background work) or `reviewing` (its report is under the supervisor's review); `since` is the state's start for `starting` and `background` and the report's time for `reviewing`, and is left out for `running`, whose session's own activity says what it last did (a moment that moved with every step would change the task revision each time). A needs_you task carries `needs: {kind, since?}`: the kind of the To-dos view's most urgent ask (`plan`, `question`, `tool`, `verify`, `decision`…, `CoreTaskNeedsKind`), left out when no ask is listed or the kind is one the Core contract does not know. Neither adds a phase value, so a client that does not know them shows the phase alone. A child
 appears on its own row with its own status. Completion (`done_at` set with no
 `start_error`) is terminal even when the owner has yet to open the delivery.
 It reads as `done` or `cancelled`, with no wait. An open task under automatic

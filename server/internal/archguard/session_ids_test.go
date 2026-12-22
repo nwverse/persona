@@ -132,7 +132,7 @@ func TestOnlyAWaitingRowsMessageIsAFirstMessage(t *testing.T) {
 	}
 	for _, name := range slices.Sorted(maps.Keys(firstMessageMarks)) {
 		if !marked[name] {
-			t.Errorf("%s no longer passes %s as a waiting row's first message (hub/send.go, hub/session_side.go)", name, firstMessageMarks[name])
+			t.Errorf("%s no longer passes %s as a waiting row's first message (hub/send.go, hub/session_routes.go)", name, firstMessageMarks[name])
 		}
 	}
 }

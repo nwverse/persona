@@ -89,9 +89,9 @@ import { HubRepository, segment } from './HubRepository';
 import { backgroundActivityFolded, backgroundActivityFoldPatch, backgroundActivityPlacementVisibility, composerModelVariantPatch, conversationHeaderPatch, conversationPlacementPatch, conversationPlacementReset } from '../core/ConversationPlacements';
 import type { ComposerModelChoice, ConversationHeaderAction, ConversationPlacementSection } from '../core/ConversationPlacements';
 import { savedPromptPlacementPatch, savedPromptPlacementReset } from '../core/SavedPromptPlacements';
-import type { UIPlacementChoice, UIPlacementFormFactor } from '../core/UIPlacementProjection';
+import type { OverallAdoptionIdentity, UIPlacementChoice, UIPlacementFormFactor, UIPlacementRegion } from '../core/UIPlacementProjection';
 import { UIPlacementReads } from '../core/UIPlacementReads';
-import type { UIPlacementEditorStatus } from '../core/UIPlacementReads';
+import type { UIPlacementEditorStatus, UIPlacementOverallOutcome, UIPlacementUndoOutcome } from '../core/UIPlacementReads';
 import { publicPlacementAccess, UI_PLACEMENTS_FEATURE } from '../core/UIPlacementsLegacyCompat';
 import { secondaryPlacementPatch, secondaryPlacementReset } from '../core/SecondaryPlacements';
 import type { SecondaryPlacementGroup, SecondaryPlacementSection } from '../core/SecondaryPlacements';
@@ -124,7 +124,7 @@ import { collaborationCall } from '../core/CollaborationTranscript';
 import type { ReplySource } from '../core/ReplyModels';
 import { scopeKey, sessionCapabilities, TranscriptReducer, projectTranscriptRows, transcriptRecord, displayQuestionReply } from '../core/Domain';
 import type { WorkInspectionStep, TranscriptProjectionMemory, TranscriptDisplayRow, SessionCapabilityInput, EffectiveSessionCapabilities, TranscriptItem, TranscriptSnapshot, JsonObject } from '../core/Domain';
-import { isRecordingModuleAllowed } from '../core/XiaoYiActions';
+import { isHealthModuleAllowed, isRecordingModuleAllowed } from '../core/XiaoYiActions';
 import {
   LARK_MODULE_FEATURE,
   MAIL_MODULE_FEATURE,
@@ -661,7 +661,10 @@ export class ClientModel {
   }
   private agentsDisplayKey(hubId: string): string { return this.sessionStore.agentsDisplayKey(hubId); }
   isRecordingModuleAllowed(): boolean {
-    return isRecordingModuleAllowed(this.features, this.rememberedHubModules);
+    return this.connected && isRecordingModuleAllowed(this.features);
+  }
+  isHealthModuleAllowed(): boolean {
+    return this.connected && isHealthModuleAllowed(this.features);
   }
   canPreviewDemoRecordings(): boolean {
     return this.demo;
@@ -1854,6 +1857,17 @@ export class ClientModel {
 
   async retryPublicPlacements(): Promise<void> {
     await this.placementReads.retry();
+  }
+
+  async applyOverallRecommendation(formFactor: UIPlacementFormFactor, selectedKeys: string[],
+    regions?: UIPlacementRegion[], expected?: OverallAdoptionIdentity): Promise<UIPlacementOverallOutcome> {
+    if (!this.connected || this.viewerRole !== 'full') return 'unavailable';
+    return this.placementReads.applyRecommendationAdoption(formFactor, selectedKeys, regions, expected);
+  }
+
+  async undoPublicProtectedPlacement(): Promise<UIPlacementUndoOutcome> {
+    if (!this.connected || this.viewerRole !== 'full') return 'unavailable';
+    return this.placementReads.undoProtected();
   }
 
   async editSecondaryPlacement(formFactor: UIPlacementFormFactor, section: SecondaryPlacementSection,

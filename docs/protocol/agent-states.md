@@ -242,7 +242,7 @@ A Claude Code session of Claude's desktop app takes its status from its own `ses
 ### Hook turn signals
 
 herdr's state is often wrong (`done` while still working, #2069), and the title glyph and the transcript's latest write are only inference. Claude sessions Persona starts carry Persona's hooks; sessions the user starts themselves, once `claude_global_hooks` is on, get global report-only hooks (`../integrations/claude-integration.md` ("Global report-only hooks"))
-that report the same `UserPromptSubmit` / `Stop`. Both feed the same counter: they say directly when a turn starts and ends, and node decides from that (`judgeHookTurn` in `server/internal/hooks/hookturn.go`, called by `claudeStatus`).
+that report the same `UserPromptSubmit` / `Stop`. Both feed the same counter: they say directly when a turn starts and ends, and node decides from that (`judgeHookTurn` in `server/internal/node/hooks/hookturn.go`, called by `claudeStatus`).
 Borrowing moshi-hook's approach, node keeps per session in memory:
 
 | Field | Source | Purpose |
@@ -545,7 +545,7 @@ working, and an error counts with the others, as the iPhone draws its spaces. Ch
 
 The manager tells each computer's spaces in order with its list (`fleet.sessions`' `spaces`, each with a key), and
 the hub orders the spaces of all the computers a page covers by those keys, compared byte by byte
-(`server/internal/hub/sessions_space_order.go`): it merges the managers' order and decides nothing of it.
+(`server/internal/hub/sessions_list.go`): it merges the managers' order and decides nothing of it.
 
 The iPhone and iPad draw By Project's spaces in it (#19276, `docs/apple/ios.md` "Information architecture"); with an older hub
 they keep the rule above, worked out on the rows they hold.
