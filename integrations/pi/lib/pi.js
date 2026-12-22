@@ -1,4 +1,5 @@
 import { ASSISTANT_ENTRY, assistantState, recordAssistant, assistantBeforeTurn } from './assistant.js'
+import { isMemoryNote } from '../../runtime-sdk/lib/assistant-memory.js'
 import { extractShellGates, matchShellGate } from '../../runtime-sdk/lib/shell-gates.js'
 import { wirePackageName } from '../../runtime-sdk/lib/compat.js'
 import { customTypeMatches, legacyCustomType, LEGACY_RELOAD, piHostKind } from './compat.js'
@@ -71,6 +72,17 @@ function isShellToolName(name) {
   return SHELL_TOOLS.has(normalized) || toolName(normalized) === 'Bash'
 }
 
+function memoryFileAllowed(pi, dir, event) {
+  const { toolName, name, input, args } = event
+  if (!['read', 'write', 'edit'].includes(toolName) || (name != null && name !== toolName)) return false
+  if (args != null && args.path !== input?.path) return false
+  // Pi rewrites Unicode spaces before opening a file. Never authorize a different spelling.
+  if (/[\u00a0\u2000-\u200a\u202f\u205f\u3000]/.test(dir) || !isMemoryNote(dir, input?.path)) return false
+  // Extensions can replace a built-in under its original name.
+  const tool = pi.getAllTools?.()?.find(tool => tool.name === toolName)
+  return tool?.sourceInfo?.source === 'builtin'
+}
+
 function inspectShellCommands(e) {
   const commands = []
   for (const container of [e?.input, e?.args]) {
@@ -140,6 +152,7 @@ export function createPiHost(deps, options = {}) {
     version: RUNTIME_VERSION,
     assistant: Boolean(web),
     supervisionPolicy: Boolean(web),
+    standingMemory: Boolean(web),
     ...(listDisk ? {
       launcher: 'pi-web', launcherModel: agent,
       // pi keeps its own model: the display label is not a model argument, so no model/effort is sent.
@@ -348,11 +361,47 @@ export function createPiHost(deps, options = {}) {
     if (listDisk) {
       await refreshDisk()
       // The running ones always; on disk, those the phone touched and the recent ones (the SDK's rule).
-      const off = rt.recent(disk.rows.filter((d) => !live.has(d.id) && !fileMeta(d.path).closed), { days: listDays, max: Math.max(0, maxSessions - rows.length),
+      // Bound fileMeta() reads strictly to candidates eligible to enter rt.recent() so large disk catalogs
+      // do not stat/read out-of-window or beyond-budget files or thrash the 500-entry metadata cache.
+      const budget = Math.max(0, maxSessions - rows.length)
+      const since = Date.now() - listDays * 24 * 60 * 60 * 1e3
+      const candidates = disk.rows.filter((d) => !live.has(d.id))
+        .sort((a, b) => modifiedMs(b.modified) - modifiedMs(a.modified))
+      const eligible = []
+      const recentPool = []
+      const metaByRow = new Map()
+      const inspect = (d) => {
+        const meta = fileMeta(d.path)
+        metaByRow.set(d, meta)
+        return meta
+      }
+      let alwaysCount = 0
+      for (const d of candidates) {
+        if (rt.kept(d.id)) {
+          if (!inspect(d).closed) eligible.push(d)
+        } else if (rt.touched(d.id)) {
+          if (!inspect(d).closed) {
+            eligible.push(d)
+            alwaysCount += 1
+          }
+        } else if (modifiedMs(d.modified) >= since) {
+          recentPool.push(d)
+        }
+      }
+      const restLimit = Math.max(0, budget - alwaysCount)
+      let restCount = 0
+      for (const d of recentPool) {
+        if (restCount >= restLimit) break
+        if (!inspect(d).closed) {
+          eligible.push(d)
+          restCount += 1
+        }
+      }
+      const off = rt.recent(eligible, { days: listDays, max: budget,
         id: (d) => d.id, updatedAt: (d) => modifiedMs(d.modified) })
       for (const d of off) {
         const mod = modifiedMs(d.modified)
-        const host = hostOfFile(d.path)
+        const host = metaByRow.get(d)?.host ?? hostOfFile(d.path)
         const resume = TERMINAL_HOSTS.has(host) && rt.nodeHas('resume_argv')
         rows.push({
           session_id: d.id,
@@ -815,6 +864,7 @@ export function createPiHost(deps, options = {}) {
         return { block: true, reason: 'Persona command rules are unavailable. Nothing ran.' }
       }
     }
+    if (asst?.mode === 'default' && asst.memoryDir && memoryFileAllowed(s.pi, asst.memoryDir, e)) return undefined
     if (asst?.mode === 'bypassPermissions') return undefined
     if (!asst && !approve.has(name)) return undefined
     const entries = ctx.sessionManager.getEntries()
