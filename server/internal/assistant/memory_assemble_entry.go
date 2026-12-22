@@ -125,6 +125,7 @@ type memoryExtensionBatch struct {
 	StandingBytes    int
 	Drops            map[string]int
 	sourceGeneration *uint64
+	// The cache's provider and policy generation is set only for manager-backed batches.
 }
 
 // standingBudget applies the pure memoryapp budget rule with this manager's choices (#15312).
@@ -166,5 +167,9 @@ func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(pro
 
 // memorySources are the assembler's sources together, oldest first: the memory extension's entries, then the ledger's. Each entry is seen by its own source's rules and spends its own source's budget (assembleEntries).
 func (s *Service) memorySources(ctx context.Context, ledger []proto.AssistantEntry, ext memoryExtensionBatch, f assembleFor) ([]proto.AssistantEntry, func(proto.AssistantEntry) infoUse) {
+	if cache, ok := s.memoryExtension.(*memoryExtensionCache); ok && ext.sourceGeneration != nil &&
+		*ext.sourceGeneration != cache.r.MemorySourcesGeneration() {
+		ext = memoryExtensionBatch{}
+	}
 	return memoryapp.Sources(ledger, ext.Entries, f.Scene, f.MemoryLang, s.memoryEntryUses(ctx, ledger), s.memoryExtensionUses(ctx, ext.Tagged))
 }

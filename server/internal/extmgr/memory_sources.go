@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -118,10 +120,23 @@ type memorySourcesTracker struct {
 	now             func() time.Time
 	caller          func(extension string) memoryCaller
 	procGen         func(*hubExtension) uint64
+	policyRevision  uint64
 
 	// methodMu guards optional-method downgrades and confirmations, keyed by process generation.
 	methodMu    sync.Mutex
 	methodCache map[memoryMethodCacheKey]memoryMethodCacheState
+}
+
+func (t *memorySourcesTracker) fence(revision uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if revision > t.policyRevision {
+		for _, st := range t.entries {
+			st.cancel()
+		}
+		t.entries = nil
+		t.policyRevision = revision
+	}
 }
 
 func (t *memorySourcesTracker) procGeneration(hp *hubExtension) uint64 {
@@ -314,6 +329,7 @@ func (ps *extensions) memorySourcesConfigChanged(c extension.Change) {
 func (h *Manager) MemorySourcesGeneration() uint64 {
 	if h.startedNow() && h.extensions != nil {
 		ps := h.extensions
+		ps.memory.fence(memorypurge.Revision())
 		ps.memory.mu.Lock()
 		for key, st := range ps.memory.entries {
 			if !ps.memorySourceCurrent(key.extension, st.runtime, st.epoch, st.procGen) {
@@ -324,7 +340,7 @@ func (h *Manager) MemorySourcesGeneration() uint64 {
 		}
 		ps.memory.mu.Unlock()
 	}
-	return memorySourceGeneration.Load()
+	return memorySourceGeneration.Load() + memorypurge.Revision()
 }
 
 // OnMemorySourcesChanged registers a non-blocking callback invoked whenever a running memory extension reports a
@@ -436,6 +452,22 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *wi
 		return nil
 	}
 	ps := h.extensions
+	st := memorypurge.StoreOf(h.store)
+	var ledger assistantwire.PurgeLedger
+	if st != nil {
+		// Record even currently disabled installations before consulting the
+		// fence. The registry's live generation is checked again below.
+		if err := memorypurge.Register(ctx, st, h.memoryPurgeInventory()); err != nil {
+			return []MemorySourceRead{{Err: memorypurge.ErrUnavailable}}
+		}
+		var err error
+		ledger, err = memorypurge.Load(ctx, st)
+		if err != nil {
+			return []MemorySourceRead{{Err: err}}
+		}
+	}
+	h.MemorySourcesGeneration()
+	purgeRevision := memorypurge.Revision()
 	cfg, targets := ps.memoryEngineTargets()
 	if cfg != nil && scene == nil {
 		// An explicitly scoped grant cannot populate the shared standing pool.
@@ -446,6 +478,13 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *wi
 	var work sync.WaitGroup
 	for i, target := range targets {
 		work.Go(func() {
+			if st != nil && !ps.memoryPurgeTargetAllowed(ledger, target) {
+				results[i] = memoryReadResult{read: MemorySourceRead{
+					Extension: target.source.Extension, Contribution: target.source.Contribution,
+					Name: target.source.ExtensionName, Err: memorypurge.ErrRevoked,
+				}}
+				return
+			}
 			results[i] = ps.readMemorySource(ctx, b, scene, cfg, target, targeted)
 		})
 	}
@@ -478,7 +517,20 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *wi
 		}
 		out = append(out, r)
 	}
+	if st != nil && (memorypurge.Revision() != purgeRevision || memorypurge.Check(ctx, st, ledger.Epoch) != nil) {
+		return []MemorySourceRead{{Err: memorypurge.ErrRevoked}}
+	}
 	return out
+}
+
+func (ps *extensions) memoryPurgeTargetAllowed(ledger assistantwire.PurgeLedger, target memoryEngineTarget) bool {
+	p := ps.reg.Snapshot(target.source.Extension)
+	for _, candidate := range memoryPurgeTargets(p) {
+		if candidate.Dataset == target.source.Contribution {
+			return slices.Contains(ledger.Installations, candidate) && !memorypurge.TargetBlocked(ledger, candidate)
+		}
+	}
+	return false
 }
 
 var errMemoryReadNotGranted = errors.New("memory read is outside the grant")

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -235,7 +236,13 @@ func isUntitledDocStubContent(rel, raw string) bool {
 }
 
 // Find searches every entry and returns at most limit, ranked; none when limit <= 0.
-func (e *Engine) Find(query string, limit int) []Result {
+func (e *Engine) Find(query string, limit int) (results []Result) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			results = nil
+		}
+	}()
 	match := matcher(query)
 	if match == nil || limit <= 0 {
 		return nil
