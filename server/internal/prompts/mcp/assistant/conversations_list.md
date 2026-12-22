@@ -5,24 +5,24 @@
   "type": "object",
   "properties": {
     "query": {
-      "type": "string",
-      "description": "case-insensitive match on title or last message"
+      "type": "string"{{if not .Sota}},
+      "description": "case-insensitive match on title or last message"{{end}}
     },
     "tag": {
-      "type": "string",
-      "description": "exact tag"
+      "type": "string"{{if not .Sota}},
+      "description": "exact tag"{{end}}
     },
     "include_archived": {
-      "type": "boolean",
-      "description": "include marked archives"
+      "type": "boolean"{{if not .Sota}},
+      "description": "include marked archives"{{end}}
     },
     "former_main": {
-      "type": "boolean",
-      "description": "Main chat only: main chats replaced by Clear context or New main chat, newest first (max 10). IDs and times only; conversation_read if needed."
+      "type": "boolean"{{if not .Sota}},
+      "description": "Main chat only: main chats replaced by Clear context or New main chat, newest first (max 10). IDs and times only; conversation_read if needed."{{end}}
     },
     "limit": {
-      "type": "integer",
-      "description": "default 30, max 100"
+      "type": "integer"{{if not .Sota}},
+      "description": "default 30, max 100"{{end}}
     },
     "scope": {
       "type": "string",
