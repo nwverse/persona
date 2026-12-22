@@ -1914,11 +1914,13 @@ private struct ScreenOtherWaysBar: View {
         }
     }
 
+    private func tap() {
+        Haptics.tap()
+        if let cardTerminal { cardTerminal.open(session) } else { showTerminal = true }
+    }
+
     private var viewTerminal: some View {
-        Button {
-            Haptics.tap()
-            if let cardTerminal { cardTerminal.open(session) } else { showTerminal = true }
-        } label: {
+        Button { tap() } label: {
             Label("View Terminal", systemImage: Theme.Icon.terminal).lineLimit(1).minimumScaleFactor(0.8)
                 .tapTargetOutset()
         }
