@@ -119,6 +119,9 @@ func TestChainCardClimbsToMainAndNeverReachesTheOwner(t *testing.T) {
 func TestChainCardPassesConversationsThatTakeNoMessage(t *testing.T) {
 	s := custodyWorld(t)
 	f := s.hub.(*fakeHub)
+	f.mu.Lock()
+	f.known["main"] = true // a conversation the computer has: it takes resume_only messages when it takes any
+	f.mu.Unlock()
 	s.relays.setup.Unreachable().Note("lead", proto.CodeAgyChannelRequired) // it refused a message earlier
 	refuseSendsTo(f, "main", &rpc.Error{Code: proto.CodeAgyChannelRequired, Message: "sign in again"})
 	toLead, ix := relayTries(f, "lead"), chainPermission("ix_dead", "by-research")
