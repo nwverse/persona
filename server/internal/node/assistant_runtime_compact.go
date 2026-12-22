@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -236,25 +235,16 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	}
 	var compactPendingGuest *pendingGuestStart
 	if useGuestPolicy {
-		compactGuestToken := randHex(16)
 		compactRoomID := ""
 		if isGuest {
 			compactRoomID = st.GuestRoomID
 		}
-		compactPendingGuest = n.runtimes.beginGuestStart(host, compactGuestToken, guestKind, guestTools, st.Launcher, cwd, compactRoomID, id)
+		compactPendingGuest = n.beginRuntimeGuestPolicy(host, params, guestKind, guestTools, st.Launcher, cwd, compactRoomID, id, false)
 		defer func() {
 			if compactPendingGuest != nil {
 				n.runtimes.abortGuestStart(compactPendingGuest)
 			}
 		}()
-		params["guest_policy"] = guestRuntimePolicy{
-			Kind:              guestKind,
-			Tools:             slices.Clone(guestTools),
-			Cwd:               cwd,
-			StripBuiltinTools: true,
-			IsolateOwnerSetup: true,
-		}
-		params["guest_token"] = compactGuestToken
 	}
 	var reply struct {
 		Queued         bool   `json:"queued"`

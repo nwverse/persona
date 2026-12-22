@@ -149,8 +149,10 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if resume != "" && validID(resume) && n.codexPath(resume) != "" && !n.isAssistantSession(resume) {
 		if _, live := n.agent(resume); !live { // a Codex thread nothing runs (codex_resume.go)
 			s, err := n.resumeCodexSession(ctx, resume, launcher, prompt, mode)
-			n.noteUnisolatedVisitorStart(visitor, s, err, "codex")
-			return s, err
+			if err = n.noteUnisolatedVisitorStart(visitor, s, err, "codex"); err != nil {
+				return nil, err
+			}
+			return s, nil
 		} else if codexModeIsReadOnly(mode) {
 			return nil, readonlyStartUnsupported() // CLI flags cannot constrain a process that is already running.
 		}
@@ -385,8 +387,10 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		if err == nil && strings.TrimSpace(prompt) != "" {
 			n.codexGoalAfterStart(s.SessionID, s.PaneID, execution.Goal) // its first message is in (codex_start_goal.go)
 		}
-		n.noteUnisolatedVisitorStart(visitor, s, err, "codex")
-		return s, err
+		if err = n.noteUnisolatedVisitorStart(visitor, s, err, "codex"); err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
 	if work := workAgentKind(launcher, kind); work != "" { // workagent.go
 		if resume != "" {
@@ -394,16 +398,20 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, refusal("work_agent_resume", i18n.T(i18n.From(ctx), "rpc-errors.work_agent_resume"), nil)
 		}
 		s, err := n.startWorkAgentWithConfig(withAgyModelSource(ctx, execution.Source), launch, cwd, launcher, work, execution.Model, effort, mode, prompt, ws, tabName, "", execution.Orchestrator)
-		n.noteUnisolatedVisitorStart(visitor, s, err, work)
-		return s, err
+		if err = n.noteUnisolatedVisitorStart(visitor, s, err, work); err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
 	if kind != "claude" { // start_agent.go
 		if mode != "" || effort != "" {
 			return nil, fmt.Errorf("permission mode and effort are only supported for Claude starts")
 		}
 		s, err := n.startOtherAgent(ctx, launch, cwd, launcher, kind, prompt, resume, ws, tabName, execution)
-		n.noteUnisolatedVisitorStart(visitor, s, err, kind)
-		return s, err
+		if err = n.noteUnisolatedVisitorStart(visitor, s, err, kind); err != nil {
+			return nil, err
+		}
+		return s, nil
 	}
 	if err := n.codexFunctionLauncher(ctx, launcher, true); err != nil {
 		return nil, err

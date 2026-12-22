@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -296,17 +295,6 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 	full = w.on("full session", w.full, true)
 	owner = w.on("owner", "owner-main", true)
 	var convStarts int
-	var visitorReplies []string
-	w.hub.app(assistant.AppChannels, assistant.ChannelsSend, func(raw json.RawMessage) (any, error) {
-		var p struct {
-			Text string `json:"text"`
-		}
-		_ = json.Unmarshal(raw, &p)
-		w.hub.vmu.Lock()
-		visitorReplies = append(visitorReplies, p.Text)
-		w.hub.vmu.Unlock()
-		return map[string]any{"ok": true}, nil
-	})
 	w.hub.vmu.Lock()
 	if w.hub.nodes == nil {
 		w.hub.nodes = map[string]func(map[string]any) (any, error){}
@@ -321,8 +309,8 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 		t.Fatalf("visitor conversation_new on node without %s must be refused: refused=%v starts=%d out=%s",
 			nodeproto.VisitorIsolation, refusedConv, convStarts, outConv)
 	}
-	// A fresh Feishu DM visitor full-session turn targeting the old node must deliver the readable update
-	// notice to the visitor rather than failing silently as an RpcError.
+	// A fresh Feishu DM visitor full-session turn targeting the old node must be refused fail-closed with
+	// node_outdated and 0 node calls (without calling channels.send directly before handover succeeds).
 	oldPeer := overBusWithDevices(w, noVisitorIsolationBusDevices{busDevices: busDevices{stale410Devices{menuDevices{&fleetTestDevices{hub: w.hub.fleetTestHub}}}, w.hub}, old: "server"})
 	var turnOut map[string]any
 	turnErr := oldPeer.Call(t.Context(), assistantwire.MethodLarkxDMGuest, assistantwire.LarkxDMGuestTurn{
@@ -335,14 +323,8 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 	if turnErr == nil || !strings.Contains(turnErr.Error(), "needs an update to run visitor sessions") {
 		t.Fatalf("old-node visitor DM turn err = %v, want update guidance", turnErr)
 	}
-	w.hub.vmu.Lock()
-	gotReplies := append([]string(nil), visitorReplies...)
-	w.hub.vmu.Unlock()
 	if convStarts != 0 {
 		t.Fatalf("old-node visitor DM turn sent %d assistant.send calls, want 0", convStarts)
-	}
-	if !slices.ContainsFunc(gotReplies, func(s string) bool { return strings.Contains(s, "needs an update to run visitor sessions") }) {
-		t.Fatalf("old-node refusal text never reached visitor via channels.send: replies=%q", gotReplies)
 	}
 	// Restore box as the older node and server as the capable node for the remaining checks.
 	w.devices = func() assistant.Devices {
@@ -406,5 +388,102 @@ func TestVisitorUnsureDoesNotMarkOwnerSessions(t *testing.T) {
 	}
 	if r != nil && r["visitor"] == true {
 		t.Fatalf("AgentStartParams(resume owner Agent %s) while origins unreadable vouched visitor=true: %+v", w.ownAgent, r)
+	}
+}
+
+// N1: a pre-upgrade visitor full session has no persisted Visitor mark on the node, so its first
+// follow-up send after upgrade fails with visitor_session_mismatch. larkxdm.Start must rotate to a
+// fresh visitor session and retry once (starting with visitor=true) rather than staying stuck.
+func TestVisitorPreUpgradeMismatchRotatesToFreshSession(t *testing.T) {
+	w := newVisitorWorld(t)
+	peer := w.overBus()
+	ctx := t.Context()
+
+	var firstOut map[string]any
+	if err := peer.Call(ctx, assistantwire.MethodLarkxDMGuest, assistantwire.LarkxDMGuestTurn{
+		RequestID: "req-rot-1", MessageID: "req-rot-1",
+		ChatID: "oc_rot", SenderID: "ou_rot",
+		Question: "first turn", Mode: "auto", Review: "rules",
+		FullSession: true, MaxAnswer: 500, IdleHours: 24,
+		ExpiresAt: time.Now().Add(time.Hour),
+	}, &firstOut); err != nil {
+		t.Fatalf("first visitor turn failed: %v", err)
+	}
+	var book map[string]struct {
+		SessionID string `json:"session_id"`
+	}
+	if _, err := w.db.Setting(ctx, "assistant.larkx_dm_sessions", &book); err != nil {
+		t.Fatal(err)
+	}
+	oldSID := book["ou_rot/oc_rot"].SessionID
+	if oldSID == "" {
+		t.Fatal("first visitor turn did not record session_id")
+	}
+	// Answer turn 1 so the visitor session is idle and ready for the post-upgrade follow-up turn.
+	w.hub.app(assistant.AppChannels, assistant.ChannelsSend, func(json.RawMessage) (any, error) {
+		return map[string]any{"ok": true}, nil
+	})
+	if out, refused := w.on("rot", oldSID, true).Call("larkx_guest_reply", `{"request_id":"req-rot-1","text":"first answer"}`); refused {
+		t.Fatalf("larkx_guest_reply for turn 1 failed: %s", out)
+	}
+
+	var mu sync.Mutex
+	var mismatchReturned bool
+	var rotatedIDs []string
+	w.hub.on(func(method, id string) {
+		if method == assistant.DeviceAssistantSend {
+			mu.Lock()
+			rotatedIDs = append(rotatedIDs, id)
+			mu.Unlock()
+		}
+	}, nil)
+	defer w.hub.on(nil, nil)
+	w.hub.vmu.Lock()
+	if w.hub.nodes == nil {
+		w.hub.nodes = map[string]func(map[string]any) (any, error){}
+	}
+	w.hub.nodes[assistant.DeviceSessionSendOnce] = func(p map[string]any) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if sid, _ := p["session_id"].(string); sid == oldSID {
+			mismatchReturned = true
+			return nil, &rpc.Error{Code: "visitor_session_mismatch", Message: "Cannot apply visitor isolation to an existing non-visitor session."}
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	w.hub.vmu.Unlock()
+
+	var secondOut map[string]any
+	if err := peer.Call(ctx, assistantwire.MethodLarkxDMGuest, assistantwire.LarkxDMGuestTurn{
+		RequestID: "req-rot-2", MessageID: "req-rot-2",
+		ChatID: "oc_rot", SenderID: "ou_rot",
+		Question: "second turn after upgrade", Mode: "auto", Review: "rules",
+		FullSession: true, MaxAnswer: 500, IdleHours: 24,
+		ExpiresAt: time.Now().Add(time.Hour),
+	}, &secondOut); err != nil {
+		t.Fatalf("follow-up visitor turn after mismatch should rotate and succeed, got: %v", err)
+	}
+
+	mu.Lock()
+	gotMismatch := mismatchReturned
+	gotIDs := append([]string(nil), rotatedIDs...)
+	mu.Unlock()
+	if !gotMismatch {
+		t.Fatal("expected follow-up send to hit visitor_session_mismatch on old session first")
+	}
+	if len(gotIDs) != 1 || gotIDs[0] == "" || gotIDs[0] == oldSID {
+		t.Fatalf("expected exactly 1 rotated fresh assistant.send id != %q, got %v", oldSID, gotIDs)
+	}
+	newID := gotIDs[0]
+	book = nil
+	if _, err := w.db.Setting(ctx, "assistant.larkx_dm_sessions", &book); err != nil {
+		t.Fatal(err)
+	}
+	if got := book["ou_rot/oc_rot"].SessionID; got != newID {
+		t.Fatalf("visitor book session_id = %q, want rotated %q", got, newID)
+	}
+	// Verify the rotated session is tracked as a visitor session (cannot run owner mail_list).
+	if c := w.on("rotated visitor session", newID, true); !refusedMail(w, c) {
+		t.Fatalf("rotated visitor session %s unexpectedly allowed mail_list", newID)
 	}
 }

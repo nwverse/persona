@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -40,6 +42,42 @@ func WithVisitor(ctx context.Context) context.Context {
 func VisitorFrom(ctx context.Context) bool {
 	v, _ := ctx.Value(visitorCtxKey{}).(bool)
 	return v
+}
+
+type guestCtxKey struct{}
+
+type guestStartCtx struct {
+	tools   []string
+	kind    string
+	webRead *bool
+}
+
+// WithGuestSpec attaches guest tools, kind, and optional web_read setting to ctx.
+func WithGuestSpec(ctx context.Context, tools []string, kind string, webRead *bool) context.Context {
+	var wr *bool
+	if webRead != nil {
+		v := *webRead
+		wr = &v
+	}
+	return context.WithValue(ctx, guestCtxKey{}, guestStartCtx{tools: tools, kind: kind, webRead: wr})
+}
+
+// GuestToolsFrom returns the guest tools attached to ctx.
+func GuestToolsFrom(ctx context.Context) []string {
+	g, _ := ctx.Value(guestCtxKey{}).(guestStartCtx)
+	return g.tools
+}
+
+// GuestKindFrom returns the guest kind attached to ctx.
+func GuestKindFrom(ctx context.Context) string {
+	g, _ := ctx.Value(guestCtxKey{}).(guestStartCtx)
+	return g.kind
+}
+
+// GuestWebReadFrom returns the optional web_read flag attached to ctx.
+func GuestWebReadFrom(ctx context.Context) *bool {
+	g, _ := ctx.Value(guestCtxKey{}).(guestStartCtx)
+	return g.webRead
 }
 
 // VisitorUnisolatedLog formats the single-line node log emitted when a visitor session starts on a runtime that
@@ -181,6 +219,148 @@ func GuestPrepareReply(dir, kind, guestMeeting string, maxMeetingTools int) map[
 		return map[string]any{"cwd": dir, "kind": guestMeeting, "start_ids": true, "max_tools": maxMeetingTools, "web_read": true}
 	}
 	return map[string]any{"cwd": dir}
+}
+
+// ParseGuestDelete parses and validates assistant.guest_delete parameters.
+func ParseGuestDelete(params json.RawMessage, validRoomDir, validID, validRuntimeID func(string) bool) (dir, sessionID string, err error) {
+	var a struct {
+		Dir       string `json:"dir"`
+		SessionID string `json:"session_id"`
+	}
+	if err := json.Unmarshal(params, &a); err != nil || !validRoomDir(a.Dir) || (!validID(a.SessionID) && !validRuntimeID(a.SessionID)) {
+		return "", "", errors.New("bad room")
+	}
+	return a.Dir, a.SessionID, nil
+}
+
+// RemoveClaudeTranscriptFiles removes a Claude transcript file, its sibling tool/subagent directory, and session-env folder.
+func RemoveClaudeTranscriptFiles(transcript, sessionID string) error {
+	if transcript == "" {
+		return nil
+	}
+	if err := os.Remove(transcript); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.RemoveAll(strings.TrimSuffix(transcript, ".jsonl")); err != nil {
+		return err
+	}
+	if projects := filepath.Dir(filepath.Dir(transcript)); filepath.Base(projects) == "projects" {
+		if err := os.RemoveAll(filepath.Join(filepath.Dir(projects), "session-env", sessionID)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ApplyGuestPolicyParams attaches guest_policy and guest_token (and optional assistant/mode/env) onto a runtime RPC map.
+func ApplyGuestPolicyParams(params map[string]any, token string, policy any, env map[string]string, forceDefaultMode bool) {
+	params["guest_token"] = token
+	params["guest_policy"] = policy
+	if forceDefaultMode {
+		params["assistant"] = true
+		params["permission_mode"] = "default"
+	}
+	if env != nil {
+		params["env"] = env
+	}
+}
+
+// ParseGuestAttest decodes and validates session.attest_guest request parameters and peer PID lineage.
+func ParseGuestAttest(params json.RawMessage, validRuntimeID func(string) bool, runtimePID int, needPeerPID bool, isDescendant func(child, ancestor int) bool) (sessionID, kind, token string, tools []string, workerPID int, err error) {
+	var p struct {
+		SessionID  string   `json:"session_id"`
+		Kind       string   `json:"kind"`
+		Tools      []string `json:"tools"`
+		GuestToken string   `json:"guest_token"`
+		WorkerPID  int      `json:"worker_pid"`
+	}
+	if err = json.Unmarshal(params, &p); err != nil {
+		return "", "", "", nil, 0, fmt.Errorf("bad session.attest_guest: %w", err)
+	}
+	sessionID, kind, token, tools, workerPID = strings.TrimSpace(p.SessionID), strings.TrimSpace(p.Kind), strings.TrimSpace(p.GuestToken), p.Tools, p.WorkerPID
+	if !validRuntimeID(sessionID) {
+		return "", "", "", nil, 0, &rpc.Error{Code: "invalid_session_id", Message: "invalid runtime session_id"}
+	}
+	if workerPID <= 0 {
+		return "", "", "", nil, 0, &rpc.Error{Code: "invalid_worker_pid", Message: "worker_pid must be a positive integer"}
+	}
+	if runtimePID <= 0 && needPeerPID {
+		return "", "", "", nil, 0, &rpc.Error{Code: "invalid_worker_pid", Message: "runtime peer PID is required for guest isolation attestation"}
+	}
+	if runtimePID > 0 && !isDescendant(workerPID, runtimePID) {
+		return "", "", "", nil, 0, &rpc.Error{Code: "invalid_worker_pid", Message: "worker_pid is not a descendant of this runtime"}
+	}
+	return sessionID, kind, token, tools, workerPID, nil
+}
+
+// BuildIsolatedSettings loads user/start/hook settings maps and marshals isolated Claude --settings JSON.
+func BuildIsolatedSettings(configDir, settings, hookPath, cwd, home string, keys, excludes []string, visitor bool, read func(path, cwd, home string) (map[string]any, error)) ([]byte, error) {
+	var user, start, ours map[string]any
+	if configDir != "" {
+		user, _ = read(filepath.Join(configDir, "settings.json"), cwd, home)
+	}
+	if settings != "" {
+		var err error
+		if start, err = read(settings, cwd, home); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	if hookPath != "" {
+		var err error
+		if ours, err = read(hookPath, cwd, home); err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+	}
+	return MarshalIsolatedSettings(user, start, ours, keys, excludes, visitor)
+}
+
+// ResponsePermissionMode extracts permission_mode from a runtime JSON reply, or "" if absent/invalid.
+func ResponsePermissionMode(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var resp struct {
+		PermissionMode string `json:"permission_mode"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return ""
+	}
+	return resp.PermissionMode
+}
+
+// CheckGuestDeleteRoom verifies that a guest_delete target matches the meeting room directory dir.
+func CheckGuestDeleteRoom(dir, guestMeeting, transcript, claudeProj string, isRuntime, known, stRoom bool, stCwd string, revokedInfo func() (string, string, bool), listedInfo func() (string, bool, bool), fold func(string) string) (listedMatched bool, listedRowCwd string, revokedMatched bool, err error) {
+	fdir := fold(dir)
+	switch {
+	case known && stRoom && fold(stCwd) == fdir:
+		return false, "", false, nil
+	case known:
+		return false, "", false, errors.New("not this meeting's room")
+	case isRuntime:
+		if revokedInfo != nil {
+			if rk, rcwd, isRev := revokedInfo(); isRev {
+				if rk != guestMeeting || rcwd == "" || fold(rcwd) != fdir {
+					return false, "", false, errors.New("not this meeting's room")
+				}
+				return false, "", true, nil
+			}
+		}
+		if listedInfo != nil {
+			if rowCwd, hasRow, hasBelongs := listedInfo(); hasRow {
+				if fold(rowCwd) != fdir {
+					return false, "", false, errors.New("not this meeting's room")
+				}
+				return true, rowCwd, false, nil
+			} else if hasBelongs {
+				return false, "", false, errors.New("not this meeting's room")
+			}
+		}
+		return false, "", false, nil
+	case !isRuntime && transcript != "" && !strings.EqualFold(filepath.Base(filepath.Dir(transcript)), claudeProj):
+		return false, "", false, errors.New("not this meeting's room")
+	default:
+		return false, "", false, nil
+	}
 }
 
 // MarshalIsolatedSettings merges allowlisted launcher/profile settings, optional Persona hooks, and guest or visitor

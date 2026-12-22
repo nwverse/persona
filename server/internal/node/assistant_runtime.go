@@ -524,16 +524,6 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		p := n.inboxRuntimePolicy(cwd)
 		inboxPolicy = &p
 	}
-	var guestPolicy *guestRuntimePolicy
-	if useGuestPolicy {
-		guestPolicy = &guestRuntimePolicy{
-			Kind:              guestKind,
-			Tools:             slices.Clone(guestTools),
-			Cwd:               cwd,
-			StripBuiltinTools: true,
-			IsolateOwnerSetup: true,
-		}
-	}
 	if startedNew {
 		startParams := map[string]any{"cwd": cwd, "assistant": true}
 		runtimeextras.CopyStartMemory(startParams, turn)
@@ -578,15 +568,12 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		}
 		var pendingGuest *pendingGuestStart
 		if useGuestPolicy {
-			guestToken := randHex(16)
 			roomID := ""
 			if isGuest {
 				roomID = newIDFrom(ctx)
 			}
-			pendingGuest = n.runtimes.beginGuestStart(h, guestToken, guestKind, guestTools, launcher, cwd, roomID, "")
+			pendingGuest = n.beginRuntimeGuestPolicy(h, startParams, guestKind, guestTools, launcher, cwd, roomID, "", false)
 			defer n.runtimes.abortGuestStart(pendingGuest)
-			startParams["guest_token"] = guestToken
-			startParams["guest_policy"] = *guestPolicy
 		}
 		requestedStartMode := mode
 		startAutoDegraded := false
@@ -605,12 +592,11 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 				}
 			}
 			if pendingGuest != nil {
-				if attestedID, ok := n.runtimes.abortGuestStartIfUnattested(pendingGuest); ok && attestedID != "" {
-					if isGuest && n.state != nil {
-						n.state.revokeGuest(attestedID, guestKind)
-					}
-					n.closeUnattestedRuntimeSession(ctx, h, attestedID)
+				revokeKind := ""
+				if isGuest {
+					revokeKind = guestKind
 				}
+				n.abortUnattestedGuest(ctx, h, pendingGuest, revokeKind)
 			}
 			return "", n.localizeSupervisionRefusal(ctx, runtimeextras.NormalizeAgyPreExecError(isAgy, err, cmp.Or(launcher, agyAgent)))
 		}
@@ -637,35 +623,19 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			}
 		}
 		if useGuestPolicy {
-			attestedID, attested := n.runtimes.attestedGuestSessionOf(pendingGuest)
-			if !attested || attestedID == "" || s.SessionID == "" || s.SessionID != attestedID {
-				if id2, ok2 := n.runtimes.abortGuestStartIfUnattested(pendingGuest); ok2 && attestedID == "" {
-					attestedID = id2
-				}
-				releaseEnv()
-				if s.SessionID != "" {
-					if isGuest && n.state != nil {
-						if existing, exists := n.state.get(s.SessionID); !exists || existing.Guest != nil || strings.TrimSpace(existing.GuestKind) != "" || n.roomState(existing) {
-							n.state.revokeGuest(s.SessionID, guestKind)
-						}
-					}
-					n.closeUnattestedRuntimeSession(ctx, h, s.SessionID)
-				}
-				if attestedID != "" && attestedID != s.SessionID {
-					if isGuest && n.state != nil {
-						n.state.revokeGuest(attestedID, guestKind)
-					}
-					n.closeUnattestedRuntimeSession(ctx, h, attestedID)
-				}
-				return "", errors.New("guest session failed isolation attestation")
+			revokeKind := ""
+			if isGuest {
+				revokeKind = guestKind
 			}
-			if s.PermissionMode != "" && s.PermissionMode != proto.ModeDefault {
+			if err := n.verifyAttestedGuestStart(ctx, h, pendingGuest, *s, revokeKind); err != nil {
 				releaseEnv()
-				if isGuest && n.state != nil {
-					n.state.revokeGuest(s.SessionID, guestKind)
-				}
-				n.closeUnattestedRuntimeSession(ctx, h, s.SessionID)
-				return "", errors.New("guest session escalated permission mode")
+				return "", err
+			}
+		}
+		if visitor && s.SessionID != "" && n.state != nil {
+			if existing, ok := n.state.get(s.SessionID); ok && !existing.Visitor {
+				releaseEnv()
+				return "", nodekit.ErrVisitorMismatch
 			}
 		}
 		if visitor && !visitorIsolated && s.SessionID != "" {
@@ -768,6 +738,10 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			}
 		}
 		if visitor {
+			if existing, ok := n.state.get(id); ok && !existing.Visitor {
+				releaseEnv()
+				return "", nodekit.ErrVisitorMismatch
+			}
 			st.Visitor = true
 		}
 		if hasInput {
@@ -918,22 +892,19 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		params["restart_worker"] = true
 	}
 	var resumePendingGuest *pendingGuestStart
-	if useGuestPolicy && guestPolicy != nil {
-		params["guest_policy"] = *guestPolicy
+	if useGuestPolicy {
 		// Always issue a fresh one-time guest_token on guest session.send so a respawned worker must
 		// synchronously re-attest its PID before loading or running a turn.
-		resumeGuestToken := randHex(16)
 		resumeRoomID := ""
 		if isGuest {
 			resumeRoomID = st.GuestRoomID
 		}
-		resumePendingGuest = n.runtimes.beginGuestStart(h, resumeGuestToken, guestKind, guestTools, launcher, cwd, resumeRoomID, id)
+		resumePendingGuest = n.beginRuntimeGuestPolicy(h, params, guestKind, guestTools, launcher, cwd, resumeRoomID, id, false)
 		defer func() {
 			if resumePendingGuest != nil {
 				n.runtimes.abortGuestStart(resumePendingGuest)
 			}
 		}()
-		params["guest_token"] = resumeGuestToken
 	}
 	compactCommand := command && runtimeCommandWord(text) == "/compact"
 	var beforeSend *proto.Session
@@ -1002,27 +973,22 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		rctx, rcancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
 		err = telemetry.NodeSendOf(ctx).Runtime(&said, func() error { return h.peer.Call(rctx, "session.send", params, &said) })
 		rcancel()
-	} else if err == nil && useGuestPolicy && len(said) > 0 {
-		var sendResp struct {
-			PermissionMode string `json:"permission_mode"`
-		}
-		if json.Unmarshal(said, &sendResp) == nil && sendResp.PermissionMode != "" && sendResp.PermissionMode != proto.ModeDefault {
-			finishAgy(errors.New("guest runtime session escalated permission mode"), false)
+	} else if err == nil && useGuestPolicy {
+		if pm := nodekit.ResponsePermissionMode(said); pm != "" && pm != proto.ModeDefault {
+			escErr := errors.New("guest runtime session escalated permission mode")
+			finishAgy(escErr, false)
 			if resumePendingGuest != nil {
-				n.runtimes.releaseGuestStartRecForCall(resumePendingGuest, false, errors.New("guest runtime session escalated permission mode"))
+				n.runtimes.releaseGuestStartRecForCall(resumePendingGuest, false, escErr)
 				resumePendingGuest = nil
 			}
 			if isGuest {
 				n.state.revokeGuest(id, guestKind)
 			}
 			n.closeUnattestedRuntimeSession(ctx, h, id)
-			return "", errors.New("guest runtime session escalated permission mode")
+			return "", escErr
 		}
-	} else if err == nil && origin != originInbox && !noOwnerData && h.agent() == agyAgent && requestedSendMode == "auto" && len(said) > 0 {
-		var sendResp struct {
-			PermissionMode string `json:"permission_mode"`
-		}
-		if json.Unmarshal(said, &sendResp) == nil && sendResp.PermissionMode == proto.ModeBypass {
+	} else if err == nil && origin != originInbox && !noOwnerData && h.agent() == agyAgent && requestedSendMode == "auto" {
+		if nodekit.ResponsePermissionMode(said) == proto.ModeBypass {
 			mode = proto.ModeBypass
 			sendAutoDegraded = true
 			if !deferOriginPersist {

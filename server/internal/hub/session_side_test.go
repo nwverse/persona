@@ -55,8 +55,8 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 		{"message to visitor Agent, capable node", `{"text":"hi"}`, "", "no", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"message to visitor Agent, older node", `{"text":"hi"}`, proto.CodeNodeOutdated, "no", oldNode, 0, "sessions/box/s1/messages", "session.send"},
 		{"message to owner Agent strips visitor", `{"text":"hi","visitor":true}`, "", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
-		{"message to owner Agent when manager errors refuses retryably", `{"text":"owner follow-up"}`, "visitor_ownership_unavailable", "err", newNode, 0, "sessions/box/s1/messages", "session.send"},
-		{"message to owner Agent when manager unsure refuses retryably", `{"text":"owner follow-up"}`, "visitor_ownership_unavailable", "unsure", newNode, 0, "sessions/box/s1/messages", "session.send"},
+		{"message to owner Agent when manager errors sends unmarked", `{"text":"owner follow-up","visitor":true}`, "", "err", newNode, 1, "sessions/box/s1/messages", "session.send"},
+		{"message to owner Agent when manager unsure sends unmarked", `{"text":"owner follow-up","visitor":true}`, "", "unsure", newNode, 1, "sessions/box/s1/messages", "session.send"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h, method, ended := newTestHub(t), cmp.Or(c.method, "session.fork"), make(chan json.RawMessage, 1)
@@ -91,7 +91,7 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			m.info = c.info
 			m.mu.Unlock()
 			code, body := call(t, h.routes(), "POST", "/api/v1/"+cmp.Or(c.route, "sessions/box/s1/fork"), h.cfg.Token, c.body)
-			want := cmp.Or(map[string]int{"": 200, "visitor_ownership_unavailable": 503}[c.code], 409)
+			want := cmp.Or(map[string]int{"": 200}[c.code], 409)
 			if code != want || c.code != "" && body["code"] != c.code {
 				t.Fatalf("code %d %v, want %d %s: %s", code, body["code"], want, c.code, body)
 			}

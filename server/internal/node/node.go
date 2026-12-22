@@ -2956,9 +2956,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if p.SecretTicket != "" {
 				return nil, nodekit.ErrVisitorSecret
 			}
-			p.PlanThen = ""
+			p.PlanThen, rp.PlanThen, rp.Visitor = "", "", true
 			if n.startAgentType(p.Launcher, p.AgentType) == "claude" {
-				p.PermissionMode = proto.ModeDefault
+				p.PermissionMode, rp.PermissionMode = proto.ModeDefault, proto.ModeDefault
 			}
 		}
 		if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.ResumeSessionID, p.Cwd); isGuest {
@@ -2981,31 +2981,35 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, refusal("orchestrator_unsupported", "Orchestrator settings require an Antigravity launcher", nil)
 			}
 			s, instead, err := n.runtimeStartOn(ctx, work.runtime, rp)
-			n.noteUnisolatedVisitorStart(visitor, s, err, work.runtime.agent())
 			res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			return withInstead(res, err, instead)
 		}
 		if method == "session.start" {
 			if s, err, ok := n.startInDesktopApp(ctx, rp); ok { // a new session in Claude's desktop app (claudedesktop_new.go)
-				n.noteUnisolatedVisitorStart(visitor, s, err, "claude-desktop")
+				if err = n.noteUnisolatedVisitorStart(visitor, s, err, "claude-desktop"); err != nil {
+					s = nil
+				}
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 		}
 		if method == "session.start" && p.ResumeSessionID == "" {
 			if s, err, ok := n.startInCodexApp(ctx, rp, p.NameHint); ok { // a new chat in the Codex App (codexapp_new.go)
-				n.noteUnisolatedVisitorStart(visitor, s, err, "codex-app")
+				if err = n.noteUnisolatedVisitorStart(visitor, s, err, "codex-app"); err != nil {
+					s = nil
+				}
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 			// A runtime's launcher; on a host whose engine runs only its own launchers, any name it offers (#8140).
 			if s, instead, err, ok := n.runtimeStart(withStartHost(ctx, p.Host), rp); ok {
-				n.noteUnisolatedVisitorStart(visitor, s, err, cmp.Or(p.Launcher, p.AgentType, "runtime"))
 				res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 				return withInstead(res, err, instead)
 			}
 		}
 		if method == "session.start" {
 			if s, err, ok := n.tryStartCursorACP(ctx, p.Host, p.InPane, p.ResumeSessionID, p.Launcher, p.AgentType, rp); ok {
-				n.noteUnisolatedVisitorStart(visitor, s, err, "cursor")
+				if err = n.noteUnisolatedVisitorStart(visitor, s, err, "cursor"); err != nil {
+					s = nil
+				}
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 		}
@@ -3015,7 +3019,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ctx = withStartHost(ctx, p.Host)
 		if _, ok := engineRuntimes[n.startKind(ctx)]; ok { // the start's host is a runtime (Paseo): it is its (runtimecontrol.go)
 			s, instead, err := n.startOnEngineRuntime(ctx, rp)
-			n.noteUnisolatedVisitorStart(visitor, s, err, n.startKind(ctx))
 			res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			return withInstead(res, err, instead)
 		}
@@ -3720,7 +3723,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err != nil {
 			return nil, err
 		}
-		n.noteUnisolatedVisitorStart(p.Visitor, s, nil, cmp.Or(p.Launcher, "panes.agent"))
+		if err := n.noteUnisolatedVisitorStart(p.Visitor, s, nil, cmp.Or(p.Launcher, "panes.agent")); err != nil {
+			return nil, err
+		}
 		return map[string]any{"session_id": s.SessionID}, nil
 	case "panes.git":
 		dir, err := n.gitDirOf(ctx, p.Pane, p.WorkspaceID, p.Kind)

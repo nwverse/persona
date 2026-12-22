@@ -73,21 +73,17 @@ type guestRuntimePolicy struct {
 // owner's Claude Code setup in any of its processes (guestSettingArgs).
 const guestMeeting = assistant.GuestMeeting
 
-// guestVisitor is the runtime guest_policy.kind used to isolate a visitor full session on a caps.guest_isolation runtime.
+// guestVisitor is the runtime guest_policy.kind used to isolate a visitor session on a caps.guest_isolation runtime.
 const guestVisitor = assistant.GuestVisitor
+
+// guestVisitorAgentRoom marks beginGuestStart tokens issued for a visitor-spawned Agent (session.start) so
+// attestSessionGuest persists Visitor=true without setting RuntimeAssistant=true.
+const guestVisitorAgentRoom = "visitor_agent"
 
 // guestRuntimeKind returns the non-empty kind sent in guest_policy and registered with beginGuestStart.
 // Call validateGuestRuntimePolicy before defaulting so meeting-room kind mismatches still fail closed.
 func guestRuntimeKind(kind string) string {
 	return assistant.GuestRuntimeKind(kind)
-}
-
-type guestKey struct{}
-
-type guestStart struct {
-	tools   []string
-	kind    string
-	webRead *bool
 }
 
 // withGuest marks ctx's assistant.send as starting a guest conversation with tools.
@@ -102,27 +98,13 @@ func withGuestKind(ctx context.Context, tools []string, kind string) context.Con
 
 // withGuestSpec is withGuestKind with an explicit optional web_read setting (honored for guestMeeting only).
 func withGuestSpec(ctx context.Context, tools []string, kind string, webRead *bool) context.Context {
-	var wr *bool
-	if webRead != nil {
-		v := *webRead
-		wr = &v
-	}
-	return context.WithValue(ctx, guestKey{}, guestStart{tools: tools, kind: kind, webRead: wr})
+	return nodekit.WithGuestSpec(ctx, tools, kind, webRead)
 }
 
-func guestFrom(ctx context.Context) []string {
-	g, _ := ctx.Value(guestKey{}).(guestStart)
-	return g.tools
-}
-
-func guestKindFrom(ctx context.Context) string {
-	g, _ := ctx.Value(guestKey{}).(guestStart)
-	return g.kind
-}
-
+func guestFrom(ctx context.Context) []string   { return nodekit.GuestToolsFrom(ctx) }
+func guestKindFrom(ctx context.Context) string { return nodekit.GuestKindFrom(ctx) }
 func guestWebReadFrom(ctx context.Context) *bool {
-	g, _ := ctx.Value(guestKey{}).(guestStart)
-	return g.webRead
+	return nodekit.GuestWebReadFrom(ctx)
 }
 
 func meetingWebReadAllowed(kind string, webRead *bool) bool {
@@ -201,85 +183,59 @@ func (n *Node) assistantGuestDeleteCtx(ctx context.Context, params json.RawMessa
 	if err := n.awaitStateLoaded(ctx); err != nil {
 		return nil, err
 	}
-	var a struct {
-		Dir       string `json:"dir"`
-		SessionID string `json:"session_id"`
+	rawDir, sessionID, err := nodekit.ParseGuestDelete(params, meetingRoomDir, validID, runtimeSessionID)
+	if err != nil {
+		return nil, err
 	}
-	if err := json.Unmarshal(params, &a); err != nil || !meetingRoomDir(a.Dir) || (!validID(a.SessionID) && !runtimeSessionID(a.SessionID)) {
-		return nil, errors.New("bad room")
-	}
-	dir := n.assistantDirOf(a.Dir)
-	isRuntime := runtimeSessionID(a.SessionID)
+	dir := n.assistantDirOf(rawDir)
+	isRuntime := runtimeSessionID(sessionID)
 	transcript := ""
 	if !isRuntime {
-		transcript = n.transcriptPath(a.SessionID)
+		transcript = n.transcriptPath(sessionID)
 	}
 	var st sessionState
 	var known bool
 	if n.state != nil {
-		st, known = n.state.get(a.SessionID)
+		st, known = n.state.get(sessionID)
 	}
-	listedMatched := false
-	listedRowCwd := ""
-	revokedMatched := false
-	switch {
-	case known && n.roomState(st) && foldGuestPath(st.Cwd) == foldGuestPath(dir):
-	case known:
-		return nil, errors.New("not this meeting's room")
-	case isRuntime:
-		if n.state != nil {
-			if rk, rcwd, isRev := n.state.revokedGuestInfo(a.SessionID); isRev {
-				if rk != guestMeeting || rcwd == "" || foldGuestPath(rcwd) != foldGuestPath(dir) {
-					return nil, errors.New("not this meeting's room")
-				}
-				revokedMatched = true
+	var revokedInfo func() (string, string, bool)
+	if n.state != nil {
+		revokedInfo = func() (string, string, bool) { return n.state.revokedGuestInfo(sessionID) }
+	}
+	var listedInfo func() (string, bool, bool)
+	if n.runtimes != nil {
+		listedInfo = func() (string, bool, bool) {
+			if row, _, hasRow := n.runtimes.rowOf(sessionID); hasRow {
+				return row.Cwd, true, true
 			}
+			h, _, _ := n.runtimes.belongs(sessionID)
+			return "", false, h != nil
 		}
-		if !revokedMatched && n.runtimes != nil {
-			if row, _, hasRow := n.runtimes.rowOf(a.SessionID); hasRow {
-				if foldGuestPath(row.Cwd) != foldGuestPath(dir) {
-					return nil, errors.New("not this meeting's room")
-				}
-				listedMatched = true
-				listedRowCwd = row.Cwd
-			} else if h, _, _ := n.runtimes.belongs(a.SessionID); h != nil {
-				return nil, errors.New("not this meeting's room")
-			}
-		}
-	case !isRuntime && transcript != "" && !strings.EqualFold(filepath.Base(filepath.Dir(transcript)), claudeProjectName(dir)):
-		return nil, errors.New("not this meeting's room")
+	}
+	listedMatched, listedRowCwd, revokedMatched, err := nodekit.CheckGuestDeleteRoom(dir, guestMeeting, transcript, claudeProjectName(dir), isRuntime, known, n.roomState(st), st.Cwd, revokedInfo, listedInfo, foldGuestPath)
+	if err != nil {
+		return nil, err
 	}
 	// Claude Code writes its last lines into the transcript as it exits (the last prompt, its costs): removed before
 	// then, the file came back with the owner's last question in it (#4665). One still running is asked again.
-	n.cancelAssistantRecovery(a.SessionID)
+	n.cancelAssistantRecovery(sessionID)
 	if isRuntime {
 		if known || listedMatched || revokedMatched {
 			if n.state != nil {
-				n.state.revokeGuestWithCwd(a.SessionID, guestMeeting, cmp.Or(st.Cwd, listedRowCwd, dir))
+				n.state.revokeGuestWithCwd(sessionID, guestMeeting, cmp.Or(st.Cwd, listedRowCwd, dir))
 			}
 			if n.runtimes != nil {
-				n.runtimes.revokeGuestStartsForSession(nil, a.SessionID)
-				h, _, _ := n.runtimes.belongs(a.SessionID)
-				n.closeUnattestedRuntimeSession(context.Background(), h, a.SessionID)
+				n.runtimes.revokeGuestStartsForSession(nil, sessionID)
+				h, _, _ := n.runtimes.belongs(sessionID)
+				n.closeUnattestedRuntimeSession(context.Background(), h, sessionID)
 			}
 		}
 	} else {
-		if p := n.takeAssistant(a.SessionID); p != nil && stopAndWait([]*assistantProc{p}) > 0 {
+		if p := n.takeAssistant(sessionID); p != nil && stopAndWait([]*assistantProc{p}) > 0 {
 			return nil, errors.New("the room's process is still running")
 		}
-		if transcript != "" {
-			if err := os.Remove(transcript); err != nil && !os.IsNotExist(err) {
-				return nil, err
-			}
-			// What Claude Code keeps beside it (tool results, subagents), and its folder for the session in the profile.
-			if err := os.RemoveAll(strings.TrimSuffix(transcript, ".jsonl")); err != nil {
-				return nil, err
-			}
-			if projects := filepath.Dir(filepath.Dir(transcript)); filepath.Base(projects) == "projects" {
-				if err := os.RemoveAll(filepath.Join(filepath.Dir(projects), "session-env", a.SessionID)); err != nil {
-					return nil, err
-				}
-			}
+		if err := nodekit.RemoveClaudeTranscriptFiles(transcript, sessionID); err != nil {
+			return nil, err
 		}
 	}
 	if err := os.RemoveAll(dir); err != nil {
@@ -574,10 +530,7 @@ func (n *Node) guestOrUnloadedAssistantSockCaller(ctx context.Context, c net.Con
 	if n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
 		return true
 	}
-	if n.state == nil || n.recordsLoaded() {
-		return false
-	}
-	if !n.peerInAssistantOrRuntimeTree(c) {
+	if n.state == nil || n.recordsLoaded() || !n.peerInAssistantOrRuntimeTree(c) {
 		return false
 	}
 	if err := n.awaitStateLoaded(ctx); err != nil {
@@ -742,31 +695,19 @@ func (n *Node) visitorSettingsFile(id, cwd, configDir, settings string, personaH
 }
 
 func (n *Node) isolatedSettingsFile(id, cwd, configDir, settings string, personaHooks, visitor bool) (string, error) {
-	var user, start, ours map[string]any
-	if configDir != "" {
-		user, _ = readLauncherSettings(filepath.Join(configDir, "settings.json"), cwd, n.home)
-	}
-	if settings != "" {
-		var err error
-		if start, err = readLauncherSettings(settings, cwd, n.home); err != nil && !os.IsNotExist(err) {
-			return "", err
-		}
-	}
+	hookPath := ""
 	if personaHooks {
 		hookFile := "assistant-settings.json"
 		if visitor && !n.isAssistantSession(id) {
 			hookFile = "claude-settings.json"
 		}
-		var err error
-		if ours, err = readLauncherSettings(filepath.Join(n.dir, hookFile), cwd, n.home); err != nil && !os.IsNotExist(err) {
-			return "", err
-		}
+		hookPath = filepath.Join(n.dir, hookFile)
 	}
 	excludes := assistant.ClaudeMdExcludeFiles(cwd, n.home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
 	if visitor {
 		excludes = assistant.VisitorClaudeMdExcludeFiles(cwd, n.home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
 	}
-	b, err := nodekit.MarshalIsolatedSettings(user, start, ours, guestSettingsKeys, excludes, visitor)
+	b, err := nodekit.BuildIsolatedSettings(configDir, settings, hookPath, cwd, n.home, guestSettingsKeys, excludes, visitor, readLauncherSettings)
 	if err != nil {
 		return "", err
 	}
@@ -865,25 +806,91 @@ func (n *Node) logVisitorWithoutIsolation(id, runtime string) {
 	n.logf("%s", nodekit.VisitorUnisolatedLog(id, runtime))
 }
 
-func (n *Node) noteUnisolatedVisitorStart(visitor bool, s *proto.Session, err error, runtime string) {
+func (n *Node) noteUnisolatedVisitorStart(visitor bool, s *proto.Session, err error, runtime string) error {
 	if !visitor || err != nil || s == nil || s.SessionID == "" {
-		return
+		return err
 	}
 	if n.state != nil {
+		conflict := false
 		n.state.updateOrCreate(s.SessionID, sessionState{Cwd: s.Cwd, Launcher: s.Launcher, Visitor: true}, func(st *sessionState) bool {
-			if st.Visitor {
+			if !st.Visitor {
+				conflict = true
 				return false
 			}
-			st.Visitor = true
 			return true
 		})
+		if conflict {
+			return nodekit.ErrVisitorMismatch
+		}
 	}
 	n.logVisitorWithoutIsolation(s.SessionID, cmp.Or(runtime, s.Agent, s.Launcher, "unknown"))
+	return nil
+}
+
+func (n *Node) beginRuntimeGuestPolicy(h *runtimeConn, params map[string]any, kind string, tools []string, launcher, cwd, roomID, expectedID string, forceDefaultMode bool) *pendingGuestStart {
+	token := randHex(16)
+	pending := n.runtimes.beginGuestStart(h, token, kind, tools, launcher, cwd, roomID, expectedID)
+	policy := guestRuntimePolicy{Kind: kind, Tools: slices.Clone(tools), Cwd: cwd, StripBuiltinTools: true, IsolateOwnerSetup: true}
+	var env map[string]string
+	if forceDefaultMode {
+		env = n.guestEnvForRuntime(h)
+	}
+	nodekit.ApplyGuestPolicyParams(params, token, policy, env, forceDefaultMode)
+	return pending
+}
+
+func (n *Node) abortUnattestedGuest(ctx context.Context, h *runtimeConn, pending *pendingGuestStart, revokeKind string) {
+	if pending == nil {
+		return
+	}
+	if attestedID, ok := n.runtimes.abortGuestStartIfUnattested(pending); ok && attestedID != "" {
+		if revokeKind != "" && n.state != nil {
+			n.state.revokeGuest(attestedID, revokeKind)
+		}
+		n.closeUnattestedRuntimeSession(ctx, h, attestedID)
+	}
+}
+
+func (n *Node) verifyAttestedGuestStart(ctx context.Context, h *runtimeConn, pending *pendingGuestStart, s proto.Session, revokeKind string) error {
+	revoke := func(sid string) {
+		if revokeKind != "" && n.state != nil && sid != "" {
+			n.state.revokeGuest(sid, revokeKind)
+		}
+	}
+	attestedID, attested := n.runtimes.attestedGuestSessionOf(pending)
+	if !attested || attestedID == "" || s.SessionID == "" || s.SessionID != attestedID {
+		if id2, ok2 := n.runtimes.abortGuestStartIfUnattested(pending); ok2 && attestedID == "" {
+			attestedID = id2
+		}
+		if s.SessionID != "" {
+			if revokeKind != "" && n.state != nil {
+				if existing, exists := n.state.get(s.SessionID); !exists || existing.Guest != nil || strings.TrimSpace(existing.GuestKind) != "" || n.roomState(existing) {
+					revoke(s.SessionID)
+				}
+			}
+			n.closeUnattestedRuntimeSession(ctx, h, s.SessionID)
+		}
+		if attestedID != "" && attestedID != s.SessionID {
+			revoke(attestedID)
+			n.closeUnattestedRuntimeSession(ctx, h, attestedID)
+		}
+		return errors.New("guest session failed isolation attestation")
+	}
+	if s.PermissionMode != "" && s.PermissionMode != proto.ModeDefault {
+		revoke(s.SessionID)
+		n.closeUnattestedRuntimeSession(ctx, h, s.SessionID)
+		return errors.New("guest session escalated permission mode")
+	}
+	return nil
 }
 
 func (n *Node) visitorRuntimeTools(ctx context.Context, id string) []string {
+	return n.visitorRuntimeToolsFor(ctx, id, true)
+}
+
+func (n *Node) visitorRuntimeToolsFor(ctx context.Context, id string, asAssistant bool) []string {
 	var names []string
-	if res, err := n.discoverMCP(ctx, assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(id), Assistant: true, WithVisibility: true}); err == nil && res.Error == "" {
+	if res, err := n.discoverMCP(ctx, assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(id), Assistant: asAssistant, WithVisibility: true}); err == nil && res.Error == "" {
 		for _, tool := range res.Tools {
 			names = append(names, tool.Name)
 		}
