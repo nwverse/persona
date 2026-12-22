@@ -223,6 +223,18 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (!dest) { model.pendingXiaoYiRoute = ''; return; }
   if (dest !== 'settings_xiaoyi' && (!model.profile.id || host.navigationRestoredScope !== model.scope())) return;
   model.pendingXiaoYiRoute = '';
+  // Session and meetings resolve the addressed owner below. Other destinations operate on
+  // the current model only: neither a delayed XiaoYi receipt nor an old widget card may open
+  // another workspace or manager.
+  const card = Wire.bool(parsed, 'cardRoute');
+  const profile = Wire.text(parsed, 'profile');
+  const manager = Wire.text(parsed, 'manager');
+  if (card && (profile || manager) && !profile) return;
+  if (dest !== 'session' && dest !== 'meetings') {
+    if ((profile && profile !== model.profile.id) ||
+      (manager && (!profile || manager !== (model.profile.manager || '')))) return;
+    if (card && profile && (model.profile.manager || '') !== manager) return;
+  }
   host.closeOverlays();
   if (dest === 'usage') { host.openTokenUsage(); return; }
   if (dest === 'search') { host.openFullSearch(); return; }
@@ -232,10 +244,10 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (dest === 'agents') { host.openSpace('agents'); return; }
   if (dest === 'session') {
     const machine = Wire.text(parsed, 'machine'), session = Wire.text(parsed, 'session');
-    const profile = Wire.text(parsed, 'profile') || model.profile.id;
-    const manager = Wire.text(parsed, 'manager') || model.profile.manager;
-    if (profile && machine && session) {
-      model.openNotification(Wire.payload(['profile', 'manager', 'machine', 'session'], [profile, manager, machine, session])).catch(() => {});
+    const targetProfile = profile || (card ? '' : model.profile.id);
+    const targetManager = manager || (!card && targetProfile === model.profile.id ? model.profile.manager : '');
+    if (targetProfile && machine && session) {
+      model.openNotification(Wire.payload(['profile', 'manager', 'machine', 'session'], [targetProfile, targetManager, machine, session])).catch(() => {});
     }
     return;
   }
@@ -248,14 +260,11 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   }
   if (dest === 'todos') { host.openSpace(model.todosPageVisible() ? 'todo' : 'persona'); return; }
   if (dest === 'meetings') {
-    const targetProfile = Wire.text(parsed, 'profile');
-    const targetManager = Wire.text(parsed, 'manager');
-    if (targetManager && !targetProfile) {
-      return;
-    }
-    if (targetProfile && (model.profile.id !== targetProfile || (targetManager && model.profile.manager !== targetManager))) {
-      model.prepareShareHandoffTarget(targetProfile, targetManager).then((ok: boolean) => {
-        if (ok) host.openSpace('recordings');
+    if (manager && !profile) return;
+    if (profile && (model.profile.id !== profile || ((card || manager) && (model.profile.manager || '') !== manager))) {
+      model.prepareShareHandoffTarget(profile, manager).then((ok: boolean) => {
+        // The generic handoff treats an absent manager as the saved default, but a scoped card does not.
+        if (ok && (!card || (model.profile.id === profile && (model.profile.manager || '') === manager))) host.openSpace('recordings');
       }).catch(() => {});
       return;
     }
