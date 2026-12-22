@@ -403,8 +403,10 @@ describe("conversation sidebar task entry vs standalone Tasks entry", () => {
     expect(host.querySelector('[data-testid="tasks-panes"]')?.getAttribute("data-detail")).toBe("open");
     expect(host.querySelector('[data-testid="tasks-panes"]')?.getAttribute("data-session")).toBe("open");
     expect(host.querySelector('[data-testid="pane-chat"]')?.getAttribute("data-session")).toBe("mac/s1");
-    // The splitter between detail and Agent session remains available.
-    expect(host.querySelectorAll('.tasks-panes > [role="separator"]')).toHaveLength(1);
+    // The splitter between detail and Agent session remains available and reflects the freed 1156px room (1156 - 360 = 796).
+    const standaloneSplitter = host.querySelector<HTMLElement>('.tasks-panes > [role="separator"]')!;
+    expect(standaloneSplitter).not.toBeNull();
+    expect(standaloneSplitter.getAttribute("aria-valuemax")).toBe("796");
     expect(readTasksRailCollapsed()).toBe(false);
 
     // Switching to another task from the direction keeps standalone single-task layout.
@@ -439,7 +441,8 @@ describe("conversation sidebar task entry vs standalone Tasks entry", () => {
     expect(host.querySelector('[data-testid="tasks-standalone-page"]')).toBeNull();
     expect(readTasksRailCollapsed()).toBe(false);
 
-    // Selecting a task inside the standalone Tasks entry shows both list/workspace AND detail + Agent session.
+    // Selecting a task inside the standalone Tasks entry shows both list/workspace AND detail + Agent session,
+    // and re-measures the narrower detail host room (872 - 360 = 512).
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="mock-workspace-select-ask"]')!.click());
     await flush();
     expect(location.pathname).toBe("/tasks/t-ask");
@@ -448,20 +451,23 @@ describe("conversation sidebar task entry vs standalone Tasks entry", () => {
     expect(host.querySelector('[data-testid="task-detail-view"]')?.getAttribute("data-task-id")).toBe("t-ask");
     expect(host.querySelector('[data-testid="tasks-toggle-rail"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="pane-chat"]')?.getAttribute("data-session")).toBe("mac/s1");
+    expect(host.querySelector('.tasks-panes > [role="separator"]')?.getAttribute("aria-valuemax")).toBe("512");
 
     // Re-clicking the same task from the conversation sidebar switches to standalone (hiding the list)
-    // and Back restores the full Tasks list + detail view.
+    // and re-measures back to the full 1156px room; Back restores the full Tasks list + detail view.
     act(() => directionTaskLink("t-ask").click());
     await flush();
     expect(location.pathname + location.search).toBe("/tasks/t-ask?standalone=1");
     expect(host.querySelector('[data-testid="mock-workspace-board"]')).toBeNull();
     expect(host.querySelector('[data-testid="tasks-toggle-rail"]')).toBeNull();
+    expect(host.querySelector('.tasks-panes > [role="separator"]')?.getAttribute("aria-valuemax")).toBe("796");
 
     await moveHistory(() => history.back());
     expect(location.pathname).toBe("/tasks/t-ask");
     expect(new URLSearchParams(location.search).get("standalone")).toBeNull();
     expect(host.querySelector('[data-testid="mock-workspace-board"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="tasks-toggle-rail"]')).not.toBeNull();
+    expect(host.querySelector('.tasks-panes > [role="separator"]')?.getAttribute("aria-valuemax")).toBe("512");
   });
 
   it("omits the basic flat list pane + splitter in standalone mode, preserves standalone across refresh, and keeps basic list working from /tasks", async () => {
