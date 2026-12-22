@@ -15,10 +15,9 @@ import (
 )
 
 type scheduledDefaultsRoutingHost struct {
-	Host
+	hostSK
 	mu          sync.Mutex
 	workoutRef  assistantwire.SessionRef
-	sessions    map[string]proto.Session
 	started     []TaskExecution
 	sourceSends []string
 }
@@ -35,13 +34,7 @@ func (h *scheduledDefaultsRoutingHost) CheckSpaceTaskCwd(_ context.Context, _, _
 	return nil
 }
 
-func (h *scheduledDefaultsRoutingHost) TaskKnowledge(context.Context) (string, bool) {
-	return "", false
-}
-
 func (h *scheduledDefaultsRoutingHost) GateRun(context.Context, Task) error { return nil }
-
-func (h *scheduledDefaultsRoutingHost) RetargetFormerMainTask(context.Context, *Task, *ScheduleRun) {}
 
 func (h *scheduledDefaultsRoutingHost) PrepareWorkoutRun(_ context.Context, t Task) (Task, WorkoutRouting, error) {
 	h.mu.Lock()
@@ -52,15 +45,6 @@ func (h *scheduledDefaultsRoutingHost) PrepareWorkoutRun(_ context.Context, t Ta
 	}
 	t.MachineID, t.SessionID = ref.MachineID, ref.SessionID
 	return t, DailyWorkoutRouting(nil), nil
-}
-
-func (h *scheduledDefaultsRoutingHost) Session(_ context.Context, machine, sid string) (proto.Session, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if s, ok := h.sessions[machine+"/"+sid]; ok {
-		return s, true
-	}
-	return proto.Session{}, false
 }
 
 func (h *scheduledDefaultsRoutingHost) DirectionTaskPrompt(_ context.Context, t Task, due, now time.Time, loc *time.Location, manual, kb bool) string {
@@ -77,20 +61,6 @@ func (h *scheduledDefaultsRoutingHost) ValidateTaskSelections(context.Context, s
 
 func (h *scheduledDefaultsRoutingHost) ClearConversationOriginDevice(string) {}
 
-func (h *scheduledDefaultsRoutingHost) Call(ctx context.Context, device, method string, params, out any) error {
-	if method == assistantwire.DeviceAssistantSend {
-		h.mu.Lock()
-		if m, ok := params.(map[string]any); ok {
-			if sid, _ := m["session_id"].(string); sid != "" {
-				h.sourceSends = append(h.sourceSends, sid)
-			}
-		}
-		h.mu.Unlock()
-		return nil
-	}
-	return h.Host.Call(ctx, device, method, params, out)
-}
-
 func (h *scheduledDefaultsRoutingHost) StartTaskConversation(_ context.Context, _ Task, _ string, ex TaskExecution, _ string) (proto.Session, error) {
 	h.mu.Lock()
 	h.started = append(h.started, ex)
@@ -100,18 +70,14 @@ func (h *scheduledDefaultsRoutingHost) StartTaskConversation(_ context.Context, 
 
 func (h *scheduledDefaultsRoutingHost) ScheduledWake(string, time.Time)              {}
 func (h *scheduledDefaultsRoutingHost) TitleFixed(string, string, time.Time, string) {}
-func (h *scheduledDefaultsRoutingHost) Muted(string, string) bool                    { return false }
-func (h *scheduledDefaultsRoutingHost) ExitRedact(context.Context, string, string, string) bool {
-	return false
+func (h *scheduledDefaultsRoutingHost) ScheduledTodoSnapshot(context.Context, Task, ScheduleRun) (ScheduleTodoSnapshot, bool) {
+	return ScheduleTodoSnapshot{}, false
 }
-func (h *scheduledDefaultsRoutingHost) WaitKey(string, string, proto.Session) string {
-	return "wait-key"
-}
-func (h *scheduledDefaultsRoutingHost) ScheduleFailureTarget(context.Context, Task) (string, bool) {
-	return "", false
-}
+func (h *scheduledDefaultsRoutingHost) TaskOwnOrigin(context.Context, Task) bool { return false }
+func (h *scheduledDefaultsRoutingHost) NewGuestSessionID() string                { return "guest-workout" }
+func (h *scheduledDefaultsRoutingHost) SendUnknown(error) bool                   { return false }
 
-func scheduledDefaultsDispatchFixture(t *testing.T) (*Component, *scheduledDefaultsRoutingHost) {
+func scheduledDefaultsDispatchFixture(t *testing.T) (*Component, *hubST, *scheduledDefaultsRoutingHost) {
 	t.Helper()
 	f := newFakeHubST().withMachine()
 	f.launcherList = []proto.Launcher{
@@ -120,6 +86,7 @@ func scheduledDefaultsDispatchFixture(t *testing.T) (*Component, *scheduledDefau
 		{Name: "workout-cli", Source: "zshrc", Agent: "codex"},
 	}
 	base := newTestServiceSK(t, f)
+	h := &scheduledDefaultsRoutingHost{}
 	f.answerNode(assistantwire.DeviceLaunchersModels, func(_ string, raw json.RawMessage) (any, error) {
 		var req struct{ Name string }
 		_ = json.Unmarshal(raw, &req)
@@ -135,18 +102,29 @@ func scheduledDefaultsDispatchFixture(t *testing.T) (*Component, *scheduledDefau
 			return proto.LauncherModels{}, nil
 		}
 	})
+	f.answerNode(assistantwire.DeviceAssistantSend, func(_ string, raw json.RawMessage) (any, error) {
+		var req struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		if req.SessionID != "" {
+			h.mu.Lock()
+			h.sourceSends = append(h.sourceSends, req.SessionID)
+			h.mu.Unlock()
+		}
+		return map[string]any{"ok": true}, nil
+	})
 	setModel(t, base, "assistant", assistantwire.ModelBinding{Provider: "launcher.main-cli", Model: "main-model", Effort: "high"})
 	putTierProfiles(t, base, "economy", map[string]models.ModelTier{
 		"fast": {Launcher: "sched-cli", Model: "tier-model", Effort: "low"},
 	}, nil)
-	h := &scheduledDefaultsRoutingHost{Host: base.host, sessions: map[string]proto.Session{}}
-	base.host = h
-	return base, h
+	base.host.(*hostST).serviceHostStub = serviceHostStub{h}
+	return base, f, h
 }
 
 func TestScheduleDefaultAndWorkoutDefaultRuntimeRouting(t *testing.T) {
 	ctx := t.Context()
-	c, h := scheduledDefaultsDispatchFixture(t)
+	c, f, h := scheduledDefaultsDispatchFixture(t)
 	now := time.Now().UTC()
 
 	followup := Task{ID: "fu_modeless", Title: "Check status", Prompt: "Check status", Repeat: RepeatOnce, At: now, Enabled: true}
@@ -198,9 +176,9 @@ func TestScheduleDefaultAndWorkoutDefaultRuntimeRouting(t *testing.T) {
 
 	// 3. End-to-end dispatch: workout with an existing Health chat on main-cli (no matching pick) must NOT silently
 	//    continue on main-cli; it starts a Health conversation on workout-cli/workout-model instead.
+	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "health-main-chat", Launcher: "main-cli", Model: "main-model", Space: identity.SpaceHealth})
 	h.mu.Lock()
 	h.workoutRef = assistantwire.SessionRef{MachineID: "server", SessionID: "health-main-chat"}
-	h.sessions["server/health-main-chat"] = proto.Session{MachineID: "server", SessionID: "health-main-chat", Launcher: "main-cli", Model: "main-model", Space: identity.SpaceHealth}
 	h.mu.Unlock()
 
 	res := c.runTaskOnce(workout, now, now, false, false, 0, &scheduledDispatchTracker{ctx: ctx})
@@ -221,9 +199,9 @@ func TestScheduleDefaultAndWorkoutDefaultRuntimeRouting(t *testing.T) {
 	// 4. When the existing Health chat already carries a matching model_pick, the workout report continues in it.
 	seeded := proto.Session{MachineID: "server", SessionID: "health-workout-chat", Launcher: "workout-cli", Model: "workout-model", Effort: "medium", Space: identity.SpaceHealth}
 	c.host.Models().KeepStartPick(ctx, &seeded, "workout-cli", "workout-model", "medium", "", "", true)
+	f.setSessions("server", seeded)
 	h.mu.Lock()
 	h.workoutRef = assistantwire.SessionRef{MachineID: "server", SessionID: "health-workout-chat"}
-	h.sessions["server/health-workout-chat"] = seeded
 	h.started = nil
 	h.sourceSends = nil
 	h.mu.Unlock()
