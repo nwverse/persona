@@ -39,6 +39,16 @@ function filesAvailable(context: common.Context, envelope: ShareHandoffEnvelope)
     [context.filesDir, context.cacheDir]);
 }
 
+interface StageOutcome {
+  staged: boolean;
+  reconcileToken?: string;
+}
+
+interface ClaimOutcome {
+  claim?: ShareHandoffClaim;
+  reconcileToken?: string;
+}
+
 /**
  * Persist a confirmed ShareExtension handoff envelope into the multi-process SQLite WAL store
  * so EntryAbility picks it up cleanly on cold start or foreground transition.
@@ -50,27 +60,43 @@ export async function stageShareHandoff(
   if (!context || !envelope || !envelope.token) return false;
   try {
     const serialized = serializeShareHandoffEnvelope(envelope);
-    return await widgetSharedStore.update<boolean>(
-      context,
-      HANDOFF_KEYS,
-      (current: Record<string, string>): WidgetStoreMutation<boolean> => {
-        const now = Date.now();
-        const writes: Record<string, string> = {};
-        const raw = current[SHARE_HANDOFF_WAL_KEY] || '';
-        const pending = parseShareHandoffEnvelope(raw, now);
-        const consumed = parseConsumedHandoffTokens(current[SHARE_HANDOFF_CONSUMED_KEY], now);
-        const next = parseShareHandoffEnvelope(serialized, now);
-        writes[SHARE_HANDOFF_CONSUMED_KEY] = serializeConsumedHandoffTokens(consumed);
-        if (raw && !pending) writes[SHARE_HANDOFF_WAL_KEY] = '';
-        // Never replace another live review or revive a consumed token.
-        if (!next || pending || consumed.some((entry: ConsumedHandoffToken): boolean => entry.token === next.token) ||
-          !filesAvailable(context, next)) return { writes: writes, result: false };
-        writes[CLAIM_KEY] = '';
-        writes[SHARE_HANDOFF_WAL_KEY] = serializeShareHandoffEnvelope(next);
-        return { writes: writes, result: true };
-      },
-      SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true
-    );
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const outcome = await widgetSharedStore.update<StageOutcome>(
+        context,
+        HANDOFF_KEYS,
+        (current: Record<string, string>): WidgetStoreMutation<StageOutcome> => {
+          const now = Date.now();
+          const writes: Record<string, string> = {};
+          const raw = current[SHARE_HANDOFF_WAL_KEY] || '';
+          const pending = parseShareHandoffEnvelope(raw, now);
+          const consumed = parseConsumedHandoffTokens(current[SHARE_HANDOFF_CONSUMED_KEY], now);
+          const next = parseShareHandoffEnvelope(serialized, now);
+          if (leaseDeadline(current) > now) return { writes: writes, result: { staged: false } };
+          if (raw && !pending) {
+            const expired = parseShareHandoffEnvelope(raw, now, true);
+            if (expired && expired.targetProfileId &&
+              !consumed.some((entry: ConsumedHandoffToken): boolean => entry.token === expired.token)) {
+              return { writes: writes, result: { staged: false, reconcileToken: expired.token } };
+            }
+            writes[SHARE_HANDOFF_WAL_KEY] = '';
+          }
+          writes[SHARE_HANDOFF_CONSUMED_KEY] = serializeConsumedHandoffTokens(consumed);
+          // Never replace another live review or revive a consumed token.
+          if (!next || pending || consumed.some((entry: ConsumedHandoffToken): boolean => entry.token === next.token) ||
+            !filesAvailable(context, next)) return { writes: writes, result: { staged: false } };
+          writes[CLAIM_KEY] = '';
+          writes[SHARE_HANDOFF_WAL_KEY] = serializeShareHandoffEnvelope(next);
+          return { writes: writes, result: { staged: true } };
+        },
+        SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true
+      );
+      if (outcome.reconcileToken) {
+        if (await cancelShareHandoff(context, outcome.reconcileToken) === 'retry') return false;
+        continue;
+      }
+      return outcome.staged;
+    }
+    return false;
   } catch (_) {
     return false;
   }
@@ -216,34 +242,41 @@ export async function claimPendingShareHandoff(
 ): Promise<ShareHandoffClaim | undefined> {
   if (!context) return undefined;
   try {
-    return await widgetSharedStore.update<ShareHandoffClaim | undefined>(context, HANDOFF_KEYS,
-      (current: Record<string, string>): WidgetStoreMutation<ShareHandoffClaim | undefined> => {
+    const outcome = await widgetSharedStore.update<ClaimOutcome>(context, HANDOFF_KEYS,
+      (current: Record<string, string>): WidgetStoreMutation<ClaimOutcome> => {
         const writes: Record<string, string> = {};
         const now = Date.now();
-        const envelope = parseShareHandoffEnvelope(current[SHARE_HANDOFF_WAL_KEY], now);
-        if (envelope && expectedToken && expectedToken !== envelope.token) return { writes: writes, result: undefined };
+        const raw = current[SHARE_HANDOFF_WAL_KEY] || '';
+        const envelope = parseShareHandoffEnvelope(raw, now);
+        if (envelope && expectedToken && expectedToken !== envelope.token) return { writes: writes, result: {} };
         const deadline = leaseDeadline(current);
         if (deadline > now) {
           if (envelope) reader?.retryAt(deadline);
-          return { writes: writes, result: undefined };
+          return { writes: writes, result: {} };
         }
         const consumed = parseConsumedHandoffTokens(current[SHARE_HANDOFF_CONSUMED_KEY], now);
         if (!envelope || consumed.some((entry: ConsumedHandoffToken): boolean => entry.token === envelope.token) ||
           !filesAvailable(context, envelope)) {
+          const evicting = envelope || parseShareHandoffEnvelope(raw, now, true);
+          if (evicting && evicting.targetProfileId &&
+            !consumed.some((entry: ConsumedHandoffToken): boolean => entry.token === evicting.token)) {
+            // Reconcile any committed persona.db receipt BEFORE evicting the expired/unreadable WAL.
+            return { writes: writes, result: { reconcileToken: evicting.token } };
+          }
           if (current[SHARE_HANDOFF_WAL_KEY]) writes[SHARE_HANDOFF_WAL_KEY] = '';
           if (current[CLAIM_KEY]) writes[CLAIM_KEY] = '';
           if (current[SHARE_HANDOFF_CONSUMED_KEY]) writes[SHARE_HANDOFF_CONSUMED_KEY] = serializeConsumedHandoffTokens(consumed);
-          return { writes: writes, result: undefined };
+          return { writes: writes, result: {} };
         }
         // An unpaired or Demo launch must not leave a default review for a later account.
         if (!envelope.targetProfileId) {
           writes[SHARE_HANDOFF_WAL_KEY] = '';
           writes[CLAIM_KEY] = '';
-          if (!reader || !reader.profileId || reader.profileId === 'demo') return { writes: writes, result: undefined };
+          if (!reader || !reader.profileId || reader.profileId === 'demo') return { writes: writes, result: {} };
           envelope.targetProfileId = reader.profileId;
           envelope.targetManagerId = reader.managerId;
           const bound = serializeShareHandoffEnvelope(envelope);
-          if (!parseShareHandoffEnvelope(bound, now)) return { writes: writes, result: undefined };
+          if (!parseShareHandoffEnvelope(bound, now)) return { writes: writes, result: {} };
           writes[SHARE_HANDOFF_WAL_KEY] = bound;
         }
         const until = Math.min(now + CLAIM_MS, envelope.expiresAtMs);
@@ -264,8 +297,13 @@ export async function claimPendingShareHandoff(
           acknowledge: (): Promise<boolean> => finish(true),
           release: (): Promise<boolean> => finish(false)
         };
-        return { writes: writes, result: claim };
+        return { writes: writes, result: { claim: claim } };
       }, SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true);
+    if (outcome.reconcileToken) {
+      await cancelShareHandoff(context, outcome.reconcileToken);
+      return undefined;
+    }
+    return outcome.claim;
   } catch (_) {
     return undefined;
   }

@@ -624,8 +624,10 @@ test('cancelShareHandoff reserves a cancel lease before reading receipts and ter
   const receiptScope = JSON.stringify(['hub-1', '']);
   await new ChatDraftStore(localStore).saveShare('main', Object.assign(new ChatDraft(), { text: 'Saved', revision: 'r1' }),
     receiptScope, 'expired-receipted', now + 60000);
-  assert.equal(await store.cancelShareHandoff(ctx, 'expired-receipted'), 'delivered');
+  // Running claimPendingShareHandoff BEFORE cancelShareHandoff must still reconcile the receipt as delivered!
+  assert.equal(await store.claimPendingShareHandoff(ctx, '', reader), undefined);
   assert.equal(wal(), '');
+  assert.equal(await store.cancelShareHandoff(ctx, 'expired-receipted'), 'delivered');
 
   // 3. Cancellation lease blocks concurrent reader claims while persona.db is being checked.
   const raced = { ...envelope('raced-cancel'), targetProfileId: 'hub-1', targetManagerId: '' };
