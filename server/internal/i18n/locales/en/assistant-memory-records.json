@@ -1,0 +1,7 @@
+{
+  "invalid": "That memory request is invalid.",
+  "gone": "This memory is no longer available in this space.",
+  "changed": "This memory changed. Open it again before making changes.",
+  "unavailable": "The memory source is unavailable. Try again later.",
+  "read_only": "This memory is managed by its source and cannot be changed here."
+}

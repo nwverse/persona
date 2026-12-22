@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -101,10 +103,20 @@ type memorySourcesTracker struct {
 	now             func() time.Time
 	caller          func(extension string) memoryCaller
 	procGen         func(*hubExtension) uint64
+	policyRevision  uint64
 
 	// methodMu guards optional-method downgrades and confirmations, keyed by process generation.
 	methodMu    sync.Mutex
 	methodCache map[memoryMethodCacheKey]memoryMethodCacheState
+}
+
+func (t *memorySourcesTracker) fence(revision uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if revision > t.policyRevision {
+		t.entries = nil
+		t.policyRevision = revision
+	}
 }
 
 func (t *memorySourcesTracker) procGeneration(hp *hubExtension) uint64 {
@@ -256,7 +268,9 @@ func (ps *extensions) memorySourcesConfigChanged(c extension.Change) {
 }
 
 // MemorySourcesGeneration is the extensions' generation: a different one means a cached read may be out of date.
-func (h *Manager) MemorySourcesGeneration() uint64 { return memorySourceGeneration.Load() }
+func (h *Manager) MemorySourcesGeneration() uint64 {
+	return memorySourceGeneration.Load() + memorypurge.Revision()
+}
 
 // OnMemorySourcesChanged registers a non-blocking callback invoked whenever a running memory extension reports a
 // live data mutation via the "memory.changed" event so downstream caches can refresh immediately without waiting
@@ -353,12 +367,39 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *wi
 		return nil
 	}
 	ps := h.extensions
+	st := memorypurge.StoreOf(h.store)
+	var ledger assistantwire.PurgeLedger
+	if st != nil {
+		// Record even currently disabled installations before consulting
+		// the fence. The registry's live generation is checked again below.
+		if err := memorypurge.Register(ctx, st, h.memoryPurgeInventory()); err != nil {
+			return []MemorySourceRead{{Err: memorypurge.ErrUnavailable}}
+		}
+		var err error
+		ledger, err = memorypurge.Load(ctx, st)
+		if err != nil {
+			return []MemorySourceRead{{Err: err}}
+		}
+	}
+	generation := h.MemorySourcesGeneration()
+	ps.memory.fence(memorypurge.Revision())
 	targeted := scene != nil || ps.memory.takeTargeted()
 	now := ps.memory.clock()
 	var out []MemorySourceRead
 	for _, src := range ps.reg.MemorySources() {
 		if !src.On {
 			continue
+		}
+		if st != nil {
+			targets := memoryPurgeTargets(ps.reg.Snapshot(src.Extension))
+			allowed := slices.ContainsFunc(targets, func(target assistantwire.PurgeTarget) bool {
+				return target.Dataset == src.Contribution && slices.Contains(ledger.Installations, target) &&
+					!memorypurge.TargetBlocked(ledger, target)
+			})
+			if !allowed {
+				out = append(out, MemorySourceRead{Extension: src.Extension, Contribution: src.Contribution, Err: memorypurge.ErrRevoked})
+				continue
+			}
 		}
 		key := memorySourceKey{extension: src.Extension, contribution: src.Contribution}
 		hp := ps.get(src.Extension)
@@ -398,6 +439,9 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *wi
 				src.Extension, memoryDropsSummary(r.Drops))
 		}
 		out = append(out, r)
+	}
+	if st != nil && (generation != h.MemorySourcesGeneration() || memorypurge.Check(ctx, st, ledger.Epoch) != nil) {
+		return []MemorySourceRead{{Err: memorypurge.ErrRevoked}}
 	}
 	return out
 }

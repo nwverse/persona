@@ -13,6 +13,8 @@ import { remember, searches } from "./cache";
 import { EmptyDetail, EntryDetail } from "./KBDetail";
 import { ListPane } from "./KBList";
 import { KnowledgeMap } from "./KnowledgeMap";
+import { MEMORY_RECORDS_KIND } from "./KnowledgeKinds";
+import { MemoryRecordsPage } from "./MemoryRecords";
 
 export function Knowledge({ kind, id, onToggleSidebar }: { kind?: string; id?: string; onToggleSidebar: () => void }) {
   const detailOpen = Boolean(kind && id);
@@ -49,6 +51,7 @@ export function Knowledge({ kind, id, onToggleSidebar }: { kind?: string; id?: s
 
   // /kb/map: the knowledge map (topics and projects as a mind map), a page of its own.
   if (kind === "map") return <KnowledgeMap onToggleSidebar={onToggleSidebar} />;
+  if (kind === MEMORY_RECORDS_KIND) return <MemoryRecordsPage project={id} onToggleSidebar={onToggleSidebar} />;
 
   const fallback = first?.listKind === listKind && kindOf(first.entry.kind) === listKind ? first.entry : undefined;
   const shown = detailOpen ? { kind: kind!, id: id! } : split ? fallback : undefined;

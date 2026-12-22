@@ -26,7 +26,9 @@ const methodSkillsImport = "skills.import"
 
 type skillImportInput struct {
 	assistantskills.ImportRequest
-	Environment string `json:"environment,omitempty"`
+	Environment     string `json:"environment,omitempty"`
+	ReflectProject  string `json:"reflect_project,omitempty"`
+	ReflectProposal string `json:"reflect_proposal,omitempty"`
 }
 
 type skillImportOutput struct {
@@ -60,10 +62,10 @@ func (c *Component) skillImportTargetFor(ctx context.Context, explicitMachine st
 	if id == "" {
 		id = assistantwire.AssistantID
 	}
-	cwd := c.host.AssistantCwd(d)
+	cwd, rel := c.host.AssistantPaths(d)
 	scope := id + "\x00" + machine
 	sum := sha256.Sum256([]byte(scope + "\x00" + cwd))
-	return skillImportTarget{machine, d.Name, c.host.AssistantRel(), cwd, scope, hex.EncodeToString(sum[:])}, nil
+	return skillImportTarget{machine, d.Name, rel, cwd, scope, hex.EncodeToString(sum[:])}, nil
 }
 
 func skillProvenanceScope(target skillImportTarget) string {
@@ -102,6 +104,11 @@ func (c *Component) ImportSkill(w http.ResponseWriter, r *http.Request) {
 	if decoder.Decode(new(any)) != io.EOF || len(in.Archive) > assistantskills.MaxImportZIP ||
 		!validSkillImport(in) {
 		apierr.WriteCode(w, http.StatusBadRequest, "skill_import_request", errors.New("skill_import_request"))
+		return
+	}
+	in, err = c.resolveReflectImport(r.Context(), in)
+	if err != nil {
+		writeSkillImportError(w, err)
 		return
 	}
 	pStore, hasProv := provenance.StoreOf(c.host.Store())
@@ -163,10 +170,14 @@ func (c *Component) recordImportProvenance(ctx context.Context, target skillImpo
 				out.Name, len(in.Archive), db.ArtifactSkillArchiveMaxRawBytes)
 			return
 		}
+		note := "skill_import install"
+		if in.ReflectProposal != "" {
+			note += " from memory proposal " + in.ReflectProposal
+		}
 		req := provenance.NewWriteRequest(
 			assistantwire.ArtifactKindSharedSkill, provScope, out.Name, source,
 			base64.StdEncoding.EncodeToString(in.Archive),
-		).WithAuthor(author).WithMachine(wireids.MachineID(target.machine)).WithSessionRef(sessionRef).WithNote("skill_import install")
+		).WithAuthor(author).WithMachine(wireids.MachineID(target.machine)).WithSessionRef(sessionRef).WithNote(note)
 		if _, err := record(ctx, pStore, req); err != nil {
 			c.host.Logf("provenance: record skill install %s: %v", out.Name, err)
 		}
@@ -282,11 +293,29 @@ func validSkillImport(in skillImportInput) bool {
 	if in.ExpectedName != "" {
 		return false
 	}
+	if in.ReflectProject != "" || in.ReflectProposal != "" {
+		return in.ReflectProject != "" && in.ReflectProposal != "" && len(in.ReflectProject) <= 256 && len(in.ReflectProposal) <= 256 && len(in.Archive) == 0 && (in.Op == "preview" || in.Op == "install")
+	}
 	switch in.Op {
 	case "preview", "install", "cancel", "undo", "status":
 		return true
 	}
 	return false
+}
+
+func (c *Component) resolveReflectImport(ctx context.Context, in skillImportInput) (skillImportInput, error) {
+	if in.ReflectProposal == "" {
+		return in, nil
+	}
+	p, err := c.host.ReflectSkill(ctx, in.ReflectProject, in.ReflectProposal)
+	if err != nil || string(p.ID) != in.ReflectProposal || p.Project != in.ReflectProject {
+		return in, &rpc.Error{Code: "skill_import_changed", Message: "skill_import_changed"}
+	}
+	in.Archive, err = reflectArchive(p)
+	if err != nil || len(in.Archive) > assistantskills.MaxImportZIP {
+		return in, &rpc.Error{Code: "skill_import_changed", Message: "skill_import_changed"}
+	}
+	return in, nil
 }
 
 // The HTTP and MCP entry points share target locking, node calls and error handling.
@@ -308,6 +337,12 @@ func (c *Component) runSkillImport(ctx context.Context, before skillImportTarget
 	}
 	if target != before || (in.Op != "preview" && in.Environment != target.environment) {
 		return empty, &rpc.Error{Code: "skill_environment_changed", Message: "skill_environment_changed"}
+	}
+	if in.ReflectProposal != "" {
+		current, resolveErr := c.resolveReflectImport(ctx, in)
+		if resolveErr != nil || sha256.Sum256(current.Archive) != sha256.Sum256(in.Archive) {
+			return empty, &rpc.Error{Code: "skill_import_changed", Message: "skill_import_changed"}
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

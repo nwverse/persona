@@ -400,6 +400,7 @@ func (s *Store) commitIngest(c *Chat, lines []ingestLine, receipts archiveDelta[
 		return err
 	}
 	incoming := protectedEntity(c, &c.Tagging, current, false)
+	archiveChatFields.compose(incoming, current)
 	in.Meta, err = json.MarshalIndent(incoming, "", "  ")
 	if err != nil {
 		return err

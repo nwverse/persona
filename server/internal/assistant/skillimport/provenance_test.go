@@ -132,6 +132,9 @@ func (h *skillProvHost) Store() platform.Store { return h.pStore }
 func (h *skillProvHost) AssistantRel() string {
 	return path.Join(compat.StateDir, identity.AssistantDirName(h.id))
 }
+func (h *skillProvHost) AssistantPaths(d assistantwire.Device) (string, string) {
+	return h.AssistantCwd(d), h.AssistantRel()
+}
 
 func buildTestSkillZIP(t *testing.T, name, body string) []byte {
 	t.Helper()
@@ -290,6 +293,55 @@ func TestSkillImportRealImporterProvenanceGuardAndRollback(t *testing.T) {
 	toolArtID := assistantwire.BuildProvenanceArtifactID(assistantwire.ArtifactKindSharedSkill, skillScope, "tool-skill")
 	if vers := pStore.versions[toolArtID]; len(vers) != 1 || vers[0].Source != assistantwire.ProvenanceSourceOwnerManual || vers[0].Author != "skill_import_tool" {
 		t.Fatalf("tool install provenance = %+v", vers)
+	}
+
+	// A reflected procedure goes through the same importer, approval card and artifact journal. Preview and
+	// rejection leave the disk and provenance untouched, and an obsolete source cannot be installed.
+	h.reflectProposal = assistantwire.MemoryReflectProposal{ID: "reflect-test", Project: "example-project", Kind: assistantwire.MemoryReflectProposalKindSkill,
+		Status: assistantwire.MemoryReflectProposalStatusPending, Sop: &assistantwire.MemoryReflectSOP{Procedure: assistantwire.MemoryReflectProcedure{
+			Preconditions: []string{"A reproducible failure"}, Steps: []string{"Run the focused check"}, Success: "The check passes", Exceptions: []string{"Stop on failure"}, Permissions: []string{}, Rollback: "Revert the change", Regression: "Repeat the check",
+		}}}
+	const draft = `"reflect_project":"example-project","reflect_proposal":"reflect-test"`
+	previewRaw, err := c.Tool(t.Context(), "server", "sess-tool", json.RawMessage(`{"op":"preview",`+draft+`}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preview skillImportOutput
+	if err := json.Unmarshal([]byte(previewRaw), &preview); err != nil || preview.Status != "previewed" {
+		t.Fatalf("reflect preview = %+v, %v", preview, err)
+	}
+	reflectArtID := assistantwire.BuildProvenanceArtifactID(assistantwire.ArtifactKindSharedSkill, skillScope, preview.Name)
+	installedSkill := filepath.Join(userSkillsDir, preview.Name, "SKILL.md")
+	assertUninstalled := func() {
+		t.Helper()
+		if _, err := os.Stat(installedSkill); !errors.Is(err, os.ErrNotExist) || len(pStore.versions[reflectArtID]) != 0 {
+			t.Fatalf("unapproved reflect draft affected disk or provenance: %v", err)
+		}
+	}
+	assertUninstalled()
+	install := json.RawMessage(`{"op":"install",` + draft + `,"reference":"` + preview.Reference + `","environment":"` + preview.Environment + `"}`)
+	deny := false
+	h.answer = proto.Resolution{Allow: &deny}
+	if _, err := c.Tool(t.Context(), "server", "sess-tool", install); err != nil {
+		t.Fatal(err)
+	}
+	assertUninstalled()
+	h.answer = proto.Resolution{Allow: &allow}
+	h.reflectProposal.Status = assistantwire.MemoryReflectProposalStatusObsolete
+	if _, err := c.Tool(t.Context(), "server", "sess-tool", install); err == nil {
+		t.Fatal("obsolete proposal installed")
+	}
+	assertUninstalled()
+	h.reflectProposal.Status = assistantwire.MemoryReflectProposalStatusPending
+	if _, err := c.Tool(t.Context(), "server", "sess-tool", install); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := os.ReadFile(installedSkill)
+	if err != nil || !bytes.Contains(manifest, []byte("example-project")) || !bytes.Contains(manifest, []byte("reflect-test")) {
+		t.Fatalf("installed skill lost scope or proposal reference: %v", err)
+	}
+	if vers := pStore.versions[reflectArtID]; len(vers) != 1 || vers[0].Source != assistantwire.ProvenanceSourceOwnerManual || vers[0].ContentText == "" {
+		t.Fatalf("approved reflect skill provenance = %+v", vers)
 	}
 }
 

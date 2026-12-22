@@ -9,7 +9,6 @@ import {
   groupResults,
   hitView,
   KIND_TITLE,
-  LIST_KINDS,
   projectInfo,
   recordingKindTag,
   rowTags,
@@ -42,6 +41,7 @@ import {
 } from "./recording-delete";
 import { Badges, Card, importedNotesLabel, KBIcon, KIND_ICON, Marked, onPlainClick, SectionTitle, Tile, TonePill } from "./KBParts";
 import { t } from "../../i18n";
+import { knowledgeKindTitle, useKnowledgeKinds } from "./KnowledgeKinds";
 
 /** Rows drawn at once in a section; more on "Show more" (people run to thousands). */
 const PAGE = 150;
@@ -100,6 +100,7 @@ export function ListPane({
   const [searchError, setSearchError] = useState("");
   const [searchRetry, setSearchRetry] = useState(0);
   const q = query.trim();
+  const kinds = useKnowledgeKinds();
 
   useEffect(() => {
     setSearchError("");
@@ -310,7 +311,7 @@ export function ListPane({
                 {/* Each kind is a page of its own (its route): links, the current one marked aria-current, not a tab bar
                     (#24539). */}
                 <nav aria-label={t("knowledge-kblist.kinds")} className="flex min-w-0 flex-1 flex-wrap gap-1">
-                  {LIST_KINDS.map((k) => {
+                  {kinds.map((k) => {
                     const on = k === kind;
                     return (
                       <a
@@ -323,7 +324,7 @@ export function ListPane({
                           on ? "bg-ink text-surface" : "bg-field text-ink-2 hover:bg-hover-2 hover:text-ink",
                         )}
                       >
-                        {KIND_TITLE[k]}
+                        {knowledgeKindTitle(k)}
                       </a>
                     );
                   })}

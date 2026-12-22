@@ -2733,7 +2733,7 @@
   },
   {
     "name": "skill_import",
-    "description": "Import a user-requested skill ZIP through Persona's existing Settings importer. First preview the base64-encoded archive (up to 4 MiB compressed); returns validated metadata, a short-lived reference and environment. Then install with the same archive, reference and environment. Installation and undo wait for the user's own permission card showing the validated skill and target computer; never approve for the user. The target is the current assistant's configured personal computer, never a model-chosen path or machine. Skills are shared by assistants using that computer account and load in new conversations; an existing conversation is not guaranteed to refresh. Same-name skills are never overwritten. ZIP inspection does not run scripts or treat skill instructions as authorization. Use status with the original reference and environment after a lost/uncertain response, before any retry: it records previewed, installed or undone and recovers the undo receipt. Status is an operation receipt, not a live inventory; receipts expire after ten minutes or a computer restart. If unavailable, inspect Settings \u003e Skills instead of assuming failure. Cancel discards an unused preview. Undo takes an installed receipt, refuses edited/replaced files and retains recovery data. No URL download, repository clone, arbitrary path write or arbitrary skill removal is provided. An older computer may require a Persona update.",
+    "description": "Import a user-requested skill through Persona's existing Settings importer. Preview a base64 ZIP (up to 4 MiB compressed) or a current pending project memory proposal; returns validated metadata, a short-lived reference and environment. Install with the same input, reference and environment. Installation and undo wait for the user's permission card showing the validated skill and target computer; never approve for the user. The target is the assistant's configured personal computer. Skills are shared by assistants using that account and load in new conversations. Same-name skills are never overwritten. Preview runs no scripts and grants no permissions. Use status with the original reference and environment after an uncertain response, before retrying: it records previewed, installed or undone and recovers the undo receipt. Receipts expire after ten minutes or a computer restart. If unavailable, inspect Settings \u003e Skills. Cancel discards an unused preview. Undo takes an installed receipt, refuses edited/replaced files and retains recovery data. An older computer may require a Persona update.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
@@ -2754,7 +2754,17 @@
         "archive": {
           "type": "string",
           "maxLength": 5592408,
-          "description": "Base64 ZIP bytes, required only for preview and install. Supply identical bytes for both; do not put secrets in the archive."
+          "description": "Identical base64 ZIP for preview and install, unless importing a pending proposal. No secrets."
+        },
+        "reflect_project": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "The proposal's project slug, supplied with reflect_proposal instead of archive."
+        },
+        "reflect_proposal": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Pending memory proposal ID. Use the same project and ID for preview and install."
         },
         "reference": {
           "type": "string",
