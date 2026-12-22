@@ -33,7 +33,6 @@ export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, p
   const items = useMemo<MenuItem[]>(() => {
     const out: MenuItem[] = [];
     for (const id of projected.addMenuOrder) {
-      if (staged && id !== AGENTS_DIR_NEW_AGENT) continue;
       if (id === AGENTS_DIR_NEW_AGENT) {
         out.push(
           // projected core/agents.directory-new-agent menu row
@@ -60,8 +59,9 @@ export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, p
       }
     }
     return out;
-  }, [projected.addMenuOrder, staged, onNewAgent, panes, home, onNavigate]);
+  }, [projected.addMenuOrder, onNewAgent, panes, home, onNavigate]);
 
+  if (staged && !projected.addMenuOrder.includes(AGENTS_DIR_NEW_AGENT)) return null;
   return <>
     {items.length > 0 && (header
       ? (
