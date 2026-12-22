@@ -185,9 +185,16 @@ const ASST_GATE = /_api$/;
 const ASST_CORE = /^(?:ask_user|notify_user|agents_list)$/;
 const ASST_HOT = /^(?:agent_read|todo_list|todo_get|kb_search|kb_get|decisions_query|conversations_list|conversation_read|interaction_answer)$/;
 const ASST_BUDGET = 16e3;
-// Only a Space conversation's catalog lists space_state_update; it must start with these.
-const SPACE_MARKER = "space_state_update";
+// A Space conversation's list says so itself (_meta persona/space, from the node that knows the conversation); it
+// must start with these tools, direct or reachable through the discovery pair.
 const SPACE_REQUIRED = ["kb_search", "kb_get", "decisions_query"];
+// Keep in sync with toolfold.MissingSpaceTools.
+function missingSpaceTools(reachable) {
+  const has = (n) => reachable.has(n);
+  const folded = has(FOLD_SEARCH) && has(FOLD_CALL);
+  if (folded && has("leader_progress")) return [];
+  return SPACE_REQUIRED.filter((n) => !has(n) && !(folded && n === "decisions_query"));
+}
 const LEADER_PRIORITY = [
   "supervision_finish", "agent_read", "todo_create", "agent_send",
   "task_plan", "task_review", "leader_progress", "todo_update",
@@ -724,7 +731,11 @@ createInterface({ input: child.stdout, crlfDelay: 1 / 0 }).on("line", (line) => 
       }
       msg.result.tools = advertised;
       line = JSON.stringify(msg);
-      const missing = !AGENT_MODE && names.includes(SPACE_MARKER) ? SPACE_REQUIRED.filter((n) => !names.includes(n)) : [];
+      const space = !AGENT_MODE && msg.result._meta?.["persona/space"] === true;
+      // What the model can call: the advertised tools, and with a dispatcher the ones left out of the list.
+      const reachable = new Set(advertised.map((t) => t.name));
+      if (reachable.has(DISPATCH) || reachable.has(FOLD_CALL)) for (const name of hidden.keys()) reachable.add(name);
+      const missing = space ? missingSpaceTools(reachable) : [];
       if (missing.length) {
         process.stderr.write(`persona mcp proxy: event=persona_mcp_unavailable runtime=agy space=true reason=missing_tools missing=${missing.join(",")}\n`);
       }

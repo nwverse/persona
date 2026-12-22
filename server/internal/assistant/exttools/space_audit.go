@@ -10,7 +10,8 @@ import (
 // AuditSpaceCatalog logs a Space conversation's final catalog that lacks a required
 // tool, whatever runtime asked for it, and returns tools unchanged. audit is false
 // for coding Agents and narrowed tool sets, whose catalogs are partial by design;
-// space is only asked for when a required tool is missing.
+// space is only asked for when a required tool is missing. It runs on the list the
+// caller finally gets, after visibility filtering and on a denied discovery's fallback.
 func AuditSpaceCatalog(logf func(string, ...any), audit bool, space func() string, tools []proto.Tool) []proto.Tool {
 	if !audit {
 		return tools

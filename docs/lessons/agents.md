@@ -7,6 +7,14 @@ once the server has finished starting. A failed `tools/list` makes Codex drop th
 `mcpServer/startupStatus/updated`; `config/mcpServer/reload` brings it back. A fake app-server must answer the list,
 or a send in a test waits for the timeout.
 
+Classify the list's errors: only `-32601` means an old app-server that reports by notification (give it a short grace,
+then go ahead and log it); an exited process or any other error ends the wait at once. Clear the old failure before
+`config/mcpServer/reload` so its answer is not lost, give the reload its own budget, and return a refusal coded
+`delivered: none` when the turn was not sent, so the Hub offers the message again. Space checks must tolerate the
+compact leader surface, which folds all three required tools behind `persona_tools_search` and `persona_tool_call`.
+The node tells `personad mcp` that a conversation is in a Space (`_meta` `persona/space` on `tools/list`), so the
+Antigravity proxy never infers it from a track-only tool.
+
 ## An Antigravity input box can follow an eligibility refusal (#36447)
 
 Check a fresh terminal start separately from a working ACP session. A resident terminal server has its own

@@ -8,6 +8,13 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// RequiresSpaceTools reports whether a conversation must start with the Space tools: one in a
+// Space that is no Inbox or guest conversation, and no scheduled routine or narrower tool set
+// (a supervision round), whose catalogs are partial by design.
+func RequiresSpaceTools(inSpace, inbox, guest bool, routine, toolSet string) bool {
+	return inSpace && !inbox && !guest && routine == "" && toolSet == ""
+}
+
 // ObserveStart checks the tool list a runtime started with. A Space conversation
 // lacking a required tool is logged, marked for rebuild and given a notice to show.
 func (g *MissingGuard) ObserveStart(id string, tools []string, eligible, space bool, logf func(string, ...any)) string {
