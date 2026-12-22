@@ -19,6 +19,7 @@ type fact struct {
 	phase       assistantwire.TaskPhase
 	supervision string
 	held        bool
+	heldUntil   time.Time
 }
 
 func decorate(t *testing.T, sessions []proto.Session, facts []fact, now time.Time) {
@@ -30,7 +31,7 @@ func decorateDedup(t *testing.T, sessions []proto.Session, facts []fact, now tim
 	t.Helper()
 	convworkapply.DecorateAt(sessions, now, func(yield convworkapply.TodoYield) {
 		for _, f := range facts {
-			yield(f.origin, f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision, f.held)
+			yield(f.origin, f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision, f.held, f.heldUntil)
 		}
 	}, dedup)
 }

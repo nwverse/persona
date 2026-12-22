@@ -13,10 +13,10 @@ import (
 // recentWindow is how long a finished todo, workflow or subagent stays in done_recent.
 const recentWindow = 24 * time.Hour
 
-// TodoYield is one todo fact: id, origin, completion/start evidence, phase and wait, cancellation, supervision and
-// whether its owner decision is held for the next briefing.
+// TodoYield is one todo fact: id, origin, completion/start evidence, phase and wait, cancellation, supervision,
+// whether its owner decision is held for the next briefing and the finite SLA deadline that ends the hold.
 type TodoYield func(id, origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
-	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool)
+	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool, heldUntil time.Time)
 
 // TodoSource calls yield once for each todo while the caller holds its lock.
 type TodoSource func(TodoYield)
@@ -34,6 +34,17 @@ type Cache struct {
 
 func (c *Cache) validLocked(now time.Time, gen uint64) bool {
 	return c.valid && gen != 0 && c.gen == gen && !now.Before(c.computedAt) && (c.validUntil.IsZero() || !now.After(c.validUntil))
+}
+
+// Invalidate drops the cached totals so the next read recomputes them, including after acceptance changes that do not
+// bump the todo generation.
+func (c *Cache) Invalidate() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.valid = false
+	c.mu.Unlock()
 }
 
 func (c *Cache) lookup(now time.Time, gen uint64) (map[string]convwork.Totals, bool) {
@@ -188,7 +199,8 @@ func TodoWork(now time.Time, todos TodoSource) map[string]proto.WorkState {
 }
 
 // streamOriginTotals classifies todos in a single pass without allocating an intermediate fact slice.
-// It returns the per-origin totals and the earliest time at which any counted done todo leaves recentWindow.
+// It returns the per-origin totals and the earliest time at which any counted done todo leaves recentWindow or a
+// held decision's SLA ends.
 func streamOriginTotals(now time.Time, todos TodoSource) (map[string]convwork.Totals, time.Time) {
 	if todos == nil {
 		return nil, time.Time{}
@@ -196,11 +208,18 @@ func streamOriginTotals(now time.Time, todos TodoSource) (map[string]convwork.To
 	var byOrigin map[string]convwork.Totals
 	var validUntil time.Time
 	todos(func(id, origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
-		doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool) {
+		doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool, heldUntil time.Time) {
 		if origin == "" {
 			return
 		}
 		b, ok := todoBucket(doneAt, startError, waitState, doneBy, cancelledAt, phase, supervision, held, now)
+		if held && !heldUntil.IsZero() {
+			// Projection releases a held decision at its SLA deadline, while validLocked keeps an inclusive validUntil.
+			exp := heldUntil.Add(-time.Nanosecond)
+			if validUntil.IsZero() || exp.Before(validUntil) {
+				validUntil = exp
+			}
+		}
 		if !ok {
 			return
 		}

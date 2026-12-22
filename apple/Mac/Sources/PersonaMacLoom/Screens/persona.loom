@@ -21,6 +21,10 @@ state savedPromptChoices = []
 state error = ""
 state sending = false
 state collaborationRoles = false
+state assistantMain = ""
+state backgroundSupervisor = ""
+state activeLeaders = []
+state leadersKnown = false
 state todos = []
 state pipelineOpen = false
 state selectedPipelineId = ""
@@ -31,16 +35,25 @@ state swapping = false
 func isMainChat() = selected.is_main == true || (selected.session_id != "" && selected.session_id == first(chats)?.session_id)
 func pipeActive(t) = t.role_pipeline != nil && t.role_pipeline?.state != "completed" && t.role_pipeline?.state != "cancelled"
 func pipeMatchesManager(t) = (t.manager ?? "") == "" || (selected.manager ?? "") == "" || t.manager == selected.manager
+func mainChatId() = selected.is_main == true ? selected.session_id : (assistantMain != "" ? assistantMain : selected.session_id)
+func todoDirection(t) = (t.effective_direction_id ?? "") != "" ? t.effective_direction_id : ((t.direction_id ?? "") != "" ? t.direction_id : ((t.supervision?.supervisor ?? "") != "" ? t.supervision?.supervisor : (t.origin ?? "")))
+func otherDirection(t) = todoDirection(t) != "" && todoDirection(t) != mainChatId() &&
+    (!leadersKnown || indexOf(activeLeaders, todoDirection(t)) >= 0)
+func taskHome(t) = (t.conversation_id ?? "") != "" ? t.conversation_id : (t.origin ?? "")
+func otherConversation(t) = taskHome(t) != "" && taskHome(t) != mainChatId() && taskHome(t) != backgroundSupervisor &&
+    indexOf(activeLeaders, taskHome(t)) < 0 && count(filter(chats, c => c.session_id == taskHome(t))) > 0
 func pipeMatchesChat(t) = isMainChat() || t.effective_direction_id == selected.session_id || t.direction_id == selected.session_id || t.supervision?.supervisor == selected.session_id || t.origin == selected.session_id
+func pendingMatchesChat(t) = isMainChat() ? !otherDirection(t) && !otherConversation(t) : pipeMatchesChat(t)
 func scopedPipes() = collaborationRoles ? filter(todos, t => pipeActive(t) && pipeMatchesManager(t) && pipeMatchesChat(t)) : []
 func urgentPipes() = filter(scopedPipes(), t => t.role_pipeline?.state == "needs_user")
 func reworkPipes() = filter(scopedPipes(), t => t.role_pipeline?.state == "rework")
 func runningPipes() = filter(scopedPipes(), t => t.role_pipeline?.state == "running")
 func readyPipes() = filter(scopedPipes(), t => t.role_pipeline?.state == "ready")
 func reviewPipes() = filter(scopedPipes(), t => t.role_pipeline?.state == "pending_review")
-func pendingTask(t) = t.done_at == nil && pipeMatchesManager(t) && pipeMatchesChat(t) &&
+func legacyHeldForBriefing(t) = t.ask?.outcome == "decide" && t.ask?.for_briefing == true
+func pendingTask(t) = t.done_at == nil && pipeMatchesManager(t) && pendingMatchesChat(t) &&
     (t.view != nil ? t.view?.section == "needs_you" && t.view?.reason != "can_wait"
-        : (t.supervision?.state == "needs_user" || (t.ask?.outcome == "decide" && t.ask?.for_briefing != true)))
+        : !legacyHeldForBriefing(t) && (t.supervision?.state == "needs_user" || t.ask?.outcome == "decide"))
 func pendingTasks() = filter(todos, t => pendingTask(t))
 func firstPipe() = first(urgentPipes()) ?? first(reworkPipes()) ?? first(runningPipes()) ?? first(readyPipes()) ?? first(reviewPipes()) ?? first(scopedPipes())
 func activeSinglePipe() = count(scopedPipes()) == 1 ? firstPipe() : first(filter(scopedPipes(), t => t.id == selectedPipelineId))
@@ -107,8 +120,16 @@ on loadPipelines() {
     try {
         let cfg = await hub.get("/api/v1/assistant")
         collaborationRoles = cfg?.collaboration_roles == true
+        assistantMain = cfg?.main ?? ""
+        backgroundSupervisor = cfg?.background_supervisor ?? ""
+        leadersKnown = cfg?.leaders != nil
+        activeLeaders = cfg?.leaders ?? []
     } catch _ {
         collaborationRoles = false
+        assistantMain = ""
+        backgroundSupervisor = ""
+        leadersKnown = false
+        activeLeaders = []
     }
     if !collaborationRoles {
         pipelineOpen = false

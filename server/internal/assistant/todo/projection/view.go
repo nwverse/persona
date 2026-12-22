@@ -538,8 +538,8 @@ func (r *reading) canWaitAsk(a *Ask) bool {
 	if !canWaitDecision(a) {
 		return false
 	}
-	duration, enabled := canWaitSLADuration(r.f)
-	return !enabled || r.now.Before(a.AskedAt.Add(duration))
+	held, _ := CanWaitHeld(a.AskedAt, r.now, r.f.CanWaitSLAHours, r.f.CanWaitSLADisabled)
+	return held
 }
 
 // pendingReviewWaiting reports whether f is in pending_review without an open owner ask.
@@ -1174,8 +1174,8 @@ func moments(f *Facts, now time.Time) []time.Time {
 		}
 	}
 	if ask := openAsk(f); ask != nil && canWaitDecision(ask) {
-		if duration, ok := canWaitSLADuration(f); ok {
-			add(ask.AskedAt.Add(duration))
+		if _, until := CanWaitHeld(ask.AskedAt, now, f.CanWaitSLAHours, f.CanWaitSLADisabled); !until.IsZero() {
+			add(until)
 		}
 	}
 	for i := range f.Steps {

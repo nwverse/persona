@@ -910,7 +910,7 @@ func (s *Service) decorateTodos(mid string, list []proto.Session) {
 }
 
 // todoWorkSource yields the todo fields the conversation-work projection reads. The caller holds s.todos.mu.
-func todoWorkSource(todos map[string]*Todo, held func(string) bool) convworkapply.TodoSource {
+func todoWorkSource(todos map[string]*Todo, held func(string) (bool, time.Time)) convworkapply.TodoSource {
 	return func(yield convworkapply.TodoYield) {
 		for _, t := range todos {
 			if t == nil {
@@ -920,7 +920,8 @@ func todoWorkSource(todos map[string]*Todo, held func(string) bool) convworkappl
 			if t.Supervision != nil {
 				supervision = t.Supervision.State
 			}
-			yield(t.ID, t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, supervision, held(t.ID))
+			h, until := held(t.ID)
+			yield(t.ID, t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, supervision, h, until)
 		}
 	}
 }

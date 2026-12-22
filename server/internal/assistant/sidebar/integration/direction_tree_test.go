@@ -275,9 +275,11 @@ func TestDirectionTreePlacesHeldForBriefingDecisionsOutOfConversationAttention(t
 				{TodoID: "immediate", Supervisor: "main", State: "needs_user"},
 			}
 			canWait, cannotWait := true, false
-			store.states = map[string]db.TodoStateRow{
-				"held":      {State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(asked), CanWait: &canWait}, Legacy: db.TodoStateLegacy{UpdatedAt: now}},
-				"immediate": {State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(asked), CanWait: &cannotWait}, Legacy: db.TodoStateLegacy{UpdatedAt: now}},
+			if mode.v2 {
+				store.states = map[string]db.TodoStateRow{
+					"held":      {State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(asked), CanWait: &canWait}, Legacy: db.TodoStateLegacy{UpdatedAt: now}},
+					"immediate": {State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(asked), CanWait: &cannotWait}, Legacy: db.TodoStateLegacy{UpdatedAt: now}},
+				}
 			}
 			ask := func(forBriefing bool) map[string]any {
 				return map[string]any{
@@ -316,51 +318,50 @@ func TestDirectionTreeReleasesCanonicalHeldDecisionAfterBriefingClearsAndSLAExpi
 	now := time.Now().UTC()
 	asked := now.Add(-time.Hour)
 	expired := now.Add(-49 * time.Hour)
-	store.todos = []db.TodoRow{
-		{ID: "still-held", Title: "Pick the release window", ConversationID: "main", CreatedAt: asked, UpdatedAt: now},
-		{ID: "cleared", Title: "Choose the rollout", ConversationID: "main", CreatedAt: asked, UpdatedAt: now},
-		{ID: "expired", Title: "Pick the venue", ConversationID: "main", CreatedAt: expired, UpdatedAt: now},
-	}
-	store.supervision = []db.TodoSupervisionRow{
-		{TodoID: "still-held", Supervisor: "main", State: "needs_user"},
-		{TodoID: "cleared", Supervisor: "main", State: "needs_user"},
-		{TodoID: "expired", Supervisor: "main", State: "needs_user"},
-	}
-	task := func(id string, forBriefing bool, at time.Time) map[string]any {
+	canWait := true
+	store.todos = []db.TodoRow{{ID: "decision", Title: "Choose the rollout", ConversationID: "main", CreatedAt: asked, UpdatedAt: now}}
+	store.supervision = []db.TodoSupervisionRow{{TodoID: "decision", Supervisor: "main", State: "needs_user"}}
+	task := func(at time.Time, forBriefing bool) map[string]any {
 		return map[string]any{
 			"message_id": "", "machine_id": "box", "session_id": "", "changed": "", "how": "",
 			"asked_at": at.Format(time.RFC3339Nano), "conclusion": true, "outcome": "decide",
 			"recommend": "Wednesday", "why_owner": "timing", "for_briefing": forBriefing,
-			"id": id,
 		}
 	}
-	if err := store.PutSetting(ctx, "assistant.acceptance", map[string]any{
-		"still-held": task("still-held", true, asked),
-		"cleared":    task("cleared", false, asked),
-		"expired":    task("expired", true, expired),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	canWait := true
-	store.states = map[string]db.TodoStateRow{
-		"still-held": {State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(asked), CanWait: &canWait}, Legacy: db.TodoStateLegacy{UpdatedAt: now}},
-		"cleared":    {State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(asked), CanWait: &canWait}, Legacy: db.TodoStateLegacy{UpdatedAt: now}},
-		"expired":    {State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(expired), CanWait: &canWait}, Legacy: db.TodoStateLegacy{UpdatedAt: now}},
+	setAcceptance := func(at time.Time, forBriefing bool) {
+		t.Helper()
+		if err := store.PutSetting(ctx, "assistant.acceptance", map[string]any{"decision": task(at, forBriefing)}); err != nil {
+			t.Fatal(err)
+		}
+		store.states = map[string]db.TodoStateRow{
+			"decision": {State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(at), CanWait: &canWait}, Legacy: db.TodoStateLegacy{UpdatedAt: now}},
+		}
 	}
 	h := &hub{rows: []proto.Session{{SessionID: "main", Assistant: true, Title: "Main"}}}
-	svc := newDirectionTreeService(t, store, h)
-	tree := directionTreeGET[struct {
-		Directions []directionTreeNode `json:"directions"`
-	}](t, svc, conversationTreePath)
-	if len(tree.Directions) != 1 {
-		t.Fatalf("secretary group: %+v", tree.Directions)
+	read := func() directionTreeNode {
+		t.Helper()
+		tree := directionTreeGET[struct {
+			Directions []directionTreeNode `json:"directions"`
+		}](t, newDirectionTreeService(t, store, h), conversationTreePath)
+		if len(tree.Directions) != 1 {
+			t.Fatalf("secretary group: %+v", tree.Directions)
+		}
+		return tree.Directions[0]
 	}
-	sec := tree.Directions[0]
-	if got := slices.Sorted(slices.Values(sec.taskIDs())); !slices.Equal(got, []string{"cleared", "expired"}) {
-		t.Fatalf("released canonical decisions: got %v, want cleared and SLA-expired tasks, not the still-held task", got)
+	// Phase 1: the canonical decision is held and absent from conversation attention.
+	setAcceptance(asked, true)
+	if sec := read(); len(sec.taskIDs()) != 0 || sec.Counts.NeedsYou != 0 {
+		t.Fatalf("held canonical decision: tasks=%v counts=%+v, want hidden", sec.taskIDs(), sec.Counts)
 	}
-	if sec.Counts.NeedsYou != 2 || sec.Counts.Working != 0 {
-		t.Fatalf("released canonical counts: %+v, want needs_you=2 working=0", sec.Counts)
+	// Phase 2: the persisted briefing clear takes effect on the next read.
+	setAcceptance(asked, false)
+	if sec := read(); !slices.Equal(sec.taskIDs(), []string{"decision"}) || sec.Counts.NeedsYou != 1 {
+		t.Fatalf("cleared canonical decision: tasks=%v counts=%+v, want visible needs_you=1", sec.taskIDs(), sec.Counts)
+	}
+	// Phase 3: with ForBriefing set again, the SLA expiry makes the same task visible on the next read.
+	setAcceptance(expired, true)
+	if sec := read(); !slices.Equal(sec.taskIDs(), []string{"decision"}) || sec.Counts.NeedsYou != 1 {
+		t.Fatalf("SLA-expired canonical decision: tasks=%v counts=%+v, want visible needs_you=1", sec.taskIDs(), sec.Counts)
 	}
 }
 
