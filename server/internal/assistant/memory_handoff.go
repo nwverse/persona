@@ -16,7 +16,8 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if s.visitorTodo(ctx, t.TodoID) != "" {
 		return assembled{}
 	}
-	if s.memoryEntrySrc() == nil && s.memoryExtension == nil && (recallMode() == entrysources.RecallLegacy() || s.agentNotesForHandoff(ctx, t, machine).Empty()) {
+	notes := s.agentNotesForHandoff(ctx, t, machine)
+	if s.memoryEntrySrc() == nil && s.memoryExtension == nil && (recallMode() == entrysources.RecallLegacy() || notes.Empty()) {
 		return assembled{}
 	}
 	personal := machine != "" && machine == s.settings(ctx).MachineID
@@ -31,7 +32,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if rulesOn && strings.TrimSpace(project) == "" {
 		dir := t.Cwd
 		if dir == "" && t.WorkspaceResolved != nil {
-			dir = t.WorkspaceResolved.Path
+			dir = t.WorkspaceResolved.Path // the prepared workspace is the directory the task actually runs in
 		}
 		project = ""
 		if machine != "" && strings.TrimSpace(dir) != "" && s.knowledge != nil {
@@ -39,6 +40,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		}
 	}
 	t.Project = project
+	notes = s.agentNotesForHandoff(ctx, t, machine)
 	f := assembleFor{Role: memoryapp.RoleHandOff, Query: strings.TrimSpace(t.Title + "\n" + t.Prompt)}
 	s.checkMemoryApplicability(ctx, &f, cmp.Or(t.Origin, t.Supervisor), "worker", t.Project)
 	f.handoffRules = rulesOn
@@ -48,49 +50,11 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if t.OwnerStarted && t.Parent == "" && len(t.MemoryTopic) > 0 {
 		f.Topic, f.TopicKnown = t.MemoryTopic, true
 	}
-	if recallMode() != entrysources.RecallLegacy() {
-		sources := recallSources(entries, ext).WithAgentNotes(s.agentNotesForHandoff(ctx, t, machine))
-		if !rulesOn {
-			a, _ := s.recallAssembly(ctx, f, proto.AssistantEntriesParams{}, personal, &sources)
-			a.project = t.Project
-			return a
-		}
-		rf := f
-		rf.Role = memoryapp.RoleHandOffRules
-		facts := f
-		ra, _ := s.recallAssembly(ctx, rf, proto.AssistantEntriesParams{}, personal, &sources)
-		fa, _ := s.recallAssembly(ctx, facts, proto.AssistantEntriesParams{}, personal, &sources)
-		return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive), AgentNotes: ra.AgentNotes, project: t.Project}
-	}
-	all, info := s.memorySources(ctx, entries, ext, f)
-	if len(all) == 0 {
-		return assembled{}
-	}
-	if !rulesOn {
-		a := assembleEntries(all, f, info)
-		a.project = t.Project
-		return a
-	}
-	f.ExtensionStanding = ext.standingBudget(s.memoryExtensionStandingBytes(ctx))
-	a := assembleHandoffChannels(all, f, info, ext)
+	a := s.assembleMemorySources(ctx, f, entries, ext, personal, recallMode(), notes)
 	a.project = t.Project
 	return a
 }
 
-func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse, ext memoryExtensionBatch) assembled {
-	ruleIDs := make([]string, 0, len(ext.Entries))
-	for _, e := range ext.Entries {
-		if e.IsStanding() {
-			ruleIDs = append(ruleIDs, memoryExtensionIDPrefix+e.ID())
-		}
-	}
-	rules, facts := memoryapp.PartitionHandoff(all, ruleIDs)
-	rf := f
-	rf.Role = memoryapp.RoleHandOffRules
-	ra := assembleEntries(rules, rf, info)
-	fa := assembleEntries(facts, f, info)
-	return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive)}
-}
 func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine string) (string, assembled) {
 	a := s.handOffMemory(ctx, t, machine)
 	if len(a.Entries) == 0 && a.AgentNotes.Empty() {
@@ -100,7 +64,8 @@ func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine 
 	return s.renderMemoryEntries(ctx, a), a
 }
 func (s *Service) renderMemoryEntries(ctx context.Context, a assembled) string {
-	return a.AgentNotes.Append(memoryapp.RenderEntries(a.Entries, answerLanguage(s.hello(ctx).Locale)), answerLanguage(s.hello(ctx).Locale))
+	lang := answerLanguage(s.hello(ctx).Locale)
+	return a.AgentNotes.Append(memoryapp.RenderEntries(a.Entries, lang), lang)
 }
 
 func (s *Service) noteHandOffMemory(ctx context.Context, todoID string, a assembled) {

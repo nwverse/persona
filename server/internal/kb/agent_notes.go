@@ -31,11 +31,11 @@ type agentNoteSearchResult struct {
 // the engine, its search index or any source archive. It returns note paths
 // and whether the search stopped at a work limit.
 func SearchAgentNotes(ctx context.Context, archive, scope, query string) (paths []string, truncated bool, err error) {
-	result, err := searchAgentNotes(ctx, archive, scope, query)
+	result, err := searchAgentNotes(ctx, archive, scope, query, nil)
 	return result.paths, result.truncated, err
 }
 
-func searchAgentNotes(ctx context.Context, archive, scope, query string) (agentNoteSearchResult, error) {
+func searchAgentNotes(ctx context.Context, archive, scope, query string, worker *AgentNotesRecallScope) (agentNoteSearchResult, error) {
 	result := agentNoteSearchResult{paths: []string{}}
 	query = strings.ToLower(strings.TrimSpace(query))
 	if query == "" || len(query) > 256 {
@@ -64,7 +64,7 @@ func searchAgentNotes(ctx context.Context, archive, scope, query string) (agentN
 		if err != nil {
 			return result, errors.New("knowledge search unavailable")
 		}
-		err = searchAgentNoteCategory(ctx, category, kind, query, &result)
+		err = searchAgentNoteCategory(ctx, category, kind, query, worker, &result)
 		category.Close()
 		if err != nil {
 			return result, err
@@ -77,7 +77,7 @@ func searchAgentNotes(ctx context.Context, archive, scope, query string) (agentN
 	return result, nil
 }
 
-func searchAgentNoteCategory(ctx context.Context, category *os.Root, kind, query string, result *agentNoteSearchResult) error {
+func searchAgentNoteCategory(ctx context.Context, category *os.Root, kind, query string, worker *AgentNotesRecallScope, result *agentNoteSearchResult) error {
 	dir, err := category.Open(".")
 	if err != nil {
 		return errors.New("knowledge search unavailable")
@@ -102,6 +102,12 @@ func searchAgentNoteCategory(ctx context.Context, category *os.Root, kind, query
 		note, err := readAgentNoteIn(category, id)
 		if err != nil || !strings.Contains(strings.ToLower(id+"\n"+note), query) {
 			continue
+		}
+		if worker != nil {
+			meta, _ := parseAgentNote(note)
+			if worker.priority(kind, id, meta, nil) == unmatchedAgentNote {
+				continue
+			}
 		}
 		result.paths = append(result.paths, kind+"/"+id+"/"+agentNoteFile)
 		if len(result.paths) == agentNoteMatches {

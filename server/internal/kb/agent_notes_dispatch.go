@@ -30,7 +30,27 @@ type AgentNotesRecallScope struct {
 }
 
 func NewAgentNotesRecallScope(project, repo, cwd, home, homeReal string) AgentNotesRecallScope {
-	return AgentNotesRecallScope{project: project, repo: repo, cwd: cwd, home: home, homeReal: homeReal}
+	return AgentNotesRecallScope{project: strings.TrimSpace(project), repo: repo, cwd: cwd, home: home, homeReal: homeReal}
+}
+
+const (
+	alwaysAgentNote = iota
+	workAgentNote
+	projectAgentNote
+	unmatchedAgentNote
+)
+
+func (s AgentNotesRecallScope) priority(kind, slug string, scope agentNoteScope, named []string) int {
+	switch {
+	case scope.Always:
+		return alwaysAgentNote
+	case scope.matchesRepo(s.repo) || proto.DirPatternMatchedOn(s.cwd, s.home, s.homeReal, scope.Dirs) != "":
+		return workAgentNote
+	case kind == KindProject && slug == s.project || slices.Contains(named, slug):
+		return projectAgentNote
+	default:
+		return unmatchedAgentNote
+	}
 }
 
 func parseAgentNote(note string) (agentNoteScope, string) {
@@ -69,13 +89,16 @@ func agentNoteTitle(slug, text string) string {
 // the task's knowledge-base project slug ("" for none): its project note counts as named, so a task filed under a
 // project gets that project's rules in full without the planner repeating the slug in agent_notes.
 func AgentNotesForDispatch(ctx context.Context, archive, repo, cwd, home, homeReal, project string, named []string, budget int) (full, index []prompts.AgentNote, omitted int) {
+	return SelectAgentNotesForDispatch(ctx, archive, NewAgentNotesRecallScope(project, repo, cwd, home, homeReal), named, budget, true)
+}
+
+func SelectAgentNotesForDispatch(ctx context.Context, archive string, worker AgentNotesRecallScope, named []string, budget int, indexUnmatched bool) (full, index []prompts.AgentNote, omitted int) {
 	root, err := os.OpenRoot(archive)
 	if err != nil {
 		return nil, nil, 0
 	}
 	defer root.Close()
-	var groups [3][]prompts.AgentNote
-	seenRules := map[string]bool{}
+	var groups [unmatchedAgentNote + 1][]prompts.AgentNote
 	for _, kind := range []string{KindProject, KindTopic} {
 		category, err := openAgentNoteDir(root, kind)
 		if err != nil {
@@ -96,40 +119,35 @@ func AgentNotesForDispatch(ctx context.Context, archive, repo, cwd, home, homeRe
 				continue
 			}
 			scope, body := parseAgentNote(note)
-			if key := strings.TrimSpace(body); key != "" && seenRules[key] {
-				continue
-			} else if key != "" {
-				seenRules[key] = true
-			}
-			row := prompts.AgentNote{Path: kind + "/" + slug + "/" + agentNoteFile, Title: agentNoteTitle(slug, body)}
-			row.Text = body
-			switch {
-			case scope.Always:
-				groups[0] = append(groups[0], row)
-			case scope.matchesRepo(repo) || proto.DirPatternMatchedOn(cwd, home, homeReal, scope.Dirs) != "":
-				groups[1] = append(groups[1], row)
-			case slices.Contains(named, slug) || kind == KindProject && project != "" && slug == project:
-				groups[2] = append(groups[2], row)
-			default:
-				row.Text = ""
-				index = append(index, row)
+			priority := worker.priority(kind, slug, scope, named)
+			if priority != unmatchedAgentNote || indexUnmatched {
+				groups[priority] = append(groups[priority], prompts.AgentNote{Path: kind + "/" + slug + "/" + agentNoteFile, Title: agentNoteTitle(slug, body), Text: body})
 			}
 		}
 		category.Close()
 	}
 	left := budget
-	for _, group := range groups {
+	seenRules := make(map[string]bool)
+	for priority, group := range groups {
 		for _, note := range group {
+			if key := strings.TrimSpace(note.Text); key != "" {
+				if seenRules[key] {
+					continue
+				}
+				seenRules[key] = true
+			}
 			// Charge the per-note heading and separators as well as the original Markdown body.
 			size := len(note.Path) + len(note.Text) + len("### \n\n\n\n")
-			if size <= left {
+			if priority != unmatchedAgentNote && size <= left {
 				full = append(full, note)
 				left -= size
 				continue
 			}
 			note.Text = ""
 			index = append(index, note)
-			omitted++
+			if priority != unmatchedAgentNote {
+				omitted++
+			}
 		}
 	}
 	slices.SortFunc(index, func(a, b prompts.AgentNote) int { return strings.Compare(a.Path, b.Path) })
@@ -145,33 +163,33 @@ func (s agentNoteScope) matchesRepo(repo string) bool {
 }
 
 // SearchAgentNotesForRecall applies the worker's verified project and
-// repository scope after the publication search. It never broadens a query
-// when a coordinate is missing, so an unclassified note stays owner-visible.
+// repository scope before counting matches against the search limit.
 func SearchAgentNotesForRecall(ctx context.Context, archive, query string, scope AgentNotesRecallScope) (paths []string, truncated bool, err error) {
-	candidates, truncated, err := SearchAgentNotes(ctx, archive, "", query)
-	if err != nil {
-		return nil, truncated, err
-	}
-	for _, path := range candidates {
-		if AgentNoteVisibleForRecall(archive, path, scope) {
-			paths = append(paths, path)
-		}
-	}
-	return paths, truncated, nil
+	return SearchScopedAgentNotes(ctx, archive, "", query, scope)
+}
+
+func SearchScopedAgentNotes(ctx context.Context, archive, category, query string, scope AgentNotesRecallScope) ([]string, bool, error) {
+	result, err := searchAgentNotes(ctx, archive, category, query, &scope)
+	return result.paths, result.truncated, err
 }
 
 // AgentNoteVisibleForRecall checks one stable published path against the
 // worker's verified coordinates. Invalid or unreadable notes fail closed.
 func AgentNoteVisibleForRecall(archive, path string, scope AgentNotesRecallScope) bool {
-	parts := strings.Split(path, "/")
-	if len(parts) != 3 || parts[2] != agentNoteFile || (parts[0] != KindProject && parts[0] != KindTopic) {
-		return false
-	}
+	_, err := ReadAgentNoteForRecall(archive, path, scope)
+	return err == nil
+}
+
+// ReadAgentNoteForRecall authorizes and returns a single published snapshot.
+func ReadAgentNoteForRecall(archive, path string, scope AgentNotesRecallScope) (string, error) {
 	note, err := ReadAgentNote(archive, path)
 	if err != nil {
-		return false
+		return "", err
 	}
+	parts := strings.Split(path, "/") // ReadAgentNote validated the path.
 	meta, _ := parseAgentNote(note)
-	project := parts[0] == KindProject && strings.TrimSpace(scope.project) != "" && parts[1] == scope.project
-	return project || meta.Always || meta.matchesRepo(scope.repo) || proto.DirPatternMatchedOn(scope.cwd, scope.home, scope.homeReal, meta.Dirs) != ""
+	if scope.priority(parts[0], parts[1], meta, nil) == unmatchedAgentNote {
+		return "", errAgentNote
+	}
+	return note, nil
 }

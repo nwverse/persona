@@ -24,16 +24,13 @@ func recallSources(ledger []proto.AssistantEntry, b memoryExtensionBatch) entrys
 	}
 	return sources
 }
-func (s *Service) selectRecall(ctx context.Context, req entrysources.RecallRequest, sources entrysources.RecallSources) (entrysources.RecallSelection, error) {
+func (s *Service) selectRecall(ctx context.Context, req entrysources.RecallRequest, sources entrysources.RecallSources) entrysources.RecallResult {
 	assembly := req.Assembly()
-	ext := sources.Extension()
-	if assembly.Role() == memoryapp.RoleStanding {
-		ext = memoryapp.StandingOnly(ext)
-	}
-	extensionBudget := min(memoryapp.StandingCeiling, memoryapp.StandingBudget(sources.ExtensionBytes(), s.memoryExtensionStandingBytes(ctx), memoryapp.StandingDefault, memoryapp.StandingCeiling, memoryExtensionStandingOptions))
-	assembly = assembly.WithBudget(extensionBudget, assembly.RenderingStanding())
-	legacy, sensitive, unified, unifiedSensitive := memoryapp.SelectRecall(sources.Ledger(), ext, sources.ExtensionTagged(), assembly, assembly.MemoryLanguage(), s.memoryEntryUses(ctx, sources.Ledger()), s.memoryExtensionUses(ctx, sources.ExtensionTagged()), memoryUsage)
-	return entrysources.NewRecallSelection(legacy, sensitive, memoryapp.EntryBytes(legacy), unified, unifiedSensitive, memoryapp.EntryBytes(unified), nil), nil
+	batch := memoryExtensionBatch{StandingBytes: sources.ExtensionBytes()}
+	assembly = assembly.WithBudget(batch.standingBudget(s.memoryExtensionStandingBytes(ctx)), assembly.RenderingStanding())
+	ledger := sources.Ledger()
+	entries, sensitive := memoryapp.SelectRecall(ledger, sources.Extension(), assembly, s.memoryEntryUses(ctx, ledger), s.memoryExtensionUses(ctx, sources.ExtensionTagged()), memoryUsage)
+	return entrysources.NewRecallResult(entries, sensitive)
 }
 func (s *Service) memoryEntrySrc() memoryEntrySource {
 	if s.memoryEntries != nil {

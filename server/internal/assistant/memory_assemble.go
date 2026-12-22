@@ -18,10 +18,10 @@ func (s *Service) recallPortOrDefault() entrysources.RecallPort {
 	if cache, ok := s.memoryExtension.(*memoryExtensionCache); ok {
 		generation = cache.r.MemorySourcesGeneration
 	}
-	return entrysources.NewRecallPortFromEntrySource(s.memoryEntriesFor, s.recallExtension, generation, s.selectRecall, s.logf)
+	return entrysources.NewRecallPort(s.memoryEntriesFor, s.recallExtension, generation, s.selectRecall, s.logf)
 }
-func (s *Service) recallAssembly(ctx context.Context, f assembleFor, p proto.AssistantEntriesParams, personal bool, sources *entrysources.RecallSources) (assembled, error) {
-	result, err := entrysources.Assemble(ctx, s.recallPortOrDefault(), entrysources.SceneFor(f.Role, f.MemoryRole, f.MemoryPlace[memoryapp.PlaceTask] != ""), memoryAssembly(f), p, personal, sources)
+func (s *Service) recallAssembly(ctx context.Context, f assembleFor, p proto.AssistantEntriesParams, personal bool, sources *entrysources.RecallSources, legacy *entrysources.RecallResult) (assembled, error) {
+	result, err := entrysources.Assemble(ctx, s.recallPortOrDefault(), entrysources.SceneFor(f.Role, f.MemoryRole, f.taskContext), memoryAssembly(f), p, personal, sources, legacy)
 	return assembled{Entries: result.Entries(), Sensitive: result.SensitiveIDs(), AgentNotes: result.AgentNotes()}, err
 }
 
@@ -43,6 +43,7 @@ type assembleFor struct {
 	MemoryTodoClosed  func(string) bool
 	renderStanding    bool
 	handoffRules      bool
+	taskContext       bool
 }
 
 type assembled struct {
@@ -67,20 +68,53 @@ func (s *Service) memoryEntriesFor(ctx context.Context, p proto.AssistantEntries
 
 // assembleMemory reads the selected ledger and extension entries (standing-only for that scene) and assembles them.
 func (s *Service) assembleMemory(ctx context.Context, f assembleFor, p proto.AssistantEntriesParams, personal bool) (assembled, error) {
-	if recallMode() != entrysources.RecallLegacy() {
-		return s.recallAssembly(ctx, f, p, personal, nil)
+	mode := recallMode()
+	if mode == entrysources.RecallUnified() {
+		return s.recallAssembly(ctx, f, p, personal, nil, nil)
 	}
 	entries, err := s.memoryEntriesFor(ctx, p, personal)
-	ext := s.memoryExtensionEntries(ctx, personal)
+	return s.assembleMemorySources(ctx, f, entries, s.memoryExtensionEntries(ctx, personal), personal, mode), err
+}
+
+func (s *Service) assembleMemorySources(ctx context.Context, f assembleFor, entries []proto.AssistantEntry, ext memoryExtensionBatch, personal bool, mode entrysources.RecallMode, notes ...entrysources.RecallAgentNotes) (a assembled) {
+	if mode == entrysources.RecallUnified() {
+		sources := recallSources(entries, ext)
+		if len(notes) > 0 {
+			sources = sources.WithAgentNotes(notes[0])
+		}
+		result, err := s.recallAssembly(ctx, f, proto.AssistantEntriesParams{}, personal, &sources, nil)
+		if err != nil {
+			s.logf("memory: unified recall failed")
+		}
+		return result
+	}
+	batch := ext
 	if f.Role == memoryapp.RoleStanding {
 		ext = ext.standingOnly()
 	}
-	f.ExtensionStanding = ext.standingBudget(s.memoryExtensionStandingBytes(ctx))
-	all, info := s.memorySources(ctx, entries, ext, f)
-	if len(all) == 0 {
-		return assembled{}, err
+	if f.Role == memoryapp.RoleStanding || f.handoffRules {
+		f.ExtensionStanding = ext.standingBudget(s.memoryExtensionStandingBytes(ctx))
 	}
-	return assembleEntries(all, f, info), err
+	all, info := s.memorySources(ctx, entries, ext, f)
+	if f.handoffRules {
+		a.Entries, a.Sensitive = memoryapp.SelectHandoff(all, ext.Entries, memoryAssembly(f), info, memoryUsage)
+	} else {
+		a = assembleEntries(all, f, info)
+	}
+	if mode == entrysources.RecallShadow() {
+		sources := recallSources(entries, batch)
+		if len(notes) > 0 {
+			sources = sources.WithAgentNotes(notes[0])
+		}
+		legacy := entrysources.NewRecallResult(a.Entries, a.Sensitive)
+		shadow, err := s.recallAssembly(ctx, f, proto.AssistantEntriesParams{}, personal, &sources, &legacy)
+		if err != nil {
+			s.logf("memory: shadow recall request rejected")
+		} else {
+			a.AgentNotes = shadow.AgentNotes
+		}
+	}
+	return a
 }
 
 func (s *Service) assembleForConversation(ctx context.Context, sid string, r int) assembleFor {
@@ -152,7 +186,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	if taskContext && f.Role == memoryapp.RoleStanding {
 		f.Scene = f.Scene.ForTask()
 	}
-	f.MemoryCheck, f.MemoryMain, f.MemoryRole = check, role == "main", role
+	f.MemoryCheck, f.MemoryMain, f.MemoryRole, f.taskContext = check, role == "main", role, taskContext
 	f.MemoryPlace = memoryapp.CurrentPlace(memoryapp.SystemPersona, sp, project, session)
 	if taskContext {
 		f.MemoryPlace = memoryapp.CurrentPlace(memoryapp.SystemPersona, sp, project, task.ID)
@@ -222,16 +256,8 @@ func (s *Service) recallMemory(ctx context.Context, sid string, entries []proto.
 	if len(entries) == 0 {
 		return assembled{Entries: entries}
 	}
-	if recallMode() != entrysources.RecallLegacy() {
-		f := s.assembleForConversation(ctx, sid, memoryapp.RoleRecall)
-		sources := entrysources.NewRecallSources(entries, nil, false, 0, nil)
-		a, err := s.recallAssembly(ctx, f, proto.AssistantEntriesParams{}, true, &sources)
-		if err != nil {
-			s.logf("memory: unified recall provider failure")
-		}
-		return a
-	}
-	return assembleEntries(entries, s.assembleForConversation(ctx, sid, memoryapp.RoleRecall), s.memoryEntryUses(ctx, entries))
+	f := s.assembleForConversation(ctx, sid, memoryapp.RoleRecall)
+	return s.assembleMemorySources(ctx, f, entries, memoryExtensionBatch{}, true, recallMode())
 }
 
 func (s *Service) inboxMemory(ctx context.Context, text string) (assembled, error) {
