@@ -47,7 +47,7 @@ func serverStatus(runtime, toolsError string, tools ...string) string {
 }
 
 func armed(space bool, events *[]string) *CodexStartup {
-	s := &CodexStartup{Wait: 5 * time.Second}
+	s := &CodexStartup{wait: 5 * time.Second}
 	s.Arm(space, func(format string, args ...any) { *events = append(*events, fmt.Sprintf(format, args...)) })
 	return s
 }
@@ -98,7 +98,7 @@ func TestCodexStartupNeverSendsATurnWithoutTools(t *testing.T) {
 			f := &fakeAppServer{statuses: []string{tc.status}}
 			s := armed(tc.space, &events)
 			if tc.reason == "startup_timeout" {
-				s.Wait = 100 * time.Millisecond
+				s.wait = 100 * time.Millisecond
 			}
 			if err := s.StartTurn(context.Background(), "thread", f.call, nil, nil); err == nil {
 				t.Fatal("turn started without Persona tools")
@@ -125,7 +125,7 @@ func TestCodexStartupFollowsNotifications(t *testing.T) {
 	if err := s.StartTurn(context.Background(), "thread", f.call, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	f.onList, s.Wait = nil, 100*time.Millisecond
+	f.onList, s.wait = nil, 100*time.Millisecond
 	notify("failed")
 	if err := s.Await(context.Background(), "thread", f.call); err == nil {
 		t.Fatal("a later failure must block the next turn")

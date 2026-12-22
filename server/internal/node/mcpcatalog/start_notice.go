@@ -14,7 +14,7 @@ func (g *MissingGuard) ObserveStart(id string, tools []string, eligible, space b
 	label := id[:min(len(id), 8)]
 	if eligible && space {
 		if missing := MissingSpaceTools(tools); len(missing) > 0 {
-			u := &Unavailable{Reason: "missing_tools", Missing: missing}
+			u := &Unavailable{reason: "missing_tools", missing: missing}
 			logf("assistant %s: %s action=rebuild_on_idle", label, u.Event("claude", true))
 			g.Observe(id, nil, true)
 			return i18n.T(i18n.Default, "node-codex-assistant.persona_tools_unavailable", i18n.Args{"reason": u.Error()})

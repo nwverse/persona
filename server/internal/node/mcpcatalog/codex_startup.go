@@ -27,23 +27,23 @@ func MissingSpaceTools(tools []string) []string {
 
 // Unavailable says why a conversation cannot start a turn with its Persona tools.
 type Unavailable struct {
-	// Reason is "startup_failed", "startup_timeout" or "missing_tools".
-	Reason  string
-	Missing []string
-	Detail  string
+	// reason is "startup_failed", "startup_timeout" or "missing_tools".
+	reason  string
+	missing []string
+	detail  string
 }
 
 func (u *Unavailable) Error() string {
-	if len(u.Missing) > 0 {
-		return u.Reason + ": " + strings.Join(u.Missing, ", ")
+	if len(u.missing) > 0 {
+		return u.reason + ": " + strings.Join(u.missing, ", ")
 	}
-	return u.Reason + ": " + u.Detail
+	return u.reason + ": " + u.detail
 }
 
 // Event is the structured log line of this failure.
 func (u *Unavailable) Event(runtime string, space bool) string {
 	return fmt.Sprintf("event=persona_mcp_unavailable runtime=%s space=%t reason=%s missing=%s detail=%q",
-		runtime, space, u.Reason, strings.Join(u.Missing, ","), u.Detail)
+		runtime, space, u.reason, strings.Join(u.missing, ","), u.detail)
 }
 
 // Caller sends one request to the Codex app-server.
@@ -52,8 +52,8 @@ type Caller func(ctx context.Context, method string, params, out any) error
 // CodexStartup tracks the Persona MCP server of one Codex app-server connection.
 // Its zero value is unarmed and never blocks: the connection configured no such server.
 type CodexStartup struct {
-	// Wait overrides DefaultCodexStartupWait.
-	Wait time.Duration
+	// wait overrides DefaultCodexStartupWait.
+	wait time.Duration
 
 	mu      sync.Mutex
 	armed   bool
@@ -140,7 +140,7 @@ type codexServerStatus struct {
 // server once. In a Space it also requires the Space tools in the listed catalog.
 func (s *CodexStartup) Await(ctx context.Context, thread string, call Caller) error {
 	s.mu.Lock()
-	armed, space, ready, wait := s.armed, s.space, s.ready, s.Wait
+	armed, space, ready, wait := s.armed, s.space, s.ready, s.wait
 	s.mu.Unlock()
 	if !armed || ready {
 		return nil
@@ -177,7 +177,7 @@ func (s *CodexStartup) Await(ctx context.Context, thread string, call Caller) er
 		case failed && !reloaded:
 			reloaded = true
 			if err := call(ctx, "config/mcpServer/reload", nil, nil); err != nil {
-				return &Unavailable{Reason: "startup_failed", Detail: firstText(server.ToolsError, detail, err.Error())}
+				return &Unavailable{reason: "startup_failed", detail: firstText(server.ToolsError, detail, err.Error())}
 			}
 			// Codex reported the old failure before it answered the reload.
 			s.mu.Lock()
@@ -185,9 +185,9 @@ func (s *CodexStartup) Await(ctx context.Context, thread string, call Caller) er
 			s.mu.Unlock()
 			_, _, changed = s.snapshot()
 		case failed:
-			return &Unavailable{Reason: "startup_failed", Detail: firstText(server.ToolsError, detail)}
+			return &Unavailable{reason: "startup_failed", detail: firstText(server.ToolsError, detail)}
 		case len(missing) > 0:
-			return &Unavailable{Reason: "missing_tools", Missing: missing}
+			return &Unavailable{reason: "missing_tools", missing: missing}
 		// An app-server without the status list still reports readiness by notification.
 		case len(server.Tools) > 0 || listErr != nil && status == "ready":
 			s.mu.Lock()
@@ -201,7 +201,7 @@ func (s *CodexStartup) Await(ctx context.Context, thread string, call Caller) er
 		case <-ctx.Done():
 		}
 		if ctx.Err() != nil {
-			return &Unavailable{Reason: "startup_timeout", Detail: firstText(detail, "status="+status)}
+			return &Unavailable{reason: "startup_timeout", detail: firstText(detail, "status="+status)}
 		}
 	}
 }
