@@ -321,7 +321,15 @@ func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, par
 	if len(params.Events) == 0 || len(params.Events) > memoryFeedbackEventsMost {
 		return zero, fmt.Errorf("%w: events must contain 1 to %d items", ErrMemoryRequestInvalid, memoryFeedbackEventsMost)
 	}
-	targets, err := h.extensions.memoryMethodTargets(provider, extension.MemorySourceLedgerFeedbackMethod)
+	ps := h.extensions
+	cfg := ps.memory.engineConfig()
+	if cfg != nil {
+		if cfg.Primary == nil || !cfg.Primary.Write || provider != "" && provider != cfg.Primary.Extension {
+			return zero, ErrMemoryProviderMissing
+		}
+		provider = cfg.Primary.Extension
+	}
+	targets, err := ps.memoryMethodTargets(provider, extension.MemorySourceLedgerFeedbackMethod)
 	if err != nil {
 		return zero, err
 	}
@@ -336,9 +344,21 @@ func (h *Manager) MemoryLedgerFeedback(ctx context.Context, provider string, par
 	if !target.declared && !cached.supported {
 		return zero, fmt.Errorf("%w: %s did not declare ledger_feedback", ErrMemoryMethodUndeclared, target.extension)
 	}
+	var current func() bool
+	if cfg != nil {
+		var cancel context.CancelFunc
+		ctx, cancel, current, err = ps.bindMemoryFeedback(ctx, cfg, &target, params.Events)
+		if err != nil {
+			return zero, err
+		}
+		defer cancel()
+	}
 	params.Contribution = target.contribution
 	timeout := memoryMethodDefaultTimeout
 	raw, err := callMemoryMethodRaw(ctx, target, extwire.MemoryLedgerFeedbackRawMethod, params, timeout)
+	if current != nil && !current() {
+		return zero, errMemorySourceChanged
+	}
 	if err != nil {
 		if errors.Is(err, ErrMemoryMethodUnknown) {
 			h.extensions.rememberCurrentMethod(target, extwire.MethodMemoryLedgerFeedback, false, true)

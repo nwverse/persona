@@ -1,0 +1,490 @@
+package extmgr
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/negotiation"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+func TestMemoryEngineFixtureProgram(t *testing.T) {
+	mode, id := os.Getenv("PERSONA_TEST_MEMORY_MODE"), os.Getenv("PERSONA_TEST_MEMORY_ID")
+	if mode == "" {
+		t.Skip("extension subprocess")
+	}
+	peer := rpc.New("memory-fixture", os.Stdout)
+	peer.OnRequest = func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		switch method {
+		case extension.MInitialize:
+			r := extension.InitializeResult{ID: id, Version: "1.0.0", Protocol: extension.Protocol}
+			if mode != "v1" {
+				r.HostCapabilities = negotiation.Set{{Name: negotiation.MemoryEntriesContract, Methods: []negotiation.Method{{
+					Name: extwire.MethodMemoryEntries, Contribution: id, Version: memoryContractVersion,
+				}}}}
+			}
+			return r, nil
+		case extension.MPing:
+			return struct{}{}, nil
+		case extwire.MethodMemoryEntries:
+			var p memoryEntriesV2
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+			if p.ContractVersion != 0 && mode != "v2" {
+				return nil, &rpc.Error{Code: "invalid_params", Message: "json: unknown field contract_version"}
+			}
+			e := wire.MemoryEntry{ID: "shared", Text: "legacy pool", Status: "active"}
+			if p.Contribution != id || p.After != "" || p.Limit != 200 {
+				return nil, errors.New("incompatible read")
+			}
+			if p.ContractVersion == memoryContractVersion {
+				if p.Query != "" || len(p.Projects) != 0 || p.Dataset != "sample" {
+					return nil, errors.New("wrong dataset or undisclosed query")
+				}
+				e.Text, e.OriginSpace = "scoped v2 pool", p.Space
+			}
+			return struct {
+				wire.MemoryEntriesResult
+				Version int    `json:"contract_version,omitempty"`
+				Dataset string `json:"dataset_id,omitempty"`
+			}{wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{e}}, p.ContractVersion, p.Dataset}, nil
+		default:
+			return nil, &rpc.Error{Code: extension.CodeUnknownMethod}
+		}
+	}
+	_ = peer.Serve(t.Context(), os.Stdin)
+}
+
+func memoryEnginePackage(t *testing.T, id, mode string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	launcher := fmt.Sprintf("#!/bin/sh\nPERSONA_TEST_MEMORY_ID=%s PERSONA_TEST_MEMORY_MODE=%s exec %q -test.run '^TestMemoryEngineFixtureProgram$'\n", id, mode, exe)
+	if err := os.WriteFile(filepath.Join(dir, "memory"), []byte(launcher), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	m := fmt.Sprintf(`{"manifest_version":1,"id":%q,"name":%q,"version":"1.0.0","engines":{"plugin_protocol":1},
+		"activation_events":["on_startup"],"runtime":{"command":{%q:"memory"}},
+		"contributes":{"memory_sources":[{"id":%q,"name":"Memory","methods":["ledger_feedback"]}]}}`,
+		id, id, runtime.GOOS+"-"+runtime.GOARCH, id)
+	if err := os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(m), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func memoryTestBinding(t *testing.T, h *Manager, id string) memoryEngineBinding {
+	t.Helper()
+	p := h.extensions.reg.SnapshotExact(id)
+	if p == nil || p.Record.GrantedDigest == "" || p.Record.InstalledAt.IsZero() {
+		t.Fatal("the fixture must have a verified installation and grant")
+	}
+	return memoryEngineBinding{Extension: id, Contribution: id, Dataset: "sample",
+		memoryInstallation: memoryInstallation{p.Record.InstalledAt, p.Record.GrantedDigest},
+		Spaces:             []string{""}, AllowLegacyPool: true, MaxBytes: 128, TimeoutMS: 1000}
+}
+
+func TestMemoryEngineRollingUpgrade(t *testing.T) {
+	for _, tc := range []struct{ mode, text string }{
+		{"v1", "legacy pool"}, {"v2", "scoped v2 pool"}, {"downgrade", "legacy pool"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			h, _ := extensionTestHub(t)
+			const id = "qa-memory"
+			detail := installForTest(t, h, memoryEnginePackage(t, id, tc.mode))
+			b := memoryTestBounds()
+			b.CallTimeout = time.Second
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := h.extensions.get(id).proc.Wait(ctx); err != nil {
+				t.Fatal(err)
+			}
+			// The old host sends the same v1 request even to a new program.
+			assertMemoryText(t, h.MemorySourceReads(ctx, b), "legacy pool")
+			binding := memoryTestBinding(t, h, id)
+			metadata, ok := detail["memory_installation"].(map[string]any)
+			if !ok || metadata["permissions_digest"] != binding.PermissionDigest ||
+				metadata["installed_at"] != binding.InstalledAt.Format(time.RFC3339Nano) {
+				t.Fatal("owner detail did not expose the installation binding")
+			}
+			cfg := &memoryEngineConfig{Primary: &binding, MaxBytes: binding.MaxBytes}
+			h.extensions.memory.replaceEngines(cfg)
+			if reads := h.MemorySourceReads(ctx, b); len(reads) != 0 {
+				t.Fatalf("scoped grant populated the shared pool: %+v", reads)
+			}
+			p := wire.MemoryEntriesParams{Query: "private question", Projects: []string{"private-project"}}
+			assertMemoryText(t, h.MemorySceneReads(ctx, b, p), tc.text)
+			p.Space = "ungranted"
+			if reads := h.MemorySceneReads(ctx, b, p); len(reads) != 1 || !errors.Is(reads[0].Err, errMemoryReadNotGranted) {
+				t.Fatalf("ungranted scene: %+v", reads)
+			}
+			strict := binding
+			strict.AllowLegacyPool = false
+			h.extensions.memory.replaceEngines(&memoryEngineConfig{Primary: &strict, MaxBytes: strict.MaxBytes})
+			p.Space = ""
+			reads := h.MemorySceneReads(ctx, b, p)
+			if tc.mode == "v2" {
+				assertMemoryText(t, reads, tc.text)
+			} else if len(reads) != 1 || !errors.Is(reads[0].Err, errMemoryReadNotGranted) || len(reads[0].Pages) != 0 {
+				t.Fatalf("legacy read without a pool grant: %+v", reads)
+			}
+		})
+	}
+}
+
+func assertMemoryText(t *testing.T, reads []MemorySourceRead, text string) {
+	t.Helper()
+	if len(reads) != 1 || reads[0].Err != nil || len(reads[0].Pages) != 1 ||
+		len(reads[0].Pages[0].Entries) != 1 || reads[0].Pages[0].Entries[0].Text != text {
+		t.Fatalf("want %q, got %+v", text, reads)
+	}
+}
+
+type memoryEngineCaller func(context.Context, string, any, any) error
+
+func (f memoryEngineCaller) Call(ctx context.Context, method string, params, out any) error {
+	return f(ctx, method, params, out)
+}
+
+func fixtureMemoryAnswer(out any, text string) error {
+	raw, err := json.Marshal(wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{{ID: "same-id", Text: text, Status: "active"}}})
+	*out.(*json.RawMessage) = raw
+	return err
+}
+
+func TestMemoryEngineSingleDatasetWriter(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	for _, id := range []string{"qa-primary", "qa-overlay"} {
+		installForTest(t, h, memoryEnginePackage(t, id, "v1"))
+	}
+	primary, overlay := memoryTestBinding(t, h, "qa-primary"), memoryTestBinding(t, h, "qa-overlay")
+	primary.Write = true
+	cfg := &memoryEngineConfig{Primary: &primary, Supplemental: []memoryEngineBinding{overlay}, MaxBytes: 128}
+	if err := cfg.validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Supplemental[0].Write = true
+	if err := cfg.validate(); err == nil {
+		t.Fatal("accepted two writers for one dataset")
+	}
+	cfg.Supplemental[0].Write = false
+	raw, err := json.Marshal(map[string]any{"extension_memory_engines": cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(t.TempDir(), "manager.json")
+	if err := os.WriteFile(file, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadConfig(t.TempDir(), file)
+	if err != nil || loaded.ExtensionMemoryEngines == nil || loaded.ExtensionMemoryEngines.Primary.Dataset != primary.Dataset {
+		t.Fatalf("owner config did not load: %v", err)
+	}
+	h.extensions.memory.replaceEngines(loaded.ExtensionMemoryEngines)
+	var called []string
+	h.extensions.memory.caller = func(id string) memoryCaller {
+		return memoryEngineCaller(func(_ context.Context, method string, params, out any) error {
+			called = append(called, id)
+			batch := params.(wire.MemoryLedgerFeedbackParams)
+			if method != extwire.MethodMemoryLedgerFeedback || batch.Contribution != primary.Contribution {
+				return errors.New("wrong feedback target")
+			}
+			*out.(*json.RawMessage) = json.RawMessage(fmt.Sprintf(`{"batch_id":%q,"accepted":1,"mode":"active"}`, batch.BatchID))
+			return nil
+		})
+	}
+	params := validFeedbackParams()
+	params.Events[0].OriginSpace = ""
+	if _, err := h.MemoryLedgerFeedback(t.Context(), overlay.Extension, params); !errors.Is(err, ErrMemoryProviderMissing) {
+		t.Fatalf("overlay received write permission: %v", err)
+	}
+	if _, err := h.MemoryLedgerFeedback(t.Context(), "", params); err != nil || !slices.Equal(called, []string{primary.Extension}) {
+		t.Fatalf("feedback: called %v, err %v", called, err)
+	}
+	if err := h.extensions.reg.SetEnabled(t.Context(), primary.Extension, false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.MemoryLedgerFeedback(t.Context(), "", params); !errors.Is(err, ErrMemoryProviderMissing) || len(called) != 1 {
+		t.Fatalf("lost writer fell back to the overlay: %v, %v", called, err)
+	}
+}
+
+func TestMemoryEngineGrantDisableAndUninstallCancelReads(t *testing.T) {
+	for _, change := range []string{"grant", "disable", "uninstall", "generation"} {
+		t.Run(change, func(t *testing.T) {
+			h, _ := extensionTestHub(t)
+			const id = "qa-memory"
+			pkg := memoryEnginePackage(t, id, "v1")
+			installForTest(t, h, pkg)
+			m := &h.extensions.memory
+			binding := memoryTestBinding(t, h, id)
+			binding.TimeoutMS = 4000
+			cfg := &memoryEngineConfig{Primary: &binding, MaxBytes: binding.MaxBytes}
+			m.replaceEngines(cfg)
+			var generation atomic.Uint64
+			generation.Store(1)
+			m.procGen = func(*hubExtension) uint64 { return generation.Load() }
+			entered, canceled := make(chan struct{}), make(chan struct{})
+			m.caller = func(string) memoryCaller {
+				return memoryEngineCaller(func(ctx context.Context, _ string, _, out any) error {
+					close(entered)
+					<-ctx.Done()
+					close(canceled)
+					return fixtureMemoryAnswer(out, "late reply")
+				})
+			}
+			bounds := memoryTestBounds()
+			bounds.CallTimeout = 4 * time.Second
+			done := make(chan []MemorySourceRead, 1)
+			go func() { done <- h.MemorySceneReads(t.Context(), bounds, wire.MemoryEntriesParams{}) }()
+			waitMemorySignal(t, entered, "provider entry")
+			switch change {
+			case "grant":
+				revoked := binding
+				revoked.Spaces = nil
+				m.replaceEngines(&memoryEngineConfig{Primary: &revoked, MaxBytes: cfg.MaxBytes})
+			case "disable":
+				if err := h.extensions.reg.SetEnabled(t.Context(), id, false, "test"); err != nil {
+					t.Fatal(err)
+				}
+			case "uninstall":
+				if err := h.extensions.reg.Uninstall(t.Context(), id, true, "test"); err != nil {
+					t.Fatal(err)
+				}
+			case "generation":
+				generation.Add(1)
+				h.MemorySourcesGeneration()
+			}
+			waitMemorySignal(t, canceled, "provider cancellation")
+			select {
+			case reads := <-done:
+				if len(reads) != 1 || !errors.Is(reads[0].Err, errMemorySourceChanged) || len(reads[0].Pages) != 0 {
+					t.Fatalf("late answer escaped the fence: %+v", reads)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("canceled recall did not finish")
+			}
+			if change == "uninstall" {
+				installForTest(t, h, pkg)
+				if reads := h.MemorySceneReads(t.Context(), bounds, wire.MemoryEntriesParams{}); len(reads) != 1 || !errors.Is(reads[0].Err, errMemoryReadNotGranted) {
+					t.Fatalf("reinstall reused the old grant: %+v", reads)
+				}
+			}
+		})
+	}
+}
+
+func waitMemorySignal(t *testing.T, c <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-c:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func TestMemoryEnginePriorityAndBudgetIgnoreCompletionOrder(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	for _, id := range []string{"qa-primary", "qa-overlay"} {
+		installForTest(t, h, memoryEnginePackage(t, id, "v1"))
+	}
+	primary, overlay := memoryTestBinding(t, h, "qa-primary"), memoryTestBinding(t, h, "qa-overlay")
+	primary.MaxBytes, overlay.MaxBytes = 8, 8
+	m := &h.extensions.memory
+	m.procGen = func(*hubExtension) uint64 { return 1 }
+	m.replaceEngines(&memoryEngineConfig{Primary: &primary, Supplemental: []memoryEngineBinding{overlay}, MaxBytes: 13})
+	overlayAnswered := make(chan struct{})
+	m.caller = func(id string) memoryCaller {
+		return memoryEngineCaller(func(ctx context.Context, _ string, _, out any) error {
+			var entries []wire.MemoryEntry
+			if id == primary.Extension {
+				select {
+				case <-overlayAnswered:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				entries = []wire.MemoryEntry{
+					{ID: "oversized", Text: "too long for the budget", Status: "active", Rank: 99},
+					{ID: "same-id", Text: "primary", Status: "active", Rank: 3},
+					{ID: "wrong-space", Text: "x", Status: "active", OriginSpace: "elsewhere", Rank: 99},
+				}
+			} else {
+				entries = []wire.MemoryEntry{
+					{ID: "later", Text: "extra", Status: "active"},
+					{ID: "same-id", Text: "second", Status: "active", Rank: 3},
+				}
+				defer close(overlayAnswered)
+			}
+			raw, err := json.Marshal(wire.MemoryEntriesResult{Tagged: true, Entries: entries})
+			*out.(*json.RawMessage) = raw
+			return err
+		})
+	}
+	bounds := memoryTestBounds()
+	bounds.CallTimeout = time.Second
+	reads := h.MemorySceneReads(t.Context(), bounds, wire.MemoryEntriesParams{})
+	if len(reads) != 2 || reads[0].Extension != primary.Extension || reads[1].Extension != overlay.Extension {
+		t.Fatalf("provider ordering: %+v", reads)
+	}
+	assertMemoryText(t, reads[:1], "primary")
+	assertMemoryText(t, reads[1:], "second")
+}
+
+func TestMemoryEngineTimeoutBackoffAndHalfOpen(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	for _, id := range []string{"qa-primary", "qa-overlay"} {
+		installForTest(t, h, memoryEnginePackage(t, id, "v1"))
+	}
+	primary, overlay := memoryTestBinding(t, h, "qa-primary"), memoryTestBinding(t, h, "qa-overlay")
+	primary.TimeoutMS = 40
+	m := &h.extensions.memory
+	m.procGen = func(*hubExtension) uint64 { return 1 }
+	m.replaceEngines(&memoryEngineConfig{Primary: &primary, Supplemental: []memoryEngineBinding{overlay}, MaxBytes: 128})
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	var primaryCalls atomic.Int32
+	probe, release := make(chan struct{}), make(chan struct{})
+	m.caller = func(id string) memoryCaller {
+		return memoryEngineCaller(func(ctx context.Context, _ string, _, out any) error {
+			if id == overlay.Extension {
+				return fixtureMemoryAnswer(out, "available")
+			}
+			switch primaryCalls.Add(1) {
+			case 1, 2:
+				<-ctx.Done()
+				return ctx.Err()
+			case 3:
+				return errors.New("still down")
+			case 4:
+				close(probe)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+			return fixtureMemoryAnswer(out, "recovered")
+		})
+	}
+	bounds := memoryTestBounds()
+	bounds.CallTimeout = time.Second
+	read := func() []MemorySourceRead {
+		return h.MemorySceneReads(t.Context(), bounds, wire.MemoryEntriesParams{})
+	}
+	for i := 0; i < 2; i++ {
+		reads := read()
+		if len(reads) != 2 || !errors.Is(reads[0].Err, context.DeadlineExceeded) {
+			t.Fatalf("slow provider escaped its timeout: %+v", reads)
+		}
+		assertMemoryText(t, reads[1:], "available")
+	}
+	if reads := read(); !errors.Is(reads[0].Err, errMemorySourceBackoff) || primaryCalls.Load() != 2 {
+		t.Fatalf("circuit failed to open: %+v, calls=%d", reads, primaryCalls.Load())
+	}
+	now = now.Add(time.Second)
+	if reads := read(); reads[0].Err == nil || primaryCalls.Load() != 3 {
+		t.Fatalf("expected failed probe: %+v", reads)
+	}
+	now = now.Add(time.Second)
+	if reads := read(); !errors.Is(reads[0].Err, errMemorySourceBackoff) || primaryCalls.Load() != 3 {
+		t.Fatalf("failure did not increase backoff: %+v", reads)
+	}
+	now = now.Add(time.Second)
+	done := make(chan []MemorySourceRead, 1)
+	go func() { done <- read() }()
+	waitMemorySignal(t, probe, "half-open probe")
+	if reads := read(); !errors.Is(reads[0].Err, errMemorySourceBackoff) || primaryCalls.Load() != 4 {
+		t.Fatalf("admitted a second half-open probe: %+v", reads)
+	}
+	close(release)
+	assertMemoryText(t, (<-done)[:1], "recovered")
+	assertMemoryText(t, read()[:1], "recovered")
+}
+
+func TestMemoryPoolRejectsOutOfOrderCacheWrites(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	installForTest(t, h, memoryEnginePackage(t, "qa-memory", "v1"))
+	m := &h.extensions.memory
+	m.procGen = func(*hubExtension) uint64 { return 1 }
+	var calls atomic.Int32
+	first, release := make(chan struct{}), make(chan struct{})
+	m.caller = func(string) memoryCaller {
+		return memoryEngineCaller(func(ctx context.Context, _ string, _, out any) error {
+			if calls.Add(1) == 1 {
+				close(first)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+				return fixtureMemoryAnswer(out, "older")
+			}
+			return fixtureMemoryAnswer(out, "newer")
+		})
+	}
+	bounds := memoryTestBounds()
+	bounds.CallTimeout = 3 * time.Second
+	done := make(chan []MemorySourceRead, 1)
+	go func() { done <- h.MemorySourceReads(t.Context(), bounds) }()
+	waitMemorySignal(t, first, "first pool call")
+	assertMemoryText(t, h.MemorySourceReads(t.Context(), bounds), "newer")
+	close(release)
+	assertMemoryText(t, <-done, "older")
+	m.mu.Lock()
+	m.targetedPending = true
+	m.mu.Unlock()
+	assertMemoryText(t, h.MemorySourceReads(t.Context(), bounds), "newer")
+	if calls.Load() != 2 {
+		t.Fatalf("pool reuse unexpectedly made another request: %d", calls.Load())
+	}
+}
+
+func TestRetiredMemoryReadCannotReplaceCurrentLease(t *testing.T) {
+	var tracker memorySourcesTracker
+	hp := &hubExtension{}
+	key := memorySourceKey{"example", "memory"}
+	current, err := tracker.beginRead(key, hp, 2, 1, nil, false, false, func() bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tracker.beginRead(key, hp, 1, 1, nil, false, false, func() bool { return false }); !errors.Is(err, errMemorySourceChanged) {
+		t.Fatalf("retired process acquired a lease: %v", err)
+	}
+	if current.ctx.Err() != nil {
+		t.Fatal("retired process canceled the current lease")
+	}
+}
+
+func TestMemoryEngineRejectsUnexpectedDataset(t *testing.T) {
+	capabilities := negotiation.Set{{Name: negotiation.MemoryEntriesContract, Methods: []negotiation.Method{{
+		Name: extwire.MethodMemoryEntries, Contribution: "memory", Version: memoryContractVersion,
+	}}}}
+	calls := 0
+	caller := memoryEngineCaller(func(_ context.Context, _ string, _ any, out any) error {
+		calls++
+		*out.(*json.RawMessage) = json.RawMessage(`{"contract_version":2,"dataset_id":"foreign","entries":[],"has_more":false,"tagged":true}`)
+		return nil
+	})
+	binding := memoryEngineBinding{Contribution: "memory", Dataset: "allowed", AllowLegacyPool: true}
+	var read MemorySourceRead
+	readMemoryEngine(t.Context(), caller, capabilities, false, memoryTestBounds(), binding, wire.MemoryEntriesParams{}, &read)
+	if read.Err == nil || len(read.Pages) != 0 || calls != 1 {
+		t.Fatalf("wrong dataset admitted or downgraded: %+v, calls=%d", read, calls)
+	}
+}
