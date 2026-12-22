@@ -1,7 +1,9 @@
 package assistant
 
 import (
+	"cmp"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -239,4 +241,156 @@ func (m *GuestDirMemo) Match(name, cwd string, bases []string, resolver PathReso
 		m.seen[key] = v
 	}
 	return v
+}
+
+// ResolveGuestSessionInfo determines guest/meeting-room classification and canonical policy inputs
+// from node state, runtime rows, guest-room indices, and transcript paths.
+func ResolveGuestSessionInfo(
+	id, origID, fallbackCwd string,
+	revokedKind func(string) (string, bool),
+	stateOf func(string) (cwd, guestKind string, guest []string, roomState, ok bool),
+	runtimeCwd func(string) string,
+	hasRoomID func(string) (kind, cwd string, ok bool),
+	runtimeTranscript func(string) string,
+	isRoomDir, isExtDir func(string) bool,
+	transcriptGuest func(string) (guest, room bool),
+) (isGuest, isRoom bool, kind string, tools []string, cwd string) {
+	if revokedKind != nil {
+		for _, k := range []string{id, origID} {
+			if k == "" {
+				continue
+			}
+			if rk, revoked := revokedKind(k); revoked {
+				fbRoom := isRoomDir(fallbackCwd)
+				if rk == "" && fbRoom {
+					rk = GuestMeeting
+				}
+				return true, rk == GuestMeeting || fbRoom, rk, nil, strings.TrimSpace(fallbackCwd)
+			}
+		}
+	}
+	var stCwd, stKind string
+	var stGuest []string
+	if stateOf != nil && id != "" {
+		stCwd, stKind, stGuest, _, _ = stateOf(id)
+	}
+	var candidates []string
+	addCwd := func(c string) {
+		c = strings.TrimSpace(c)
+		if c != "" && !slices.Contains(candidates, c) {
+			candidates = append(candidates, c)
+		}
+	}
+	addCwd(stCwd)
+	addCwd(fallbackCwd)
+	if runtimeCwd != nil {
+		if id != "" {
+			addCwd(runtimeCwd(id))
+		}
+		if origID != "" && origID != id {
+			addCwd(runtimeCwd(origID))
+		}
+	}
+	if len(candidates) > 0 {
+		cwd = candidates[0]
+	}
+	stKind = strings.TrimSpace(stKind)
+	isRoom = stKind == GuestMeeting
+	isGuestDir := false
+	for _, c := range candidates {
+		if isRoomDir(c) {
+			isRoom = true
+			cwd = c
+		}
+		if isExtDir(c) {
+			isGuestDir = true
+			if !isRoom {
+				cwd = c
+			}
+		}
+	}
+	kind = stKind
+	if isRoom && kind == "" {
+		kind = GuestMeeting
+	}
+	isGuest = stGuest != nil || kind != "" || isRoom || isGuestDir
+	if !isGuest && hasRoomID != nil && id != "" {
+		if rk, rcwd, ok := hasRoomID(id); ok {
+			return true, true, cmp.Or(strings.TrimSpace(rk), GuestMeeting), nil, cmp.Or(cwd, strings.TrimSpace(rcwd))
+		}
+	}
+	if stGuest != nil && len(stGuest) == 0 {
+		return true, isRoom, cmp.Or(kind, "revoked"), nil, cwd
+	}
+	tools = CanonicalTools(stGuest)
+	checkTranscript := func(tid string) {
+		if tid == "" || transcriptGuest == nil {
+			return
+		}
+		if guest, room := transcriptGuest(tid); guest {
+			isGuest = true
+			if room {
+				isRoom = true
+				if kind == "" {
+					kind = GuestMeeting
+				}
+			}
+		}
+	}
+	if !isRoom {
+		checkTranscript(id)
+	}
+	t := ""
+	if runtimeTranscript != nil {
+		if id != "" {
+			t = runtimeTranscript(id)
+		}
+		if t == "" && origID != "" && origID != id {
+			t = runtimeTranscript(origID)
+		}
+	}
+	if t != "" && t != id {
+		if revokedKind != nil {
+			if rk, revoked := revokedKind(t); revoked {
+				return true, rk == GuestMeeting || isRoom, cmp.Or(rk, kind), nil, cwd
+			}
+		}
+		if stateOf != nil {
+			if tCwd, tKind, tGuest, tRoomState, ok := stateOf(t); ok {
+				tKind = strings.TrimSpace(tKind)
+				tRoom := tRoomState || isRoomDir(tCwd)
+				tGuestDir := isExtDir(tCwd)
+				if tGuest != nil || tKind != "" || tRoom || tGuestDir {
+					isGuest = true
+					if tRoom {
+						isRoom = true
+					}
+					if kind == "" {
+						kind = tKind
+						if kind == "" && tRoom {
+							kind = GuestMeeting
+						}
+					}
+					// Never borrow stT.Guest onto a distinct runtime session id: fail closed.
+					tools = nil
+					if cwd == "" {
+						cwd = strings.TrimSpace(tCwd)
+					}
+				}
+			}
+		}
+		if !isGuest && hasRoomID != nil {
+			if rk, rcwd, ok := hasRoomID(t); ok {
+				return true, true, cmp.Or(strings.TrimSpace(rk), GuestMeeting), nil, cmp.Or(cwd, strings.TrimSpace(rcwd))
+			}
+		}
+		if !isRoom {
+			wasGuest := isGuest
+			checkTranscript(t)
+			if !wasGuest && isGuest {
+				tools = nil
+			}
+		}
+	}
+	return isGuest, isRoom, kind, tools, cwd
 }

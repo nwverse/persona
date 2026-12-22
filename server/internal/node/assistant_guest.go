@@ -386,155 +386,39 @@ func (n *Node) guestSessionInfoLookup(id, fallbackCwd string, lookDisk bool, pas
 	if parent, _, ok := strings.Cut(id, subagentSep); ok {
 		id = parent
 	}
+	var revokedKind func(string) (string, bool)
+	var stateOf func(string) (string, string, []string, bool, bool)
+	var hasRoomID func(string) (string, string, bool)
 	if n.state != nil {
-		if id != "" {
-			if rk, revoked := n.state.revokedGuestKind(id); revoked {
-				return true, rk == guestMeeting || dirs.room(n, fallbackCwd), cmp.Or(rk, func() string {
-					if dirs.room(n, fallbackCwd) {
-						return guestMeeting
-					}
-					return ""
-				}()), nil, strings.TrimSpace(fallbackCwd)
-			}
+		revokedKind = n.state.revokedGuestKind
+		stateOf = func(sid string) (string, string, []string, bool, bool) {
+			st, ok := n.state.get(sid)
+			return st.Cwd, st.GuestKind, st.Guest, n.roomState(st), ok
 		}
-		if origID != "" && origID != id {
-			if rk, revoked := n.state.revokedGuestKind(origID); revoked {
-				return true, rk == guestMeeting || dirs.room(n, fallbackCwd), cmp.Or(rk, func() string {
-					if dirs.room(n, fallbackCwd) {
-						return guestMeeting
-					}
-					return ""
-				}()), nil, strings.TrimSpace(fallbackCwd)
-			}
+		hasRoomID = func(sid string) (string, string, bool) {
+			rv, ok := n.state.hasGuestRoomID(sid)
+			return rv.GuestKind, rv.Cwd, ok
 		}
 	}
-	var st sessionState
-	if n.state != nil && id != "" {
-		st, _ = n.state.get(id)
-	}
-	var candidates []string
-	addCwd := func(c string) {
-		c = strings.TrimSpace(c)
-		if c != "" && !slices.Contains(candidates, c) {
-			candidates = append(candidates, c)
-		}
-	}
-	addCwd(st.Cwd)
-	addCwd(fallbackCwd)
+	var runtimeCwd, runtimeTranscript func(string) string
 	if n.runtimes != nil {
-		if id != "" {
-			if row, _, ok := n.runtimes.rowOf(id); ok {
-				addCwd(row.Cwd)
+		runtimeCwd = func(sid string) string {
+			if row, _, ok := n.runtimes.rowOf(sid); ok {
+				return row.Cwd
 			}
+			return ""
 		}
-		if origID != "" && origID != id {
-			if row, _, ok := n.runtimes.rowOf(origID); ok {
-				addCwd(row.Cwd)
+		runtimeTranscript = n.runtimes.transcriptOf
+	}
+	return assistant.ResolveGuestSessionInfo(id, origID, fallbackCwd, revokedKind, stateOf, runtimeCwd, hasRoomID, runtimeTranscript,
+		func(c string) bool { return dirs.room(n, c) },
+		func(c string) bool { return dirs.ext(n, c) },
+		func(tid string) (bool, bool) {
+			if !validID(tid) {
+				return false, false
 			}
-		}
-	}
-	if len(candidates) > 0 {
-		cwd = candidates[0]
-	}
-	stKind := strings.TrimSpace(st.GuestKind)
-	isRoom = stKind == guestMeeting
-	isGuestDir := false
-	for _, c := range candidates {
-		if dirs.room(n, c) {
-			isRoom = true
-			cwd = c
-		}
-		if dirs.ext(n, c) {
-			isGuestDir = true
-			if !isRoom {
-				cwd = c
-			}
-		}
-	}
-	kind = stKind
-	if isRoom && kind == "" {
-		kind = guestMeeting
-	}
-	isGuest = st.Guest != nil || kind != "" || isRoom || isGuestDir
-	if !isGuest && n.state != nil && id != "" {
-		if rv, ok := n.state.hasGuestRoomID(id); ok {
-			return true, true, cmp.Or(strings.TrimSpace(rv.GuestKind), guestMeeting), nil, cmp.Or(cwd, strings.TrimSpace(rv.Cwd))
-		}
-	}
-	if st.Guest != nil && len(st.Guest) == 0 {
-		return true, isRoom, cmp.Or(kind, "revoked"), nil, cwd
-	}
-	tools = canonicalGuestTools(st.Guest)
-	checkTranscript := func(tid string) {
-		if tid == "" || !validID(tid) {
-			return
-		}
-		if guest, room := n.guestTranscriptPathIn(n.claudeTranscript(tid, lookDisk), pass); guest {
-			isGuest = true
-			if room {
-				isRoom = true
-				if kind == "" {
-					kind = guestMeeting
-				}
-			}
-		}
-	}
-	if !isRoom {
-		checkTranscript(id)
-	}
-	if n.runtimes != nil {
-		t := ""
-		if id != "" {
-			t = n.runtimes.transcriptOf(id)
-		}
-		if t == "" && origID != "" && origID != id {
-			t = n.runtimes.transcriptOf(origID)
-		}
-		if t != "" && t != id {
-			if n.state != nil {
-				if rk, revoked := n.state.revokedGuestKind(t); revoked {
-					return true, rk == guestMeeting || isRoom, cmp.Or(rk, kind), nil, cwd
-				}
-				if stT, ok := n.state.get(t); ok {
-					tKind := strings.TrimSpace(stT.GuestKind)
-					tRoom := n.roomState(stT) || dirs.room(n, stT.Cwd)
-					tGuestDir := dirs.ext(n, stT.Cwd)
-					if stT.Guest != nil || tKind != "" || tRoom || tGuestDir {
-						isGuest = true
-						if tRoom {
-							isRoom = true
-						}
-						if kind == "" {
-							kind = cmp.Or(tKind, func() string {
-								if tRoom {
-									return guestMeeting
-								}
-								return ""
-							}())
-						}
-						// Never borrow stT.Guest onto a distinct runtime session id: fail closed.
-						tools = nil
-						if cwd == "" {
-							cwd = strings.TrimSpace(stT.Cwd)
-						}
-					}
-				}
-				if !isGuest {
-					if rv, ok := n.state.hasGuestRoomID(t); ok {
-						return true, true, cmp.Or(strings.TrimSpace(rv.GuestKind), guestMeeting), nil, cmp.Or(cwd, strings.TrimSpace(rv.Cwd))
-					}
-				}
-			}
-			if !isRoom {
-				wasGuest := isGuest
-				checkTranscript(t)
-				if !wasGuest && isGuest {
-					tools = nil
-				}
-			}
-		}
-	}
-	return isGuest, isRoom, kind, tools, cwd
+			return n.guestTranscriptPathIn(n.claudeTranscript(tid, lookDisk), pass)
+		})
 }
 
 func (n *Node) validateGuestRuntimePolicy(isRoom bool, kind string, tools []string, cwd string) error {
@@ -811,14 +695,7 @@ func guestSettingArgs() []string {
 // ~/.claude/CLAUDE.md and every ~/.claude/rules file (#5786), which claudeMdExcludes takes as paths or globs. AGENTS.md
 // is read in place of CLAUDE.md where the guest's directory has none of its own.
 func guestIsolation(s map[string]any, cwd, home, configDir string) {
-	excludes := assistant.ClaudeMdExcludeFiles(cwd, home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
-	s["claudeMdExcludes"] = excludes
-	env, _ := s["env"].(map[string]any)
-	if env == nil {
-		env = map[string]any{}
-	}
-	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-	s["env"] = env
+	nodekit.ApplyGuestIsolation(s, assistant.ClaudeMdExcludeFiles(cwd, home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR")))
 }
 
 // guestSettingsKeys are what a guest's settings keep of the start's (a launcher's own --settings merged with Persona's)
@@ -833,23 +710,7 @@ var guestSettingsKeys = assistant.GuestSettingsKeys
 // setup — a guest conversation, the usage probe in a config directory — keeps of a settings file to sign in the way a
 // start there does, since flag settings load whatever --setting-sources says (#3862, #25907).
 func keepGuestSettings(s, from map[string]any) {
-	for _, k := range guestSettingsKeys {
-		v, ok := from[k]
-		if !ok {
-			continue
-		}
-		if env, isEnv := v.(map[string]any); isEnv && k == "env" {
-			merged, _ := s["env"].(map[string]any)
-			if merged == nil {
-				merged = map[string]any{}
-			}
-			for name, value := range env {
-				merged[name] = value
-			}
-			v = merged
-		}
-		s[k] = v
-	}
+	nodekit.KeepGuestSettings(s, from, guestSettingsKeys)
 }
 
 // meetingRoomProfile is the profile a new room of a node with no session scope signs in with when its start names
