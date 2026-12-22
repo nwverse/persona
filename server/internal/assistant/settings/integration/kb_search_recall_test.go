@@ -17,7 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/assistant/taskconversation"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -124,7 +124,7 @@ func testKBSearchPrimaryEngine(t *testing.T, scoped bool) {
 		return row
 	}
 	start(main, false)
-	task := taskconversation.ID(start("task-chat", true))
+	task := taskapp.ConversationID(start("task-chat", true))
 	if err := s.LinkTodoAgent(ctx, task, machine, worker, "Worker", "/workspace", "codex"); err != nil {
 		t.Fatal(err)
 	}
