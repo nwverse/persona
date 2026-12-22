@@ -641,7 +641,14 @@ export struct MarkdownText {
     const keys = new Map<MarkdownBlock, string>();
     parsed.forEach((block: MarkdownBlock, index: number) => {
       const value = block.kind === 'table' ? block.kind : block.source;
-      keys.set(block, entries ? entries[index].key : String(index) + ':' + value + (extractSlots ? ':slotted' : ''));
+      const entryKey = entries ? entries[index].key : '';
+      // ForEach calls multi-parameter @Builder blockView(row.value, row.key) by value, so an
+      // unchanged streaming tail key ('tN.i.kind') would freeze the rendered tail text in ArkUI V2.
+      // Completed chunks ('cN...') keep their content-hashed key untouched without remounting.
+      const resolvedKey = entryKey
+        ? (entryKey.startsWith('t') ? entryKey + ':' + (block.source || block.text || '') : entryKey)
+        : String(index) + ':' + value + (extractSlots ? ':slotted' : '');
+      keys.set(block, resolvedKey);
     });
     this.blocks = reconcileBoundRows(this.blocks, parsed, (b: MarkdownBlock) => keys.get(b)!, this, this, 'text', 'text');
     if (!this.ownMessage && !this.compact) {

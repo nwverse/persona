@@ -291,20 +291,79 @@ const MAX_MERMAID_CHARS: number = 48 * 1024;
 export function canRenderMarkdownSource(kind: MarkdownRenderKind, source: string): boolean {
   const diagram = kind === 'mermaid';
   if (!source || source.length > (diagram ? MAX_MERMAID_CHARS : MAX_MATH_CHARS) || !source.trim()) return false;
+  return diagram ? balancedMermaidSource(source) : balancedMathSource(source);
+}
+
+function balancedMathSource(source: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\\') {
+      // KaTeX treats the delimited body of \verb and \verb* as literal text.
+      if (source.startsWith('\\verb', i) && !/[a-zA-Z]/.test(source[i + 5] || '')) {
+        i += source[i + 5] === '*' ? 6 : 5;
+        const delimiter = source[i];
+        i++;
+        while (i < source.length && source[i] !== delimiter && source[i] !== '\n' && source[i] !== '\r') i++;
+        if (i >= source.length || source[i] !== delimiter) return false;
+      } else if ((source.startsWith('\\href', i) && !/[a-zA-Z]/.test(source[i + 5] || '')) ||
+        (source.startsWith('\\url', i) && !/[a-zA-Z]/.test(source[i + 4] || ''))) {
+        // KaTeX parses the URL argument of \href and \url in raw mode where '%' is literal.
+        let cursor = i + (source.startsWith('\\href', i) ? 5 : 4);
+        while (cursor < source.length && (source[cursor] === ' ' || source[cursor] === '\t' || source[cursor] === '\n' || source[cursor] === '\r')) {
+          cursor++;
+        }
+        if (source[cursor] === '{') {
+          let urlDepth = 1;
+          cursor++;
+          while (cursor < source.length && urlDepth > 0) {
+            if (source[cursor] === '\\') {
+              cursor += 2;
+              continue;
+            }
+            if (source[cursor] === '{') urlDepth++;
+            else if (source[cursor] === '}') urlDepth--;
+            if (depth + urlDepth > MAX_RENDER_DEPTH) return false;
+            cursor++;
+          }
+          if (urlDepth !== 0) return false;
+          i = cursor - 1;
+        } else {
+          i++;
+        }
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (ch === '%') {
+      // Like the KaTeX lexer, consume through LF (a bare CR does not end a comment).
+      while (i < source.length && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '{') depth++;
+    if (ch === '}') depth--;
+    if (depth < 0 || depth > MAX_RENDER_DEPTH) return false;
+  }
+  return depth === 0;
+}
+
+// Solid and dotted arrows share the dash next to the head, including reversed half-arrows.
+const SEQUENCE_ARROW: RegExp = /-(?:[>x)]|\|[\\/]|\/\/|\\\\)|(?:[\\/]\||\/\/|\\\\)-/i;
+
+function balancedMermaidSource(source: string): boolean {
+  const sequence = /^sequenceDiagram(?:\s|;|$)/.test(extractMermaidSummary(source));
+  // Mermaid encodes entities before parsing: the semicolon in #59; is not a statement boundary.
+  if (sequence) source = source.replace(/#\w+;/g, '_');
   let depth = 0;
   let groups = 0;
   let statement = true;
+  let sequenceHead = -1;
   let quoted = false;
   for (let i = 0; i < source.length; i++) {
     const ch = source[i];
-    if (ch === '\\' && (!diagram || quoted)) {
+    if (ch === '\\' && quoted) {
       i++;
-      continue;
-    }
-    if (!diagram) {
-      if (ch === '{') depth++;
-      if (ch === '}') depth--;
-      if (depth < 0 || depth > MAX_RENDER_DEPTH) return false;
       continue;
     }
     if (ch === '"') quoted = !quoted;
@@ -319,9 +378,19 @@ export function canRenderMarkdownSource(kind: MarkdownRenderKind, source: string
       continue;
     }
     if (statement && ch !== ' ' && ch !== '\t' && ch !== '\r') {
+      sequenceHead = sequence ? i : -1;
       if (source.startsWith('subgraph', i) && /\s/.test(source[i + 8] || '')) groups++;
       if (source.startsWith('end', i) && /[\s;]/.test(source[i + 3] || ' ')) groups = Math.max(0, groups - 1);
       statement = false;
+    }
+    if (sequenceHead >= 0 && ch === ':') {
+      // Only the first colon can follow a signal. Arrows in note prose are not signals.
+      if (SEQUENCE_ARROW.test(source.slice(sequenceHead, i))) {
+        while (i < source.length && source[i] !== '\n' && source[i] !== ';') i++;
+        statement = true;
+      }
+      sequenceHead = -1;
+      continue;
     }
     if (ch === '{' || ch === '(' || ch === '[') depth++;
     if (ch === '}' || ch === ')' || ch === ']') depth = Math.max(0, depth - 1);

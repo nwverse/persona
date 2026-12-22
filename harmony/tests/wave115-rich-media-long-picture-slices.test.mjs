@@ -130,6 +130,8 @@ async function openDraft(sizes, perMessage, fault = '') {
       mime: 'image/png', size: 64, width, height, status: 'selected', revision: index + 1 };
   });
   let draft = JSON.stringify({ target, selectionRevision: sizes.length, attachments });
+  let maxSide = 1600;
+  let nextMaxSide;
   const handles = { source: 0, packer: 0, pixels: 0 };
   const calls = [];
   function handle(type) {
@@ -171,7 +173,15 @@ async function openDraft(sizes, perMessage, fault = '') {
       TextEncoder: { create: () => ({ encodeInto: text => new TextEncoder().encode(text) }) } },
     LocalStore: class {
       async open() {} async close() {} revision() { return 1; } accepts() { return true; }
-      async get() { return draft; } async put(_key, value) { draft = value; }
+      async get() { return draft; }
+      async put(_key, value) {
+        draft = value;
+        // A hub update can arrive between decoding the selection and planning the send.
+        if (nextMaxSide !== undefined) {
+          maxSide = nextMaxSide;
+          nextMaxSide = undefined;
+        }
+      }
     },
     Wire: { parse: JSON.parse, text: (o, k) => o[k] ?? '', number: (o, k, d = 0) => o[k] ?? d,
       rows: (o, k) => o[k], payload: (keys, values) => Object.fromEntries(keys.map((key, i) => [key, values[i]])) },
@@ -182,12 +192,33 @@ async function openDraft(sizes, perMessage, fault = '') {
   const row = { machine: 'machine', manager: 'manager', session: 'session' };
   const model = { profile: { id: 'hub' }, selected: row, target: () => target, scope: () => 'scope',
     pairingRevision: () => 1, connectionGeneration: () => 1, owns: () => true, canSend: () => true,
-    repo: () => repo, imageLimits: () => ({ perMessage, maxSide: 1600, imageBytes: 500, requestBytes: 4 * 1024 * 1024 }) };
+    repo: () => repo, imageLimits: () => ({ perMessage, maxSide, imageBytes: 500, requestBytes: 4 * 1024 * 1024 }) };
   const controller = new ChatAttachments();
   const reopen = async () => controller.open(model, { filesDir: '/sandbox' }, row);
   await reopen();
   assert.equal(controller.attachments.length, sizes.length);
-  return { controller, calls, reopen, checkReleased: () => assert.deepEqual(handles, { source: 0, packer: 0, pixels: 0 }) };
+  return { controller, calls, reopen, changeLimitDuringSend(side) { nextMaxSide = side; },
+    checkReleased: () => assert.deepEqual(handles, { source: 0, packer: 0, pixels: 0 }) };
+}
+
+for (const slots of [1, 0]) {
+  test(`draft restore keeps a measured ${slots}-slice result when only maxSide changes`, async () => {
+    const { controller, reopen, changeLimitDuringSend } = await openDraft([[1080, 8400]], slots);
+    // Stop before the upload status transition can write the draft again.
+    controller.uploadAttachment = async () => { throw new Error('upload paused'); };
+    for (const side of [1600, 1200]) {
+      changeLimitDuringSend(side);
+      const sending = controller.prepareSend('read');
+      if (slots) assert.equal((await sending).images.length, 1);
+      else await assert.rejects(sending, /upload paused/);
+      await reopen();
+      const [item] = controller.attachments;
+      assert.equal(item.sliceCount, slots);
+      assert.equal(item.sliceMaxSide, side);
+      assert.equal(item.overflowReason, slots ? '' : 'count');
+    }
+    await controller.close();
+  });
 }
 
 test('two captures share one budget, carry ordered notes, and restore one measured badge per picture', async () => {
@@ -292,6 +323,37 @@ test('tiny entries obey an independent LRU cap; invalid dimensions and oversized
     assert.equal(extractMathAlphaFromWhiteMatte(pixels, 2, height, 8, false).length, 0);
     assert.equal(extractRgbaFromWhiteBlackMatte(pixels, pixels, 2, height, 8, false).length, 0);
   }
+});
+
+test('Mermaid sequence messages are prose, not structural delimiters', () => {
+  const sequence = '%% preamble [\nsequenceDiagram\n';
+  assert.ok(canRenderMarkdownSource('mermaid', sequence + 'Alice->>Bob: Send the opening ('));
+  assert.ok(canRenderMarkdownSource('mermaid', sequence + 'Bob-->>Alice: [;Alice-)Bob: unmatched "'));
+  assert.ok(canRenderMarkdownSource('mermaid', 'graph LR\nA["("] --> B %% [\n'));
+  for (const separator of ['\n', ';']) {
+    assert.equal(canRenderMarkdownSource('mermaid', sequence + 'A->B: (' + separator + 'participant C[broken'), false);
+  }
+  assert.equal(canRenderMarkdownSource('mermaid', 'flowchart LR\nA --> B: [broken'), false);
+  assert.ok(canRenderMarkdownSource('mermaid', 'flowchart LR\nsequenceDiagram --> A\nA --> B[Status: ok]'));
+  assert.ok(canRenderMarkdownSource('mermaid', sequence + 'participant A\nNote over A: Rollout (v1->v2: done)'));
+  assert.ok(canRenderMarkdownSource('mermaid', sequence + 'A-|/B: Opening (\nB->>A: Closing )'));
+  assert.ok(canRenderMarkdownSource('mermaid', sequence + 'A->>B: "left#59;right"'));
+  assert.equal(canRenderMarkdownSource('mermaid', sequence + 'A->>B: #59; (;participant C[broken'), false);
+});
+
+test('math ignores braces in comments but counts braces after a literal percent or a line break', () => {
+  assert.ok(canRenderMarkdownSource('displayMath', 'x % }\n+ y'));
+  assert.ok(canRenderMarkdownSource('displayMath', 'x % {\r}'));
+  assert.ok(canRenderMarkdownSource('displayMath', String.raw`{\verb|50%|}`));
+  assert.ok(canRenderMarkdownSource('displayMath', String.raw`{\verb*+}%+}`));
+  assert.equal(canRenderMarkdownSource('displayMath', String.raw`\verb|50%|}`), false);
+  assert.ok(canRenderMarkdownSource('displayMath', '{x % {\r\n+ y}'));
+  assert.ok(canRenderMarkdownSource('inlineMath', 'x \\\\% }'));
+  assert.equal(canRenderMarkdownSource('inlineMath', 'x \\% }'), false);
+  assert.equal(canRenderMarkdownSource('displayMath', 'x % {\n}'), false);
+  assert.ok(canRenderMarkdownSource('inlineMath', String.raw`\href{https://example.org/a%20b}{x}`));
+  assert.ok(canRenderMarkdownSource('inlineMath', String.raw`\url{https://example.org/a%20b/c%7D}`));
+  assert.equal(canRenderMarkdownSource('inlineMath', String.raw`\href{https://example.org/a%20b}{x`), false);
 });
 
 test('broken and deeply nested sources degrade to readable text without recursive parsing or suffix rescans', () => {
@@ -408,14 +470,44 @@ test('offscreen diagrams retain geometry, not pixels; capped snapshots and malfo
   assert.equal(host.loading, false);
 });
 
+test('picture keys use a typed string array and distinguish index, source, version and total', () => {
+  const pictures = readEts('components/MessagePictureBlock');
+  assert.match(pictures, /const keyParts: string\[\] = \[/);
+  assert.match(pictures, /=> this.tileKey\(tileIdx\)/);
+  const host = renderHarness(pictures, 'private tileKey(', 'private tileA11yLabel(', {});
+  const entry = { key: 'photo:1' };
+  const values = [[0, [entry]], [0, [entry, entry]], [1, [entry, entry]],
+    [0, [{ ...entry, imageVersion: '1' }]], [0, [{ key: 'photo' }]]].map(([index, sources]) => {
+    host.sources = sources;
+    const value = host.tileKey(index);
+    assert.ok(JSON.parse(value).every(part => typeof part === 'string'));
+    return value;
+  });
+  assert.equal(new Set(values).size, values.length);
+});
+
+test('contained slices keep the clipped tile, scrim and preview target at full size without an inner frame', () => {
+  const pictures = readEts('components/MessagePictureBlock');
+  const image = readEts('components/TranscriptImage');
+  assert.match(pictures, /fillTile: true,\s*containInTile: true/);
+  assert.match(pictures, /tileRadius: single \? Tokens.bubble : MESSAGE_PICTURE_INNER_RADIUS/);
+  assert.match(pictures, /moreOverlayCount: moreCount/);
+  assert.match(image, /@Param containInTile: boolean = false/);
+  assert.match(image, /\.objectFit\(this.fillTile && !this.containInTile \? ImageFit.Cover : ImageFit.Contain\)/);
+  for (const dimension of ['Width', 'Height']) {
+    assert.ok(image.includes(`this.fillTile && this.maximumThumbnail${dimension} > 0 ? this.maximumThumbnail${dimension} :`));
+  }
+  assert.match(image, /\.width\('100%'\)\s*\.height\('100%'\)\s*\.backgroundColor\(Colors.subtleScrim\)/);
+  assert.match(image, /\.width\('100%'\)\.height\(this.fillTile .*'100%' : undefined\)\s*\.onClick\(\(\) => this.preview\(\)\)/);
+  assert.match(image, /\.borderRadius\(this.tileRadius .*\n\s*\.border\(\{ width: !this.fillTile .*Tokens.hairline : 0,.*\n\s*\.clip\(this.fillTile /);
+});
+
 test('ArkUI uses contained thumbnails and bounded horizontal viewports for rich content', () => {
   const pictures = readEts('components/MessagePictureBlock');
   const markdown = readEts('components/MarkdownText');
   const diagrams = readEts('components/MarkdownDiagramView');
-  assert.match(pictures, /fillTile: false/);
-  assert.match(pictures, /moreOverlayCount: moreCount/);
   assert.match(pictures, /clampedPictureAspect\(ratio\)/);
-  for (const ui of [pictures, markdown, diagrams]) {
+  for (const ui of [pictures, readEts('components/TranscriptImage'), markdown, diagrams]) {
     assert.match(ui, /@ComponentV2/);
     assert.doesNotMatch(ui, /@(?:State|Prop|Link|Component)\b|['"]#[0-9a-f]{6,8}['"]|SymbolGlyph\([^\n]+\.fontSize\(\d+\)/i);
   }
@@ -423,4 +515,9 @@ test('ArkUI uses contained thumbnails and bounded horizontal viewports for rich 
     assert.match(ui, /canRenderMarkdownSource\(/);
     assert.ok((ui.match(/\.scrollable\(ScrollDirection\.Horizontal\)[\s\S]{0,220}?\.clip\(true\)/g) || []).length >= 2);
   }
+});
+
+test('streaming Markdown tail keys advance with live text while completed chunks stay stable', () => {
+  const markdown = readEts('components/MarkdownText');
+  assert.match(markdown, /entryKey\.startsWith\('t'\)\s*\?\s*entryKey \+ ':' \+ \(block\.source \|\| block\.text \|\| ''\)\s*:\s*entryKey/);
 });

@@ -1081,7 +1081,7 @@ export class ChatAttachments {
               if (choice && (choice.kind === 'all' || choice.kind === 'prefix')) {
                 // The badge counts pictures sent, not the original estimate. A single whole piece is not a split.
                 const kept = choice.total > 1 ? choice.slices.length : 0;
-                if (item.overflowReason !== '' || item.sliceCount !== kept) {
+                if (item.overflowReason !== '' || item.sliceCount !== kept || item.sliceMaxSide !== limits.maxSide) {
                   item.overflowReason = '';
                   item.sliceCount = kept;
                   item.sliceMaxSide = limits.maxSide;
@@ -1099,7 +1099,7 @@ export class ChatAttachments {
                 continue;
               }
               const sliceOverflowReason = choice && choice.why ? choice.why : (room.count < 1 ? 'count' : 'bytes');
-              if (item.overflowReason !== sliceOverflowReason || item.sliceCount !== 0) {
+              if (item.overflowReason !== sliceOverflowReason || item.sliceCount !== 0 || item.sliceMaxSide !== limits.maxSide) {
                 item.overflowReason = sliceOverflowReason;
                 item.sliceCount = 0;
                 item.sliceMaxSide = limits.maxSide;

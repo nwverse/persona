@@ -1,4 +1,3 @@
-import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { formatCountWith } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
@@ -64,6 +63,12 @@ export struct MessagePictureBlock {
     return indices;
   }
 
+  private tileKey(index: number): string {
+    const entry = this.sources[index];
+    const keyParts: string[] = [String(index), entry?.key ?? '', entry?.imageVersion ?? '', String(this.sources.length)];
+    return JSON.stringify(keyParts);
+  }
+
   private tileA11yLabel(index: number, moreCount: number): string {
     if (moreCount > 0) {
       return formatCountWith(tr, 'pictures_more_overlay_one', 'pictures_more_overlay',
@@ -87,7 +92,8 @@ export struct MessagePictureBlock {
       maximumThumbnailHeight: this.plan.tiles[index].height,
       sourceMachine: source.sourceMachine || '',
       imageVersion: source.imageVersion || '',
-      fillTile: false,
+      fillTile: true,
+      containInTile: true,
       tileRadius: single ? Tokens.bubble : MESSAGE_PICTURE_INNER_RADIUS,
       moreOverlayCount: moreCount,
       hideCornerBadge: !single,
@@ -115,23 +121,14 @@ export struct MessagePictureBlock {
             Row({ space: MESSAGE_PICTURE_SEAM }) {
               ForEach(this.rowIndices(rowIdx, this.plan), (tileIdx: number) => {
                 if (tileIdx < this.sources.length && tileIdx < this.plan.tiles.length) {
-                  // Keep the grid fixed while TranscriptImage contains the whole slice, including overlap.
-                  Stack() {
-                    this.tileView(
-                      this.sources[tileIdx],
-                      tileIdx,
-                      tileIdx === MESSAGE_PICTURE_MOST_SHOWN - 1 ? this.plan.more : 0,
-                      this.sources.length === 1
-                    )
-                  }
-                  .width(this.plan.tiles[tileIdx].width)
-                  .height(this.plan.tiles[tileIdx].height)
-                  .backgroundColor(Colors.grouped)
+                  this.tileView(
+                    this.sources[tileIdx],
+                    tileIdx,
+                    tileIdx === MESSAGE_PICTURE_MOST_SHOWN - 1 ? this.plan.more : 0,
+                    this.sources.length === 1
+                  )
                 }
-              }, (tileIdx: number) => {
-                const entry = this.sources[tileIdx];
-                return JSON.stringify([tileIdx, entry?.key, entry?.imageVersion, this.sources.length]);
-              })
+              }, (tileIdx: number) => this.tileKey(tileIdx))
             }
           }, (rowLen: number, rowIdx: number) => String(rowIdx) + ':' + String(rowLen) + ':' + String(this.sources.length))
         }
