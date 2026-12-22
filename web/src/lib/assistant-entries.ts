@@ -51,12 +51,7 @@ export type RunningItem =
 /** A task the conversation handed out that finished in the last 24 hours (Finished, #10922). `fresh`: the owner has not
  *  opened it since it finished (the To-dos page's Just finished), so it is drawn as new; seeing it changes only that.
  *  `at`: when it finished (ms, `finishedAt`). */
-export interface FinishedItem {
-  kind: "task"; key: string; card: TaskCardMetadata; todo: Todo; status: TodoStatus; fresh: boolean; at: number;
-  /** The web cannot tell whether the owner opened it (a Core summary row without `seen_at`): not drawn new on its own
-   *  word, only on the hub's tray's (lib/conversation-tray withTrayFinished). */
-  seenUnknown?: true;
-}
+export interface FinishedItem { kind: "task"; key: string; card: TaskCardMetadata; todo: Todo; status: TodoStatus; fresh: boolean; at: number }
 
 export interface AssistantEntries {
   needsYou: NeedsYouItem[];
@@ -465,10 +460,8 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
       const handed = todo.origin || (todo.phase !== undefined && handedOut.has(todo.id));
       if ((tr.section === "just_done" || tr.section === "done") && status !== "failed" && !isSuperseded && handed && ended > 0 && now - ended < JUST_DONE_MS &&
         !isFinishedCleared(input.clearedFinished, todo.id, ended)) {
-        // Closed and accepted work is already Done on the To-dos page (#5732); Finished has its own unseen marker. A
-        // Core summary row says when it was seen only once the manager sends `seen_at`: without it, it is not drawn new.
-        if (todo.phase !== undefined && todo.seen_at === undefined) finished.push({ kind: "task", key, card, todo, status, fresh: false, at: ended, seenUnknown: true });
-        else finished.push({ kind: "task", key, card, todo, status, fresh: Number.isNaN(seenAt) || seenAt < ended, at: ended });
+        // Closed and accepted work is already Done on the To-dos page (#5732); Finished has its own unseen marker.
+        finished.push({ kind: "task", key, card, todo, status, fresh: Number.isNaN(seenAt) || seenAt < ended, at: ended });
       }
       continue;
     }

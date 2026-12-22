@@ -6,7 +6,6 @@ import { describe, expect, it } from "vitest";
 import type { TaskSummary } from "../features/tasks/types";
 import { assistantEntries, type AssistantEntries } from "./assistant-entries";
 import { partitionRunningDetails } from "./assistant-overview";
-import { withTrayFinished } from "./conversation-tray";
 import type { FeedItem } from "./feed";
 import { stateName, waitName } from "./state-labels";
 import { enrichDomainTaskRows, taskSummaryToTodo, withLinkedAgents } from "./todo-domain-wire";
@@ -226,14 +225,12 @@ describe("what a summary cannot say", () => {
     expect(todoStatus(finished(at(10)), lookup)).toBe("follow_up");
   });
 
-  it("does not draw a finished Core row new without seen_at, unless the hub's tray says so", () => {
-    const entries = trays(thinRows, DIR);
-    const done = entries.finished.find((item) => item.todo.id === "t_done")!;
-    expect(done.fresh).toBe(false);
-    const tray = { epoch: "e", rev: 1, entries: { finished: { n: 1, rows: [{ key: "task:t_done", fresh: true }] } } };
-    expect(withTrayFinished(entries, tray as never).entries.finished[0].fresh).toBe(true);
-    const seen = trays([{ ...thin("t_done"), seen_at: at(60) }], DIR).finished[0];
-    expect(seen.fresh).toBe(true);
+  it("draws finished work new as the To-dos row does: until seen_at says the owner looked after it finished", () => {
+    const fresh = (rows: Todo[]) => trays(rows, DIR).finished.find((item) => item.todo.id === "t_done")?.fresh;
+    expect(fresh(thinRows)).toBe(fresh(fullRows));
+    expect(fresh([{ ...thin("t_done"), seen_at: at(10) }])).toBe(false);
+    expect(fresh([{ ...thin("t_done"), seen_at: at(60) }])).toBe(true);
+    expect(fresh([{ ...full("t_done"), seen_at: at(10) }])).toBe(false);
   });
 });
 
@@ -345,5 +342,31 @@ describe("Agents from the sessions' own task links", () => {
     for (let i = 0; i < 100; i++) applyCompleteSessions(sessions.map((s) => ({ ...s, updated_at: at(-i - 1) })));
     expect(getState().todos).toBe(before);
     reset();
+  });
+});
+
+describe("subtasks once the summary says whose they are (part_of, #39029)", () => {
+  const goal = (over: Partial<Todo>) => wide("t_goal", { agents: [], view: { phase: "todo", section: "todo", reason: "rest", rank: 0 }, ...over });
+  const piece = wide("t_piece", { part_of: "t_goal", agents: [agent("s_piece")], view: { phase: "working", section: "working", reason: "agent_running", rank: 0 } });
+  const held = wide("t_held", { agents: [], supervision: { supervisor: DIR, state: "parked" },
+    wait: { kind: "parked", reason: "Waits for the vendor" }, view: { phase: "waiting", section: "waiting", reason: "parked", rank: 0 } });
+  const heldPiece = wide("t_held_piece", { part_of: "t_held", agents: [], view: { phase: "todo", section: "todo", reason: "rest", rank: 0 } });
+  const fullRows = [goal({}), piece, held, heldPiece];
+  const summaries = [
+    narrow("t_goal", { phase: "idle", idle: { reason: "not_started" } }),
+    narrow("t_piece", { phase: "working", working: { reason: "running" }, part_of: "t_goal" } as Partial<TaskSummary>),
+    narrow("t_held", { phase: "waiting", wait: { kind: "parked", reason: "Waits for the vendor" } }),
+    narrow("t_held_piece", { phase: "idle", idle: { reason: "not_started" }, part_of: "t_held" } as Partial<TaskSummary>),
+  ];
+  const rows = [session("s_piece", "t_piece", { state: "working", status: "working" })];
+  const thinRows = withLinkedAgents(enrichDomainTaskRows(summaries, new Map()), rows);
+  const entries = (todos: Todo[]) => assistantEntries({ conversation: DIR, main: MAIN, todos, sessions: rows, interactions: [], plans: {}, feed: [], now: NOW });
+
+  it("files the goal, its working piece, the held task and its idle piece as the To-dos rows do", () => {
+    const wideTrays = entries(fullRows);
+    const narrowTrays = entries(thinRows);
+    for (const id of ["t_goal", "t_piece", "t_held", "t_held_piece"]) expect([id, placement(narrowTrays, id)]).toEqual([id, placement(wideTrays, id)]);
+    expect(placement(narrowTrays, "t_held_piece")).toBe("parked");
+    expect([...narrowTrays.runningRoots]).toEqual([...wideTrays.runningRoots]);
   });
 });
