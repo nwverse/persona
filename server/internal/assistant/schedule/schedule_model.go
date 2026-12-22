@@ -188,7 +188,7 @@ func (c *Component) validateDraftTaskModel(ctx context.Context, machine string, 
 	if launcher != nil && *launcher != "" {
 		b.Provider = models.LauncherProvider(*launcher)
 	} else {
-		base, err := c.TaskModelBaseline(ctx, machine)
+		base, err := c.TaskModelBaseline(ctx, "", machine)
 		if err != nil {
 			return err
 		}
