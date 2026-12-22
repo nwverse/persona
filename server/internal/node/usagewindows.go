@@ -45,6 +45,8 @@ type usageWindowsState struct {
 	builtinAgyInferred bool                              // current built-in runtime:agy entry came from local-status backfill (legacy companion)
 	claudeProbes       map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
 	agyProbes          map[string]agyUsageProbe          // by launcher name
+	cursorProbe        cursorUsageProbe                  // local cursor-agent CLI probe state
+	cursorProbeSeen    bool                              // whether a cursor-agent probe has run yet
 	afterUseOnce       sync.Once
 	afterUse           *orchestrator.AfterUseQueue  // profile after-use queue + due wake state (usagewindows_agy_afteruse.go)
 	agyWorking         map[string]agyWorkingSession // profile sessions seen working, by session id
@@ -76,6 +78,7 @@ func (n *Node) setUsageWindows(on bool) {
 		}
 		st.at, st.accounts, st.claudeProbes = time.Time{}, nil, nil
 		st.agyProbes = nil
+		st.cursorProbe, st.cursorProbeSeen = cursorUsageProbe{}, false
 		q.Reset()
 		st.agyWorking = nil
 		st.dirty, st.scanRestored, st.builtinAgyInferred = false, false, false
@@ -127,6 +130,8 @@ func (n *Node) refreshUsageWindowsMode(ctx context.Context, mode orchestrator.Re
 	st.cancel = cancel
 	prevClaudeProbes := maps.Clone(st.claudeProbes)
 	prevAgyProbes := maps.Clone(st.agyProbes)
+	prevCursorProbe := st.cursorProbe
+	prevCursorSeen := st.cursorProbeSeen
 	prevAccounts := maps.Clone(st.accounts)
 	st.mu.Unlock()
 	defer cancel()
@@ -138,6 +143,7 @@ func (n *Node) refreshUsageWindowsMode(ctx context.Context, mode orchestrator.Re
 	collectCodexAppUsage(ctx, n.usageWin.codexCLI, homes, found)
 	probeUpdates := n.collectClaudeCLIUsage(ctx, claudeDirs, prevClaudeProbes, found)
 	agyUpdates := n.collectAgyWrapperUsage(ctx, prevAgyProbes, prevAccounts, found, mode == orchestrator.Manual)
+	cursorUpdate, cursorRan := n.collectCursorCLIUsage(ctx, prevCursorProbe, prevCursorSeen, found, mode == orchestrator.Manual)
 
 	st.mu.Lock()
 	st.cancel = nil
@@ -156,6 +162,10 @@ func (n *Node) refreshUsageWindowsMode(ctx context.Context, mode orchestrator.Re
 				st.agyProbes = map[string]agyUsageProbe{}
 			}
 			maps.Copy(st.agyProbes, agyUpdates)
+		}
+		if cursorRan {
+			st.cursorProbe = cursorUpdate
+			st.cursorProbeSeen = true
 		}
 		st.setAccounts(mergeUsage(st.accounts, found, at), at)
 		st.scanRestored = false
