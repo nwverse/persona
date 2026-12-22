@@ -51,7 +51,8 @@ for (const name of Object.keys(samples)) {
       const route = routes.parseXiaoYiUri(f.launches[0].uri);
       assert.equal(route.profile, 'home');
       assert.equal(route.manager, 'personal');
-      assert.equal(route.autoStart, name === 'StartPersonaRecording');
+      assert.equal(route.autoStart, false);
+      assert.equal(f.launches[0].uri.includes('autoStart=1'), name === 'StartPersonaRecording');
     } else if (lockedReads.has(name) || name === 'SearchPersonaKnowledge') assert.deepEqual(f.writes(), []);
     else assert.equal(f.writes().length, 1);
     XiaoYiRuntimeContext.openHub = () => { throw new HeadlessHubFailure('xiaoyi_not_paired'); };
