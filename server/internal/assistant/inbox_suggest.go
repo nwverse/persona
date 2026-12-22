@@ -621,6 +621,10 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		b.mu.Unlock()
 		return "", nil, nil, false, false, nil, errStaleInboxTurn
 	}
+	if review == nil && it.externallyRouted() && (it.Urgent || it.ownerOK()) && in.Kind == SuggestConclusion {
+		b.mu.Unlock()
+		return "", nil, nil, false, false, nil, errSuggestion{"leave the item open for the owner's follow-up"}
+	}
 	if review != nil {
 		if err := it.authorizeExternalReview(ctx, sessionID, in, now); err != nil {
 			b.mu.Unlock()

@@ -21,7 +21,7 @@ type ExternalCandidate struct {
 	target   w.ExternalInboxTarget
 	title    string
 	scope    string
-	status   string
+	status   w.ExternalCandidateStatus
 	policy   w.ExternalPolicy
 	owner    bool
 	delivery bool
@@ -29,15 +29,15 @@ type ExternalCandidate struct {
 }
 
 // NewExternalCandidate constructs an ExternalCandidate.
-func NewExternalCandidate(target w.ExternalInboxTarget, title, scope, status string, policy w.ExternalPolicy, owner, delivery bool, at time.Time) ExternalCandidate {
+func NewExternalCandidate(target w.ExternalInboxTarget, title, scope string, status w.ExternalCandidateStatus, policy w.ExternalPolicy, owner, delivery bool, at time.Time) ExternalCandidate {
 	return ExternalCandidate{target: target, title: title, scope: scope, status: status, policy: policy, owner: owner, delivery: delivery, at: at}
 }
 
-func (c ExternalCandidate) Target() w.ExternalInboxTarget { return c.target }
-func (c ExternalCandidate) Title() string                 { return c.title }
-func (c ExternalCandidate) Scope() string                 { return c.scope }
-func (c ExternalCandidate) Status() string                { return c.status }
-func (c ExternalCandidate) Owner() bool                   { return c.owner }
+func (c ExternalCandidate) Target() w.ExternalInboxTarget     { return c.target }
+func (c ExternalCandidate) Title() string                     { return c.title }
+func (c ExternalCandidate) Scope() string                     { return c.scope }
+func (c ExternalCandidate) Status() w.ExternalCandidateStatus { return c.status }
+func (c ExternalCandidate) Owner() bool                       { return c.owner }
 func (c ExternalCandidate) Recipient() w.ExternalInboxDelivery {
 	return w.ExternalInboxDelivery{Target: c.target, Scope: c.target}
 }
@@ -90,7 +90,7 @@ func (s ExternalSelection) DeliveryRoute(d w.ExternalInboxDelivery) w.ExternalDe
 func SelectExternalCandidates(
 	work w.ExternalInboxWork,
 	config w.ExternalRoutingConfiguration,
-	brief func(w.ExternalInboxTarget) (title, scope, status string, ok bool),
+	brief func(w.ExternalInboxTarget) (title, scope string, status w.ExternalCandidateStatus, ok bool),
 ) (ExternalSelection, error) {
 	var result ExternalSelection
 	if len(work.Path) == 0 {
@@ -258,6 +258,9 @@ func ExternalPlanFromVerdict(
 		}
 		if direction != nil {
 			plan.Owner = new(direction.Recipient())
+			if sel.DeliveryRoute(*plan.Owner) == w.ExternalDeliverySupervisorFirst {
+				return plan, nil // Never persist a provisional to-do as the owner of a review.
+			}
 			plan.Owner.Target = w.ExternalInboxTarget{ID: w.ExternalTargetID("todo_" + work.Key), Kind: w.ExternalTargetTodo}
 			plan.Owner.AutoTodo = true
 		} else {
@@ -403,7 +406,7 @@ func (r ExternalRoutes) SupervisorReview(events []w.ExternalInboxEvent, cursor, 
 			continue
 		}
 		work := w.ExternalInboxWork{ExternalInboxEvent: event, ReceivedAt: now}
-		sel, err := SelectExternalCandidates(work, r.config, func(w.ExternalInboxTarget) (string, string, string, bool) {
+		sel, err := SelectExternalCandidates(work, r.config, func(w.ExternalInboxTarget) (string, string, w.ExternalCandidateStatus, bool) {
 			return "", "", "", true
 		})
 		if err != nil {

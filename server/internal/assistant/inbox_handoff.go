@@ -273,7 +273,7 @@ func (s *Service) recordHandoff(ctx context.Context, id string, in handoffReq) (
 		return InboxItem{}, SessionRef{}, errNoInboxItem
 	}
 	// A delivery receipt is not a second grant to decide an active review.
-	if it.ExternalReview != nil {
+	if it.externalChecking || it.ExternalReview != nil {
 		b.mu.Unlock()
 		return InboxItem{}, SessionRef{}, errSuggestion{"the Inbox supervisor is reviewing this item"}
 	}

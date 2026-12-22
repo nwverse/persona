@@ -371,12 +371,24 @@ type ExternalRoutingConfiguration struct {
 	Watches  []ExternalWatch
 }
 
-// This is the complete candidate record sent to the triage model.
+// ExternalCandidateStatus is the state of a live routing candidate shown to the model.
+type ExternalCandidateStatus string
+
+const (
+	ExternalCandidateOpen   ExternalCandidateStatus = "open"
+	ExternalCandidateActive ExternalCandidateStatus = "active"
+)
+
+func (s ExternalCandidateStatus) Valid() bool {
+	return s == ExternalCandidateOpen || s == ExternalCandidateActive
+}
+
+// ExternalCandidateBrief is the complete candidate record sent to the triage model.
 type ExternalCandidateBrief struct {
 	ExternalInboxTarget
-	Title  string `json:"title"`
-	Scope  string `json:"scope"`
-	Status string `json:"status"`
+	Title  string                  `json:"title"`
+	Scope  string                  `json:"scope"`
+	Status ExternalCandidateStatus `json:"status"`
 }
 
 type ExternalTriageInput struct {

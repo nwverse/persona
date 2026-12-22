@@ -61,7 +61,23 @@ type externalInboxReady struct {
 	plan      w.ExternalInboxPlan
 }
 
-const TerminalWatchOnly = "terminal_watch_only"
+const (
+	TerminalWatchOnly = "terminal_watch_only"
+	ImmediateAction   = "immediate_action"
+)
+
+// Expedite an urgent move only after the binding, visibility and pre-filter
+// checks have selected its recipients. A disabled route stays disabled.
+func (s *ExternalSelection) expedite(at time.Time) {
+	if s.readyAt.After(at) {
+		s.readyAt = at
+	}
+	for i := range s.candidates {
+		if s.candidates[i].at.After(at) {
+			s.candidates[i].at = at
+		}
+	}
+}
 
 func (s *externalDispatcher) routeReadyExternalInbox(ctx context.Context, store ExternalDispatchStore, lease *db.ManagerBackgroundLease, now time.Time) error {
 	work, err := store.ReadyExternalInboxEvents(ctx, now, 64)
@@ -107,6 +123,10 @@ func (s *externalDispatcher) routeReadyExternalInbox(ctx context.Context, store 
 		if retry, err := s.pace.Route(ev.Key, "selection", err, now); err != nil { // a success ends its stage's run
 			failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.Key, retry, ev.Plan, false))
 			continue
+		}
+		if tier == ImmediateAction {
+			tier = tierAction
+			selection.expedite(ev.ReceivedAt)
 		}
 		ready.selection = selection
 		if len(selection.Watches()) > 0 && (watchOnly || tier == tierAction || ev.EntityState.IsTerminal()) {
@@ -247,6 +267,9 @@ func (s *externalDispatcher) triageExternalInboxBatch(ctx context.Context, store
 		if err != nil {
 			failures = append(failures, err)
 			continue
+		}
+		if tier == ImmediateAction {
+			ev.selection.expedite(ev.work.ReceivedAt)
 		}
 		switch {
 		case tier == tierFYI:

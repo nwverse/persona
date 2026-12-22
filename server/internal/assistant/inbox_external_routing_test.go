@@ -439,8 +439,13 @@ func TestExternalSupervisorFirstScreening(t *testing.T) {
 		policy := externalRealtime()
 		policy.DeliveryRoute = new(w.ExternalDeliverySupervisorFirst)
 		policy.NewItemPolicy = new(w.ExternalNewItemPolicy("auto_todo"))
+		if urgent {
+			policy.Mode, policy.DigestIntervalMinutes = new(w.ExternalForwardMode("digest")), new(60)
+		}
 		f.bind(t, externalPushRef(), target, policy)
+		f.hub.mu.Lock()
 		f.hub.sessions["server"] = []proto.Session{{SessionID: "dir_source", Assistant: true, Status: proto.StatusWorking}}
+		f.hub.mu.Unlock()
 		f.Service.inbox.externalTriage = func(context.Context, externalTriageInput) ([]externalVerdict, error) {
 			return []externalVerdict{{Disposition: "new"}}, nil
 		}

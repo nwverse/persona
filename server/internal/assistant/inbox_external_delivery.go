@@ -389,6 +389,9 @@ func (b *inboxBook) prepareExternalReview(it *InboxItem, routes taskapp.External
 	}
 	key, at := routes.SupervisorReview(it.externalMoves, it.Last, it.ExternalAsked, now)
 	if key != "" {
+		if it.Urgent {
+			at = now
+		}
 		b.beginExternalReview(it, key, externalDelivery{}, now).DeadlineAt = at.Add(externalReviewTimeout)
 	}
 }

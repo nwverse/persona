@@ -161,7 +161,7 @@ func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRou
 		key := externalTarget{ID: m.TargetID, Kind: m.TargetKind}
 		if t, ok := s.todoNow(string(m.TargetID)); ok && taskOpen(t) && !isAskTodo(t.ID) {
 			out[key] = externalCandidateBrief{ExternalInboxTarget: key, Title: cleanExternalText(t.Title, 120),
-				Scope: cleanExternalText(t.Notes, 180), Status: "open"}
+				Scope: cleanExternalText(t.Notes, 180), Status: w.ExternalCandidateOpen}
 		}
 	}
 	if !needDirections {
@@ -184,7 +184,7 @@ func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRou
 				title = d.Told.Title
 			}
 			out[key] = externalCandidateBrief{ExternalInboxTarget: key, Title: cleanExternalText(title, 120),
-				Scope: cleanExternalText(d.Notes, 180), Status: "active"}
+				Scope: cleanExternalText(d.Notes, 180), Status: w.ExternalCandidateActive}
 		}
 	}
 	return out, nil
@@ -239,7 +239,10 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 	if work.WatchOnly { // Standalone watches apply the owner's own filter, with no task follow-up.
 		return "", nil
 	}
-	if it.Last == work.Cursor && (it.Urgent || it.ownerOK()) {
+	if it.Last == work.Cursor && it.Urgent {
+		return taskapp.ImmediateAction, nil
+	}
+	if it.Last == work.Cursor && it.ownerOK() {
 		return TierAction, nil
 	}
 	// A configured noise/FYI policy holds even before the worker's model pass.

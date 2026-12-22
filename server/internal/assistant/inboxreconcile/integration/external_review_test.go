@@ -256,3 +256,20 @@ func TestExternalReviewDoesNotFileOnSourceRead(t *testing.T) {
 		})
 	}
 }
+
+func TestExternalHandoffCannotConcludeProtectedReviewAfterTimeout(t *testing.T) {
+	for _, urgent := range []bool{false, true} {
+		it := externalReviewItem()
+		it.ExternalReview, it.Handling = nil, nil
+		it.Tier, it.Urgent = assistant.TierAction, urgent
+		if !urgent {
+			it.OwnerResponse = &connectorwire.OwnerResponse{Kind: connectorwire.OwnerResponseReaction, Reaction: "OK", Position: "ack"}
+		}
+		it.Handoffs = []assistant.InboxHandoff{{SessionID: "work", MachineID: "server"}}
+		s, st := reviewService(t, it)
+		args := map[string]any{"item": it.ID, "kind": "conclusion", "outcome": "done", "text": "Resolved", "summary": "Already read"}
+		if err := submitReview(t, s, "work", args); err == nil || readStoredInboxItem(t, st, it.ID).DoneAt != nil {
+			t.Fatal("a handoff closed a protected item")
+		}
+	}
+}
