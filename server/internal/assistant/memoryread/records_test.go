@@ -68,8 +68,23 @@ func (h *recordHostFixture) Knowledge(context.Context) (*kb.Engine, error) {
 }
 func (h *recordHostFixture) KnowledgeDir() string                   { return h.dir }
 func (h *recordHostFixture) KnowledgeWritable(context.Context) bool { return true }
-func (h *recordHostFixture) ConversationInSpace(_ context.Context, space, _, id string) bool {
-	return space == "" && id == "main-conversation" || space == "private" && id == "private-conversation"
+func (h *recordHostFixture) SourceConversationSpaces(_ context.Context, refs [][2]string) (map[[2]string]string, error) {
+	spaces := make(map[[2]string]string)
+	for _, ref := range refs {
+		switch ref {
+		case [2]string{"computer", "main-conversation"}:
+			spaces[ref] = ""
+		case [2]string{"computer", "private-conversation"}:
+			spaces[ref] = "private"
+		}
+	}
+	return spaces, nil
+}
+func (h *recordHostFixture) ConversationInSpace(ctx context.Context, space, machine, id string) bool {
+	ref := [2]string{machine, id}
+	spaces, _ := h.SourceConversationSpaces(ctx, [][2]string{ref})
+	sourceSpace, known := spaces[ref]
+	return known && sourceSpace == space
 }
 func (h *recordHostFixture) VisibleTodos(_ context.Context, ids []string) []wireids.TodoID {
 	var out []wireids.TodoID
@@ -253,6 +268,41 @@ func TestMemoryRecordsProjectionPrivacyAndFilters(t *testing.T) {
 	}
 	if h.memoryReads+h.ledgerReads+h.knowledgeReads != reads {
 		t.Fatal("denied requests reached a source")
+	}
+}
+
+func TestMemoryRecordsHideLedgerWithUnverifiedSourceSpace(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		space   string
+		machine string
+		session string
+	}{
+		{"moved into a private space", "", "computer", "private-conversation"},
+		{"recorded in another private space", "private", "computer", "main-conversation"},
+		{"same session id on another computer", "", "another-computer", "main-conversation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, mux := newRecordFixture(t)
+			entry := proto.AssistantEntry{ID: "unverified-rule", OriginSpace: tc.space,
+				Type: proto.AssistantEntryTypeRule, Text: "Unverified record", Quote: "Unverified source text",
+				Status: proto.AssistantEntryStatusActive,
+				Source: proto.AssistantEntrySource{Machine: tc.machine, Session: tc.session}}
+			h.ledger = append(h.ledger, entry)
+			key := recordKey{Source: wire.MemorySourceLedger, Space: tc.space, ID: string(entry.ID)}
+			query := "?space=" + url.QueryEscape(tc.space)
+			page := readRecordPage(t, mux, query+"&source=ledger")
+			if slices.ContainsFunc(page.Records, func(row wire.MemoryRecord) bool { return row.ID == key.encode() }) {
+				t.Fatal("list exposed a record whose source space was not verified")
+			}
+			path := recordTestPath + "/" + string(key.encode())
+			if w := callRecord(mux, http.MethodGet, path+query, "", "full"); w.Code != http.StatusNotFound {
+				t.Fatalf("detail status = %d, want 404", w.Code)
+			}
+			if w := callRecord(mux, http.MethodPost, path+"/correct"+query, `{"revision":"unverified-rule"}`, "full"); w.Code != http.StatusNotFound || len(h.writes) != 0 {
+				t.Fatalf("correction status = %d, writes = %v, want 404 and no writes", w.Code, h.writes)
+			}
+		})
 	}
 }
 

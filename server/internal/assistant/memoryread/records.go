@@ -32,6 +32,7 @@ type RecordsHost interface {
 	Knowledge(context.Context) (*kb.Engine, error)
 	KnowledgeDir() string
 	KnowledgeWritable(context.Context) bool
+	SourceConversationSpaces(context.Context, [][2]string) (map[[2]string]string, error)
 	ConversationInSpace(context.Context, string, string, string) bool
 	VisibleTodos(context.Context, []string) []wireids.TodoID
 	EditMemory(context.Context, string, string, wire.MemoryEdit) (json.RawMessage, error)

@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"slices"
 
 	entriesapi "github.com/nwverse/persona/server/internal/assistant/entries"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
@@ -45,6 +46,23 @@ func (h recordViewHost) Knowledge(ctx context.Context) (*kb.Engine, error) {
 func (h recordViewHost) KnowledgeDir() string { return h.s.knowledge.Dir() }
 func (h recordViewHost) KnowledgeWritable(ctx context.Context) bool {
 	return h.s.knowledge.Writable(ctx)
+}
+func (h recordViewHost) SourceConversationSpaces(ctx context.Context, refs [][2]string) (map[[2]string]string, error) {
+	canonical := slices.Clone(refs)
+	for i := range canonical {
+		canonical[i][0] = h.s.canonical(canonical[i][0])
+	}
+	notes, err := h.s.notedRefSpaces(ctx, canonical)
+	if err != nil {
+		return nil, err
+	}
+	spaces := make(map[[2]string]string, len(notes))
+	for i, ref := range refs {
+		if space, ok := notes[canonical[i]]; ok {
+			spaces[ref] = space
+		}
+	}
+	return spaces, nil
 }
 func (h recordViewHost) ConversationInSpace(ctx context.Context, space, machine, id string) bool {
 	row, ok := h.s.session(ctx, machine, id)
