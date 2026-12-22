@@ -4,14 +4,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func TestMergeCursorUsageAccountsByAccountKey(t *testing.T) {
 	now := time.Date(2026, 12, 22, 15, 0, 0, 0, time.UTC)
 	reset := time.Date(2027, 1, 11, 23, 59, 59, 0, time.UTC)
-	key := usagequota.CursorAccountKey("me@example.com")
+	const (
+		cursorMonthlyMinutes = 30 * 24 * 60
+		key                  = "cursor-opaque-account-key-0123456789abcdef0123456789abcdef012345"
+	)
 
 	m1 := proto.UsageAccount{
 		Provider:        "cursor",
@@ -21,12 +23,12 @@ func TestMergeCursorUsageAccountsByAccountKey(t *testing.T) {
 		CodexAccountKey: key,
 		Local:           true,
 		Machines:        []string{"Desk"},
-		Origin:          "m1/" + usagequota.CursorUsagePrefix + key[:16],
+		Origin:          "m1/cursor-cli:" + key[:16],
 		SampledAt:       now.Add(-2 * time.Minute),
 		Windows: []proto.UsageWindow{
-			{Label: "30d", WindowMinutes: usagequota.CursorMonthlyWindowMinutes, UsedPercent: 39, ResetsAt: &reset},
-			{Label: "30d", WindowMinutes: usagequota.CursorMonthlyWindowMinutes, UsedPercent: 30, Model: "Auto", ResetsAt: &reset},
-			{Label: "30d", WindowMinutes: usagequota.CursorMonthlyWindowMinutes, UsedPercent: 95, Model: "API", ResetsAt: &reset},
+			{Label: "30d", WindowMinutes: cursorMonthlyMinutes, UsedPercent: 39, ResetsAt: &reset},
+			{Label: "30d", WindowMinutes: cursorMonthlyMinutes, UsedPercent: 30, Model: "Auto", ResetsAt: &reset},
+			{Label: "30d", WindowMinutes: cursorMonthlyMinutes, UsedPercent: 95, Model: "API", ResetsAt: &reset},
 		},
 	}
 	m2 := proto.UsageAccount{
@@ -37,12 +39,12 @@ func TestMergeCursorUsageAccountsByAccountKey(t *testing.T) {
 		CodexAccountKey: key,
 		Local:           true,
 		Machines:        []string{"Laptop"},
-		Origin:          "m2/" + usagequota.CursorUsagePrefix + key[:16],
+		Origin:          "m2/cursor-cli:" + key[:16],
 		SampledAt:       now,
 		Windows: []proto.UsageWindow{
-			{Label: "30d", WindowMinutes: usagequota.CursorMonthlyWindowMinutes, UsedPercent: 41, ResetsAt: &reset},
-			{Label: "30d", WindowMinutes: usagequota.CursorMonthlyWindowMinutes, UsedPercent: 33, Model: "Auto", ResetsAt: &reset},
-			{Label: "30d", WindowMinutes: usagequota.CursorMonthlyWindowMinutes, UsedPercent: 100, Model: "API", ResetsAt: &reset},
+			{Label: "30d", WindowMinutes: cursorMonthlyMinutes, UsedPercent: 41, ResetsAt: &reset},
+			{Label: "30d", WindowMinutes: cursorMonthlyMinutes, UsedPercent: 33, Model: "Auto", ResetsAt: &reset},
+			{Label: "30d", WindowMinutes: cursorMonthlyMinutes, UsedPercent: 100, Model: "API", ResetsAt: &reset},
 		},
 	}
 
