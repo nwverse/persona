@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 const (
@@ -71,7 +72,7 @@ func New() (*Proxy, error) {
 
 // NewWithTransport binds 127.0.0.1:0 and uses rt for upstream requests when non-nil.
 func NewWithTransport(rt http.RoundTripper) (*Proxy, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := osproc.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}

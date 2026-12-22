@@ -11,6 +11,40 @@ import (
 
 type ctxSourceKey struct{}
 
+var (
+	ownerProxiesMu sync.Mutex
+	ownerProxies   = map[any]*Lazy{}
+)
+
+// ForOwner returns the shared Lazy proxy handle bound to owner, creating one on first use.
+func ForOwner(owner any) *Lazy {
+	if owner == nil {
+		return nil
+	}
+	ownerProxiesMu.Lock()
+	defer ownerProxiesMu.Unlock()
+	l := ownerProxies[owner]
+	if l == nil {
+		l = &Lazy{}
+		ownerProxies[owner] = l
+	}
+	return l
+}
+
+// CloseOwner closes and unregisters the Lazy proxy handle bound to owner, if any.
+func CloseOwner(owner any) {
+	if owner == nil {
+		return
+	}
+	ownerProxiesMu.Lock()
+	l := ownerProxies[owner]
+	delete(ownerProxies, owner)
+	ownerProxiesMu.Unlock()
+	if l != nil {
+		l.Close()
+	}
+}
+
 // Lazy owns a single loopback attribution proxy created on first use.
 type Lazy struct {
 	mu sync.Mutex

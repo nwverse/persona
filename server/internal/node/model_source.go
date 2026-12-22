@@ -13,12 +13,14 @@ import (
 
 const modelSourceEnv = sourceproxy.ModelSourceEnv
 
-var (
-	withAgyModelSource  = sourceproxy.WithSource
-	agyModelSourceFrom  = sourceproxy.SourceFrom
-	modelRunSource      = sourceproxy.BackgroundSource
-	codexModelRunSource = sourceproxy.SourceOrBackground
-)
+func withAgyModelSource(ctx context.Context, src modelhttp.Source) context.Context {
+	return sourceproxy.WithSource(ctx, src)
+}
+func agyModelSourceFrom(ctx context.Context) modelhttp.Source { return sourceproxy.SourceFrom(ctx) }
+func modelRunSource(purpose string) modelhttp.Source          { return sourceproxy.BackgroundSource(purpose) }
+func codexModelRunSource(ctx context.Context) modelhttp.Source {
+	return sourceproxy.SourceOrBackground(ctx)
+}
 
 func agyPaneSourceEnv(cmd, raw string, shells ...string) string {
 	return sourceproxy.PaneCommandEnv(cmd, raw, localShellQuote, localEnvironment, shells...)
@@ -29,9 +31,9 @@ func (n *Node) sourceProxyLazy() *sourceproxy.Lazy {
 		return nil
 	}
 	if k := n.keeper(); k != nil {
-		return &k.sp
+		return sourceproxy.ForOwner(k)
 	}
-	return &n.sp
+	return sourceproxy.ForOwner(n)
 }
 
 func (n *Node) applyAgyChannelSource(ch *agyChannelSpec, source modelhttp.Source) *agyChannelSpec {

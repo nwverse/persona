@@ -588,7 +588,6 @@ type Node struct {
 	secrets *secretStage
 	// gp is the proxy that adds the gates' credentials, made at its first use (gateproxy.go, #1317).
 	gp *gateProxy
-	sp sourceproxy.Lazy
 	// lark-cli (larkcligate.go): each command's risk level as lark-cli reported it, where the binary is, and the login
 	// shell's PATH directories (larkLoginPATH, trustedPATH).
 	larkRisks    map[string]string
@@ -933,7 +932,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.archiveStreams.closeAll()
 	defer n.closeFulls()           // none of the web's full herdr clients outlives this hub connection (fullclient.go)
 	defer n.closeAgyModelRunPool() // tear down any warm agy acp model.run worker before Serve exits (modelrun_agy_pool.go)
-	defer n.sp.Close()
+	defer sourceproxy.CloseOwner(n)
 	n.peer.OnEventContext = func(ctx context.Context, event string, params json.RawMessage) {
 		if n.resident.HandoverHold().HandleEvent(ctx, n.resident.ManagerEpochs(), &n.mgrEpoch, n.peer, event, params) {
 			return

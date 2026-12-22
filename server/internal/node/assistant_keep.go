@@ -75,7 +75,7 @@ func (k *assistantKeeper) stopAll() {
 	if warm != nil {
 		warm.close()
 	}
-	k.sp.Close()
+	sourceproxy.CloseOwner(k)
 	if left := stopAndWait(procs); left > 0 {
 		log.Printf("node: %d kept conversations still running after SIGKILL", left)
 	}
@@ -142,7 +142,6 @@ type assistantKeeper struct {
 
 	// gp is the process's gate proxy: the conversations kept hold their addresses at it (Node.gates, gateproxy.go).
 	gp *gateProxy
-	sp sourceproxy.Lazy
 }
 
 func newAssistantKeeper() *assistantKeeper {
