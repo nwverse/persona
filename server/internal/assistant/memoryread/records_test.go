@@ -181,6 +181,28 @@ func newRecordFixture(t *testing.T) (*recordHostFixture, *http.ServeMux) {
 
 const recordTestPath = "/api/v1/assistant/memory/records"
 
+func TestLegacyMemoryListPreservesSpaceAndCards(t *testing.T) {
+	const body = `{"files":[{"name":"note.md"}]}`
+	var calls []map[string]any
+	mux := http.NewServeMux()
+	RegisterRecordRoutes(func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) }, recordBindings{
+		callMemory: func(_ context.Context, op map[string]any, out any) error {
+			calls = append(calls, op)
+			return json.Unmarshal([]byte(body), out)
+		},
+	})
+	for _, path := range []string{"/api/v1/assistant/memory", "/api/v1/assistant/memory?space=private&view=cards"} {
+		w := callRecord(mux, http.MethodGet, path, "", "full")
+		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/json" || w.Body.String() != body {
+			t.Fatalf("legacy list %s: %d %s", path, w.Code, w.Body)
+		}
+	}
+	if len(calls) != 2 || calls[0]["op"] != "list" || calls[0]["space"] != "" || calls[0]["cards"] != nil ||
+		calls[1]["op"] != "list" || calls[1]["space"] != "private" || calls[1]["cards"] != true {
+		t.Fatalf("legacy operations: %v", calls)
+	}
+}
+
 func callRecord(mux *http.ServeMux, method, path, body, role string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	r.Header.Set(wire.RoleHeader, role)

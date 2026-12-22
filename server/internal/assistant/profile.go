@@ -1977,25 +1977,12 @@ func (s *Service) profileRoutes() {
 		apierr.WriteJSON(w, out)
 	})
 	s.memoryDreams().Routes()
-	s.handle("GET /api/v1/assistant/memory", func(w http.ResponseWriter, r *http.Request) {
-		var res json.RawMessage
-		op := map[string]any{"op": "list", "space": r.URL.Query().Get("space")}
-		if r.URL.Query().Get("view") == "cards" {
-			op["cards"] = true
-		}
-		if err := s.memory(r.Context(), op, &res); err != nil {
-			apierr.Call(w, err)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(res)
-	})
 	s.backgroundComponents.memoryProvenance = provenance.Serve(provenance.NewHost(s, s, s.memory, func(ctx context.Context, machine, space string) (string, string, error) {
 		return provenance.ResolveMemoryTarget(ctx, s, machine, s.settings(ctx).MachineID, space, s.trackKnown, s.spaceCwd, errNoAssistantMachine, errMemoryMachineOffline, badRequest)
 	}, s.skillImport().RestoreArchive, s.rulebooks().RestoreSnapshot, func(ctx context.Context) {
 		provenance.ResyncFleetSkills(ctx, s.ext, s.logicalHistory().PhysicalDevices(), s.DeviceList(ctx))
 	}))
-	registerMemoryRecords(s, s.backgroundComponents.memoryProvenance)
+	s.memoryRecordRoutes()
 }
 
 // warm gets a process ready (node assistant.warm) for the launcher on the assistant's machine; "" is what the main

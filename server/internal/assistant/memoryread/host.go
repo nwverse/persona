@@ -15,7 +15,7 @@ import "context"
 // Host is what the memory read takes from the rest of the assistant (docs/server/architecture.md "The assistant root
 // package"): the spaces an extension may be shown and whether the reading extension is, one memory call and the codes
 // of its failures, and the platform.Base method it uses (Logf), named here rather than embedding the whole base. The
-// root's memory_rpc.go implements it.
+// manager binds these operations in memory_rpc.go.
 type Host interface {
 	// MemorySpaces are the spaces whose memory an extension may be shown: the main track ("") first, then each
 	// registered track.
@@ -38,3 +38,27 @@ type Component struct {
 
 // New is the memory read on h.
 func New(h Host) *Component { return &Component{host: h} }
+
+// NewExtensionReader binds the manager's existing extension memory operations.
+func NewExtensionReader(spaces func(context.Context) []string, hides func(context.Context, string) bool,
+	memory func(context.Context, map[string]any, any) error, callError func(error) error, log func(string, ...any)) *Component {
+	return New(extensionHost{spaces: spaces, hides: hides, memory: memory, callError: callError, log: log})
+}
+
+type extensionHost struct {
+	spaces    func(context.Context) []string
+	hides     func(context.Context, string) bool
+	memory    func(context.Context, map[string]any, any) error
+	callError func(error) error
+	log       func(string, ...any)
+}
+
+func (h extensionHost) MemorySpaces(ctx context.Context) []string { return h.spaces(ctx) }
+func (h extensionHost) ExtensionHides(ctx context.Context, space string) bool {
+	return h.hides(ctx, space)
+}
+func (h extensionHost) Memory(ctx context.Context, op map[string]any, out any) error {
+	return h.memory(ctx, op, out)
+}
+func (h extensionHost) CallError(err error) error       { return h.callError(err) }
+func (h extensionHost) Logf(format string, args ...any) { h.log(format, args...) }

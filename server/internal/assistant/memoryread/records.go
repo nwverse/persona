@@ -440,8 +440,21 @@ func writeRecordError(w http.ResponseWriter, err error) {
 	}
 }
 
-// RegisterRecordRoutes mounts the versioned owner projection next to the
-// compatible memory file API. Access is checked before reading any source.
+func (p recordView) legacyList(w http.ResponseWriter, r *http.Request) {
+	var res json.RawMessage
+	op := map[string]any{"op": "list", "space": r.URL.Query().Get("space")}
+	if r.URL.Query().Get("view") == "cards" {
+		op["cards"] = true
+	}
+	if err := p.Memory(r.Context(), op, &res); err != nil {
+		apierr.Call(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(res)
+}
+
+// RegisterRecordRoutes mounts the memory file API and the versioned owner projection.
 func RegisterRecordRoutes(handle func(string, http.HandlerFunc), host RecordsHost) {
 	p := recordView{host}
 	owner := func(fn http.HandlerFunc) http.HandlerFunc {
@@ -454,6 +467,7 @@ func RegisterRecordRoutes(handle func(string, http.HandlerFunc), host RecordsHos
 			fn(w, r)
 		}
 	}
+	handle("GET /api/v1/assistant/memory", p.legacyList)
 	handle(wire.RouteMemoryRecords, owner(p.list))
 	handle(wire.RouteMemoryRecord, owner(p.detail))
 	handle(wire.RouteCorrectMemoryRecord, owner(func(w http.ResponseWriter, r *http.Request) { p.change(w, r, false) }))
