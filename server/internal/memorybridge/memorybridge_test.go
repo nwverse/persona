@@ -376,6 +376,19 @@ func TestFeedbackReplayIsIdempotentAcrossServiceRestart(t *testing.T) {
 	}
 }
 
+func TestRecordDeduplicatesRepeatedDecisionInOneBatch(t *testing.T) {
+	mem := &fakeMemory{}
+	svc := newTestService(mem, newFakeReceipts())
+	decision := testDecision(t, readGrant(t, "work", "conv-1"), "One event per conclusion.", false)
+	sent, replayed, err := svc.Record(context.Background(), TriggerPreCompact, []Decision{decision, decision})
+	if err != nil || sent != 1 || replayed != 1 {
+		t.Fatalf("sent=%d replayed=%d err=%v", sent, replayed, err)
+	}
+	if len(mem.firstFeedback(t).Events) != 1 {
+		t.Fatalf("duplicate event was sent in one batch")
+	}
+}
+
 func TestRecordOnlyAllowsDelayedTriggers(t *testing.T) {
 	mem := &fakeMemory{}
 	svc := newTestService(mem, newFakeReceipts())

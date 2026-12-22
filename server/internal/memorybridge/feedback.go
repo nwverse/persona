@@ -86,12 +86,14 @@ func (s *Service) recordGroup(ctx context.Context, trigger, conversation string,
 	}
 	pending := make([]Decision, 0, len(decisions))
 	keys := make([]string, 0, len(decisions))
+	seen := make(map[string]bool, len(decisions))
 	for _, decision := range decisions {
 		key := decision.eventKey()
-		if doneReceipt(book[key]) {
+		if doneReceipt(book[key]) || seen[key] {
 			replayed++
 			continue
 		}
+		seen[key] = true
 		pending = append(pending, decision)
 		keys = append(keys, key)
 	}
