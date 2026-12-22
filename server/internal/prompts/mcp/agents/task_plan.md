@@ -46,8 +46,8 @@ wait_seconds observes one immediate inline dispatch ≤50s: completed(input's re
           },
           "context": {"type": "string"},
           "prompt": {
-            "type": "string",
-            "description": "{{if eq .Lang "en"}}Worker brief: goal, audience, settled decisions, red lines, acceptance and relevant Skills. Match the role's brief style: outcome names only these and leaves layout, file splits and step order to the model; guided may spell out steps.{{else if eq .Lang "ja"}}作業指示：目標・対象読者・確定済み判断・禁止事項・完了条件・関連Skill。ロールの brief 粒度に合わせ、outcome では構成・ファイル分割・手順順をモデルに任せ、guided では手順を書いてよい。{{else}}派给 Worker 的简报：目标、受众、已定口径、红线、验收与相关 Skill；遵循角色的简报粒度——outcome 只写这些，布局、拆文件与步骤顺序交给模型，guided 才可写明步骤。{{end}}"
+            "type": "string"{{if .CollaborationRoles}},
+            "description": "{{if eq .Lang "en"}}Match the role's `brief` granularity; see persona-work task-plan.{{else if eq .Lang "ja"}}ロールの `brief` 粒度に合わせる（詳細は task-plan）。{{else}}按角色 `brief` 粒度写，细则见 task-plan。{{end}}"{{end}}
           },
           "agent_notes": {{template "shared/agent_notes_schema" .}},
           "skip_project_memory": {
@@ -158,7 +158,7 @@ wait_seconds observes one immediate inline dispatch ≤50s: completed(input's re
             "items": {
               "type": "string"
             },
-            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable ({{if eq .Lang "en"}}English{{else}}Chinese{{end}});{{end}} only guided orchestration needs it"
+            "description": "{{if eq .Lang "ja"}}検証可能な完了条件（日本語）。{{else}}Checkable {{if eq .Lang "en"}}English{{else}}Chinese{{end}}{{end}}; guided writes only"
           },
           "goal": {
             "type": "string",

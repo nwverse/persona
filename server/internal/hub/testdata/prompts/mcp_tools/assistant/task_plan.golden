@@ -85,8 +85,7 @@
               "type": "string"
             },
             "prompt": {
-              "type": "string",
-              "description": "派给 Worker 的简报：目标、受众、已定口径、红线、验收与相关 Skill；遵循角色的简报粒度——outcome 只写这些，布局、拆文件与步骤顺序交给模型，guided 才可写明步骤。"
+              "type": "string"
             },
             "agent_notes": {
               "type": "array",
@@ -406,7 +405,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "Checkable (Chinese); only guided orchestration needs it"
+              "description": "Checkable Chinese; guided writes only"
             },
             "goal": {
               "type": "string",
