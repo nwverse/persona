@@ -730,9 +730,10 @@ export class ChatAttachments {
   }
 
   /** Attach validated local/shared URIs dropped onto the composer (SuperHub / system drag-and-drop). */
-  async addDroppedUris(uris: readonly string[]): Promise<number> {
+  async addDroppedUris(uris: readonly string[], admit: () => boolean = (): boolean => true): Promise<number> {
     const operation = this.capture();
-    if (!operation || this.busy || uris.length === 0) return 0;
+    if (!operation || this.busy || uris.length === 0 || !admit()) return 0;
+    const current = (): boolean => this.current(operation) && admit();
     this.busy = true;
     this.errorKey = '';
     let stagedPath: string = '';
@@ -744,7 +745,7 @@ export class ChatAttachments {
       for (let i = 0; i < uris.length; i++) {
         const uri = uris[i];
         const placeholder = placeholders[i];
-        if (!this.current(operation)) return addedCount;
+        if (!current()) return addedCount;
         if (this.consumePreparingCancelled(placeholder.id)) continue;
         const name = this.pickedName(uri);
         const id = placeholder.id;
@@ -771,15 +772,15 @@ export class ChatAttachments {
           item.mime = attachmentMimeType(name);
           item.previewUri = '';
         }
-        if (!this.current(operation) || this.consumePreparingCancelled(placeholder.id)) {
+        if (!current() || this.consumePreparingCancelled(placeholder.id)) {
           this.removeOwnedCopy(item.localPath); stagedPath = '';
-          if (!this.current(operation)) return addedCount;
+          if (!current()) return addedCount;
           continue;
         }
         const storage = await this.openStorage(operation.context);
-        if (!this.current(operation) || this.consumePreparingCancelled(placeholder.id)) {
+        if (!current() || this.consumePreparingCancelled(placeholder.id)) {
           this.removeOwnedCopy(item.localPath); stagedPath = '';
-          if (!this.current(operation)) return addedCount;
+          if (!current()) return addedCount;
           continue;
         }
         const saved = await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
@@ -787,9 +788,9 @@ export class ChatAttachments {
           item.revision = Math.max(draft.selectionRevision + 1, ++this.selectionRevision);
           draft.selectionRevision = item.revision;
           draft.attachments = draft.attachments.concat([item]);
-        });
+        }, admit);
         stagedPath = '';
-        if (!this.current(operation)) return addedCount;
+        if (!current()) return addedCount;
         this.selectionRevision = saved.selectionRevision;
         this.attachments = this.mergeWithRemainingPreparing(saved.attachments);
         addedCount++;
@@ -797,7 +798,7 @@ export class ChatAttachments {
       return addedCount;
     } catch (error) {
       if (stagedPath) this.removeOwnedCopy(stagedPath);
-      if (this.current(operation)) this.errorKey = this.errorKeyFor(error, 'chat_attachment_pick_failed');
+      if (current()) this.errorKey = this.errorKeyFor(error, 'chat_attachment_pick_failed');
       return addedCount;
     } finally {
       for (let i = 0; i < placeholders.length; i++) this.dropPreparingPlaceholder(placeholders[i].id);
@@ -842,8 +843,9 @@ export class ChatAttachments {
   }
 
   /** Attach or replace an image attachment from rendered annotation bytes (supports live and Demo modes). */
-  async attachAnnotatedImageBytes(data: ArrayBuffer, mime: string, name: string, replaceId?: string, preparingId?: string): Promise<ChatAttachment | undefined> {
-    if (this.busy) {
+  async attachAnnotatedImageBytes(data: ArrayBuffer, mime: string, name: string, replaceId?: string, preparingId?: string,
+    admit: () => boolean = (): boolean => true): Promise<ChatAttachment | undefined> {
+    if (this.busy || !admit()) {
       if (preparingId) this.dropPreparingPlaceholder(preparingId);
       return undefined;
     }
@@ -874,7 +876,7 @@ export class ChatAttachments {
       const revision = this.openRevision, directory = this.demoDirectory;
       const generation = owner.connectionGeneration(), scope = this.scope, target = this.modelTarget;
       const current = (): boolean => this.demoMode && this.openRevision === revision && this.model === owner &&
-        owner.owns(generation, scope) && owner.target() === target;
+        owner.owns(generation, scope) && owner.target() === target && admit();
       this.demoMode = true;
       this.busy = true;
       this.errorKey = '';
@@ -953,7 +955,7 @@ export class ChatAttachments {
       stagedPath = localPath;
       const size = this.writeOwnedBytes(data, localPath, MAX_IMAGE_BYTES);
       const info = await this.inspectImage(localPath);
-      if (!this.current(operation) || (activePreparingId && this.consumePreparingCancelled(activePreparingId))) return undefined;
+      if (!this.current(operation) || !admit() || (activePreparingId && this.consumePreparingCancelled(activePreparingId))) return undefined;
       const item = new ChatAttachment();
       item.id = id;
       item.kind = 'image';
@@ -967,7 +969,7 @@ export class ChatAttachments {
       item.size = size;
       item.status = 'selected';
       const storage = await this.openStorage(operation.context);
-      if (!this.current(operation) || (activePreparingId && this.consumePreparingCancelled(activePreparingId))) return undefined;
+      if (!this.current(operation) || !admit() || (activePreparingId && this.consumePreparingCancelled(activePreparingId))) return undefined;
       const saved = await this.changeDraft(operation.target, storage, (draft: AttachmentDraft): void => {
         if (replaceId) {
           const idx = draft.attachments.findIndex((entry: ChatAttachment) => entry.id === replaceId);
@@ -982,15 +984,15 @@ export class ChatAttachments {
         item.revision = Math.max(draft.selectionRevision + 1, ++this.selectionRevision);
         draft.selectionRevision = item.revision;
         draft.attachments = draft.attachments.concat([item]);
-      });
+      }, admit);
       stagedPath = '';
       if (replacedOldPath) this.removeOwnedCopy(replacedOldPath);
-      if (!this.current(operation)) return undefined;
+      if (!this.current(operation) || !admit()) return undefined;
       this.selectionRevision = saved.selectionRevision;
       this.attachments = this.mergeWithRemainingPreparing(saved.attachments);
       return saved.attachments.find((entry: ChatAttachment) => entry.id === item.id) || item;
     } catch (error) {
-      if (this.current(operation)) this.errorKey = this.errorKeyFor(error as Object, 'chat_attachment_image_unsupported');
+      if (this.current(operation) && admit()) this.errorKey = this.errorKeyFor(error as Object, 'chat_attachment_image_unsupported');
       return undefined;
     } finally {
       if (activePreparingId) this.dropPreparingPlaceholder(activePreparingId);
@@ -1670,15 +1672,21 @@ export class ChatAttachments {
     await this.queueDraftWrite(target, raw, storage, epoch, admit);
   }
 
+  /** Pin the actual collection before the clipboard read, including a same-owner close and reopen. */
+  capturePasteOwner(owner: ClientModel, admit?: () => boolean): () => boolean {
+    const revision = this.openRevision, target = this.modelTarget, scope = this.scope;
+    const generation = owner.connectionGeneration();
+    return (): boolean => revision === this.openRevision && this.model === owner && (this.opened || this.demoMode) &&
+      !this.restoring && owner.owns(generation, scope) && owner.target() === target && (!admit || admit());
+  }
+
   /** Pack a pasted PixelMap from the system pasteboard as PNG and attach it cleanly inside sandbox storage. */
-  async attachPastedPixelMap(pixelMap: Object): Promise<boolean> {
+  async attachPastedPixelMap(pixelMap: Object, admit?: () => boolean): Promise<boolean> {
     const pm = pixelMap as image.PixelMap;
-    if (!pm) return false;
+    if (!pm || !this.model) return false;
+    const revision = this.openRevision, current = this.capturePasteOwner(this.model, admit);
+    if (!current()) return false;
     const placeholder = this.registerPreparingPlaceholder('pasted.png');
-    const revision = this.openRevision, owner = this.model, target = this.modelTarget, scope = this.scope;
-    const generation = owner?.connectionGeneration();
-    const current = (): boolean => revision === this.openRevision && !!owner && this.model === owner &&
-      generation !== undefined && owner.owns(generation, scope) && owner.target() === target;
     const cancelled = (): boolean => {
       if (current() && !this.consumePreparingCancelled(placeholder.id)) return false;
       if (revision === this.openRevision) this.dropPreparingPlaceholder(placeholder.id);
@@ -1696,7 +1704,7 @@ export class ChatAttachments {
           await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 25); });
         }
         if (cancelled()) return false;
-        const attached = await this.attachAnnotatedImageBytes(pngBytes, 'image/png', 'pasted.png', undefined, placeholder.id);
+        const attached = await this.attachAnnotatedImageBytes(pngBytes, 'image/png', 'pasted.png', undefined, placeholder.id, current);
         return !!attached && current();
       } catch (error) {
         if (cancelled()) return false;

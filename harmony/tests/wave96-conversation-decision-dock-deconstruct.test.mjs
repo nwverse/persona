@@ -94,19 +94,21 @@ test('the queue remains inside the measured composer, outside the transcript and
 // Exercise the full observed model with replaceable host inputs, not copied formulas.
 const Tokens = new Function('return (' + stripTypeScriptTypes(read('design/Tokens').replace('export class', 'class')) + ')')();
 const paste = read('models/ConversationWave38Support').match(/export (async function executeInlinePasteAction\([\s\S]*?^})/m)[1];
-const executeInlinePasteAction = new Function('Haptics', 'Tokens', 'mergeDroppedTextIntoDraft',
-  'return ' + stripTypeScriptTypes(paste))({ tap() {} }, Tokens, mergeDroppedTextIntoDraft);
+const executeInlinePasteAction = new Function('Haptics', 'Tokens', 'mergeDroppedTextIntoDraft', 'toastCenter', 'tr',
+  'return ' + stripTypeScriptTypes(paste))({ tap() {} }, Tokens, mergeDroppedTextIntoDraft, { success() {} }, key => key);
 const store = read('models/ChatAttachments');
-const revision = store.match(/export (class AttachmentRevision \{[\s\S]*?^})/m)[1];
-const cleanup = store.slice(store.indexOf('  selectionSnapshot():'), store.indexOf('  private resetDemoState()'));
-const Selection = new Function(stripTypeScriptTypes(`${revision}\nclass Selection { ${cleanup} }`) + '\nreturn Selection;')();
+const attachmentDeps = { util: { generateRandomUUID: () => 'paste-id' }, fileUri: { getUriFromPath: path => path },
+  image: { createImagePacker: () => ({ packToData: pixels => pixels.bytes, release() {} }) },
+  attachmentExtension: () => 'png', estimateLongImageSliceCount: () => 1 };
+const ChatAttachments = new Function(...Object.keys(attachmentDeps), stripTypeScriptTypes(store.slice(store.indexOf('const MAX_FILES:'))
+  .replace(/@(?:Trace|ObservedV2)\s+|^export /gm, '')) + '\nreturn ChatAttachments;')(...Object.values(attachmentDeps));
 const deps = { Tokens, compactDraftRoom, composerTypeSample, insertMentionTrigger, executeInlinePasteAction,
   previewAttachment: host => host.preview(), composerReadingSize, restingComposerSize, extractComposerQueue, composerQueueRow: owner => owner.selected,
   MentionMenuModel: class {}, clipboardOfferWatcher: {}, ConversationFrame: class { constructor(action) { this.run = action; } } };
 const Dock = new Function(...Object.keys(deps), stripTypeScriptTypes(model.replace(/^import .*$/gm, '')
   .replace(/@(?:Trace|ObservedV2|Computed)\s+|^export /gm, '')) + '\nreturn ConversationDecisionDockModel;')(...Object.values(deps));
 
-function fixture() {
+function fixture(controller) {
   const heights = [], frames = [], focus = [], selections = [], sends = [], removed = [];
   const owner = { selected: { id: 'one', kind: 'session', machine: 'local' }, connected: true, offlineQueueOptIn: false, pendingDecisions: [],
     draft: '', sourceContext: '', scope: () => 'scope', connectionGeneration: () => 1, target: () => owner.selected.id,
@@ -119,7 +121,7 @@ function fixture() {
   const environment = { keyboardHeightPx: 0, fontScale: 1 };
   const messages = { model: owner, active: true, mounted: true, viewingHistory: false, environment,
     reading: { dockHeightChanged: () => heights.push(dock.controlsHeight) } };
-  const attachments = Object.assign(new Selection(), { attachments: [], busy: false, opened: [], prepared: [],
+  const attachments = controller ?? Object.assign(new ChatAttachments(), { attachments: [], busy: false, opened: [], prepared: [],
     close() { this.busy = false; this.attachments = []; this.errorKey = ''; this.demoMode = false; },
     async open(_model, _ui, row) { this.opened.push(row.id); this.busy = false; },
     openDemo() { this.demoMode = true; }, removeDemoCopy: path => removed.push(path),
@@ -159,11 +161,85 @@ test('switching before the monitor or without an ability cannot prepare the prev
   assert.deepEqual(sends, ['second chat']);
 });
 
+async function pasteFixture(t) {
+  const { dock, owner, messages, attachments } = fixture(new ChatAttachments());
+  t.after(() => attachments.close());
+  const events = [];
+  Object.assign(owner, { profile: { id: 'hub' }, pairingRevision: () => 1, imageLimits: () => ({ maxSide: 1600 }) });
+  const register = attachments.registerPreparingPlaceholder.bind(attachments);
+  Object.assign(attachments, {
+    ensureStorageDirectory() {}, openStorage: async () => ({ get: async () => '', revision: () => 1, accepts: () => true }),
+    registerPreparingPlaceholder(...args) { events.push('placeholder'); return register(...args); },
+    writeOwnedBytes() { events.push('file'); return 1; }, copyIntoSandbox() { events.push('file'); return { size: 1 }; },
+    inspectImage: async () => ({ mime: 'image/png', width: 1, height: 1 }), removeOwnedCopy() { events.push('removed'); },
+    async saveDraft() { events.push('saved'); }
+  });
+  dock.syncAttachments(); await settle();
+  assert.equal(dock.attachmentKey, owner.target());
+  const pasteImage = payload => {
+    dock.clipboardOffer = { readInlinePasteOnTap: async () => payload };
+    return dock.executeInlinePaste({ kind: 'image' });
+  };
+  return { dock, owner, messages, attachments, events, pasteImage };
+}
+
+test('image paste before sync cannot touch a different live owner, even at the same target; text still works', async t => {
+  const { dock, owner, messages, attachments, events, pasteImage } = await pasteFixture(t);
+  const other = fixture().owner;
+  messages.model = other; // Both models still own the same generation, scope and target.
+  const image = { pixelMap: { bytes: new ArrayBuffer(1) } };
+  await pasteImage(image);
+  await pasteImage({ uri: 'file:///image.png' });
+  assert.deepEqual(events, []);
+  assert.deepEqual(attachments.attachments, []);
+  dock.clipboardOffer = { readInlinePasteOnTap: async () => ({ text: 'pasted' }) };
+  await dock.executeInlinePaste({ kind: 'text' });
+  assert.equal(other.draft, 'pasted');
+  assert.equal(owner.draft, '');
+  messages.model = owner;
+  await pasteImage(image);
+  assert.deepEqual(events, ['placeholder', 'file', 'saved']);
+  assert.equal(attachments.attachments[0].status, 'selected');
+});
+
+test('image paste cannot follow a same-owner rebind during the clipboard read', async t => {
+  const { dock, events, pasteImage } = await pasteFixture(t);
+  const clipboard = Promise.withResolvers();
+  const reading = pasteImage(clipboard.promise);
+  dock.syncAttachments(true); await settle();
+  clipboard.resolve({ pixelMap: { bytes: new ArrayBuffer(1) } });
+  await reading;
+  assert.deepEqual(events, []);
+});
+
+test('a live owner switch during image packing or inspection cancels paste before saving', async t => {
+  const { messages, attachments, events, pasteImage } = await pasteFixture(t);
+  const packing = Promise.withResolvers(), inspecting = Promise.withResolvers();
+  const queued = pasteImage({ pixelMap: { bytes: packing.promise } });
+  await settle();
+  assert.equal(attachments.hasPreparing(), true);
+  const original = messages.model;
+  messages.model = fixture().owner;
+  packing.resolve(new ArrayBuffer(1)); await queued;
+  assert.deepEqual(events, ['placeholder']);
+  assert.equal(attachments.hasPreparing(), false);
+  messages.model = original;
+  attachments.inspectImage = () => inspecting.promise;
+  const decoding = pasteImage({ uri: 'file:///image.png' });
+  await settle();
+  messages.model = fixture().owner;
+  inspecting.resolve({ mime: 'image/png', width: 1, height: 1 }); await decoding;
+  assert.deepEqual(events, ['placeholder', 'placeholder', 'file', 'removed']);
+  assert.deepEqual(attachments.attachments, []);
+});
+
 test('the attachment owner is not ready during open; a same-chat retry fences a late rejection', async () => {
   const { dock, owner, attachments, sends } = fixture();
   const gate = Promise.withResolvers();
   attachments.open = () => { attachments.busy = false; attachments.attachments = [file('restoring')]; return gate.promise; };
   dock.syncAttachments(); await settle();
+  dock.clipboardOffer = { readInlinePasteOnTap: () => assert.fail('image paste requires a ready binding') };
+  await dock.executeInlinePaste({ kind: 'image' });
   await dock.sendDraft();
   assert.deepEqual(attachments.prepared, []);
   assert.equal(dock.primaryEnabled(), false);

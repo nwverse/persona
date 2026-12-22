@@ -696,10 +696,14 @@ export class ConversationDecisionDockModel {
   }
 
   async executeInlinePaste(offer: InlinePasteOffer): Promise<void> {
-    const snapshot = this.captureOwner();
-    if (!this.ownerCurrent(snapshot)) return;
-    await executeInlinePasteAction(snapshot.owner, this.attachments, this.clipboardOffer, offer,
-      (): boolean => this.ownerCurrent(snapshot));
+    const snapshot = this.captureOwner(), binding = this.attachmentOwner, revision = this.attachmentRevision;
+    // The dock can switch models before the attachment monitor runs. A target alone is not an owner.
+    const current = (): boolean => this.ownerCurrent(snapshot) && (offer.kind !== 'image' ||
+      (this.attachmentReady && !!binding && this.attachmentOwner === binding && this.attachmentRevision === revision &&
+        binding.owner === snapshot.owner && binding.generation === snapshot.generation &&
+        binding.scope === snapshot.scope && binding.target === snapshot.target));
+    if (!current()) return;
+    await executeInlinePasteAction(snapshot.owner, this.attachments, this.clipboardOffer, offer, current);
   }
 
   // Admission is checked again after asynchronous attachment preparation or staging.
