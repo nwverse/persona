@@ -3091,7 +3091,7 @@ func questionSummary(ix proto.Interaction) string {
 
 // sendParams are an agent_send's session.send parameters.
 func sendParams(session, text string, dismissNotice bool) map[string]any {
-	return recovery.SendParams(session, text, dismissNotice)
+	return recovery.AgentSendParams(session, text, dismissNotice)
 }
 
 func silentRow(c proto.Session) bool          { return todoruntime.SilentRow(c) }

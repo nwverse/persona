@@ -3,8 +3,8 @@ package recovery
 // Copies of the root's small helpers the restart recovery shares with the code that stays there, each naming its
 // source.
 
-// SendParams are an agent_send's session.send parameters (tools.go).
-func SendParams(session, text string, dismissNotice bool) map[string]any {
+// AgentSendParams are an agent_send's session.send parameters (tools.go).
+func AgentSendParams(session, text string, dismissNotice bool) map[string]any {
 	p := map[string]any{"session_id": session, "text": text}
 	if dismissNotice {
 		p["dismiss_notice"] = true
