@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 import { act, createElement } from "react";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
+import { recordPlanDecision, type TaskPlan } from "../../lib/feed";
 import { defaultManager } from "../../lib/manager-choice";
 import { getState, refreshTodos, reset } from "../../lib/store";
 import type { Todo } from "../../lib/todos";
@@ -29,20 +30,31 @@ describe("conversation tasks", () => {
   });
 
   describe("the panel's Needs you projection (#38861)", () => {
-    let host: HTMLDivElement | null = null;
+    let host: HTMLDivElement;
+    let root: Root;
     beforeEach(async () => {
       await initI18n("en");
       localStorage.clear();
       vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } })));
       reset();
       Object.assign(getState(), { assistant: { machine_id: "hub", main: "main", conversations: [] } });
+      host = document.createElement("div");
+      document.body.append(host);
+      root = createRoot(host);
     });
     afterEach(() => {
-      host?.remove();
+      act(() => root.unmount());
+      host.remove();
       reset();
       vi.unstubAllGlobals();
       vi.restoreAllMocks();
     });
+
+    async function renderFor(sid: string, todos: Todo[]) {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ todos }), { status: 200, headers: { "Content-Type": "application/json" } })));
+      await refreshTodos();
+      await act(async () => root.render(createElement(ConversationTasksPanel, { sid, manager: defaultManager(), onClose: () => undefined })));
+    }
 
     it("keeps a quiet main-origin task in the main panel while another conversation supervises it", async () => {
       const at = "2026-12-01T01:00:00Z";
@@ -52,22 +64,33 @@ describe("conversation tasks", () => {
         ask: { outcome: "decide", verdict: "Needs your decision", asked_at: at },
         view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
       });
-      host = document.createElement("div");
-      document.body.append(host);
-      vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ todos: [handedOff] }), { status: 200, headers: { "Content-Type": "application/json" } })));
-      await refreshTodos();
-      const root = createRoot(host);
-      await act(async () => root.render(createElement(ConversationTasksPanel, { sid: "main", manager: defaultManager(), onClose: () => undefined })));
+      await renderFor("main", [handedOff]);
       expect(host.querySelector('[data-needs-row="task:handed-off"]')).not.toBeNull();
-      act(() => root.unmount());
+    });
 
-      // the origin conversation still does not own it
-      host = document.createElement("div");
-      document.body.append(host);
-      const origin = createRoot(host);
-      await act(async () => origin.render(createElement(ConversationTasksPanel, { sid: "c1", manager: defaultManager(), onClose: () => undefined })));
+    it("does not show a task originated by another conversation while that conversation's supervisor holds it", async () => {
+      const at = "2026-12-01T01:00:00Z";
+      const handedOff = task("handed-off", {
+        title: "Choose the launch date", origin: "c1", quiet: true, created_at: at, updated_at: at,
+        supervision: { supervisor: "other", state: "needs_user", reviews: [{ at, verdict: "needs_user" }] },
+        ask: { outcome: "decide", verdict: "Needs your decision", asked_at: at },
+        view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+      });
+      await renderFor("c1", [handedOff]);
       expect(host.querySelector('[data-needs-row="task:handed-off"]')).toBeNull();
-      act(() => origin.unmount());
+    });
+
+    it("keeps Main's needs-you rows scoped to the panel's manager", async () => {
+      const task = (title: string) => ({ title, prompt: title, machine: "mac", cwd: "/code" });
+      const otherPlan: TaskPlan = { id: "other-plan", conversation: "main", tasks: [task("Other manager plan")], state: "open" };
+      const ownPlan: TaskPlan = { id: "own-plan", conversation: "main", tasks: [task("Own manager plan")], state: "open" };
+      recordPlanDecision(otherPlan, "other-manager");
+      recordPlanDecision(ownPlan, defaultManager());
+      await renderFor("main", []);
+      await act(() => vi.dynamicImportSettled());
+      for (let i = 0; i < 6; i++) await act(async () => { await Promise.resolve(); });
+      expect(host.textContent).toContain("Own manager plan");
+      expect(host.textContent).not.toContain("Other manager plan");
     });
   });
 
