@@ -197,18 +197,18 @@ func TestSpaceToolsDiscoveryKeepsListAndCursorOnSameSnapshot(t *testing.T) {
 	listing := s.mcpDiscoveryContext(ctx, "server", "new", true)
 	before := guardDiscoveryCursorForTest(s, listing, "server", "new", true, "cursor")
 	devices.setSessions("server", []proto.Session{{SessionID: "new", Cwd: "/home/u/.persona/tracks/qa-plain", Assistant: true}})
-	if s.agentCallerSpace(listing, "server", "new") != SpaceHealth || len(s.spaceTools(listing, "server", "new")) != 0 || guardDiscoveryCursorForTest(s, listing, "server", "new", true, "cursor") != before {
+	if s.agentCallerSpace(listing, "server", "new") != SpaceHealth || len(s.spaceTools(listing, "server", "new", "")) != 0 || guardDiscoveryCursorForTest(s, listing, "server", "new", true, "cursor") != before {
 		t.Fatal("a row arriving during discovery changed the list or its cursor")
 	}
 	fresh := s.mcpDiscoveryContext(ctx, "server", "new", true)
-	if s.agentCallerSpace(fresh, "server", "new") != "qa-plain" || len(s.spaceTools(fresh, "server", "new")) == 0 || guardDiscoveryCursorForTest(s, fresh, "server", "new", true, "cursor") == before {
+	if s.agentCallerSpace(fresh, "server", "new") != "qa-plain" || len(s.spaceTools(fresh, "server", "new", "")) == 0 || guardDiscoveryCursorForTest(s, fresh, "server", "new", true, "cursor") == before {
 		t.Fatal("the next discovery did not use the authoritative row")
 	}
 }
 
-// home_terminal_read (hometerm) wired: the first discovery, while Start waits on assistant.send, lists it under the
-// revision it keeps once the origin is noted (an aside's list drops it, under a new one); through OwnerSentTurn the
-// first message and a vouched send read the shell, another session's message, a wake-up and the aside read nothing.
+// The owner's first discovery keeps its home_terminal_read revision once Start records the origin. A side chat
+// omits it during and after startup. OwnerSentTurn accepts the first message and a vouched send, and refuses
+// another session's message, a wake-up and a side chat's call.
 func TestHomeTerminalReadListingAndGate(t *testing.T) {
 	ctx := context.Background()
 	s, hub, _ := spaceMDService(t)
@@ -242,12 +242,12 @@ func TestHomeTerminalReadListingAndGate(t *testing.T) {
 		discover(unchanged, sid, first["revision"])["unchanged"] != true || !toolListed(s.ToolsFor(ctx, "server", sid), hometerm.ToolName) {
 		t.Fatalf("start: %v; first list %v", err, first)
 	}
-	finish := s.beginAssistantStartSpace("server", "", "")
-	aside, cursor := discover(ctx, "aside-1", ""), guardDiscoveryCursorForTest(s, ctx, "server", "aside-1", true, "")
+	finish := s.startingAssistants.BeginAside("server", sid)
+	aside := discover(context.WithValue(ctx, toolSetKey{}, "aside"), "aside-1", "")
 	s.originSet(ctx, "server", "aside-1", OriginAside, sid, "")
 	finish()
-	if after := discover(ctx, "aside-1", aside["revision"]); !listed(aside) || after["tools"] == nil || listed(after) ||
-		guardDiscoveryCursorForTest(s, ctx, "server", "aside-1", true, "") == cursor {
+	if after := discover(ctx, "aside-1", ""); aside["tools"] == nil || listed(aside) || after["tools"] == nil || listed(after) ||
+		guardDiscoveryCursorForTest(s, ctx, "server", "aside-1", true, "") == guardDiscoveryCursorForTest(s, ctx, "server", sid, true, "") {
 		t.Fatalf("an aside: while starting %v, then %v", aside, after)
 	}
 

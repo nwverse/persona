@@ -127,15 +127,18 @@ func (s *Service) checkSpaceDocs(ctx context.Context, machine string) {
 }
 
 // spaceTools offers the space-state action only to the space's own verified conversation.
-func (s *Service) spaceTools(ctx context.Context, machine, session string) []proto.Tool {
-	if session == "" || !s.spaceMachineAllowed(ctx, s.settings(ctx), machine, session) {
+func (s *Service) spaceTools(ctx context.Context, machine, session, startingSpace string) []proto.Tool {
+	if session == "" || startingSpace == "" && !s.spaceMachineAllowed(ctx, s.settings(ctx), machine, session) {
 		return nil
 	}
-	space, ok := s.selfSpace(ctx, session)
-	if !ok || space == "" {
+	space := startingSpace
+	if space == "" {
+		space, _ = s.selfSpace(ctx, session)
+	}
+	if space == "" {
 		return nil
 	}
-	review := spacereview.New(secondOpinionHost{s: s}).Tools(ctx, machine, session) // opt-in, isolated spaces only
+	review := spacereview.New(secondOpinionHost{s: s, startingSpace: startingSpace}).Tools(ctx, machine, session) // opt-in, isolated spaces only
 	if _, ok := s.spaceTrack(ctx, space); !ok || space == SpaceHealth {
 		return review
 	}
@@ -154,7 +157,7 @@ func (s *Service) toolSpaceStateUpdate(ctx context.Context, machine, self string
 	if why := s.spaceStateRefusal(ctx, machine, self); why != "" {
 		return "", errors.New(why)
 	}
-	if !slices.ContainsFunc(s.spaceTools(ctx, machine, self), func(t proto.Tool) bool { return t.Name == spaceStateTool }) {
+	if !slices.ContainsFunc(s.spaceTools(ctx, machine, self, ""), func(t proto.Tool) bool { return t.Name == spaceStateTool }) {
 		return "", errors.New(spaceStateTool + " is only for the conversations inside a space")
 	}
 	var p struct {
