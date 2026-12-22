@@ -98,6 +98,25 @@ func IsReadonlyReportTool(name string) bool {
 	return slices.Contains(ReadonlyReportToolNames, name)
 }
 
+// ReadonlyReportTools keeps only allowlisted reporting tools, canonicalizes their
+// names with identity and clears generic loading/folding marks so the reporting
+// catalog is advertised whole to the sandbox-external MCP helper.
+func ReadonlyReportTools(tools []proto.Tool, identity func(string) string) []proto.Tool {
+	out := make([]proto.Tool, 0, min(len(tools), len(ReadonlyReportToolNames)))
+	for _, tool := range tools {
+		name := tool.Name
+		if identity != nil {
+			name = identity(name)
+		}
+		if !IsReadonlyReportTool(name) {
+			continue
+		}
+		tool.Name, tool.DeferLoading = name, false
+		out = append(out, tool)
+	}
+	return out
+}
+
 // A2AToolNames are the A2A tools every session in scope gets, whatever its harness: the node binds their caller
 // (node.callerTools) and the A2A-only catalogs (session MCP tickets, daemons, `personad tool`) keep exactly these.
 // a2a_read reads another session's recent conversation (#13831).
@@ -336,10 +355,13 @@ var AgentForksMethod = buswire.Method[AgentForksParams, AgentForksResult]{Name: 
 
 // AgentForksParams is the session asked of, and the start the hub makes from it once it may (Start: a branch, a side
 // chat, a cleared session; none for a check alone), which the manager notes as the owner's start under way on its
-// computer until the hub's start_ended of that start names the session it made.
+// computer until the hub's start_ended of that start names the session it made. FirstMessage: that start is a plain
+// message to a row its computer lists as awaiting_first_message, which begins that row's thread (not a clear, a switch's
+// message or any other start from it; false from an older hub).
 type AgentForksParams struct {
 	SessionRef
-	Start StartKey `json:"start,omitempty"`
+	Start        StartKey `json:"start,omitempty"`
+	FirstMessage bool     `json:"first_message,omitempty"`
 }
 
 // StartKey names one start the hub makes for an app, from agents.start_params (or agents.forks) to its
