@@ -88,7 +88,7 @@ nonisolated enum Supervision {
               item.modelRefusal == nil else { return false }
         let text = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         if text.hasSuffix("（正在重试）") { return false } // i18n-ignore: transcript marker
-        let bare = text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".。!！ "))
+        let bare = text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".。!！ ")) // i18n-ignore: punctuation
         return item.fullSize != nil || !["no response requested", "(no content)", "no content", "[no content]"].contains(bare)
     }
 
