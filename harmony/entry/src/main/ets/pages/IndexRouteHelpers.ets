@@ -227,13 +227,13 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   // the current model only: neither a delayed XiaoYi receipt nor an old widget card may open
   // another workspace or manager.
   const card = Wire.bool(parsed, 'cardRoute');
-  const owner = Wire.text(parsed, 'profile');
-  const managerId = Wire.text(parsed, 'manager');
-  if (card && (owner || managerId) && !owner) return;
+  const profile = Wire.text(parsed, 'profile');
+  const manager = Wire.text(parsed, 'manager');
+  if (card && (profile || manager) && !profile) return;
   if (dest !== 'session' && dest !== 'meetings') {
-    if ((owner && owner !== model.profile.id) ||
-      (managerId && (!owner || managerId !== (model.profile.manager || '')))) return;
-    if (card && owner && (model.profile.manager || '') !== managerId) return;
+    if ((profile && profile !== model.profile.id) ||
+      (manager && (!profile || manager !== (model.profile.manager || '')))) return;
+    if (card && profile && (model.profile.manager || '') !== manager) return;
   }
   host.closeOverlays();
   if (dest === 'usage') { host.openTokenUsage(); return; }
