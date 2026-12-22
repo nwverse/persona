@@ -1080,10 +1080,13 @@ struct ResultBlock: View {
 struct FullOutputSheet: View {
     var itemID: String
     var load: ((String) async throws -> String)?
+    /// Oversized chat diffs opened in two-axis `MonoTextView` instead of an inline `VStack` (#38733).
+    var diffLines: [DiffText.Line]? = nil
     /// The bar's title: Tool Output, or what the text is (a card's command: its tool's name).
     var title: String = String(localized: "Tool Output")
     @Environment(\.dismiss) private var dismiss
     @State private var text: String?
+    @State private var attributed: NSAttributedString?
     @State private var error: String?
 
     init(itemID: String, load: ((String) async throws -> String)?) {
@@ -1099,10 +1102,20 @@ struct FullOutputSheet: View {
         _text = State(initialValue: text)
     }
 
+    /// Oversized diff rendered with GitPane's `DiffText.attributed` inside two-axis `MonoTextView` (#38733).
+    init(diffLines: [DiffText.Line], title: String = String(localized: "What changed")) {
+        itemID = ""
+        load = nil
+        self.diffLines = diffLines
+        self.title = title
+    }
+
     var body: some View {
         NavigationStack {
             Group {
-                if let text {
+                if let attributed {
+                    MonoTextView(text: attributed, inset: UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 12))
+                } else if let text {
                     // Every line read whole: long ones wrap (#6605); cut at the edge they did not say they scrolled.
                     MonoTextView(text: MonoText.plain(text, color: .label, size: 12), wraps: true)
                 } else if let error {
@@ -1125,6 +1138,19 @@ struct FullOutputSheet: View {
             }
         }
         .task {
+            if let diffLines {
+                if attributed == nil {
+                    attributed = DiffText.attributed(diffLines)
+                    text = diffLines.map { line in
+                        switch line.kind {
+                        case .add: "+" + line.text
+                        case .del: "-" + line.text
+                        default: line.text
+                        }
+                    }.joined(separator: "\n")
+                }
+                return
+            }
             guard text == nil, let load else { return }
             do { text = try await load(itemID) } catch { if let msg = error.shown { self.error = msg } }
             #if DEBUG
@@ -1369,7 +1395,7 @@ struct DiffView: View {
         }
         .chatPinned(pinKey)
         .sheet(isPresented: $showFullSheet) {
-            FullDiffSheet(lines: lines)
+            FullOutputSheet(diffLines: lines)
         }
     }
 
@@ -1401,54 +1427,6 @@ struct DiffView: View {
             out += run
         }
         return Text(out)
-    }
-}
-
-/// Full diff viewer for oversized chat diffs (`lines.count > DiffView.inlineExpandLimit`, #38733):
-/// reuses GitPane's two-axis `MonoTextView` + `DiffText.attributed` instead of an unbounded SwiftUI `VStack`
-/// inside the chat list (`docs/lessons/ios.md`, two-axis monospaced scrolling).
-private struct FullDiffSheet: View {
-    var lines: [DiffText.Line]
-    @Environment(\.dismiss) private var dismiss
-    @State private var attributed: NSAttributedString?
-
-    var body: some View {
-        NavigationStack {
-            Group {
-                if let attributed {
-                    MonoTextView(text: attributed, inset: UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 12))
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-            }
-            .background(Theme.codeBackground)
-            .navigationTitle(String(localized: "What changed"))
-            .navigationBarTitleDisplayMode(.inline)
-            .pageToolbar {
-                SheetClose { dismiss() }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        UIPasteboard.general.string = Self.plainText(lines)
-                    } label: {
-                        Label("Copy All [Tool Views 1c5144]", systemImage: Theme.Icon.copy)
-                    }
-                }
-            }
-        }
-        .task {
-            guard attributed == nil else { return }
-            attributed = DiffText.attributed(lines)
-        }
-    }
-
-    private static func plainText(_ lines: [DiffText.Line]) -> String {
-        lines.map { line in
-            switch line.kind {
-            case .add: "+" + line.text
-            case .del: "-" + line.text
-            default: line.text
-            }
-        }.joined(separator: "\n")
     }
 }
 
