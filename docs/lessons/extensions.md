@@ -327,6 +327,14 @@ already rang. Do not infer ownership of an old call without a receipt from a mat
   that can hold the scope (an extension's token and a scoped device credential both hold `agents.control`) goes through the
   same rule; key it on "not the owner", not on one role.
 
+## Credential action names
+
+- `connectorwire.SensitiveWriteName` reads camelCase words (`createApiToken` is create, api, token), so a caller that
+  lowercases the name first hides them: the autonomous gate once passed `canonicalInnerTool`'s lowercased name and let
+  camelCase token writes through. Hand the check the name as it came. Every caller runs
+  `server/internal/connectorwire/testdata/credential_names.json` (snake_case, camelCase, MCP-namespaced) through its own
+  exit, and `TestCredentialNameExitsRunTheSharedTable` fails for a new caller until it does too.
+
 ## Machine sections that apply to a subset of computers
 
 An extension can declare its place once and return `unsupported` for computers outside its configuration. The Web

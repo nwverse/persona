@@ -2,6 +2,8 @@ package autonomy
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -58,5 +60,46 @@ func TestCredentialOrLockWriteKeepsOwnerCard(t *testing.T) {
 				t.Fatalf("guided hub caller: allowed=%v reason=%q, want the caller's own refusal %q", dec.Allowed(), dec.Reason(), guidedMain.Reason())
 			}
 		})
+	}
+}
+
+// TestCredentialNamesTableAtAutonomousGates runs the shared table (connectorwire/testdata/credential_names.json, listed
+// by connectorwire's TestCredentialNameExitsRunTheSharedTable) through every autonomous exit with the tool name as the
+// card carries it (snake_case, camelCase, behind an MCP namespace): a sensitive name keeps the owner's card in both
+// gates and is never a low-risk internal action; a plain one runs as an ordinary extension write.
+func TestCredentialNamesTableAtAutonomousGates(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "connectorwire", "testdata", "credential_names.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names struct{ Sensitive, Plain []string }
+	if err := json.Unmarshal(raw, &names); err != nil || len(names.Sensitive) == 0 || len(names.Plain) == 0 {
+		t.Fatalf("credential_names.json: %v", err)
+	}
+	trustedMain := EvaluateCaller(NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").WithRoles(true, false, false, false))
+	check := func(name string, sensitive bool) {
+		t.Helper()
+		ix := proto.Interaction{Kind: proto.IxPermission, ToolName: name, ToolInput: json.RawMessage(`{"id":"r1"}`)}
+		if got := credentialOrLockWrite(name); got != sensitive {
+			t.Errorf("credentialOrLockWrite(%q) = %v, want %v", name, got, sensitive)
+		}
+		if got := isLowRiskInternalInteraction(ix); got == sensitive {
+			t.Errorf("isLowRiskInternalInteraction(%q) = %v, want %v", name, got, !sensitive)
+		}
+		for gate, dec := range map[string]GateDecision{
+			"prepared": EvaluatePreparedCard(trustedMain, ix, privacy(false), defaultRoutineCommandRisk),
+			"hub":      EvaluateHubCard(trustedMain, ix, false, privacy(false)),
+		} {
+			kept := !dec.Allowed() && dec.Reason() == "credential_or_lock_write_protected"
+			if sensitive && !kept || !sensitive && !dec.Allowed() {
+				t.Errorf("%s gate, %q: allowed=%v reason=%q, want the owner's card only for a sensitive name", gate, name, dec.Allowed(), dec.Reason())
+			}
+		}
+	}
+	for _, name := range names.Sensitive {
+		check(name, true)
+	}
+	for _, name := range names.Plain {
+		check(name, false)
 	}
 }
