@@ -847,6 +847,7 @@ export class ClientModel {
   @Trace chatHistoryLoading: boolean = false;
   private transcript: TranscriptModel | undefined;
   private transcriptKey: string = '';
+  private transcriptOwner: (() => boolean) | undefined;
   private revisionItems: TranscriptItem[] = [];
   private publishedSource?: readonly TranscriptItem[];
   private messageProjectionScope: string = '';
@@ -3063,7 +3064,7 @@ export class ClientModel {
     const matched = this.localMessages.filter((entry: ChatOutboxEntry): boolean => entry.target === target && (this.echoedMessages.has(entry.id) || heldIds.has(entry.id)));
     this.publishMessages();
     if (matched.length) {
-      Promise.all(matched.map((entry: ChatOutboxEntry): Promise<void> => this.completeLocalDelivery(entry, scope, repo))).then(async (): Promise<void> => {
+      Promise.all(matched.map((entry: ChatOutboxEntry): Promise<void> => this.completeLocalDelivery(entry, scope, repo, generation))).then(async (): Promise<void> => {
         await new ChatDraftStore(this.local).discardEchoed(scope, matched.map((entry: ChatOutboxEntry): string => entry.id));
         if (current()) { this.localMessages = this.localMessages.filter((entry: ChatOutboxEntry): boolean => !matched.some((done: ChatOutboxEntry): boolean => done.id === entry.id)); this.syncOutboxState(); this.publishMessages(); }
       }).catch((): void => { if (current()) this.error = 'cache_unavailable'; });
@@ -3072,8 +3073,9 @@ export class ClientModel {
   canCheckLocalMessage(id: string): boolean { return this.messaging.canCheckLocalMessage(id); }
   canRestoreMessage(id: string): boolean { return this.messaging.canRestoreMessage(id); }
   async restoreMessageDraft(id: string): Promise<void> { return this.messaging.restoreMessageDraft(id); }
-  private completeLocalDelivery(entry: ChatOutboxEntry, scope: string, repository: HubRepository | undefined = this.repository): Promise<void> {
-    return this.messaging.completeLocalDelivery(entry, scope, repository);
+  private completeLocalDelivery(entry: ChatOutboxEntry, scope: string, repository: HubRepository | undefined = this.repository,
+    generation: number = this.generation): Promise<void> {
+    return this.messaging.completeLocalDelivery(entry, scope, repository, generation);
   }
   private async restoreCachedTranscript(row: ResourceRow): Promise<void> {
     const generation = this.generation, scope = this.scope(), target = this.target(row), selection = this.selectionGeneration;
@@ -3157,18 +3159,21 @@ export class ClientModel {
     const decisions = snapshot.then((interactions: Record<string,Object>[]): void => {
       if (current() && revision === this.attentionReadRevision) this.replacePendingDecisions(interactions, row, target, generation, scope, sequence);
     }).catch((error: Error): void => { if (current() && revision === this.attentionReadRevision && sequence === this.decisionRefreshSequence) this.failure(error); });
-    if (!this.transcript || this.transcriptKey !== target) {
+    // The original owner captures the repository and generation, not just the chat key.
+    if (!this.transcript || this.transcriptKey !== target || !this.transcriptOwner?.()) {
       this.closeTranscript(); this.transcriptKey = target;
       const initialBackgroundFold = this.backgroundFoldEnabled();
       // The new transcript is built with this hint, so it is the baseline for change detection.
       this.backgroundFoldApplied = initialBackgroundFold;
       chatTrace.noteStoreMade(target, 0, 0);
+      this.transcriptOwner = ownsChat;
+      const active = (): boolean => this.transcriptOwner === ownsChat && ownsChat();
       this.transcript = new TranscriptModel(row, this.repo(), this.local, target, (items: readonly TranscriptItem[], hasMore: boolean, historyReady: boolean): void => {
-        if (!ownsChat()) return;
+        if (!active()) return;
         this.hasMoreMessages = hasMore; this.transcriptHistoryReady = historyReady; this.publishTranscript(items, this.turnWorking(), !hasMore, true);
         if (historyReady) void this.acknowledgeVisibleSession(row);
       }, (error: Error): void => {
-        if (!ownsChat()) return;
+        if (!active()) return;
         const isAuthOrConnection = error instanceof HttpFailure && (
           error.status === 401 ||
           error.status === 403 ||
@@ -3178,7 +3183,7 @@ export class ClientModel {
         if (isAuthOrConnection || !this.itemsPageError) this.failure(error);
       },
       (text: string): void => {
-        if (!ownsChat()) return;
+        if (!active()) return;
         const prevText = this.liveTranscriptText;
         this.liveTranscriptText = text;
         const turnReset = this.pendingStreamTurnReset;
@@ -3186,13 +3191,13 @@ export class ClientModel {
         this.liveStreamOwnerSeq = resolveStreamOwnerSeq(this.liveStreamOwnerSeq, this.latestEchoedUserSeq(), prevText, text, turnReset);
         this.publishMessages();
       }, (): void => {
-        if (!ownsChat()) return;
+        if (!active()) return;
         this.renderedMessages = this.projectMessages(this.revisionItems, this.turnWorking());
         this.publishMessages();
       }, true, {
         backgroundFold: initialBackgroundFold,
         onLoadState: (state: TranscriptLoadState): void => {
-          if (ownsChat()) this.applyTranscriptLoadState(state);
+          if (active()) this.applyTranscriptLoadState(state);
         }
       });
       await this.transcript.open();
@@ -3439,6 +3444,7 @@ export class ClientModel {
     this.projectedMessages = undefined;
     this.transcriptHistoryReady = false;
     this.resetTranscriptLoadState();
+    this.transcriptOwner = undefined;
     const closing = this.transcript ? Promise.resolve(this.transcript.close()).catch((): void => {}) : Promise.resolve();
     this.liveTranscriptText = '';
     this.liveStreamOwnerSeq = STREAM_OWNER_UNSET;
@@ -4534,16 +4540,17 @@ export class ClientModel {
   machineName(id: string): string { return this.inputMachine(id)?.title || id; }
   async reconcileWrites(): Promise<void> {
     const repo = this.repo(), generation = this.generation, scope = this.scope();
+    const current = (): boolean => this.owns(generation, scope) && this.repository === repo;
     if (!this.features.includes('client_ops')) {
       const journal = repo.mutations;
       if (journal) {
         for (const record of journal.blocked().slice()) {
           if (journal.record(record.id) === record && canReleaseUnconfirmedWriteFields(record.state, record.requiresReceipt, record.confirmedPending)) {
-            await journal.finish(record, 'unknown', (): boolean => this.owns(generation, scope) && journal.blocked().includes(record));
+            await journal.finish(record, 'unknown', (): boolean => current() && journal.blocked().includes(record));
           }
         }
       }
-      if (this.owns(generation, scope)) {
+      if (current()) {
         this.unresolvedWrites = repo.mutations?.blocked() || [];
         await this.restoreOutbox(generation, scope);
         await this.loadOfflineQueueForCurrentChat(generation, scope, this.target());
@@ -4555,43 +4562,44 @@ export class ClientModel {
     for (const record of records) {
       try {
         const result = await repo.call('/api/v1/ops/' + segment(record.id));
-        if (!this.owns(generation, scope)) return;
+        if (!current()) return;
         const state = Wire.text(result, 'state');
         if (['done', 'failed', 'unknown', 'pending'].includes(state)) {
           const journal = repo.mutations;
           // A concurrent authoritative refresh may acknowledge this exact row while the write waits its turn.
           if (journal && journal.record(record.id) === record) {
-            await journal.finish(record, state, (): boolean => this.owns(generation, scope) && journal.blocked().includes(record));
+            await journal.finish(record, state, (): boolean => current() && journal.blocked().includes(record));
           }
           const entry = (await new ChatDraftStore(this.local).list(scope)).find((item: ChatOutboxEntry): boolean => item.id === record.id);
-          if (entry) { if (state === 'done') await this.completeLocalDelivery(entry, scope); else await new ChatDraftStore(this.local).settle(scope, entry.id, state); }
+          if (entry) { if (state === 'done') await this.completeLocalDelivery(entry, scope, repo, generation); else await new ChatDraftStore(this.local).settle(scope, entry.id, state); }
         }
       } catch (error) {
         if (error instanceof HttpFailure && error.status === 404) {
           const journal = repo.mutations;
           if (journal && journal.record(record.id) === record && canReleaseUnconfirmedWriteFields(record.state, record.requiresReceipt, record.confirmedPending)) {
-            await journal.finish(record, 'unknown', (): boolean => this.owns(generation, scope) && journal.blocked().includes(record));
+            await journal.finish(record, 'unknown', (): boolean => current() && journal.blocked().includes(record));
           }
         }
         /* A missing receipt never proves that a write did not execute. */
       }
     }
-    if (this.owns(generation, scope)) { this.unresolvedWrites = repo.mutations?.blocked() || [];
+    if (current()) { this.unresolvedWrites = repo.mutations?.blocked() || [];
       await this.restoreOutbox(generation, scope);
       await this.loadOfflineQueueForCurrentChat(generation, scope, this.target()); }
   }
   async acknowledgeWrite(id: string): Promise<void> {
     const repo = this.repo(), generation = this.generation, scope = this.scope();
+    const current = (): boolean => this.owns(generation, scope) && this.repository === repo;
     if (this.features.includes('client_ops')) {
       try {
-        const result = await repo.call('/api/v1/ops/' + segment(id)); if (!this.owns(generation, scope)) return;
+        const result = await repo.call('/api/v1/ops/' + segment(id)); if (!current()) return;
         const state = Wire.text(result, 'state'), record = repo.mutations?.blocked().find((item: MutationRecord): boolean => item.id === id);
         if (state !== 'unknown') {
           if (record && ['done', 'failed', 'pending'].includes(state)) await repo.mutations?.finish(record, state);
           const entry = (await new ChatDraftStore(this.local).list(scope)).find((item: ChatOutboxEntry): boolean => item.id === id);
-          if (entry && state === 'done') await this.completeLocalDelivery(entry, scope, repo);
+          if (entry && state === 'done') await this.completeLocalDelivery(entry, scope, repo, generation);
           else if (entry && ['failed', 'pending'].includes(state)) await new ChatDraftStore(this.local).settle(scope, id, state);
-          if (this.owns(generation, scope)) { this.unresolvedWrites = repo.mutations?.blocked() || []; await this.restoreOutbox(generation, scope); } return;
+          if (current()) { this.unresolvedWrites = repo.mutations?.blocked() || []; await this.restoreOutbox(generation, scope); } return;
         }
       } catch (error) {
         const localOnly = !(repo.mutations?.blocked().some((record: MutationRecord): boolean => record.id === id));
@@ -4600,13 +4608,13 @@ export class ClientModel {
           !!blockedRecord && canAcknowledgeMissingReceiptFields(blockedRecord.state, blockedRecord.confirmedPending);
         if (allowMissingReceipt && repo.mutations && blockedRecord) {
           if (canReleaseUnconfirmedWriteFields(blockedRecord.state, blockedRecord.requiresReceipt, blockedRecord.confirmedPending)) {
-            await repo.mutations.finish(blockedRecord, 'unknown', (): boolean => this.owns(generation, scope) && !!repo.mutations?.blocked().includes(blockedRecord));
+            await repo.mutations.finish(blockedRecord, 'unknown', (): boolean => current() && !!repo.mutations?.blocked().includes(blockedRecord));
           }
-          if (!this.owns(generation, scope)) return;
+          if (!current()) return;
         } else if (!(error instanceof HttpFailure && error.status === 404 && localOnly)) {
-          if (this.owns(generation, scope)) this.failure(error as Error);
+          if (current()) this.failure(error as Error);
           return;
-        } else if (!this.owns(generation, scope) || !this.canCheckLocalMessage(id)) {
+        } else if (!current() || !this.canCheckLocalMessage(id)) {
           return;
         }
       }
@@ -5252,6 +5260,7 @@ export class ClientModel {
   clearWithdrawnNotice(id: string): void { this.messaging.clearWithdrawnNotice(id); }
 
   private advanceConnection(): number {
+    this.offlineQueueBusy = false;
     this.generation++;
     this.selectionGeneration++;
     return this.generation;
@@ -5547,7 +5556,7 @@ export class ClientModel {
       localMessages: (): ChatOutboxEntry[] => this.localMessages,
       feedbackChanged: (): void => this.feedbackChanged(),
       syncOutboxState: (): void => this.syncOutboxState(),
-      completeLocalDelivery: (entry: ChatOutboxEntry, scope: string, repository?: HubRepository | undefined): Promise<void> => this.completeLocalDelivery(entry, scope, repository),
+      completeLocalDelivery: (entry: ChatOutboxEntry, scope: string, repository?: HubRepository, generation?: number): Promise<void> => this.completeLocalDelivery(entry, scope, repository, generation),
       heldMessages: (row?: ResourceRow): HeldAgentMessage[] => this.heldMessages(row),
       computerStatusCache: (): BoundedLruMap<string, CachedComputerStatus> => this.computerStatusCache,
       setChatTotal: (value: SidebarChatTotal | undefined): void => { this.chatTotal = value; },

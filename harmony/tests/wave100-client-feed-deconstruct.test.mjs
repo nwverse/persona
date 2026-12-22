@@ -146,20 +146,38 @@ test('Wave 100: superseded list promises cannot overwrite or retire a newer phon
 });
 
 test('Wave 100: offline queue completion preserves the next generation’s draft, queue and busy state', async () => {
-  const pending = Promise.withResolvers();
-  const client = clientWith({});
+  const old = Promise.withResolvers(), active = Promise.withResolvers();
+  const client = clientWith({ close() {} });
   client.canCompose = () => true;
   client.draft = 'same draft';
-  client.offlineOutbox = { stage: () => pending.promise, loadChat: async () => ({ items: [], optIn: false }) };
+  const row = client.selected;
+  let stages = 0;
+  client.offlineOutbox = {
+    allowScope() {},
+    stage: () => ++stages === 1 ? old.promise : active.promise,
+    loadChat: async () => ({ items: [], optIn: false })
+  };
   const queued = client.queueOfflineMessage(client.draft);
   assert.equal(client.offlineQueueBusy, true);
-  client.generation++;
+  const other = new HubProfile('other', '', 'https://example.com/');
+  other.manager = 'work';
+  client.foreground = false;
+  await client.selectProfile(other);
+  assert.equal(client.offlineQueueBusy, false);
+  client.selected = row;
+  client.draft = 'same draft';
   client.offlineQueueItems = [{ id: 'new' }];
-  pending.resolve();
-  await queued;
+  const current = client.queueOfflineMessage(client.draft);
+  assert.equal(client.offlineQueueBusy, true);
+  assert.equal(stages, 2);
+  old.resolve();
+  assert.equal(await queued, true);
   assert.equal(client.draft, 'same draft');
   assert.deepEqual(client.offlineQueueItems, [{ id: 'new' }]);
   assert.equal(client.offlineQueueBusy, true);
+  active.resolve();
+  assert.equal(await current, true);
+  assert.equal(client.offlineQueueBusy, false);
 });
 
 const plan = { id: 'p', conversation: 'thread', state: 'open', tasks: [{ title: 'Review', permission: 'auto' }] };
@@ -176,8 +194,8 @@ async function openFeed(call) {
 test('Wave 100: permission start requires the confirmed revision through final dispatch admission', async () => {
   const started = Promise.withResolvers(), reply = Promise.withResolvers();
   const { feed } = await openFeed(async (path, method, body, op, admit) => {
-    if (path.endsWith('/permission-preview')) return { permissions: [permission] };
-    if (path.endsWith('/permission-start')) {
+    if (path.split('?')[0].endsWith('/permission-preview')) return { permissions: [permission] };
+    if (path.split('?')[0].endsWith('/permission-start')) {
       started.resolve({ body, admit });
       return reply.promise;
     }
@@ -207,7 +225,7 @@ test('Wave 100: an older failed detail read or preview cannot erase the latest p
   const first = Promise.withResolvers(), preview = Promise.withResolvers();
   let reads = 0, previews = 0;
   const { feed } = await openFeed(async path => {
-    if (path.endsWith('/permission-preview')) return ++previews === 1 ? preview.promise : { permissions: [permission] };
+    if (path.split('?')[0].endsWith('/permission-preview')) return ++previews === 1 ? preview.promise : { permissions: [permission] };
     return ++reads === 1 ? first.promise : { plan };
   });
   const old = feed.refreshPlan('p'), oldPreview = feed.previewPlanPermissions('p');
@@ -245,19 +263,19 @@ test('Wave 100: old todo rejection and preview cannot clear the same keys after 
 test('Wave 100: an uncertain permission start blocks only that plan until reconciliation or reopen', async () => {
   let blocked = false;
   const { feed, client } = await openFeed(async path => {
-    if (path.endsWith('/permission-preview')) return { permissions: [permission] };
-    if (path.endsWith('/permission-start')) {
+    if (path.split('?')[0].endsWith('/permission-preview')) return { permissions: [permission] };
+    if (path.split('?')[0].endsWith('/permission-start')) {
       blocked = true;
       throw Object.assign(new Error('lost_ack'), { resultUnknown: true });
     }
     return path.includes('/todos') ? { todos: [] } : { plan };
   });
-  client.operationBlocked = path => blocked && path.endsWith('/permission-start');
+  client.operationBlocked = path => blocked && path.split('?')[0].endsWith('/permission-start');
   await feed.previewPlanPermissions('p');
   feed.setPlanOwnerConfirmed('p', 0, 'r1');
   assert.equal(await feed.startPlan('p', false, undefined, JSON.stringify(plan), [permission], false, [0]), false);
   blocked = false;
-  assert.deepEqual(feed.uncertainKeys, ['/api/v1/task-plans/p/permission-start']);
+  assert.deepEqual(feed.uncertainKeys, ['/api/v1/task-plans/p/permission-start?manager=work']);
   assert.equal(feed.planCanStart('p'), false);
   assert.equal(await feed.setTodoDoneFromTray('p', true), true);
   assert.equal(await feed.refreshPlan('p'), true);
@@ -336,7 +354,7 @@ test('Wave 100: a foreign offline row cannot be displayed or dispatched under ma
   client.offlineOutbox = {
     listScopeTargets: async () => [target],
     loadChat: async () => ({ items: [item], optIn: true }),
-    markSending: async () => { dispatches++; return false; }
+    claimForDispatch: async () => { dispatches++; return undefined; }
   };
   client.capabilities = () => ({ canSend: true });
   client.canSend = () => true;
@@ -359,4 +377,494 @@ test('Wave 100: an option write and a typed reply cannot both submit the same de
   pending.resolve({ delivered: 'sent' });
   assert.equal(await words, false);
   assert.equal(await answer, true);
+});
+
+test('Wave 100: all plan reads, mutations and journal fences use the explicit feed owner', async () => {
+  for (const action of ['start', 'permission-start', 'dismiss']) {
+    const calls = [], journal = [];
+    const { feed, client } = await openFeed(async (path, method) => {
+      calls.push(path);
+      if (path.includes('/permission-preview?')) return { permissions: [permission] };
+      if (method === 'POST') throw Object.assign(new Error('lost_ack'), { resultUnknown: true });
+      return { plan };
+    });
+    const prefix = '/api/v1/task-plans/p', suffix = '?manager=work';
+    client.operationBlocked = path => {
+      journal.push(path);
+      return calls.includes(`${prefix}/${action}${suffix}`) && path === `${prefix}/${action}${suffix}`;
+    };
+    if (action === 'permission-start') assert.equal(await feed.previewPlanPermissions('p'), true);
+    const result = action === 'dismiss' ? await feed.dismissPlan('p') :
+      await feed.startPlan('p', false, undefined, '', action === 'start' ? undefined : [permission]);
+    assert.equal(result, false);
+    if (action === 'permission-start') assert.ok(calls.includes(`${prefix}/permission-preview${suffix}`));
+    assert.ok(calls.includes(prefix + suffix));
+    assert.ok(calls.includes(`${prefix}/${action}${suffix}`));
+    assert.ok(journal.includes(`${prefix}/${action}${suffix}`));
+    assert.deepEqual(feed.uncertainKeys, [`${prefix}/${action}${suffix}`]);
+    assert.equal(feed.planCanStart('p'), false);
+    assert.equal(feed.planCanDismiss('p'), false);
+  }
+});
+
+test('Wave 100: permission-aware starts never downgrade to legacy when the capability disappears', async () => {
+  const posts = [];
+  const { feed, client } = await openFeed(async (path, method) => {
+    if (path.includes('/permission-preview?')) return { permissions: [permission] };
+    if (method === 'POST') posts.push(path);
+    return { plan };
+  });
+  assert.equal(await feed.previewPlanPermissions('p'), true);
+  client.features = [];
+  for (const args of [[[permission]], [undefined, true], [undefined, false, [0]]]) {
+    assert.equal(await feed.startPlan('p', false, undefined, '', ...args), false);
+    assert.equal(feed.planActionError('p'), 'request_updated');
+  }
+  assert.deepEqual(posts, []);
+});
+
+test('Wave 100: an edited preview is tied to its base plan and exact task patch through start', async () => {
+  const base = { ...plan, tasks: [{ ...plan.tasks[0], prompt: 'Check', cwd: '/app', machine: 'computer' }] };
+  const posts = [];
+  const { feed, client } = await openFeed(async (path, method, body) => {
+    if (method !== 'POST') return { plan: base };
+    posts.push(body);
+    if (path.includes('/permission-preview?')) return { permissions: [permission] };
+    return { plan: { ...base, state: 'started' } };
+  });
+  feed.plans = { p: base };
+  assert.equal(feed.beginEditPlan('p'), true);
+  feed.updateEditTask(0, 'title', 'My revision');
+  feed.plans = { p: { ...base, title: 'Changed elsewhere' } };
+  assert.equal(await feed.startEditedPlan(), false);
+  assert.equal(feed.error, 'request_updated');
+  assert.equal(feed.editTasks[0].title, 'My revision');
+  assert.equal(posts.length, 0);
+  feed.plans = { p: base };
+  assert.equal(await feed.startEditedPlan(), true);
+  assert.deepEqual(feed.planPermissionTaskEdits('p'), [{ title: 'My revision' }]);
+  const detail = feed.refreshPlan('p');
+  feed.planController.mergePlans({ plans: { p: { ...base } } }, ['p'], true);
+  assert.equal(await detail, false);
+  assert.deepEqual(feed.planPermissionTaskEdits('p'), [{ title: 'My revision' }]);
+  client.features = [];
+  assert.equal(await feed.startPlan('p', false, undefined, JSON.stringify(base)), false);
+  assert.equal(feed.planActionError('p'), 'request_updated');
+  client.features = ['permissions.task-plan-preview'];
+  const start = edits => feed.startPlan('p', false, edits, JSON.stringify(base), [permission]);
+  assert.equal(await start([{ title: 'Unexpected' }]), false);
+  assert.equal(await start(undefined), false);
+  assert.equal(posts.length, 1);
+  assert.equal(await start(feed.planPermissionTaskEdits('p')), true);
+  assert.deepEqual(posts[1].tasks, posts[0].tasks);
+});
+
+test('Wave 100: a replacement preview revokes the last permission snapshot even on failure', async () => {
+  const next = Promise.withResolvers();
+  let previews = 0, starts = 0;
+  const { feed } = await openFeed(async (path, method) => {
+    if (path.includes('/permission-preview?')) return ++previews === 1 ? { permissions: [permission] } : next.promise;
+    if (method === 'POST') starts++;
+    return { plan };
+  });
+  const start = row => feed.startPlan('p', false, undefined, '', [row]);
+  assert.equal(await start(permission), false);
+  assert.equal(await feed.previewPlanPermissions('p'), true);
+  assert.equal(await start({ ...permission, revision: 'different' }), false);
+  const replacement = feed.previewPlanPermissions('p');
+  assert.deepEqual(feed.planPermissionPreview('p'), {});
+  assert.equal(await start(permission), false);
+  next.reject(new Error('failed'));
+  assert.equal(await replacement, false);
+  assert.equal(await start(permission), false);
+  assert.equal(starts, 0);
+});
+
+test('Wave 100: a feed merge retires an older detail read without marking the new open plan fresh', async () => {
+  const detail = Promise.withResolvers();
+  const { feed } = await openFeed(() => detail.promise);
+  const reading = feed.refreshPlan('p');
+  const replacement = { ...plan, title: 'Newer open plan' };
+  feed.planController.mergePlans({ plans: { p: replacement } }, ['p'], true);
+  detail.resolve({ plan });
+  assert.equal(await reading, false);
+  assert.deepEqual(feed.plan('p'), replacement);
+  assert.equal(feed.planLoading('p'), false);
+  assert.equal(feed.planIsFresh('p'), false);
+});
+
+test('Wave 100: stale phone repositories cannot start a read or displace a current snapshot', async () => {
+  let attempts = 0;
+  const stale = { todos: async () => { attempts++; return []; } };
+  const client = clientWith({ todos: async () => [new ResourceRow('active', '', 'todo')] });
+  await client.refreshPhoneList('todo', stale, client.connectionGeneration(), client.scope(), true);
+  assert.equal(attempts, 0);
+  assert.equal((await client.refreshTodosSnapshot(false))[0].id, 'active');
+});
+
+test('Wave 100: a reset retires todo creation locks without letting stale cleanup unlock a new login', async () => {
+  const old = Promise.withResolvers(), next = Promise.withResolvers();
+  const client = clientWith({ call: () => old.promise });
+  const first = client.createTodoFromText('Read notes');
+  client.resetPendingSignalState();
+  client.generation++;
+  let posts = 0;
+  client.repository = { call: () => { posts++; return next.promise; }, todos: async () => [] };
+  const second = client.createTodoFromText('Read notes');
+  assert.equal(posts, 1);
+  old.resolve({});
+  await first;
+  const duplicate = client.createTodoFromText('Read notes');
+  next.resolve({});
+  assert.equal(await second, true);
+  assert.equal(await duplicate, false);
+  assert.equal(posts, 1);
+});
+
+test('Wave 100: folded approvals use the parent for display and the child for dispatch', async () => {
+  const sent = [];
+  const client = clientWith({
+    decisions: async () => [{ folded_under: 'thread', folded_under_machine_id: 'computer', folded_as: 'side',
+      interaction: { id: 'approval', kind: 'permission', machine_id: 'remote', session_id: 'child' } }],
+    resolve: async (request, option, values, op, admit) => {
+      sent.push([request.machine, request.session, admit()]);
+      return {};
+    }
+  });
+  client.loadChat = async () => {};
+  client.features = ['sessions_side_fold'];
+  await client.refreshDecisions();
+  const [decision] = client.pendingDecisions;
+  assert.equal(decision.id, 'approval');
+  client.features = [];
+  await client.answer('allow', {}, decision);
+  assert.equal(client.error, 'request_updated');
+  assert.deepEqual(sent, []);
+  client.features = ['sessions_side_fold'];
+  await client.answer('allow', {}, decision);
+  assert.deepEqual(sent, [['remote', 'child', true]]);
+  assert.equal(decision.status, 'resolved');
+});
+
+test('Wave 100: owner approval acknowledgement cannot remove a replacement with the same ID', async () => {
+  const reply = Promise.withResolvers();
+  let revision = 'old';
+  const client = clientWith({
+    decisions: async () => [{ id: 'approval', kind: 'permission', machine_id: 'computer', session_id: 'thread',
+      revision, tool_name: 'Edit', owner_proposal: true, owner_approval_phrases: ['proceed'] }],
+    replyOwnerApproval: () => reply.promise
+  });
+  client.queueRefresh = () => {};
+  await client.refreshDecisions();
+  const old = client.decision;
+  const work = client.sendOwnerApprovalPhrase(old);
+  assert.equal(old.status, 'pending');
+  revision = 'new';
+  await client.refreshDecisions();
+  const replacement = client.decision;
+  reply.resolve({ approval_reply: true, interaction_id: 'approval' });
+  assert.equal(await work, true);
+  assert.equal(old.status, 'resolved');
+  assert.equal(client.decision, replacement);
+  assert.equal(replacement.status, 'open');
+  assert.deepEqual(client.pendingDecisions, [replacement]);
+});
+
+test('Wave 100: reopening the same chat on a new repository retires the old transcript and its callbacks', async () => {
+  const repo = () => ({ decisions: async () => [], call: async () => ({ ids: [] }) });
+  const first = repo(), second = repo();
+  const client = clientWith(first);
+  client.acknowledgeVisibleSession = async () => {};
+  client.publishMessages = () => {};
+  await client.loadChat(client.selected);
+  const old = client.transcript;
+  assert.equal(old.repository, first);
+  await client.loadChat(client.selected);
+  assert.equal(old.reads, 1);
+  client.repository = second;
+  await client.loadChat(client.selected);
+  assert.equal(old.closed, true);
+  assert.equal(client.transcript.repository, second);
+  client.transcript.preview('current');
+  old.preview('late');
+  assert.equal(client.liveTranscriptText, 'current');
+  client.repository = first;
+  await client.loadChat(client.selected);
+  client.transcript.preview('reopened');
+  old.preview('late again');
+  assert.equal(client.liveTranscriptText, 'reopened');
+});
+
+test('Wave 100: top-level and nested manager_id route resolutions and changed answers to the right view', () => {
+  const primary = clientWith({}), side = clientWith({}), otherHub = clientWith({});
+  primary.queueRefresh = () => {};
+  side.profile.manager = side.selected.manager = 'side';
+  otherHub.profile.id = 'other';
+  otherHub.profile.manager = otherHub.selected.manager = 'side';
+  primary.sideViews.add(side);
+  primary.sideViews.add(otherHub);
+  for (const client of [primary, side, otherHub]) {
+    client.pendingDecisions = [{ id: 'same', status: 'open' }];
+    client.decision = client.pendingDecisions[0];
+  }
+  const resolve = fields => primary.event(JSON.stringify({ type: 'interaction_resolved', id: 'same', ...fields }));
+  const change = (fields, text) => primary.event(JSON.stringify({ type: 'interaction_reanswered', id: 'same',
+    resolution: { answers: { Q: text } }, ...fields }));
+  resolve({ interaction: { manager_id: 'side' } });
+  change({ manager_id: 'side' }, 'side answer');
+  assert.equal(primary.decision.status, 'open');
+  assert.equal(primary.reansweredFor('same'), undefined);
+  assert.deepEqual(side.pendingDecisions, []);
+  assert.equal(side.reansweredFor('same').Q, 'side answer');
+  assert.equal(otherHub.decision.status, 'open');
+  assert.equal(otherHub.reansweredFor('same'), undefined);
+  resolve({ manager_id: 'work' });
+  change({ interaction: { manager_id: 'work' } }, 'primary answer');
+  assert.deepEqual(primary.pendingDecisions, []);
+  assert.equal(primary.reansweredFor('same').Q, 'primary answer');
+  assert.equal(side.reansweredFor('same').Q, 'side answer');
+});
+
+test('Wave 100: a receipt crossing the outbox read settles storage but never clears a new generation’s draft', async () => {
+  const { ChatDraftStore, ChatOutboxEntry } = await import('../entry/src/main/ets/models/ChatDraftStore.ets');
+  for (const [reconcile, replaceRepo] of [[false, false], [true, false], [true, true], [false, true]]) {
+    const client = clientWith({ call: async () => ({ state: 'done' }) });
+    client.features = ['client_ops'];
+    const entry = Object.assign(new ChatOutboxEntry(), { id: 'message', revision: 'same', text: 'queued', target: client.target() });
+    const store = new ChatDraftStore(client.local);
+    await store.stage(client.scope(), entry);
+    const started = Promise.withResolvers(), resume = Promise.withResolvers();
+    const get = client.local.get.bind(client.local);
+    let reads = 0;
+    client.local.get = async key => {
+      if (key === 'outbox:' + client.scope() && ++reads === (reconcile ? 2 : 1)) {
+        started.resolve();
+        await resume.promise;
+      }
+      return get(key);
+    };
+    const work = reconcile ? client.reconcileWrites() : client.acknowledgeWrite(entry.id);
+    await waitForRequest(started.promise, work);
+    if (replaceRepo) client.repository = {};
+    else client.generation++;
+    client.draft = 'new draft';
+    client.draftRevision = entry.revision;
+    client.operationState = 'active';
+    resume.resolve();
+    await work;
+    assert.equal(client.draft, 'new draft');
+    assert.equal(client.operationState, 'active');
+    assert.equal((await store.list(client.scope()))[0].state, 'done');
+  }
+});
+
+test('Wave 100: verification batches must be visible both at entry and when the repository dispatches', async () => {
+  const queued = Promise.withResolvers(), gate = Promise.withResolvers();
+  let calls = 0, posts = 0;
+  const { feed } = await openFeed(async (path, method, body, id, admit) => {
+    if (method !== 'POST') return { todos: [] };
+    calls++;
+    queued.resolve();
+    await gate.promise;
+    if (!admit()) throw new Error('request_updated');
+    posts++;
+    return { accepted: 1 };
+  });
+  const submit = () => feed.acceptVerifications([{ todo_id: 'task' }]);
+  feed.setRouteAdmission(() => false);
+  assert.equal(await submit(), undefined);
+  assert.equal(calls, 0);
+  feed.setRouteAdmission(() => true);
+  const work = submit();
+  await waitForRequest(queued.promise, work);
+  feed.setRouteAdmission(() => true);
+  gate.resolve();
+  await assert.rejects(work, /request_updated/);
+  assert.equal(posts, 0);
+  assert.equal(feed.acceptingVerifications, false);
+});
+
+test('Wave 100: an inconclusive decision read preserves unsure and blocks fresh replies until reconciliation', async () => {
+  let posts = 0, reads = 0;
+  const { feed } = await openFeed(async (path, method) => {
+    if (method === 'POST') {
+      posts++;
+      throw Object.assign(new Error('lost'), { status: 502 });
+    }
+    if (++reads === 1) throw new Error('offline');
+    return reads === 2 ? {} : { todos: [] };
+  });
+  const key = feed.decisionRoundKey('task', 'round');
+  const send = () => feed.sendTodoDecisionWords('task', 'round', 'ask', 'thread', 'words');
+  assert.equal(await send(), false);
+  for (let i = 0; i < 2; i++) {
+    await feed.refreshDecisionReplyStatus(key);
+    feed.setDecisionReplyDraft(key, 'edited');
+    assert.equal(feed.decisionReplyState(key), 'unsure');
+    assert.equal(await send(), false);
+    assert.equal(await feed.answerTodoDecision('task', 'round', 'yes'), false);
+    assert.equal(posts, 1);
+  }
+  await feed.refreshDecisionReplyStatus(key);
+  assert.equal(feed.decisionReplyState(key), '');
+  assert.equal(feed.decisionReplyDraft(key), 'edited');
+});
+
+test('Wave 100: concurrent item lookups return local matches and publish only the newest status', async () => {
+  for (const delayPage of [false, true]) {
+    const pending = Promise.withResolvers(), started = Promise.withResolvers();
+    let delayed = false;
+    const { feed } = await openFeed(async path => {
+      const page = path.includes('/feed');
+      if (!delayed && delayPage === page) {
+        delayed = true;
+        started.resolve();
+        await pending.promise;
+      }
+      return page ? { items: [{ id: 'item', kind: 'receipt', conversation: 'thread' }] } : { todos: [] };
+    });
+    const first = feed.locateItem('item', 'receipt');
+    await waitForRequest(started.promise, first);
+    assert.equal(await feed.locateItem('item', 'message'), 'mismatch');
+    pending.resolve();
+    assert.equal(await first, 'found');
+    assert.equal(feed.itemLookupStatus, 'mismatch');
+  }
+});
+
+function queueClient(sent = []) {
+  const client = clientWith({ send: async (_row, text) => { sent.push(text); return {}; } });
+  client.canCompose = () => true;
+  client.canSend = () => true;
+  client.capabilities = () => ({ canSend: true });
+  client.loadChat = async () => {};
+  return client;
+}
+
+test('Wave 100: staging commits once even if refreshing the queue fails', async () => {
+  const client = queueClient(), gate = Promise.withResolvers();
+  const queue = client.offlineOutbox, stage = queue.stage.bind(queue), read = queue.loadChat.bind(queue);
+  let calls = 0;
+  queue.stage = async (...args) => { calls++; await gate.promise; return stage(...args); };
+  queue.loadChat = async () => { throw new Error('read_failed'); };
+  client.updateDraft('queued text');
+  const first = client.queueOfflineMessage(client.draft);
+  const duplicate = client.queueOfflineMessage(client.draft);
+  gate.resolve();
+  assert.deepEqual(await Promise.all([first, duplicate]), [true, false]);
+  assert.equal(calls, 1);
+  assert.equal(client.draft, '');
+  assert.equal(JSON.parse(await client.local.get('draft:' + client.target())).text, '');
+  assert.deepEqual((await read(client.scope(), client.target())).items.map(item => item.text), ['queued text']);
+});
+
+test('Wave 100: a queue commit cannot clear identical words retyped under a new revision', async () => {
+  const client = queueClient();
+  client.updateDraft('same words');
+  const staged = client.queueOfflineMessage(client.draft);
+  client.updateDraft('');
+  client.updateDraft('same words');
+  assert.equal(await staged, true);
+  assert.equal(client.draft, 'same words');
+});
+
+test('Wave 100: revoking auto-send after the drain snapshot prevents the claim; manual send survives a failed mid-read', async () => {
+  const sent = [], client = queueClient(sent), queue = client.offlineOutbox;
+  assert.equal(await client.queueOfflineMessage('send once', true), true);
+  const [item] = client.offlineQueueItems;
+  const read = queue.loadChat.bind(queue);
+  queue.loadChat = async (...args) => {
+    const snapshot = await read(...args);
+    await queue.setAutoSend(item.scope, item.targetKey, item.id, false);
+    return snapshot;
+  };
+  await client.drainAutoSendOfflineQueue();
+  assert.deepEqual(sent, []);
+  const [latest] = (await read(item.scope, item.targetKey)).items;
+  assert.equal(latest.status, 'pending');
+  assert.equal(latest.autoSendOnReconnect, false);
+  let refreshes = 0;
+  queue.loadChat = async () => { refreshes++; throw new Error('read_failed'); };
+  assert.equal(await client.sendOfflineQueueItemNow(item.id), true);
+  assert.equal(refreshes, 1);
+  assert.deepEqual(sent, ['send once']);
+  assert.deepEqual((await read(item.scope, item.targetKey)).items, []);
+});
+
+test('Wave 100: queue edit merges the draft at handoff, persisting before removal and retaining the source on failure', async () => {
+  const client = queueClient(), queue = client.offlineOutbox;
+  assert.equal(await client.queueOfflineMessage('queued text'), true);
+  const [item] = client.offlineQueueItems;
+  const persist = client.persistDraft.bind(client);
+  client.updateDraft('initial');
+  client.persistDraft = async () => { throw new Error('disk_full'); };
+  assert.equal(await client.editOfflineQueueItem(item.id), false);
+  assert.equal(client.draft, 'initial');
+  assert.equal((await queue.loadChat(item.scope, item.targetKey)).items[0].text, 'queued text');
+  client.persistDraft = persist;
+  const get = client.local.get.bind(client.local), remove = client.local.remove.bind(client.local);
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers();
+  client.local.get = async key => {
+    if (key.includes(':offline-items:')) { reading.resolve(); await resume.promise; }
+    return get(key);
+  };
+  let durableAtRemoval;
+  client.local.remove = async (key, ...args) => {
+    if (key.includes(':offline-items:')) durableAtRemoval = JSON.parse(await get('draft:' + item.targetKey)).text;
+    return remove(key, ...args);
+  };
+  const editing = client.editOfflineQueueItem(item.id);
+  await waitForRequest(reading.promise, editing);
+  client.updateDraft('typed while reading');
+  resume.resolve();
+  assert.equal(await editing, true);
+  assert.equal(durableAtRemoval, 'queued text\ntyped while reading');
+  assert.equal(client.draft, durableAtRemoval);
+  assert.deepEqual((await queue.loadChat(item.scope, item.targetKey)).items, []);
+});
+
+test('Wave 100: an immediate send cannot overwrite the withdrawal journal before hydration', async () => {
+  const client = queueClient(), target = client.target(), key = 'own-sends:' + client.scope();
+  const reading = Promise.withResolvers(), resume = Promise.withResolvers(), staged = Promise.withResolvers();
+  const get = client.local.get.bind(client.local);
+  client.local.get = async name => {
+    if (name !== key) return get(name);
+    reading.resolve();
+    await resume.promise;
+    return JSON.stringify({ entries: [{ id: 'old', target, text: 'before', at: 1 }] });
+  };
+  await client.restoreLocalDelivery();
+  client.updateDraft('after');
+  const sending = client.send(undefined, undefined, () => staged.resolve());
+  await waitForRequest(Promise.all([reading.promise, staged.promise]), sending);
+  assert.equal(await get(key), '');
+  resume.resolve();
+  assert.equal(await sending, true);
+  assert.deepEqual(JSON.parse(await get(key)).entries.map(entry => entry.text), ['before', 'after']);
+  await client.local.purgeHub(client.profile.id);
+  assert.equal(await get(key), '');
+});
+
+test('Wave 100: UUID failures do not drop a keystroke or keep a stale acknowledgement revision', () => {
+  const client = queueClient();
+  client.updateDraft('older');
+  const previous = client.draftRevision;
+  client.messaging.newId = () => { throw new Error('cache_unavailable'); };
+  assert.doesNotThrow(() => client.updateDraft('newer'));
+  assert.equal(client.draft, 'newer');
+  assert.notEqual(client.draftRevision, previous);
+  assert.equal(client.error, 'cache_unavailable');
+});
+
+test('Wave 100: a plan event revokes an older detail read before the feed refresh completes', async () => {
+  const detail = Promise.withResolvers();
+  const { feed, client } = await openFeed(() => detail.promise);
+  feed.refresh = async () => {};
+  const reading = feed.refreshPlan('p');
+  client.event(JSON.stringify({ type: 'task_plan', manager: 'work', plan: { ...plan, title: 'New revision' } }));
+  detail.resolve({ plan: { ...plan, title: 'Old revision' } });
+  assert.equal(await reading, false);
+  assert.notEqual(feed.plan('p').title, 'Old revision');
+  assert.equal(feed.planIsFresh('p'), false);
+  assert.equal(feed.planLoading('p'), false);
 });

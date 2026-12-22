@@ -34,7 +34,9 @@ export class AssistantTodoController {
 
   async acceptVerifications(items: readonly FeedAcceptVerificationItem[]): Promise<FeedAcceptVerificationsReply | undefined> {
     const run = this.generation;
-    if (!this.host.current(run) || !this.repository || this.model.acceptingVerifications || !items.length) return undefined;
+    const repository = this.repository, route = this.host.routeSnapshot();
+    const admit = (): boolean => this.host.current(run) && this.repository === repository && this.host.routeIsCurrent(route);
+    if (!repository || !admit() || this.model.acceptingVerifications || !items.length) return undefined;
     const conversation = this.model.conversationId;
     if (!conversation) return undefined;
     this.model.acceptingVerifications = true;
@@ -52,8 +54,8 @@ export class AssistantTodoController {
       const body = Wire.payload(['conversation', 'items'], [conversation, wireItems]);
       const headers: Record<string, string> = {};
       if (this.model.owner) headers['X-Persona-Manager'] = this.model.owner;
-      const raw = await this.repository.call(
-        path, 'POST', body, '', (): boolean => this.host.current(run), false, undefined, false, undefined, headers
+      const raw = await repository.call(
+        path, 'POST', body, '', admit, false, undefined, false, undefined, headers
       );
       if (!this.host.current(run)) return undefined;
       const parsedResults: FeedAcceptVerificationResult[] = [];
@@ -601,19 +603,23 @@ export class AssistantTodoController {
     if (this.model.replyErrors[key]) {
       this.model.replyErrors = replaceStringMap(this.model.replyErrors, key, '');
     }
-    if (this.model.replyStates[key] === 'failed' || this.model.replyStates[key] === 'unsure') {
+    if (this.model.replyStates[key] === 'failed') {
       this.model.replyStates = replaceStringMap(this.model.replyStates, key, '');
     }
   }
 
   async refreshDecisionReplyStatus(key: string): Promise<void> {
     const run = this.generation;
-    if (!this.host.current(run)) return;
-    await this.host.refreshTodos(run);
-    if (!this.host.current(run)) return;
-    if (this.model.replyStates[key] === 'unsure') {
+    if (!this.host.current(run) || this.model.replyStates[key] !== 'unsure') return;
+    const conclusive = await this.host.refreshDecisionTodos(run);
+    if (conclusive && this.host.current(run) && this.model.todosReady && this.model.replyStates[key] === 'unsure') {
       this.model.replyStates = replaceStringMap(this.model.replyStates, key, '');
     }
+  }
+
+  private replyPending(key: string): boolean {
+    const state = this.decisionReplyState(key);
+    return state === 'sending' || state === 'unsure';
   }
 
   decisionReplyState(key: string): string {
@@ -639,7 +645,7 @@ export class AssistantTodoController {
     if (!id || !round || !this.host.current(run) || !this.repository) return false;
     const key = this.decisionRoundKey(id, round);
     const path = this.host.ownerPath('/api/v1/tasks/' + segment(id) + '/accept');
-    if (this.model.decisionOutcomes[key] === 'busy' || this.decisionReplyState(key) === 'sending' || this.host.blocked(path)) return false;
+    if (this.model.decisionOutcomes[key] === 'busy' || this.replyPending(key) || this.host.blocked(path)) return false;
     const repository = this.repository;
     const route = this.host.routeSnapshot();
     const admit = (): boolean => this.host.current(run) && this.repository === repository && this.host.routeIsCurrent(route);
@@ -734,7 +740,7 @@ export class AssistantTodoController {
       : origin
         ? this.host.ownerPath('/api/v1/assistant/conversations/' + segment(origin) + '/route')
         : '';
-    if (!path || this.model.decisionOutcomes[key] === 'busy' || this.model.replyStates[key] === 'sending' || this.host.blocked(path)) return false;
+    if (!path || this.model.decisionOutcomes[key] === 'busy' || this.replyPending(key) || this.host.blocked(path)) return false;
     const repository = this.repository;
     const route = this.host.routeSnapshot();
     const admit = (): boolean => this.host.current(run) && this.repository === repository && this.host.routeIsCurrent(route);
@@ -819,7 +825,7 @@ export class AssistantTodoController {
     const targetAsk = (askId && !askId.startsWith('step:')) ? askId : ('todo:decision@' + round);
     const key = this.decisionRoundKey(id, round);
     const path = this.host.ownerPath('/api/v1/tasks/' + segment(id) + '/asks/' + segment(targetAsk) + '/answer');
-    if (this.model.decisionOutcomes[key] === 'busy' || this.decisionReplyState(key) === 'sending' || this.host.blocked(path)) return false;
+    if (this.model.decisionOutcomes[key] === 'busy' || this.replyPending(key) || this.host.blocked(path)) return false;
     const repository = this.repository;
     const route = this.host.routeSnapshot();
     const admit = (): boolean => this.host.current(run) && this.repository === repository && this.host.routeIsCurrent(route);

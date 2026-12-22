@@ -47,7 +47,12 @@ registerHooks({
       export class HttpFailure extends Error { constructor(status=0,codeOrUnknown=false,unknownOrPending=false,pending=false,userMessage='') { super(typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'synthetic failure'); this.status=status; this.code=typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'request_failed'; this.userMessage=userMessage; this.resultUnknown=typeof codeOrUnknown==='string'?unknownOrPending:codeOrUnknown; this.resultPending=typeof codeOrUnknown==='string'?pending:unknownOrPending; } }
       export class HubTransport {constructor(config){globalThis.clientTestTransports?.push(config);} async request(...args){return globalThis.clientTestRequest(...args);} close(){} } export class EndpointConfig {constructor(baseUrl='',hubId='',token='',pin='',managerId='',alternateUrls=[]){Object.assign(this,{baseUrl,hubId,token,pin,managerId,alternateUrls});}} export class CredentialVault {}
       export class LocalStore { data=new Map(); revision(){return 0;} accepts(){return true;} async put(k,v) {this.data.set(k,v);} async get(k) { return this.data.get(k)||''; } async remove(k){this.data.delete(k);} allowHub() {} async purgeHub(hub) {for(const key of this.data.keys())if(globalThis.clientIsHubStateKey(key,hub))this.data.delete(key);} }
-      export class HubRepository {} export class TranscriptModel { async open() {} close() {} } export class SessionWorkspace {}
+      export class HubRepository {} export class TranscriptModel {
+        constructor(row, repository, local, key, publish, failure, preview) { Object.assign(this, { repository, publish, failure, preview }); }
+        async open() {}
+        async latest() { this.reads = (this.reads || 0) + 1; }
+        close() { this.closed = true; }
+      } export class SessionWorkspace {}
       export class SshTunnel { initialize(){} stop(){} async bind(client){this.client=client;} async acquire(){if(globalThis.clientSshAcquire)return globalThis.clientSshAcquire(this.client);return undefined;} async forget(){} }
       export class KnowledgeRecording { static async forgetProfile(){} }
       export const dictationPreference = {choice:"auto",last:"",load(){},remember(){}};

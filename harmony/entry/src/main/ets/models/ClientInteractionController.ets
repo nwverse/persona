@@ -215,20 +215,24 @@ export class ClientInteractionController {
       throw error as Error;
     }
   }
+  // A folded request is displayed under the parent but must be sent to the child.
+  private requestAtHome(row: ResourceRow, machine: string, session: string, data: Record<string, Object>): boolean {
+    const selected = row.session || row.id;
+    if (machine === row.machine && session === selected) return true;
+    const home = requestHome(data, this.model.features.includes('sessions_side_fold'));
+    return home.machine === row.machine && home.session === selected;
+  }
+
   replacePendingDecisions(interactions: Record<string, Object>[], row: ResourceRow, target: string,
     generation: number, scope: string, sequence: number): void {
     if (!this.model.owns(generation, scope) || this.model.target() !== target || sequence !== this.decisionRefreshSequence) return;
     const next: Decision[] = [], seen = new Set<string>(), previous = this.model.pendingDecisions;
-    const session = row.session || row.id, sideFold = this.model.features.includes('sessions_side_fold');
     for (const data of interactions) {
       const nested = Wire.object(data, 'interaction');
       const machine = Wire.text(data, 'machine_id', Wire.text(nested, 'machine_id'));
       const sessionId = Wire.text(data, 'session_id', Wire.text(nested, 'session_id'));
       const manager = Wire.text(data, 'manager') || Wire.text(data, 'manager_id') || Wire.text(nested, 'manager') || Wire.text(nested, 'manager_id');
-      // A folded child's, worker's or side's request is answered in the chat it folds under (web requestHome), and
-      // keeps its own machine and session as its write target.
-      const home = machine === row.machine && sessionId === session ? undefined : requestHome(data, sideFold);
-      if (home && (home.machine !== row.machine || home.session !== session) || manager && manager !== (this.model.profile.manager || this.model.rosterDefaultId)) continue;
+      if (!this.requestAtHome(row, machine, sessionId, data) || manager && manager !== (this.model.profile.manager || this.model.rosterDefaultId)) continue;
       let request = this.decodeDecision(data);
       request.machine = machine; request.session = sessionId;
       if (!request.id || seen.has(request.id)) continue;
@@ -357,9 +361,10 @@ export class ClientInteractionController {
     };
     if (!canApproveTarget()) return false;
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), repo = this.model.repo();
-    const raw = decision.raw;
+    const id = decision.id, raw = decision.raw, revision = decision.revision;
+    const matches = (item: Decision): boolean => item.id === id && item.raw === raw && item.revision === revision;
     const dispatch = (): boolean => this.model.owns(generation, scope) && this.repository === repo &&
-      decision.status === 'pending' && decision.raw === raw && canApproveTarget() && (!admit || admit());
+      decision.status === 'pending' && matches(decision) && canApproveTarget() && (!admit || admit());
     this.model.error = '';
     let opId: string;
     try { opId = util.generateRandomUUID().toLowerCase(); }
@@ -369,16 +374,16 @@ export class ClientInteractionController {
     try {
       const reply = await repo.replyOwnerApproval(machine, session, replyBody, opId, dispatch);
       if (!this.model.owns(generation, scope) || this.repository !== repo) return false;
-      if (reply['approval_reply'] !== true || Wire.text(reply, 'interaction_id') !== decision.id) {
+      if (reply['approval_reply'] !== true || Wire.text(reply, 'interaction_id') !== id) {
         throw new HttpFailure(502, 'owner_approval_unconfirmed');
       }
-      decision.status = 'resolved';
-      this.model.pendingDecisions = this.model.pendingDecisions.filter((item: Decision): boolean => item.id !== decision.id);
-      if (this.model.decision?.id === decision.id) this.model.decision = undefined;
+      if (matches(decision)) decision.status = 'resolved';
+      this.model.pendingDecisions = this.model.pendingDecisions.filter((item: Decision): boolean => !matches(item));
+      if (this.model.decision && matches(this.model.decision)) this.model.decision = undefined;
       this.host.queueRefresh();
       return true;
     } catch (error) {
-      if (!this.model.owns(generation, scope) || this.repository !== repo) return false;
+      if (!this.model.owns(generation, scope) || this.repository !== repo || !matches(decision)) return false;
       decision.status = error instanceof HttpFailure && error.resultPending ? 'pending' : error instanceof HttpFailure && error.resultUnknown ? 'unknown' : 'open';
       this.host.failure(error as Error);
       return false;
@@ -410,8 +415,14 @@ export class ClientInteractionController {
     if (!decision && expected && !this.pendingDecisionTarget && this.model.pendingDecisions.length === 0 && this.model.decision === expected) decision = expected;
     if (!decision || expected && (expected.id !== decision.id || expected.raw !== decision.raw || expected.machine !== decision.machine || expected.session !== decision.session)) { this.model.error = 'request_updated'; return; }
     const session = row.session || row.id;
+    let envelope: Record<string, Object> = {};
+    if (this.pendingDecisionTarget && (decision.machine !== row.machine || decision.session !== session)) {
+      // Folding metadata can be on the envelope rather than inside `interaction`.
+      try { envelope = Wire.parse(decision.raw); }
+      catch (_) { this.model.error = 'request_updated'; return; }
+    }
     if (this.pendingDecisionTarget && (this.pendingDecisionTarget !== target || !this.model.pendingDecisions.some((item: Decision): boolean => item === decision) ||
-      decision.machine !== row.machine || decision.session !== session || row.manager && row.manager !== this.model.profile.manager)) {
+      !this.requestAtHome(row, decision.machine, decision.session, envelope) || row.manager && row.manager !== (this.model.profile.manager || this.model.rosterDefaultId))) {
       this.model.error = 'request_updated'; return;
     }
     if (!interactionCanSubmit(decision)) return;
@@ -426,7 +437,13 @@ export class ClientInteractionController {
       (this.pendingDecisionTarget === target ? this.model.pendingDecisions.some((item: Decision): boolean => item === decision) :
         !this.pendingDecisionTarget && this.model.pendingDecisions.length === 0 && this.model.decision === decision);
     const ownedDecision = decision, previousState = this.model.operationState; let retiredBeforeSend = false;
-    const dispatch = (): boolean => { const allowed = current() && ownedDecision.status === 'pending' && ownedDecision.raw === request.raw && this.model.canApprove() && (!admit || admit()); if (!allowed) retiredBeforeSend = true; return allowed; };
+    const dispatch = (): boolean => {
+      const allowed = current() && ownedDecision.status === 'pending' && ownedDecision.raw === request.raw &&
+        (!this.pendingDecisionTarget || this.requestAtHome(this.model.selected, request.machine, request.session, envelope)) &&
+        this.model.canApprove() && (!admit || admit());
+      if (!allowed) retiredBeforeSend = true;
+      return allowed;
+    };
     if (option === 'owner_reply') {
       const rawData = interactionRawData(decision);
       const phrase = extractOwnerApprovalPhrase(rawData);

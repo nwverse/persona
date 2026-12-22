@@ -21,6 +21,7 @@ export interface AssistantFeedHost {
   markBusy: (key: string, value: boolean) => void;
   markUncertain: (path: string, value: boolean) => void;
   refreshTodos: (run: number) => Promise<void>;
+  refreshDecisionTodos: (run: number) => Promise<boolean>;
   errorKey: (error: Error) => string;
   isMainConversation: () => boolean;
   editTask: (task: Record<string, Object>) => PlanEditTask;

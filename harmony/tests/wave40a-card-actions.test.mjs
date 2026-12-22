@@ -37,7 +37,7 @@ registerHooks({
         '../core/TransportPolicy',
         '../core/SurfaceStream', '../core/DecisionEvidenceState',
         '../core/ViewExpr',
-        '../core/FeedTailProtocol'
+        '../core/FeedTailProtocol', '../core/ExecutionPermission'
       ].includes(specifier)
     ) {
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };

@@ -335,6 +335,7 @@ export class AssistantFeedModel {
       markBusy: (key: string, value: boolean): void => this.markBusy(key, value),
       markUncertain: (path: string, value: boolean): void => this.markUncertain(path, value),
       refreshTodos: (run: number): Promise<void> => this.refreshTodos(run),
+      refreshDecisionTodos: (run: number): Promise<boolean> => this.readTodos(run),
       errorKey: (error: Error): string => this.errorKey(error),
       isMainConversation: (): boolean => this.isMainConversation(),
       editTask: (task: Record<string, Object>): PlanEditTask => new PlanEditTask(task),
@@ -349,6 +350,7 @@ export class AssistantFeedModel {
   private machineId: string = '';
   private pageRead: number = 0;
   private todoRead: number = 0;
+  private itemLookupSequence: number = 0;
   private lastPlanPage: number = 0;
   private tailState: TailReadState = createInitialTailReadState(false);
   private tailPendingPlanIds: string[] = [];
@@ -608,6 +610,7 @@ export class AssistantFeedModel {
       if (!this.planController.matchesPlanOwner(id,plan) || !origin) return;
       if (origin!==this.conversationId && (!this.isMainConversation() || Wire.text(plan,'space')==='health')) return;
       this.lastPlanPage=++this.pageRead;
+      this.planController.invalidatePlanRead(id, plan);
       if (this.plans[id] && this.planController.planInScope(id,plan) && ['started','dismissed'].includes(Wire.text(plan,'state'))) {
         this.planController.setPlan(id,plan); this.freshPlanIds=updated(this.freshPlanIds,id,false);
       }
@@ -625,6 +628,9 @@ export class AssistantFeedModel {
       this.serverTrayRevision++;
       this.items = [];
       this.views = {};
+      this.planController.reset();
+      this.freshPlanIds = [];
+      this.loadingPlanIds = [];
       this.plans = {};
       this.directoryTodos = [];
       this.error = 'conversation_deleted';
@@ -1056,154 +1062,149 @@ export class AssistantFeedModel {
 
   private async completeLocateMatch(itemId: string, kind: string, found: Record<string, Object>, run: number): Promise<string> {
     if (!this.current(run) || Wire.text(found, 'id') !== itemId) return 'error';
-    this.itemLookupStatus = Wire.text(found, 'kind') === kind ? 'found' : 'mismatch';
-    if (this.itemLookupStatus === 'found' && kind === 'plan') {
+    const match = Wire.text(found, 'kind') === kind ? 'found' : 'mismatch';
+    if (match === 'found' && kind === 'plan') {
       const planId = Wire.text(found, 'ref');
       if (planId) await this.planController.reconcilePlan(planId, run);
     }
     if (!this.current(run)) return 'error';
     await this.refreshTodos(run);
-    return this.current(run) ? this.itemLookupStatus : 'error';
+    return this.current(run) ? match : 'error';
   }
 
   /** Reads the source feed from its head until the exact item is found or the authoritative history ends. */
   async locateItem(itemId: string, kind: string): Promise<string> {
-    const run = this.generation;
+    const run = this.generation, sequence = ++this.itemLookupSequence;
     if (!itemId || !kind || !this.current(run) || !this.repository || !this.routeAdmitted()) {
       this.itemLookupStatus = 'error';
-      return this.itemLookupStatus;
+      return 'error';
     }
     this.itemLookupStatus = 'loading';
     this.error = '';
-    const seen = new Set<string>();
-    const useTail = this.supportsTailRead();
-    let cursor = '';
+    const publish = (): boolean => this.current(run) && this.itemLookupSequence === sequence;
     try {
-      if (useTail) {
-        this.tailState = createInitialTailReadState(true);
-        const tailLimit = this.isMainConversation() ? MAIN_FEED_TAIL_LIMIT : DEFAULT_FEED_TAIL_LIMIT;
-        const firstResult = await this.readPage(run, '', '', { tail: tailLimit, plansRef: true }, 'initial');
-        if (!firstResult || !this.current(run) || !this.routeAdmitted()) return this.itemLookupStatus;
-        this.hasLoaded = true;
-        const firstSnapshot = parsePagedFeedSnapshot(firstResult, this.conversationId);
-        if (firstSnapshot.usedTailLane) {
-          const olderStart = firstSnapshot.olderCursor;
-          this.nextCursor = olderStart;
-          const firstHydrated = hydrateFeedItemsWithPlans(firstSnapshot.hydratedItems, this.tailState.planIndex, this.conversationId);
-          const firstFound = this.filterFeedItems(firstHydrated).find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === itemId);
-          if (firstFound) return await this.completeLocateMatch(itemId, kind, firstFound, run);
-
-          let pendingCursor = firstSnapshot.pendingCursor;
-          const seenPending = new Set<string>();
-          for (let page = 0; pendingCursor && page < 20 && this.current(run) && this.routeAdmitted(); page++) {
-            if (seenPending.has(pendingCursor)) {
-              this.itemLookupStatus = 'error';
-              this.error = 'failed';
-              return this.itemLookupStatus;
-            }
-            seenPending.add(pendingCursor);
-            const pendingResult = await this.readPage(run, '', '', { pendingCursor, plansRef: true }, 'pending');
-            if (!pendingResult || !this.current(run) || !this.routeAdmitted()) return this.itemLookupStatus;
-            const pendingSnapshot = parsePagedFeedSnapshot(pendingResult, this.conversationId);
-            const pendingHydrated = hydrateFeedItemsWithPlans(pendingSnapshot.hydratedItems, this.tailState.planIndex, this.conversationId);
-            const pendingFound = this.filterFeedItems(pendingHydrated).find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === itemId);
-            if (pendingFound) {
-              this.nextCursor = olderStart;
-              return await this.completeLocateMatch(itemId, kind, pendingFound, run);
-            }
-            const nextPending = pendingSnapshot.pendingCursor;
-            if (nextPending === pendingCursor) {
-              this.itemLookupStatus = 'error';
-              this.error = 'failed';
-              return this.itemLookupStatus;
-            }
-            pendingCursor = nextPending;
-          }
-
-          cursor = olderStart;
-          while (this.current(run) && this.repository && this.routeAdmitted()) {
-            if (!cursor) {
-              this.nextCursor = '';
-              this.itemLookupStatus = 'missing';
-              await this.refreshTodos(run);
-              return this.itemLookupStatus;
-            }
-            if (seen.has(cursor)) {
-              this.itemLookupStatus = 'error';
-              this.error = 'failed';
-              return this.itemLookupStatus;
-            }
-            seen.add(cursor);
-            const olderResult = await this.readPage(run, '', '', { olderCursor: cursor, plansRef: true }, 'older');
-            if (!olderResult || !this.current(run) || !this.routeAdmitted()) return this.itemLookupStatus;
-            const olderSnapshot = parsePagedFeedSnapshot(olderResult, this.conversationId);
-            const olderHydrated = hydrateFeedItemsWithPlans(olderSnapshot.hydratedItems, this.tailState.planIndex, this.conversationId);
-            const olderFound = this.filterFeedItems(olderHydrated).find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === itemId);
-            if (olderFound) {
-              this.nextCursor = olderSnapshot.olderCursor;
-              return await this.completeLocateMatch(itemId, kind, olderFound, run);
-            }
-            const nextOlder = olderSnapshot.olderCursor;
-            if (nextOlder === cursor) {
-              this.itemLookupStatus = 'error';
-              this.error = 'failed';
-              return this.itemLookupStatus;
-            }
-            cursor = nextOlder;
-            this.nextCursor = nextOlder;
-          }
-          return this.itemLookupStatus;
-        }
-        this.tailState = createInitialTailReadState(false);
-        const fallbackFound = this.filterFeedItems(firstSnapshot.hydratedItems).find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === itemId);
-        if (fallbackFound) {
-          this.nextCursor = firstSnapshot.nextCursor;
-          return await this.completeLocateMatch(itemId, kind, fallbackFound, run);
-        }
-        cursor = firstSnapshot.nextCursor;
-        this.nextCursor = cursor;
-        if (!cursor) {
-          this.itemLookupStatus = 'missing';
-          await this.refreshTodos(run);
-          return this.itemLookupStatus;
-        }
-      }
-
-      while (this.current(run) && this.repository && this.routeAdmitted()) {
-        const result = await this.readPage(run, cursor, '', undefined, cursor ? 'older' : 'initial');
-        if (!result || !this.current(run) || !this.routeAdmitted()) return this.itemLookupStatus;
-        this.hasLoaded = true;
-        const pageSnapshot = parsePagedFeedSnapshot(result, this.conversationId);
-        const pageItems = this.filterFeedItems(pageSnapshot.hydratedItems);
-        const found = pageItems.find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === itemId);
-        if (found) {
-          this.nextCursor = Wire.text(result, 'next_cursor');
-          return await this.completeLocateMatch(itemId, kind, found, run);
-        }
-
-        const next = Wire.text(result, 'next_cursor');
-        if (!next) {
-          this.nextCursor = '';
-          this.itemLookupStatus = 'missing';
-          await this.refreshTodos(run);
-          return this.itemLookupStatus;
-        }
-        if (next === cursor || seen.has(next)) {
-          this.itemLookupStatus = 'error';
-          this.error = 'failed';
-          return this.itemLookupStatus;
-        }
-        if (cursor) seen.add(cursor);
-        cursor = next;
-        this.nextCursor = next;
-      }
+      const status = await this.findFeedItem(itemId, kind, run);
+      if (publish()) this.itemLookupStatus = status;
+      return this.current(run) ? status : 'error';
     } catch (error) {
-      if (this.current(run)) {
+      if (publish()) {
         this.error = this.errorKey(error as Error);
         this.itemLookupStatus = 'error';
       }
+      return 'error';
     }
-    return this.itemLookupStatus;
+  }
+
+  private async findFeedItem(itemId: string, kind: string, run: number): Promise<string> {
+    const seen = new Set<string>();
+    const useTail = this.supportsTailRead();
+    let cursor = '';
+    if (useTail) {
+      this.tailState = createInitialTailReadState(true);
+      const tailLimit = this.isMainConversation() ? MAIN_FEED_TAIL_LIMIT : DEFAULT_FEED_TAIL_LIMIT;
+      const firstResult = await this.readPage(run, '', '', { tail: tailLimit, plansRef: true }, 'initial');
+      if (!firstResult || !this.current(run) || !this.routeAdmitted()) return 'error';
+      this.hasLoaded = true;
+      const firstSnapshot = parsePagedFeedSnapshot(firstResult, this.conversationId);
+      if (firstSnapshot.usedTailLane) {
+        const olderStart = firstSnapshot.olderCursor;
+        this.nextCursor = olderStart;
+        const firstHydrated = hydrateFeedItemsWithPlans(firstSnapshot.hydratedItems, this.tailState.planIndex, this.conversationId);
+        const firstFound = this.filterFeedItems(firstHydrated).find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === itemId);
+        if (firstFound) return await this.completeLocateMatch(itemId, kind, firstFound, run);
+
+        let pendingCursor = firstSnapshot.pendingCursor;
+        const seenPending = new Set<string>();
+        for (let page = 0; pendingCursor && page < 20 && this.current(run) && this.routeAdmitted(); page++) {
+          if (seenPending.has(pendingCursor)) {
+            throw new Error('failed');
+          }
+          seenPending.add(pendingCursor);
+          const pendingResult = await this.readPage(run, '', '', { pendingCursor, plansRef: true }, 'pending');
+          if (!pendingResult || !this.current(run) || !this.routeAdmitted()) return 'error';
+          const pendingSnapshot = parsePagedFeedSnapshot(pendingResult, this.conversationId);
+          const pendingHydrated = hydrateFeedItemsWithPlans(pendingSnapshot.hydratedItems, this.tailState.planIndex, this.conversationId);
+          const pendingFound = this.filterFeedItems(pendingHydrated).find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === itemId);
+          if (pendingFound) {
+            this.nextCursor = olderStart;
+            return await this.completeLocateMatch(itemId, kind, pendingFound, run);
+          }
+          const nextPending = pendingSnapshot.pendingCursor;
+          if (nextPending === pendingCursor) {
+            throw new Error('failed');
+          }
+          pendingCursor = nextPending;
+        }
+
+        cursor = olderStart;
+        while (this.current(run) && this.repository && this.routeAdmitted()) {
+          if (!cursor) {
+            this.nextCursor = '';
+            await this.refreshTodos(run);
+            return 'missing';
+          }
+          if (seen.has(cursor)) {
+            throw new Error('failed');
+          }
+          seen.add(cursor);
+          const olderResult = await this.readPage(run, '', '', { olderCursor: cursor, plansRef: true }, 'older');
+          if (!olderResult || !this.current(run) || !this.routeAdmitted()) return 'error';
+          const olderSnapshot = parsePagedFeedSnapshot(olderResult, this.conversationId);
+          const olderHydrated = hydrateFeedItemsWithPlans(olderSnapshot.hydratedItems, this.tailState.planIndex, this.conversationId);
+          const olderFound = this.filterFeedItems(olderHydrated).find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === itemId);
+          if (olderFound) {
+            this.nextCursor = olderSnapshot.olderCursor;
+            return await this.completeLocateMatch(itemId, kind, olderFound, run);
+          }
+          const nextOlder = olderSnapshot.olderCursor;
+          if (nextOlder === cursor) {
+            throw new Error('failed');
+          }
+          cursor = nextOlder;
+          this.nextCursor = nextOlder;
+        }
+        return 'error';
+      }
+      this.tailState = createInitialTailReadState(false);
+      const fallbackFound = this.filterFeedItems(firstSnapshot.hydratedItems).find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === itemId);
+      if (fallbackFound) {
+        this.nextCursor = firstSnapshot.nextCursor;
+        return await this.completeLocateMatch(itemId, kind, fallbackFound, run);
+      }
+      cursor = firstSnapshot.nextCursor;
+      this.nextCursor = cursor;
+      if (!cursor) {
+        await this.refreshTodos(run);
+        return 'missing';
+      }
+    }
+
+    while (this.current(run) && this.repository && this.routeAdmitted()) {
+      const result = await this.readPage(run, cursor, '', undefined, cursor ? 'older' : 'initial');
+      if (!result || !this.current(run) || !this.routeAdmitted()) return 'error';
+      this.hasLoaded = true;
+      const pageSnapshot = parsePagedFeedSnapshot(result, this.conversationId);
+      const pageItems = this.filterFeedItems(pageSnapshot.hydratedItems);
+      const found = pageItems.find((item: Record<string, Object>): boolean => Wire.text(item, 'id') === itemId);
+      if (found) {
+        this.nextCursor = Wire.text(result, 'next_cursor');
+        return await this.completeLocateMatch(itemId, kind, found, run);
+      }
+
+      const next = Wire.text(result, 'next_cursor');
+      if (!next) {
+        this.nextCursor = '';
+        await this.refreshTodos(run);
+        return 'missing';
+      }
+      if (next === cursor || seen.has(next)) {
+        throw new Error('failed');
+      }
+      if (cursor) seen.add(cursor);
+      cursor = next;
+      this.nextCursor = next;
+    }
+    return 'error';
   }
 
   /** Resolve briefing rows from their task owner's reads. A missing ask, a handled card, or a completed local write is not Agent delivery. */
@@ -1260,7 +1261,11 @@ export class AssistantFeedModel {
   }
 
   private async refreshTodos(run: number): Promise<void> {
-    if (!this.current(run) || !this.repository || !this.client) return;
+    await this.readTodos(run);
+  }
+
+  private async readTodos(run: number): Promise<boolean> {
+    if (!this.current(run) || !this.repository || !this.client) return false;
     const sequence=++this.todoRead, route=this.routeSnapshot(), group=this.client.profile.id;
     const current=():boolean => this.current(run) && this.todoRead===sequence;
     let path = '/api/v1/todos';
@@ -1268,7 +1273,7 @@ export class AssistantFeedModel {
     this.todosReady = false;
     try {
       const result = await this.repository.call(path);
-      if (!current()) return;
+      if (!current()) return false;
       if (!briefOwned(result,group,this.owner)) throw new Error('request_updated');
       this.directoryTodos = Wire.rows(result, 'todos').filter((todo:Record<string,Object>): boolean =>
         !!Wire.text(todo,'id') && briefOwned(todo,group,this.owner));
@@ -1277,7 +1282,9 @@ export class AssistantFeedModel {
       this.todoError = '';
       this.todosReady = true;
       await this.refreshBriefDecisions(run,(): boolean => current() && this.routeIsCurrent(route));
+      return current() && this.routeIsCurrent(route) && Array.isArray(result['todos']);
     } catch (error) { if (current()) { this.todoError = this.errorKey(error as Error); this.todosReady = false; } }
+    return false;
   }
 
   private errorKey(error: Error): string {

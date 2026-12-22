@@ -541,15 +541,20 @@ export class OfflineOutboxQueue {
     id: string,
     nowMs: number = Date.now()
   ): Promise<OfflineOutboxItem | undefined> {
+    return this.claimForDispatch(scope, targetKey, id, 'manual', nowMs);
+  }
+
+  async claimForDispatch(scope: string, targetKey: string, id: string, mode: 'automatic' | 'manual',
+    nowMs: number = Date.now()): Promise<OfflineOutboxItem | undefined> {
     return this.runSerialized(scope, targetKey, async (epoch: number): Promise<OfflineOutboxItem | undefined> => {
       const raw = await this.storage.get(offlineOutboxChatKey(scope, targetKey));
       const decoded = this.decodeDoc(raw, scope, targetKey, nowMs);
-      const idx = decoded.doc.items.findIndex((it: OfflineOutboxItem) => it.id === id);
+      const idx = decoded.doc.items.findIndex((it: OfflineOutboxItem): boolean => it.id === id);
       if (idx < 0) return undefined;
       const cur = decoded.doc.items[idx];
-      if (cur.status === 'sending' || cur.receiptState === 'unknown' || cur.dispatchedBefore) {
-        return undefined;
-      }
+      // A drain snapshot can predate a revocation. Decide under the same lock as setAutoSend.
+      if (cur.scope !== scope || cur.targetKey !== targetKey) return undefined;
+      if (mode === 'automatic' ? !canAutoSendOfflineItem(cur) : !canManualSendOfflineItem(cur, true)) return undefined;
       const updated: OfflineOutboxItem = {
         id: cur.id,
         scope: cur.scope,
@@ -620,19 +625,27 @@ export class OfflineOutboxQueue {
   }
 
   async remove(scope: string, targetKey: string, id: string, nowMs: number = Date.now()): Promise<OfflineOutboxChatState> {
+    return this.removeAfter(scope, targetKey, id, nowMs);
+  }
+
+  // Hold the dispatch lock through the durable handoff. A rejected draft write leaves the source intact.
+  async transferToDraft(scope: string, targetKey: string, id: string,
+    persist: (item: OfflineOutboxItem) => Promise<boolean>): Promise<OfflineOutboxChatState> {
+    return this.removeAfter(scope, targetKey, id, Date.now(), persist);
+  }
+
+  private async removeAfter(scope: string, targetKey: string, id: string, nowMs: number,
+    persist?: (item: OfflineOutboxItem) => Promise<boolean>): Promise<OfflineOutboxChatState> {
     return this.runSerialized(scope, targetKey, async (epoch: number): Promise<OfflineOutboxChatState> => {
       const raw = await this.storage.get(offlineOutboxChatKey(scope, targetKey));
-      const decoded = this.decodeDoc(raw, scope, targetKey, nowMs);
-      const target = decoded.doc.items.find((it: OfflineOutboxItem) => it.id === id);
-      if (!target || target.status === 'sending') {
-        return { items: decoded.doc.items.slice(), optIn: decoded.doc.optIn };
+      const doc = this.decodeDoc(raw, scope, targetKey, nowMs).doc;
+      const item = doc.items.find((it: OfflineOutboxItem): boolean => it.id === id);
+      if (item && item.scope === scope && item.targetKey === targetKey && item.status !== 'sending' &&
+        (!persist || (!item.dispatchedBefore && item.receiptState !== 'unknown' && await persist(item)))) {
+        doc.items = doc.items.filter((it: OfflineOutboxItem): boolean => it.id !== id);
+        await this.saveDoc(scope, targetKey, doc, epoch);
       }
-      const nextItems = decoded.doc.items.filter((it: OfflineOutboxItem) => it.id !== id);
-      if (nextItems.length !== decoded.doc.items.length) {
-        decoded.doc.items = nextItems;
-        await this.saveDoc(scope, targetKey, decoded.doc, epoch);
-      }
-      return { items: decoded.doc.items.slice(), optIn: decoded.doc.optIn };
+      return { items: doc.items.slice(), optIn: doc.optIn };
     });
   }
 

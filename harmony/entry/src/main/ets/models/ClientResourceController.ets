@@ -57,7 +57,7 @@ export class ClientResourceController {
   private knowledgeCacheRecoveryScope: string = '';
   private knowledgeCacheRecoveryTarget: string = '';
   private knowledgeCacheRecoveryKind: string = '';
-  private readonly todoCreatingKeys: Set<string> = new Set();
+  private todoCreatingKeys: Set<string> = new Set<string>();
   private phoneRepository: HubRepository | undefined;
   private selectedRefreshSeq: number = 0;
 
@@ -80,10 +80,9 @@ export class ClientResourceController {
   }
 
   async refreshPhoneList(kind: string, repo: HubRepository, generation: number, scope: string, force: boolean): Promise<void> {
-    const owner = this.repository;
-    if (!this.owns(generation, scope, owner)) return;
-    if (this.phoneRepository !== this.repository) {
-      this.phoneRepository = this.repository;
+    if (!this.owns(generation, scope, repo)) return;
+    if (this.phoneRepository !== repo) {
+      this.phoneRepository = repo;
       for (const previous of [this.todoRead, this.inboxRead]) {
         previous.pendingKey = '';
         previous.pending = undefined;
@@ -97,7 +96,7 @@ export class ClientResourceController {
     state.pendingKey = key;
     const read = kind === 'todo' ? repo.todos() : repo.inbox();
     const pending = read.then((rows: ResourceRow[]): void => {
-      if (!this.owns(generation, scope, owner) || state.change !== change) return;
+      if (!this.owns(generation, scope, repo) || state.change !== change) return;
       if (kind === 'todo') {
         this.model.todos = rows;
         this.syncSelectedFromResourceRows('todo', rows);
@@ -119,7 +118,7 @@ export class ClientResourceController {
       }
       state.snapshot = key;
     }).catch((error: Error): void => {
-      if (this.owns(generation, scope, owner) && state.change === change) throw error;
+      if (this.owns(generation, scope, repo) && state.change === change) throw error;
     }).finally((): void => {
       if (state.pending === pending) { state.pending = undefined; state.pendingKey = ''; }
     });
@@ -157,8 +156,9 @@ export class ClientResourceController {
     const firstLine = (lines[0] || cleaned).slice(0, 120).trim();
     if (!firstLine) return false;
     const dedupKey = scope + '\0' + firstLine;
-    if (this.todoCreatingKeys.has(dedupKey)) return false;
-    this.todoCreatingKeys.add(dedupKey);
+    const creating = this.todoCreatingKeys;
+    if (creating.has(dedupKey)) return false;
+    creating.add(dedupKey);
     const noteParts: string[] = [];
     if (sourceTitle.trim()) noteParts.push(sourceTitle.trim());
     if (location.trim()) {
@@ -180,7 +180,7 @@ export class ClientResourceController {
     } catch (_) {
       return false;
     } finally {
-      this.todoCreatingKeys.delete(dedupKey);
+      creating.delete(dedupKey);
     }
   }
 
@@ -1089,6 +1089,7 @@ export class ClientResourceController {
   }
 
   reset(): void {
+    this.todoCreatingKeys = new Set<string>();
     this.activeResourceListKind = '';
     this.committedResourceListKind = '';
     this.committedResourceFiltered = false;
