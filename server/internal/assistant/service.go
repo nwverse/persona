@@ -44,6 +44,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/infotagwait"
 	"github.com/nwverse/persona/server/internal/assistant/inturn"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
@@ -73,7 +74,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/rulebooks"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
-	"github.com/nwverse/persona/server/internal/assistant/savedplaces"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
@@ -505,7 +505,6 @@ type Service struct {
 	poolOwners     poolOwnerBook          // pool_owners.go: which execution pool started which work
 	placementSched placementSchedulerBook // placement_queue.go: pending_placement scheduler leases and fallback loop
 	adoptMu        sync.Mutex             // agent_control.go: one agent_supervise at a time
-	placeBook      placeBook              // places.go
 	accept         acceptBook             // acceptance.go
 	decisionSends  decisionAnswerSendBook // decision_answer_receipt.go
 	pushQuiet      quietSwitch            // push_quiet.go: the hub's low-distraction switch as last read
@@ -733,7 +732,6 @@ func New(o Options) *Service {
 	s.trackRoutes()
 	s.captureRoutes()      // captures/captures.go: quick capture
 	s.notifyLog().Routes() // notifylog/notifications_log.go: unified notification log
-	s.healthTell().Routes()
 	s.keptMessages().Routes()
 	s.standingAuthorizationRoutes()
 	s.outboundMessageRoutes()
@@ -779,14 +777,17 @@ func New(o Options) *Service {
 	s.interactiveTurnWake = make(chan struct{}, 2)
 	s.startRoutes()
 	s.capabilityInventory().InventoryRoutes(s.handle)
-	s.workouts().Routes()
 	s.healthRoutes(o.HealthCatalogDir) // the Health module (health_layer.go)
+	if s.healthOn() {
+		s.healthTell().Routes()
+		s.workouts().Routes()
+	}
 	s.schedule().ScheduleRoutes()
 	s.schedule().ScheduleGrantRoutes()
-	s.overviewDigestRoutes() // PR-D2: server-owned overview digest (overviewdigest component)
-	s.savedPlaces().Routes()
-	reg := s.newRegistry() // the typed seam the modules register through (seam_ports.go)
-	defer reg.Seal()       // New returns it sealed: registering later is a defect
+	s.overviewDigestRoutes()        // PR-D2: server-owned overview digest (overviewdigest component)
+	reg := s.newRegistry()          // the typed seam the modules register through (seam_ports.go)
+	defer reg.Seal()                // New returns it sealed: registering later is a defect
+	assembly.Register(reg, s.store) // the core components, before optional modules load (kernel/assembly)
 	// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
 	reg.Register(saved.NewModule(func() any { return s.store() }, s.event))
 	reg.Register(s.externalSources().SourceRoutes())
@@ -795,7 +796,6 @@ func New(o Options) *Service {
 	s.capabilityCatalogRoutes()
 	reg.Register(source.NewModule(ownerWordsHost{s, s}))   // owner_messages (ownerwords/source; its host: owner_agent_words.go)
 	reg.Register(hometerm.NewModule(ownerWordsHost{s, s})) // home_terminal_read (#24424; listed: homeTerminalTools)
-	reg.Register(savedplaces.NewModule(s.savedPlaces()))   // list_places (savedplaces/module.go)
 	// The capture-sort loop lives in the optional captures module and starts via s.captureLoop in Service.Run.
 	reg.Register(rulebooks.NewModule(s.rulebooks()))                                       // rulebook_read tool and rulebook-views loop (rulebooks/module.go)
 	reg.Register(turnchanges.NewModule(s))                                                 // the Changed files card's switch (#23287)
@@ -1269,8 +1269,8 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if attempted, ok := ctx.Value(launchAttemptedKey{}).(*atomic.Bool); ok && attempted != nil {
 		attempted.Store(true)
 	}
-	res, err := s.callDevice(cctx, p)
-	res, err = larkxComponent(s).KeepAnswer(ctx, kept, device, method, params, res, err, before) // answered under another id: kept theirs too, stopped, or refused
+	res, err := larkxComponent(s).FirstMessage(device, method, params, s.nodeSession, func() (json.RawMessage, error) { return s.callDevice(cctx, p) })
+	res, err = larkxComponent(s).KeepAnswer(ctx, kept, device, method, params, res, err, before) // answered under another id: kept theirs too, stopped, or refused (larkxdm/visitor_starts.go; FirstMessage: a waiting Codex's first message, the owner's start)
 	if err != nil && sessionSend {
 		if sent, ok := params.(map[string]any); ok {
 			id, _ := sent["session_id"].(string)
