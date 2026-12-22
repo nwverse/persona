@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1503,6 +1504,119 @@ func TestVisitorRuntimeAnswerUnderOwnerSessionRefusedWithoutMarking(t *testing.T
 			}
 		})
 	}
+}
+
+// Verifies #38658 interaction: a visitor session is exempt from the Space required-tools gate
+// (visitor catalogs intentionally omit owner-only tools such as decisions_query), while an owner
+// Space conversation, a non-guest group Space conversation, and an owner-started Agent remain
+// covered by #38658's checks.
+func TestVisitorSpaceToolsExemptionPreservesOwnerCoverage(t *testing.T) {
+	// 1. Direct mcpcatalog.RequiresSpaceTools + MissingGuard.ObserveStart coverage:
+	if mcpcatalog.RequiresSpaceTools(true, false, true, "", "") {
+		t.Fatal("visitor/guest session in a Space must be exempt from RequiresSpaceTools")
+	}
+	if !mcpcatalog.RequiresSpaceTools(true, false, false, "", "") {
+		t.Fatal("owner or group Space conversation must stay covered by RequiresSpaceTools")
+	}
+	var guard mcpcatalog.MissingGuard
+	// Visitor-only tools (no decisions_query) do NOT trigger a Space notice when space=false (visitor exempt).
+	if notice := guard.ObserveStart("vis-space-1", []string{"mcp__persona__larkx_guest_reply", "mcp__persona__kb_search"}, true, false, func(string, ...any) {}); notice != "" {
+		t.Fatalf("visitor session unexpectedly got Space missing-tools notice: %q", notice)
+	}
+	// Owner / group Space conversation missing decisions_query DOES trigger the #38658 notice.
+	if notice := guard.ObserveStart("own-space-1", []string{"mcp__persona__kb_search", "mcp__persona__kb_get"}, true, true, func(string, ...any) {}); notice == "" {
+		t.Fatal("owner/group Space conversation missing decisions_query must still trigger #38658 notice")
+	}
+	// Owner-started Agent (eligible=true, space=false) with 0 Persona tools still triggers missing_persona_mcp.
+	var logged []string
+	_ = guard.ObserveStart("own-agent-1", []string{"Bash", "Read"}, true, false, func(f string, a ...any) { logged = append(logged, f) })
+	if len(logged) == 0 {
+		t.Fatal("owner-started Agent with 0 Persona tools must still be caught by #38658 MissingGuard")
+	}
+
+	// 2. End-to-end Claude Code init check (#38658 assistant.go:2378) in a Space directory (~/.persona/health):
+	// fake claude emits init with tools ["mcp__persona__kb_search","mcp__persona__kb_get"] (missing decisions_query).
+	// Owner and non-guest group/channel Space conversations MUST trigger event=persona_mcp_unavailable, while
+	// a visitor session MUST be exempt (no event=persona_mcp_unavailable).
+	h := newVisitorNodeHarness(t, "", nil)
+	spaceCwd := filepath.Join(h.dir, "health")
+	if err := os.MkdirAll(spaceCwd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initToolsClaude := `#!/bin/sh
+if [ "$1" = "--version" ]; then echo '2.1.325 (Claude Code)'; exit 0; fi
+if [ "$1" != "-p" ]; then echo '2.1.325 (Claude Code)'; exit 0; fi
+sid="00000000-0000-4000-8000-000000000000"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ] || [ "$prev" = "--resume" ]; then sid="$a"; fi
+  prev="$a"
+done
+printf '{"type":"system","subtype":"init","session_id":"%s","claude_code_version":"2.1.325","permissionMode":"default","tools":["mcp__persona__kb_search","mcp__persona__kb_get"]}\n' "$sid"
+while IFS= read -r line; do
+  case "$line" in
+    *control_request*)
+      req_id=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$req_id"
+      ;;
+    *'"type":"user"'*)
+      printf '{"type":"assistant","message":{"id":"m1","role":"assistant","content":[{"type":"text","text":"ok"}]}}\n'
+      printf '{"type":"result","subtype":"success","session_id":"%s","result":"ok"}\n' "$sid"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(filepath.Join(h.home, ".local", "bin", "claude"), []byte(initToolsClaude), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	waitMissingLog := func(sid string, wantFound bool) {
+		t.Helper()
+		prefix := "assistant " + sid[:8] + ": event=persona_mcp_unavailable"
+		deadline := time.Now().Add(2 * time.Second)
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			found := strings.Contains(h.logs(), prefix)
+			if found == wantFound && (wantFound || time.Now().After(deadline)) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("session %s: found=%v, want=%v for %q\nlogs:\n%s", sid, found, wantFound, prefix, h.logs())
+			}
+			<-tick.C
+		}
+	}
+
+	// Visitor session in Space cwd: exempt from #38658 Space decisions_query requirement.
+	const visSpaceID = "aaaaaaaa-1111-4111-8111-111111111111"
+	if _, err := h.call("assistant.send", map[string]any{
+		"cwd": spaceCwd, "launcher": "claude", "text": "visitor in space",
+		"new_session_id": visSpaceID, "visitor": true, "origin": "channel", "origin_known": true,
+	}); err != nil {
+		t.Fatalf("visitor assistant.send in Space failed: %v", err)
+	}
+	waitMissingLog(visSpaceID, false)
+
+	// Owner Space conversation: still covered by #38658 (logs event=persona_mcp_unavailable).
+	const ownSpaceID = "bbbbbbbb-2222-4222-8222-222222222222"
+	if _, err := h.call("assistant.send", map[string]any{
+		"cwd": spaceCwd, "launcher": "claude", "text": "owner in space",
+		"new_session_id": ownSpaceID, "origin": "user", "origin_known": true,
+	}); err != nil {
+		t.Fatalf("owner assistant.send in Space failed: %v", err)
+	}
+	waitMissingLog(ownSpaceID, true)
+
+	// Non-guest group/channel Space conversation: still covered by #38658 (logs event=persona_mcp_unavailable).
+	const groupSpaceID = "cccccccc-3333-4333-8333-333333333333"
+	if _, err := h.call("assistant.send", map[string]any{
+		"cwd": spaceCwd, "launcher": "claude", "text": "group in space",
+		"new_session_id": groupSpaceID, "origin": "channel", "origin_known": true,
+	}); err != nil {
+		t.Fatalf("group assistant.send in Space failed: %v", err)
+	}
+	waitMissingLog(groupSpaceID, true)
 }
 
 func strconvQuote(s string) string {
