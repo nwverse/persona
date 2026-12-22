@@ -25,13 +25,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/codexq/codexqtest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
 	"github.com/nwverse/persona/server/internal/assistant/sharedresources"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/chatsearch"
+	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
@@ -90,12 +91,14 @@ type fleetNode struct {
 	sessions          []proto.Session
 	lists             int // how many times its whole list was read (Sessions)
 	connected         time.Time
+	generation        *byte
 	// away: its node is not connected (Summary and List say not reachable); its sessions stay as last listed.
 	away bool
 	// shownUntil: shown as before until then while its node is away (Shown, devices.Shown.Until); unlisted: its node
 	// has given no list on this connection yet (Shown's Listed false).
 	shownUntil time.Time
 	unlisted   bool
+	incomplete bool
 	// call answers the node's methods (nil: {}); calls are the ones it got.
 	call  func(method string, params json.RawMessage) (any, error)
 	calls []fleetCall
@@ -107,6 +110,18 @@ type fleetCall struct {
 }
 
 func newFleetDevs() *fleetDevs { return &fleetDevs{machines: map[string]*fleetNode{}} }
+
+// boxInventory is a service on one computer, box (home /home/u), with an in-memory fleet store.
+func boxInventory() (*Service, *fakeHub, *fleetDevs) {
+	f := newFakeHub()
+	f.hello.Assistant.MachineID = "box"
+	f.hello.Assistant.Machines = []string{"box"}
+	f.devices = []Device{{ID: "box", Home: "/home/u"}}
+	d := newFleetDevs()
+	d.add("box", "Computer")
+	st := newFleetMem()
+	return New(Options{Hub: f, Devices: d, Store: func() Store { return st }}), f, d
+}
 
 // add puts a machine on the devices.
 func (d *fleetDevs) add(id, name string) *fleetNode {
@@ -154,7 +169,7 @@ func (d *fleetDevs) Has(id string) bool {
 }
 
 func (d *fleetDevs) NodeAnnounced(_, capability string) bool {
-	return capability == nodeproto.ParkWatch
+	return capability == nodeproto.ParkWatch || capability == nodeproto.StartSessionID // a node that takes the hub's session id
 }
 func (d *fleetDevs) SetKeep(map[string][]string) {}
 
@@ -252,29 +267,35 @@ func (d *fleetDevs) Shown(id string) (devices.Shown, bool) {
 	if n == nil {
 		return devices.Shown{}, false
 	}
-	return devices.Shown{Listed: !n.unlisted, Until: n.shownUntil}, true
+	return devices.Shown{Listed: !n.unlisted, Until: n.shownUntil, Generation: n.generation}, true
 }
 
-func (d *fleetDevs) Sessions(id string) ([]proto.Session, bool) {
+func (d *fleetDevs) AtomicSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
+	return d.snapshot(dst, id, dst == nil)
+}
+
+func (d *fleetDevs) snapshot(dst []proto.Session, id string, count bool) ([]proto.Session, bool, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	n := d.machines[id]
 	if n == nil {
-		return nil, false
+		return dst, false, false
 	}
-	n.lists++
-	return append([]proto.Session(nil), n.sessions...), true
+	if count {
+		n.lists++
+	}
+	return append(dst, n.sessions...), true, !n.away && !n.unlisted && n.shownUntil.IsZero() && !n.incomplete
+}
+
+func (d *fleetDevs) Sessions(id string) ([]proto.Session, bool) {
+	list, ok, _ := d.snapshot(nil, id, true)
+	return list, ok
 }
 
 // AppendSessions copies the list into dst's array, as the devices do.
 func (d *fleetDevs) AppendSessions(dst []proto.Session, id string) ([]proto.Session, bool) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	n := d.machines[id]
-	if n == nil {
-		return dst, false
-	}
-	return append(dst, n.sessions...), true
+	list, ok, _ := d.snapshot(dst, id, false)
+	return list, ok
 }
 
 // SessionsWhere copies out only what keep accepts, as the devices do: a benchmark of a view then counts no copy of the
@@ -994,8 +1015,9 @@ type fleetTest struct {
 	cancel context.CancelFunc
 }
 
-func (s *Service) snapshot(ctx context.Context) Snapshot {
-	return s.addSnapshotCards(ctx, s.buildSnapshot(ctx))
+func (s *Service) snapshotWithCards(ctx context.Context) Snapshot {
+	s.loadWorkReport(ctx) // snapshot only reads the work: publishSnapshot loads it first
+	return s.addSnapshotCards(ctx, s.snapshot(ctx))
 }
 
 func (s *Service) fleetTakeSnapshot(snap Snapshot) {
@@ -1181,6 +1203,15 @@ func (o *devsOver) Follow(ctx context.Context, machine, session string, on bool)
 }
 func (o *devsOver) List() []devices.Summary                    { return o.list() }
 func (o *devsOver) Sessions(id string) ([]proto.Session, bool) { return o.sessions(id) }
+func (o *devsOver) AtomicSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
+	_, _, complete := o.fleetDevs.snapshot(nil, id, false)
+	if dst == nil {
+		list, ok := o.sessions(id)
+		return list, ok, ok && complete
+	}
+	list, ok := o.appendSessions(dst, id)
+	return list, ok, ok && complete
+}
 func (o *devsOver) UsageAccounts(ctx context.Context) []proto.UsageAccount {
 	return o.usageAccounts(ctx)
 }
@@ -1677,6 +1708,9 @@ func startCalls(f *fakeHub, routes ...bool) []map[string]any {
 		}
 		var p map[string]any
 		_ = json.Unmarshal(c.Params, &p)
+		if len(routes) == 0 {
+			delete(p, "model_source")
+		}
 		if id, _ := p["client_msg_id"].(string); len(routes) == 0 && (strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:") || strings.HasPrefix(id, "asend_")) {
 			// Routing ids (agent-resume:/task-start:) and the random per-call agent_send fallback
 			// (#26924) are not part of the exact start-param contract under assertion.
@@ -1781,6 +1815,17 @@ func (m *planMemStore) TaskPlansByID(ctx context.Context, ids []string) ([]db.Ta
 		}
 	}
 	return out, nil
+}
+
+func (m *planMemStore) StartedTaskPlansForTodo(_ context.Context, todoID string) (out []db.TaskPlanRow, err error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	for _, row := range m.plans {
+		if plan := planFromRow(row); plan.State == planStarted && slices.ContainsFunc(plan.Tasks, func(task PlanTask) bool { return task.TodoID == todoID }) {
+			out = append(out, row)
+		}
+	}
+	return
 }
 
 func (m *planMemStore) TaskPlansMadeSince(_ context.Context, since time.Time) ([]db.TaskPlanRow, error) {
@@ -2100,7 +2145,7 @@ func waitAgentTabNaming(t *testing.T, s *Service) {
 // agentTasksOn turns assistant.agent_tasks on.
 func agentTasksOn(t *testing.T, s *Service) {
 	t.Helper()
-	setSettings(t, s, func(v *Settings) { v.AgentTasks = new(true) })
+	setSettings(t, s, func(v *Settings) { v.AgentTasks = ptr(true) })
 }
 
 func closeOnEnd(t *testing.T, s *Service, on bool) {
@@ -2661,15 +2706,7 @@ func (s *failingDeferredWorkStore) PutSessionWork(ctx context.Context, w db.Sess
 	return s.workMemStore.PutSessionWork(ctx, w)
 }
 
-func workEventsOf(s *Service, kind string) []map[string]any {
-	var out []map[string]any
-	for _, e := range testEvents(s) {
-		if e.Kind == kind {
-			out = append(out, e.Detail)
-		}
-	}
-	return out
-}
+func workEventsOf(s *Service, kind string) []map[string]any { return availEvents(s, kind) }
 
 const (
 	recoveryFirstError = "API Error: 529 Overloaded"
@@ -3622,17 +3659,11 @@ func (e *supervisedEnv) holdDone() {
 // check that follows does not depend on the delay's timer firing in time.
 func (e *supervisedEnv) finishNow() {
 	e.t.Helper()
-	book := e.s.turnsBook()
 	gen := 0
 	waitFor(e.t, "the turn's end tracked", func() bool {
-		book.mu.Lock()
-		defer book.mu.Unlock()
-		tr := book.turns["mac/"+supAgent]
-		if tr == nil {
-			return false
-		}
-		gen = tr.gen
-		return true
+		var ok bool
+		gen, ok = donealert.TurnGen(e.s.turnsBook(), "mac/"+supAgent)
+		return ok
 	})
 	e.s.notifyFinishedNow("mac", supAgent, gen, e.s.notifyTimings(), supervisionEnd{})
 	// A push and a Feishu card the decision made go out on goroutines of their own (deliver, feishuAgentDone), and
@@ -4367,7 +4398,7 @@ func (x *agyTurn) renumber() {
 
 func (x *agyTurn) searchHits(t *testing.T, word string) int {
 	t.Helper()
-	rows, err := x.d.SearchAssistantItems(t.Context(), []string{"server"}, []string{"side-chat"}, chatsearch.Words(word), 10)
+	rows, err := x.d.SearchAssistantItems(t.Context(), []string{"server"}, []string{"side-chat"}, searchtext.Words(word), 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4746,7 +4777,7 @@ func (e *privacyExt) AgentTools(_ context.Context, assistant bool) ([]proto.Tool
 
 func (e *privacyExt) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool) {
 	if name == "mail_search" {
-		e.called = append(e.called, name)
+		e.Called = append(e.Called, name)
 		return proto.TextResult("mail result", false), true
 	}
 	if !assistant {
@@ -4756,7 +4787,7 @@ func (e *privacyExt) CallTool(ctx context.Context, machine, session, name string
 }
 
 func (e *privacyExt) AssistantLark(context.Context) (proto.AssistantLark, error) {
-	e.called = append(e.called, "assistant.lark")
+	e.Called = append(e.Called, "assistant.lark")
 	return e.lark, nil
 }
 

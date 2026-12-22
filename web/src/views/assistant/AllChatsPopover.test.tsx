@@ -7,9 +7,12 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { initI18n, t } from "../../i18n";
 import { buildTaskChatFallback } from "../../lib/conversation-origins";
+import { DEFAULT_ROW_DISPLAY, resetSidebarRowDisplay, setSidebarRowDisplayOption } from "../../lib/sidebar-display";
 import { getState } from "../../lib/store";
 import type { Session } from "../../lib/types";
-import { AllChatsPopover } from "./AllChatsPopover";
+import { DEFAULT_SIDEBAR_CONVERSATIONS } from "../sidebar-placements";
+import { SidebarConversationsPlacementContext } from "../shell/navigation/SidebarRows";
+import { AllChatsPopover } from "../shell/navigation/AllChatsPopover";
 import { POPOVER_POINTER_LEAVE_MS } from "./usePopoverPointerLeave";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -37,6 +40,7 @@ beforeEach(() => {
 afterEach(async () => {
   act(() => root.unmount());
   getState().assistant = assistantBefore;
+  resetSidebarRowDisplay();
   host.remove();
   side.remove();
   await initI18n("zh-Hans");
@@ -202,8 +206,39 @@ describe("All Persona chats beside the sidebar", () => {
       expect.stringContaining("Release Rollout"),
       expect.stringContaining("Reading List"),
     ]);
-    // Both pinned and unpinned directions carry the subtle direction indicator.
-    expect(panel()!.querySelectorAll("[data-direction-indicator]")).toHaveLength(2);
+    // Direction indicator is hidden by default (#33332) until explicitly enabled.
+    expect(panel()!.querySelectorAll("[data-direction-indicator]")).toHaveLength(0);
+
+    // Explicitly opting into directionBadge shows the indicator on both pinned and unpinned directions.
+    act(() => setSidebarRowDisplayOption("directionBadge", true));
+    expect(panel()!.querySelectorAll('[data-direction-indicator][data-ui-placement="core/navigation.conversation-row-direction-badge"]')).toHaveLength(2);
+    act(() => resetSidebarRowDisplay());
+    expect(panel()!.querySelectorAll("[data-direction-indicator]")).toHaveLength(0);
+
+    // Placement context projection also controls visibility directly when provided.
+    act(() => root.render(
+      <SidebarConversationsPlacementContext.Provider
+        value={{ ...DEFAULT_SIDEBAR_CONVERSATIONS, rowDisplay: { ...DEFAULT_ROW_DISPLAY, directionBadge: true } }}
+      >
+        <AllChatsPopover
+          open
+          onClose={vi.fn()}
+          anchor={row}
+          chats={[
+            chat("dir-pinned", "Release Rollout", { updated_at: "2026-12-07T10:00:00Z" }),
+            chat("dir-unpinned", "Quarterly Ops", { updated_at: "2026-12-08T10:00:00Z" }),
+            chat("pin-plain", "Reading List", { updated_at: "2026-12-06T10:00:00Z" }),
+            chat("plain-recent", "Quick Note", { updated_at: "2026-12-09T10:00:00Z" }),
+          ]}
+          activeKey=""
+          routeOf={() => ({ name: "history" })}
+        />
+      </SidebarConversationsPlacementContext.Provider>,
+    ));
+    // Re-enable local display option only if read-only fallback is active (without Hub snapshot in this unit test).
+    act(() => setSidebarRowDisplayOption("directionBadge", true));
+    expect(panel()!.querySelectorAll('[data-direction-indicator][data-ui-placement="core/navigation.conversation-row-direction-badge"]')).toHaveLength(2);
+    act(() => resetSidebarRowDisplay());
 
     // Toggle Directions-only filter chip: keeps only pinned + unpinned directions.
     const filterChip = panel()!.querySelector<HTMLElement>("[data-all-chats-directions-filter]")!.closest("button")!;
@@ -253,6 +288,50 @@ describe("All Persona chats beside the sidebar", () => {
     expect(clearButton()).toBeNull();
     expect(options()).toHaveLength(3);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("lists the main chat first without a heading, lit while it is open, and leads to it (#36695)", () => {
+    const main = chat("main", "Persona", { last_text: "Dinner is booked", updated_at: "2026-11-01T10:00:00Z" });
+    const onClose = draw(true, vi.fn(), [chat("a", "Project notes")], { main, activeKey: "persona" });
+    const titles = () => options().map((r) => r.querySelector(".truncate")?.textContent);
+    expect(titles()).toEqual([t("sidebar.main_chat"), "Project notes"]);
+    const first = options()[0] as HTMLAnchorElement;
+    expect(first.getAttribute("aria-current")).toBe("page");
+    // ⌘-click opens the main chat, not the Start page `/` opens in a new tab
+    expect(first.getAttribute("href")).toBe("/persona");
+    expect(first.closest('[role="group"]')?.getAttribute("aria-label")).toBe(t("sidebar.main_chat"));
+    expect(first.closest('[role="group"]')?.children).toHaveLength(1);
+
+    // found by its name and its last message, gone when neither matches
+    search(t("sidebar.main_chat"));
+    expect(titles()).toEqual([t("sidebar.main_chat")]);
+    search("dinner");
+    expect(titles()).toEqual([t("sidebar.main_chat")]);
+    search("project");
+    expect(titles()).toEqual(["Project notes"]);
+
+    search("");
+    history.replaceState(null, "", "/history");
+    act(() => { input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    expect(location.pathname).toBe("/");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("filters the main chat by origin as the full page does (#36695)", () => {
+    draw(true, vi.fn(), [chat("a", "Morning briefing", { origin: "task" })], { main: chat("main", "Persona", { origin: "user" }), originFilters: true });
+    const press = (label: string) => act(() => [...panel()!.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!.click());
+    press(t("assistant-conversations.origin_task"));
+    expect(options()).toHaveLength(1);
+    expect(options()[0]!.textContent).toContain("Morning briefing");
+  });
+
+  it("leaves the main chat out of Directions only (#36695)", () => {
+    getState().assistant = { main: "main", leaders: ["lead"], conversation_pins_supported: true, conversation_pins_orthogonal: true } as never;
+    draw(true, vi.fn(), [chat("lead", "Garden"), chat("a", "Project notes")], { main: chat("main", "Persona") });
+    expect(options()).toHaveLength(3);
+    act(() => panel()!.querySelector<HTMLElement>("[data-all-chats-directions-filter]")!.closest("button")!.click());
+    expect(options()).toHaveLength(1);
+    expect(options()[0]!.textContent).toContain("Garden");
   });
 
   it("goes at once where exits do not play", () => {

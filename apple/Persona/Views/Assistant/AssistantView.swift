@@ -650,7 +650,7 @@ struct AssistantView: View {
                     case "avatars": showAvatars = true
                     case "knowledge": showKnowledge = true
                     case "todos": showTodos = true
-                    case "health": showHealth = healthShellPage != nil
+                    case "health": showHealth = model.showsHealthDestination
                     // `-openAssistantPage space:<slug>`: that space's home; `space-new`: the new space form (screenshots).
                     case .some(let p) where p.hasPrefix("space:"): present(.space(String(p.dropFirst("space:".count))))
                     case "space-new": present(.newSpace)
@@ -684,7 +684,7 @@ struct AssistantView: View {
                 case "routines": show(.routines)
                 case "knowledge": show(.knowledge)
                 case "profile": show(.profile)
-                case "health": backToRoot(); showHealth = healthShellPage != nil // the page itself, for its screenshots
+                case "health": backToRoot(); showHealth = model.showsHealthDestination // the page itself, for its screenshots
                 case "recordings": show(.recordings)
                 // the former Notifications page: the Inbox's History tab (#22964)
                 case "notifications": model.inboxHistory = InboxHistoryRequest(focus: nil); show(.inbox)
@@ -884,7 +884,7 @@ struct AssistantView: View {
         let fresh = page == .todos && TodoWorkspace.shared.opening(inFront: todosInFront)
         // The Tab Bar layout keeps Health inside More, where its card opens it (#24916, `HealthPlacePage`): a route to
         // it from anywhere else (the drawer in the other layouts, `-openShellPage health`, a deep link) lands there too.
-        if let shell, shell.tabBar, page == .health, healthShellPage != nil {
+        if let shell, shell.tabBar, page == .health, model.showsHealthDestination {
             shell.openInMore(.health)
             if shell.drawer.isOut { shell.drawer.close() }
             return
@@ -1109,14 +1109,15 @@ struct AssistantView: View {
                                                   failed: failed,
                                                   resend: { resend(spaceFailure(Session.healthSpace)) },
                                                   delete: { deleteFailed(spaceFailure(Session.healthSpace)) }))
+        } else {
+            HealthConversationHistory()
         }
     }
 
-    /// Health from the sidebar or the shell opens its home, with the space's conversations listed (#13273); nothing
-    /// while the health module is off.
+    /// A disabled module can only show the hub's existing conversations.
     private func enterHealth() {
         backToRoot()
-        guard healthShellPage != nil else { return }
+        guard model.showsHealthDestination else { return }
         present(.health)
     }
 
@@ -1349,6 +1350,7 @@ struct AssistantView: View {
         guard let api = model.api else { return }
         // One start at a time on Persona's page (#31254 review B1): a call's start under way holds it, and the two would
         // both open the main conversation on the main page before there is one. Health's and a space's never do.
+        guard space != Session.healthSpace || model.loadsHealth else { return }
         guard model.assistantStarts.mayStart(space: space, group: api.group) else { return }
         let makesMain = space == nil && model.assistantConfig != nil && model.assistantMain == nil
         var choice = resending?.choice ?? startChoice(space: space, api: api, includeEffort: resending == nil, main: makesMain)
@@ -1939,6 +1941,8 @@ struct StarterComposer: View {
     #endif
     /// The @ list's hardware keys, and the @word it was put away for (Escape, a swipe down; `MentionMenuKeys`).
     @State private var mentionKeys = MentionMenuKeys()
+    /// Escape dismissed the open "/" list while keeping focus in the box.
+    @State private var slashDismissed = false
     @State private var selection: TextSelection?
     @FocusState private var fieldFocused: Bool
     #if os(iOS)
@@ -2075,7 +2079,7 @@ struct StarterComposer: View {
 
     #if os(iOS)
     private var composerPlacement: UIPlacementProjection? {
-        model.link(machine.group)?.uiPlacementProjection(in: ComposerActionPlacement.region.id)
+        model.link(machine.group)?.composerShellPlacements.composer
     }
 
     /// The attachment menu on iPhone (touch and hold) and on iPad (tap).
@@ -2084,7 +2088,7 @@ struct StarterComposer: View {
                                                 scan: DocumentScanner.isAvailable ? { showScan = true } : nil,
                                                 modules: Modules.registry.composerActions, open: { moduleSheet = $0 }, placement: composerPlacement, mention: reference,
                                                 context: { contextPick = $0 })
-        if let prompts = AttachMenuSection.prompts(declarations.prompts, fill: { prompt in
+        if let prompts = AttachMenuSection.prompts(declarations.prompts, placement: composerPlacement, fill: { prompt in
             text = ExtensionTextContributions.filling(prompt)
             selection = TextSelection(insertionPoint: text.endIndex)
             focused = true
@@ -2147,9 +2151,22 @@ struct StarterComposer: View {
         mentionToken.flatMap { mentionKeys.shows($0) ? $0 : nil }
     }
 
-    /// The field's ↑ ↓ Return and Escape while the @ list is up.
+    /// The field's ↑ ↓ Return and Escape while the @ list is up, or Escape while the "/" list is up.
     private var mentionListKeys: ComposerListKeys? {
         mentionShown.map { ComposerListKeys(keys: mentionKeys, token: $0) }
+    }
+
+    private var slashRows: [SlashMenuRow] {
+        guard offersClear, focused, !slashDismissed else { return [] }
+        return SlashMenuRow.matching(text, in: [.clear])
+    }
+
+    private var activeListKeys: ComposerListKeys? {
+        if let mentionListKeys { return mentionListKeys }
+        guard !slashRows.isEmpty else { return nil }
+        return ComposerListKeys(dismissID: "slash") {
+            withAnimation(Theme.Motion.standard) { slashDismissed = true }
+        }
     }
 
     /// A new conversation has no files or folder yet: Persona's workspaces, the other sessions, and what a typed
@@ -2214,6 +2231,9 @@ struct StarterComposer: View {
     /// takes one (the voice module's `offersStarterCall`), and nothing holds the page (`offersCall`). Its tap shows
     /// "Calling…" at once; the keyboard goes down.
     private var voiceEntry: (() -> Void)? {
+        #if os(iOS)
+        guard ComposerActionPlacement.voiceCall.shows(in: composerPlacement) || PersonaCalls.shared.ownerInProgress else { return nil }
+        #endif
         guard let call, let voice = model.voice,
               Self.offersCall(call: true, disabled: disabled, gated: gate != nil, hubTakesCall: voice.offersStarterCall(group: call.group))
         else { return nil }
@@ -2252,19 +2272,18 @@ struct StarterComposer: View {
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            if offersClear {
-                let rows = SlashMenuRow.matching(text, in: [.clear])
-                if !rows.isEmpty {
-                    SlashMenu(rows: rows) { _ in text = "" }
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+            let slash = slashRows
+            if !slash.isEmpty {
+                SlashMenu(rows: slash, dismiss: { withAnimation(Theme.Motion.standard) { slashDismissed = true } }) { _ in text = "" }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
             if shell != nil, let call, let dialing = model.voice?.starterDialing(page: call.page) {
                 // The iPad's call from here: "Calling…" in the composer's place while the conversation opens.
                 dialing
                     .transition(.opacity)
             } else if let shell {
-                ShellComposerBar(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)"), text: textBinding, selection: $selection,
+                ShellComposerBar(placeholder: placeholder ?? String(localized: "Ask \(model.assistantShownName)"),
+                                 showsFieldHoldPrompt: placeholder == nil, text: textBinding, selection: $selection,
                                  focused: {
                                      #if os(iOS)
                                      $shellFocused
@@ -2310,7 +2329,7 @@ struct StarterComposer: View {
                 #if os(iOS)
                 .environment(\.composerPlacement, composerPlacement)
                 #endif
-                .environment(\.composerListKeys, mentionListKeys)
+                .environment(\.composerListKeys, activeListKeys)
                 .task(id: effortSource) {
                     if await starterModels.load(machine, launcher: shell.launcher, model: shell.launcherModel, fallback: model.launcherSetting(shell),
                                                 manager: starterManager, revision: model.assistantLauncherRequestRevision) {
@@ -2361,11 +2380,18 @@ struct StarterComposer: View {
                 picks = []
             }
         }
+        .animation(Theme.Motion.standard, value: slashRows.isEmpty)
         .animation(Theme.Motion.standard, value: mentionShown == nil)
         .onChange(of: mentionToken?.start) { _, start in
             if !TypedText.composingFocused { mentionKeys.follow(start) } // marked text keeps a list put away, away
         }
-        .preference(key: MentionMenuOpen.self, value: mentionShown != nil)
+        .onChange(of: text.hasPrefix("/")) { _, hasSlash in
+            if !hasSlash, slashDismissed { slashDismissed = false }
+        }
+        .onChange(of: focused) { _, isFocused in
+            if !isFocused, slashDismissed { slashDismissed = false }
+        }
+        .preference(key: MentionMenuOpen.self, value: mentionShown != nil || !slashRows.isEmpty)
         // The phone icon's side: the hub asked about voice while the page is in front, and why a call from here did not
         // start (docs/assistant/voice.md 6.14).
         .background { if let call { model.voice?.starterSupport(call, active: phase == .active) } }
@@ -2838,6 +2864,16 @@ struct StarterModesMenu: View, Equatable {
                     }
                     ForEach(starter.launchers) { l in
                         launcherMenu(l, current: current)
+                    }
+                }
+            }
+            if !starter.unavailable.isEmpty {
+                // What cannot run here, with the hub's reason, as the running chat's model sheet lists them: a menu draws a
+                // row that is not a control gray and unselectable, and reads only its first Text, so one carries both lines.
+                Section(String(localized: "Unavailable here")) {
+                    ForEach(starter.unavailable) { item in
+                        Label { Text(verbatim: "\(item.title)\n\(item.reason)") } icon: { ThemedIcon(Theme.Icon.locked) }
+                            .accessibilityIdentifier("starterModel.unavailable.\(item.name)")
                     }
                 }
             }

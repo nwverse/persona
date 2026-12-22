@@ -7,8 +7,23 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
+
+// snapshotCtxKey carries the request's captured snapshot under a runtime-independent key so components below the
+// root package can read the admitted module kernel for the request (e.g. to gate Wave 0 module-prefix aliases).
+type snapshotCtxKey struct{}
+
+// KernelFromContext returns the admitted module kernel captured for the request, or nil when none is present.
+func KernelFromContext(ctx context.Context) *kernel.Kernel {
+	snapshot, _ := ctx.Value(snapshotCtxKey{}).(*Snapshot)
+	if snapshot == nil {
+		return nil
+	}
+	return snapshot.Kernel()
+}
 
 type routeBinding struct {
 	pattern    string
@@ -40,7 +55,10 @@ func (r *Runtime) BindModuleRead(pattern string, stored http.HandlerFunc) {
 func (r *Runtime) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	snapshot := r.Current()
 	ctx := context.WithValue(req.Context(), snapshotKey{r}, snapshot)
-	snapshot.mux.ServeHTTP(w, req.WithContext(ctx))
+	ctx = context.WithValue(ctx, snapshotCtxKey{}, snapshot)
+	served := req.WithContext(ctx)
+	snapshot.mux.ServeHTTP(w, served)
+	telemetry.RelayedRoute(ctx, served.Pattern) // the mux set the pattern on the request it served: the span's name
 }
 
 // routeBuilder checks module patterns against the actual mux to be published. If a module is refused halfway

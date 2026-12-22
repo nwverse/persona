@@ -39,7 +39,7 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/agents.directory-terminal-history=pinned core/agents.directory-new-in-group=pinned
 			core/agents.directory-group-actions=more`},
 		{"core/agents.row-menu", `
-			core/agents.row-seen=more core/agents.row-attach=more core/agents.row-open-spatial=more
+			core/agents.row-seen=more core/agents.row-promote-unread=hidden core/agents.row-attach=more core/agents.row-open-spatial=more
 			core/agents.row-open-split=more core/agents.row-pin=more core/agents.row-rename=more core/agents.row-mute=more
 			core/agents.row-hand-off=more core/agents.row-link-todo=more core/agents.row-unlink-todo=more
 			core/agents.row-move-direction=more core/agents.row-copy-folder=more core/agents.row-copy-resume=more
@@ -55,8 +55,12 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 		{"core/agents.workspace-board-toolbar", `
 			core/agents.board-select=pinned core/agents.board-move=more core/agents.board-pin=more core/agents.board-rename=more
 			core/agents.board-reorder=more`, ""},
+		{"core/agents.launch-bar", `
+			core/agents.launch-machine=pinned core/agents.launch-workspace=pinned core/agents.launch-empty-start=pinned
+			core/agents.launch-recent-setups=pinned core/agents.launch-worktree=more core/agents.launch-compare-runs=more
+			core/agents.launch-project-document=more core/agents.launch-engine-host=more`, ""},
 		{"core/files.browser-toolbar", `
-			core/files.tree=more core/files.hidden-files=more core/files.new-folder=more core/files.new-text=more
+			core/files.tree=more core/files.hidden-files=more core/files.touched-only=hidden core/files.new-folder=more core/files.new-text=more
 			core/files.upload=pinned core/files.open=more core/files.download=more core/files.rename=more core/files.move=more
 			core/files.copy-to=more core/files.copy-path=pinned core/files.delete=more`, ""},
 		{"core/files.workspace-tabs", `
@@ -74,9 +78,9 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/terminal.reconnect=more core/terminal.pane-actions=more`, ""},
 		{"core/inbox.detail-toolbar", `
 			core/inbox.link-task=pinned core/inbox.create-todo=pinned core/inbox.open-source=more core/inbox.hand-off=more
-			core/inbox.detail-status=pinned core/inbox.reply-quote=pinned`, `
+			core/inbox.detail-status=pinned core/inbox.reply-quote=pinned core/inbox.handoff-images=hidden`, `
 			core/inbox.link-task=more core/inbox.create-todo=more core/inbox.open-source=more core/inbox.hand-off=more
-			core/inbox.detail-status=pinned core/inbox.reply-quote=pinned`},
+			core/inbox.detail-status=pinned core/inbox.reply-quote=pinned core/inbox.handoff-images=hidden`},
 		{"core/inbox.list-toolbar", `
 			core/inbox.filters=pinned core/inbox.search=pinned core/inbox.folders=pinned core/inbox.source-scopes=pinned
 			core/inbox.history=pinned core/inbox.history-refresh=pinned core/inbox.selection-actions=pinned`, ""},
@@ -87,11 +91,13 @@ func TestPublicRecommendationProjectsWebSecondaryPages(t *testing.T) {
 			core/tasks.subtask=hidden core/tasks.trace=hidden core/tasks.add-gate=hidden
 			core/tasks.add-decision=hidden core/tasks.external-run=hidden
 			core/tasks.done-check=more core/tasks.quiet=more core/tasks.refresh=more core/tasks.delete=more
-			core/tasks.open-deliverables=pinned core/tasks.handoff=pinned core/tasks.watch-info=pinned`, ""},
+			core/tasks.open-deliverables=pinned core/tasks.handoff=pinned core/tasks.watch-info=pinned
+			core/tasks.role-pipeline=hidden`, ""},
 		{"core/schedules.automation-toolbar", `
 			core/schedules.new-routine=pinned core/schedules.run-routine=more core/schedules.skip-next=more
 			core/schedules.edit-routine=more core/schedules.delete-routine=more core/schedules.remove-watch=pinned
-			core/schedules.refresh-subscriptions=pinned core/schedules.filter-sources=pinned`, ""},
+			core/schedules.refresh-subscriptions=pinned core/schedules.filter-sources=pinned
+			core/schedules.usage-task-outcomes=hidden`, ""},
 		{"core/devices.actions", `
 			core/devices.view-mode=pinned core/devices.load-definition=pinned core/devices.add-computer=pinned
 			core/devices.copy-setup=pinned core/devices.share-setup=pinned core/devices.connection-details=pinned
@@ -225,6 +231,7 @@ func TestPublicRecommendationProjectsNativeSecondaryPages(t *testing.T) {
 			region:  "core/agents.workspace-board-toolbar",
 			android: "board-select=pinned board-move=more board-pin=more board-rename=more board-reorder=more",
 		},
+		{region: "core/agents.launch-bar"},
 		{
 			region:  "core/terminal.history-and-pane-actions",
 			android: "new=pinned shortcuts=hidden wrap=more settings=pinned find=hidden line-input=hidden",

@@ -151,6 +151,13 @@ describe("an address that is no page (web usability audit item 42)", () => {
     }
   });
 
+  it("parses and serializes task report routes (#32747)", () => {
+    const route = parse("/report/t1/rpt_abc123", "manager=assistant");
+    expect(route).toEqual({ name: "report", todoId: "t1", reportId: "rpt_abc123", manager: "assistant" });
+    expect(routePath(route)).toBe("/report/t1/rpt_abc123?manager=assistant");
+    expect(parse("/report/t1/rpt_x")).toEqual({ name: "report", todoId: "t1", reportId: "rpt_x" });
+  });
+
   it("parses authorize-browser from path or hash fragment (#19490)", async () => {
     const { routePath } = await import("./router");
     expect(parse("/authorize-browser", "?request=req-1")).toEqual({ name: "authorize-browser", request: "req-1" });
@@ -205,5 +212,21 @@ describe("the Terminal page's address (/shell)", () => {
     expect(routePath({ name: "shell", mid: "my mac", id: "pane:w9:p1" })).toBe("/shell/my%20mac/pane%3Aw9%3Ap1");
     // a shell without its computer names nothing: the page itself
     expect(routePath({ name: "shell", id: "pane:w9:p1" })).toBe("/shell");
+  });
+});
+
+describe("standalone task detail addresses", () => {
+  it("reads and writes ?standalone=1 only when a task id is present", () => {
+    expect(parse("/todos", "?id=t-ask&standalone=1")).toEqual({ name: "todos", id: "t-ask", standalone: true });
+    expect(routePath({ name: "todos", id: "t-ask", standalone: true })).toBe("/todos?id=t-ask&standalone=1");
+    expect(parse("/tasks/t-ask", "?standalone=1")).toEqual({ name: "tasks", id: "t-ask", standalone: true });
+    expect(routePath({ name: "tasks", id: "t-ask", standalone: true })).toBe("/tasks/t-ask?standalone=1");
+    expect(parse("/tasks/t-ask", "?manager=work&standalone=1")).toEqual({ name: "tasks", id: "t-ask", manager: "work", standalone: true });
+    expect(routePath({ name: "tasks", id: "t-ask", manager: "work", standalone: true })).toBe("/tasks/t-ask?manager=work&standalone=1");
+    // Without an id, standalone is ignored so list routes never hide the list.
+    expect(parse("/tasks", "?standalone=1")).toEqual({ name: "tasks" });
+    expect(parse("/todos", "?standalone=1")).toEqual({ name: "todos" });
+    expect(routePath({ name: "tasks", standalone: true })).toBe("/tasks");
+    expect(routePath({ name: "todos", standalone: true })).toBe("/todos");
   });
 });

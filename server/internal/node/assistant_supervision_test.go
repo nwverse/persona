@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -543,7 +545,7 @@ func TestFakeSupervisionCodexServer(t *testing.T) {
 			continue
 		}
 		_, _ = log.Write(append(append([]byte(nil), scan.Bytes()...), '\n'))
-		var result any = map[string]any{}
+		var result any = map[string]any{"data": []any{map[string]any{"name": "persona", "tools": map[string]any{"kb_search": 1, "kb_get": 1, "decisions_query": 1}}}}
 		switch m.Method {
 		case "initialize":
 			result = map[string]any{"codexHome": os.Getenv("CODEX_HOME")}
@@ -607,7 +609,7 @@ func TestAssistantSupervisionNativeCodexStartupResume(t *testing.T) {
 	proc := func(id string) *assistantProc {
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		return n.procs[id]
+		return n.processes.Session(id)
 	}
 	send := func(id, instructions string) string {
 		t.Helper()
@@ -725,7 +727,7 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 	procOf := func(node *Node, id string) *assistantProc {
 		node.mu.Lock()
 		defer node.mu.Unlock()
-		return node.procs[id]
+		return node.processes.Session(id)
 	}
 
 	countMethod := func(t *testing.T, record, method string) int {
@@ -1248,7 +1250,7 @@ func TestAssistantSupervisionCodexRecoveryCanReplaceItsHeldTurn(t *testing.T) {
 		t.Fatal("recovery could not detach the process holding its failed turn")
 	}
 	node.mu.Lock()
-	current := node.procs[p.id]
+	current := node.processes.Session(p.id)
 	node.mu.Unlock()
 	if current != nil {
 		t.Fatal("original process remains registered")

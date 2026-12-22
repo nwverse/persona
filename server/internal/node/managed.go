@@ -17,12 +17,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec"
+	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -362,10 +367,8 @@ func managedSettingsEnv(l proto.ManagedLauncher) map[string]string {
 	return unpinnedOutput(pinnedEnv(providerEnv(l, "", "", false)))
 }
 
-var (
-	agentExecutableMu    sync.Mutex
-	agentExecutableCache = map[string]string{}
-)
+// agentExecutables: where the login shell found each CLI, and did not (#35407); shellAgentPathFunc: a test hook.
+var agentExecutables, shellAgentPathFunc = launchhook.NewExecutableBook(launcherListTTL, launcherRetry, 15*time.Second), shellAgentPath
 
 // agentSystemDirs are the system-wide install directories agentExecutable and commonNodePaths look in (Homebrew,
 // /usr/local). A test that must not find the machine's own install points them elsewhere, as it does PATH and HOME.
@@ -427,27 +430,11 @@ func agentExecutable(bin string) (string, error) {
 	if p := agentExecutableOnDisk(bin); p != "" {
 		return p, nil
 	}
-	agentExecutableMu.Lock()
-	cached := agentExecutableCache[bin]
-	agentExecutableMu.Unlock()
-	if cached != "" {
-		if st, err := os.Stat(cached); err == nil && !st.IsDir() && (st.Mode().Perm()&0111 != 0 || runtime.GOOS == "windows") {
-			return cached, nil
-		}
-		agentExecutableMu.Lock()
-		delete(agentExecutableCache, bin)
-		agentExecutableMu.Unlock()
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if path := shellAgentPath(ctx, bin); path != "" {
-		if st, err := os.Stat(path); err == nil && !st.IsDir() && (st.Mode().Perm()&0111 != 0 || runtime.GOOS == "windows") {
-			agentExecutableMu.Lock()
-			agentExecutableCache[bin] = path
-			agentExecutableMu.Unlock()
-			return path, nil
-		}
+	launcherCache.Lock() // a changed or refreshed list, or an extra PATH change, looks in the login shell again
+	listed := launchhook.ListedAs(launcherCache.lookups, launcherCache.invalidated)
+	launcherCache.Unlock()
+	if path := agentExecutables.Find(bin, listed, time.Now(), shellAgentPathFunc); path != "" {
+		return path, nil
 	}
 
 	if bin == "codex" {
@@ -459,26 +446,17 @@ func agentExecutable(bin string) (string, error) {
 	return "", fmt.Errorf("%s not found in PATH or the usual install locations (node service environment; add its bin directory to PATH and restart the node, or symlink into ~/.local/bin)", bin)
 }
 
-func shellAgentPath(ctx context.Context, bin string) string {
-	const begin, end = "\x01persona-agent-path-begin\x01", "\x01persona-agent-path-end\x01"
-	script := `if __persona_agent_path=$(builtin command -v ` + shellQuote(bin) + `); then
-  builtin printf '\001persona-agent-path-begin\001%s\001persona-agent-path-end\001' "$__persona_agent_path"
-fi`
+// shellAgentPath is where the login shell finds bin, settled when it ran the lookup to the end ("" then: no bin).
+func shellAgentPath(ctx context.Context, bin string) (string, bool) {
+	quoted := shellQuote(bin)
 	if runtime.GOOS == "windows" {
-		script = "$personaAgentPath = " + localCommandPath(bin) + "; [Console]::Out.Write(" +
-			powerShellQuote(begin) + " + $personaAgentPath + " + powerShellQuote(end) + ")"
+		quoted = powerShellQuote(bin)
 	}
-	out, err := launcherShellOutput(ctx, script)
+	out, err := launcherShellOutput(ctx, launchhook.AgentPathScript(runtime.GOOS == "windows", quoted))
 	if err != nil && !errors.Is(err, exec.ErrWaitDelay) {
-		return ""
+		return "", false // exited early or timed out: nothing is known
 	}
-	// An rc child can hold stdout open even when the lookup never ran. Require its completed result.
-	_, body, began := strings.Cut(string(out), begin)
-	path, _, ended := strings.Cut(body, end)
-	if !began || !ended || strings.ContainsAny(path, "\r\n") || !filepath.IsAbs(path) {
-		return ""
-	}
-	return path
+	return launchhook.ParseAgentPath(string(out))
 }
 
 func claudeExecutable() (string, error) { return agentExecutable("claude") }
@@ -616,7 +594,7 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		}
 		env = append(withoutEnv(os.Environ(), resp.Clear), resp.Env...)
 		// A proxy the shell still names that no longer answers would hold every request (deadproxy.go, #5953).
-		env = withoutDeadProxies(env, resp.Env, envValue(resp.Env, "ANTHROPIC_BASE_URL"),
+		env = netdiag.WithoutDeadProxies(env, resp.Env, envValue(resp.Env, "ANTHROPIC_BASE_URL"),
 			func(msg string) { fmt.Fprintf(os.Stderr, "personad launch %s: %s\n", name, msg) })
 		if os.Getenv("PERSONA_ASSISTANT") == "1" {
 			argv, env, err = applyCacheProxyNoProxy(argv, env, resp.Clear, resp.NoProxyMerge, nodeDir, os.Getenv)
@@ -681,6 +659,11 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		}
 		argv, env = codexModelSource(argv, env, cwd, home)
 	}
+	if agent == agyAgent {
+		if hosts := adoptSourceHosts(resp.ModelSourceHosts); hosts != "" {
+			env = append(withoutEnv(env, []string{modelhttp.SourceHostsEnv}), hosts)
+		}
+	}
 	env = withOpGuardEnv(env, nodeDir)
 	exe, argv, env, _, err = launchExecWithHook(ctx, name, agent, exe, argv, env)
 	if err != nil {
@@ -689,6 +672,11 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if agent == "codex" {
 		if err := codexStartCommandLine(argv); err != nil {
 			return fmt.Errorf("%s %w", codexStartError, err)
+		}
+	}
+	if agent == agyAgent {
+		if handled, runErr := sourceproxy.RunLaunchChild(exe, argv, env); handled {
+			return runErr
 		}
 	}
 	return osproc.Exec(exe, argv, env)
@@ -720,6 +708,9 @@ func LaunchWithSecrets(ctx context.Context, ticket string, shell bool, argv []st
 	env := append(withoutEnv(os.Environ(), envNames(secrets)), secrets...)
 	env = withOpGuardEnv(env, nodeclient.DataDir())
 	if launchhook.Configured(env) {
+		if err := readonlyreport.LaunchHookGuard(env); err != nil {
+			return err
+		}
 		home, _ := os.UserHomeDir()
 		cwd, _ := os.Getwd()
 		agent := ""
@@ -853,7 +844,7 @@ func gatewayModelArgsFor(args, env []string, disableSuffix bool, warn func(strin
 func launchArgv(agent string, args, respArgs []string, respEffort, respModel string, respEnv []string, codexCatalog string) []string {
 	if agent == agyAgent && slices.Equal(args, []string{"models"}) {
 		// Discovery needs the same provider settings as a start, with no model selected.
-		respArgs = withoutModelArgs(respArgs)
+		respArgs = agentexec.WithoutModelArgs(respArgs)
 		respModel = ""
 	}
 	hasModelArg := false
@@ -865,7 +856,7 @@ func launchArgv(agent string, args, respArgs []string, respEffort, respModel str
 		}
 		if arg == "-m" || arg == "--model" || strings.HasPrefix(arg, "--model=") {
 			hasModelArg = true
-			cleanRespArgs = withoutModelArgs(cleanRespArgs)
+			cleanRespArgs = agentexec.WithoutModelArgs(cleanRespArgs)
 		}
 		if arg == "--settings" || strings.HasPrefix(arg, "--settings=") {
 			hasSettingsArg = true
@@ -932,7 +923,7 @@ func codexProviderArgs(args, env []string, catalog string) []string {
 	if base == "" {
 		return nil
 	}
-	if codexChoosesProvider(args) {
+	if modelpool.ChoosesProvider(args) { // the same reading as a model run's (#37664)
 		return nil
 	}
 	q := func(s string) string { b, _ := json.Marshal(s); return string(b) } // a JSON string is a TOML basic string
@@ -977,38 +968,6 @@ var codexValueFlags = map[string]bool{"-m": true, "--model": true, "-c": true, "
 	"--enable": true, "--disable": true, "--add-dir": true, "--local-provider": true, "--output-schema": true, "--color": true,
 	"-o": true, "--output-last-message": true}
 
-// codexChoosesProvider: Codex's options in args pick a model provider or profile themselves (-c model_provider=…, in
-// any spelling, -p / --profile, --oss). Options end at "--": what follows is the prompt, whatever it says.
-func codexChoosesProvider(args []string) bool {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			return false
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			continue
-		}
-		flag, val, attached := a, "", false
-		if strings.HasPrefix(a, "--") {
-			flag, val, attached = strings.Cut(a, "=")
-		} else if len(a) > 2 { // -cKEY=V, -pNAME: a short option with its value attached
-			flag, val, attached = a[:2], a[2:], true
-		}
-		if !attached && codexValueFlags[flag] && i+1 < len(args) {
-			i++
-			val = args[i]
-		}
-		key, _, _ := strings.Cut(val, "=")
-		switch {
-		case flag == "--oss", flag == "-p", flag == "--profile":
-			return true
-		case (flag == "-c" || flag == "--config") && strings.TrimSpace(key) == "model_provider":
-			return true
-		}
-	}
-	return false
-}
-
 // launchExec is what `personad launch` execs (exe, argv, env; argv[0] is the agent's name): in the agent sandbox when
 // it is on (agentsandbox.go), Claude and Codex only when their own sandbox is sure to be off, another agent not. Not
 // wrapped, they come back as they are, and the pane says why.
@@ -1047,6 +1006,9 @@ func launchExec(agent, exe string, argv, env []string) (string, []string, []stri
 // through. When the hook wraps the command, Persona's built-in agent sandbox is skipped to avoid nested sandboxing.
 func launchExecWithHook(ctx context.Context, launcher, agent, exe string, argv, env []string) (string, []string, []string, sandbox.AgentStatus, error) {
 	if launchhook.Configured(env) {
+		if err := readonlyreport.LaunchHookGuard(env); err != nil {
+			return "", nil, nil, sandbox.AgentStatus{}, err
+		}
 		if agent == "codex" {
 			guarded, err := ensureCodexNoSharedDaemon(ctx, exe, argv, env)
 			if err != nil {
@@ -1120,7 +1082,7 @@ func (n *Node) launcherEnv(name string) map[string]any {
 	if mergesNoProxy(l) {
 		out["no_proxy_merge"] = n.userNoProxy(l)
 	}
-	if hosts := strings.TrimSpace(os.Getenv(modelhttp.SourceHostsEnv)); hosts != "" && l.AgentType() == "codex" {
+	if hosts := strings.TrimSpace(os.Getenv(modelhttp.SourceHostsEnv)); hosts != "" && (l.AgentType() == "codex" || l.AgentType() == agyAgent) {
 		out["model_source_hosts"] = hosts // a pane's shell need not carry the node's allowlist (adoptSourceHosts)
 	}
 	return out

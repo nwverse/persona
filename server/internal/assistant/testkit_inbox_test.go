@@ -201,6 +201,12 @@ func (in *fakeInbox) setModel(m *ai.Client) {
 	in.model = m
 }
 
+func (in *fakeInbox) setPurposeModel(purpose string, m *ai.Client) {
+	in.mu.Lock()
+	in.models[purpose] = m
+	in.mu.Unlock()
+}
+
 // hubModels are the hello's models: model as manager.json's "ai", models' as the connections the purposes' categories
 // fall back to (models.go legacyModelConfig).
 func (in *fakeInbox) hubModels() HubModels {
@@ -901,12 +907,13 @@ type inboxHub struct {
 	st      *inboxMemStore
 }
 
-func (h *inboxHub) putItems(items ...*InboxItem) {
-	h.Service.inbox.mu.Lock()
-	defer h.Service.inbox.mu.Unlock()
-	for _, it := range items {
-		h.Service.inbox.items[it.ID] = it
-	}
+func (h *inboxHub) putItems(items ...*InboxItem) { putItems(h.Service, items...) }
+
+func (h *inboxHub) cacheConfig(cfg assistantwire.InboxConfig) {
+	b := &h.Service.inbox
+	b.cfgMu.Lock()
+	b.cfg, b.cfgAt = cfg, time.Now()
+	b.cfgMu.Unlock()
 }
 
 // newInboxHub is an assistant with an inbox on a fake hub (the machine "server", no connectors yet), its state in a
@@ -1326,7 +1333,7 @@ func (c *extensionLark) Reply(_ context.Context, r connector.InboxReply) error {
 func admitHub(t *testing.T, model *ai.Client, cs ...connector.Connector) (*inboxHub, *inboxMemStore) {
 	t.Helper()
 	h := newInboxHub(t)
-	h.in.model = model
+	h.in.setModel(model)
 	for _, c := range cs {
 		h.addConnector(c, true)
 	}

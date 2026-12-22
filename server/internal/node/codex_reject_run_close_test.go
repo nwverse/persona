@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -56,7 +58,7 @@ func TestCodexRemoteCloseDuringRegistryWaitClosesSocket(t *testing.T) {
 			r.mu.Unlock()
 			t.Fatal("run did not reach the registry wait")
 		}
-		time.Sleep(time.Millisecond)
+		runtime.Gosched()
 	}
 	c.close()
 	r.mu.Unlock()

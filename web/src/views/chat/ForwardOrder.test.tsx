@@ -3,6 +3,7 @@
 // made-up hub (a pinned Agent, a chat waiting on you, chats and Agents at work, three computers), list the same chats in
 // the same order under each grouping; what the sidebar folds is in its place, what it does not show comes after.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -18,7 +19,7 @@ import { setAgentsFolded } from "../../lib/sidebar-api";
 import { resetSidebarOrder } from "../../lib/sidebar-order";
 import { refresh, refreshTodos, reset } from "../../lib/store";
 import type { Session } from "../../lib/types";
-import { Sidebar } from "../Sidebar";
+import { Sidebar } from "../shell/navigation/Sidebar";
 import { ForwardDialog } from "./ForwardDialog";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -66,6 +67,7 @@ const flush = async () => {
 
 beforeEach(async () => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   sessionStorage.clear();
   reset();
   resetSidebarOrder();

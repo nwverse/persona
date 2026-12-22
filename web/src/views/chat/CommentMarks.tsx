@@ -9,6 +9,7 @@ import { anchorOf, jumpToComment, onJumpToComment, rangeFor, readElementBounds, 
 import { textQuote, type TextAnchor } from "../../lib/comments";
 import { addQuote, cancelNote, getQuotes, removeQuote, setCommentImages, setNote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
 import { focusComposer } from "../../lib/card-keys";
+import { selectionAutofocusLab } from "../../lib/labs";
 import { dataSaverEnabled } from "../../lib/lazy-page";
 import { useLinkManager, useShownManager } from "../../lib/manager-choice";
 import { modelPurpose } from "../../lib/model-config";
@@ -23,7 +24,7 @@ import { NumberDot } from "./CommentNumber";
 import { useChatActions } from "./chat-actions";
 import { currentLanguage, t } from "../../i18n";
 import { composing } from "../../lib/send-history";
-import { whenComposer } from "../../lib/links";
+import { whenComposer } from "../../lib/link-more";
 import type { DraftQuote } from "../../lib/drafts";
 
 interface Box {
@@ -270,7 +271,7 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
     }
   }, [scroller, closeDraft]);
 
-  const read = useCallback(() => {
+  const read = useCallback((focused = false) => {
     const el = scroller.current;
     const sel = document.getSelection();
     // Keep the bar open while the user is typing in it, has an unsaved note/image, or is editing an existing pin; only re-measure on scroll/resize.
@@ -295,11 +296,11 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       anchor: anchorOf(range),
       range: range.cloneRange(),
       rect,
-      focused: false,
+      focused,
       quote: {},
     };
     setDraft((prev) =>
-      prev && prev.text === next.text && sameAnchor(prev.rect, next.rect) && sameRange(prev.range, next.range) ? prev : next,
+      !focused && prev && prev.text === next.text && sameAnchor(prev.rect, next.rect) && sameRange(prev.range, next.range) ? prev : next,
     );
   }, [can, scroller, reposition]);
 
@@ -328,9 +329,10 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
 
   useEffect(() => {
     let frame = 0;
+    let mouseDrag: number | undefined;
     const soon = () => {
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(read);
+      frame = requestAnimationFrame(() => read());
     };
     const down = (e: PointerEvent) => {
       if (e.target instanceof Node && scroller.current?.contains(e.target) && contextPress(e)) {
@@ -342,30 +344,42 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       }
       if (e.target instanceof Node && scroller.current?.contains(e.target)) {
         dragging.current = true;
+        mouseDrag = e.button === 0 && e.pointerType === "mouse" ? e.pointerId : undefined;
         if (can && e.button === 0 && !dataSaverEnabled()) void preloadCommentBar().catch(() => {});
         if (!draftRef.current?.focused && draftNoteRef.current === "") setDraft(null);
       }
     };
-    const up = () => {
+    const up = (e: PointerEvent) => {
       if (!dragging.current) return;
       dragging.current = false;
-      soon();
+      const released = e.type === "pointerup" && e.button === 0 && mouseDrag !== undefined && e.pointerId === mouseDrag;
+      mouseDrag = undefined;
+      if (released && hasFinePointer() && selectionAutofocusLab()) {
+        // Capture these words now. A later selectionchange may already be a keyboard adjustment.
+        cancelAnimationFrame(frame);
+        read(true);
+      } else soon();
+    };
+    // A scroll or a resize makes no selection: with no bar, pin or menu open it has nothing to move, and reading the
+    // selection lays the page out (Selection.isCollapsed), once more after every switch of chat scrolled to its end (#37406).
+    const soonIfOpen = () => {
+      if (draftRef.current || editingPinRef.current || menuOpen.current) soon();
     };
     const el = scroller.current;
     document.addEventListener("selectionchange", soon);
     document.addEventListener("pointerdown", down, true);
     document.addEventListener("pointerup", up, true);
     document.addEventListener("pointercancel", up, true);
-    el?.addEventListener("scroll", soon, { passive: true });
-    window.addEventListener("resize", soon);
+    el?.addEventListener("scroll", soonIfOpen, { passive: true });
+    window.addEventListener("resize", soonIfOpen);
     return () => {
       cancelAnimationFrame(frame);
       document.removeEventListener("selectionchange", soon);
       document.removeEventListener("pointerdown", down, true);
       document.removeEventListener("pointerup", up, true);
       document.removeEventListener("pointercancel", up, true);
-      el?.removeEventListener("scroll", soon);
-      window.removeEventListener("resize", soon);
+      el?.removeEventListener("scroll", soonIfOpen);
+      window.removeEventListener("resize", soonIfOpen);
     };
   }, [can, read, scroller]);
 
@@ -514,6 +528,9 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
   const draftAnchor = draft?.anchor;
   // An attachment can create a numbered quote while its draft is still open.
   const draftMarkId = selectionQuote?.comment?.anchor ? (selectionQuote.id ?? null) : null;
+  // The same marks keep the same array: a note being written changes the quote list on every key (drafts.ts setNote),
+  // not where any mark is, and a new array would measure every mark again, laying the page out on each key (#36790).
+  const lastMarks = useRef<{ id: string | null; n: number; target: TextAnchor | Range }[]>([]);
   const marks = useMemo(() => {
     let n = 0;
     const out: { id: string | null; n: number; target: TextAnchor | Range }[] = [];
@@ -523,6 +540,9 @@ export function CommentMarks({ scroller, jump, visitMessage, onAddImages }: {
       if (q.comment.anchor && q.id) out.push({ id: q.id, n, target: q.comment.anchor });
     }
     if (draftRange && !draftMarkId) out.push({ id: null, n: 0, target: draftAnchor ?? draftRange });
+    const prev = lastMarks.current;
+    if (prev.length === out.length && prev.every((m, i) => m.id === out[i].id && m.n === out[i].n && m.target === out[i].target)) return prev;
+    lastMarks.current = out;
     return out;
   }, [list, draftRange, draftAnchor, draftMarkId]);
   const selectionNumber = useMemo(() => {

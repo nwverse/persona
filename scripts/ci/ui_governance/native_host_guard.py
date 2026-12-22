@@ -27,11 +27,18 @@ COMMENT = re.compile(r'/\*|\*/')
 REGEX_PREFIX = set('([{,:;=+-*/%&|^!?~<>') | {
     '==', '!=', '=>', 'return', 'throw', 'case', 'in', 'where', 'if', 'guard', 'while', 'switch', 'try', 'await', 'yield',
 }
+JS_REGEX_PREFIX = REGEX_PREFIX | {'}', 'of', 'instanceof', 'typeof', 'void', 'delete', 'new', 'else', 'do'}
 BARE_REGEX = re.compile(r'(?![\s/*)])(?:\\[^\r\n]|[^\\/\r\n])+(?<![ \t])/')
+JS_REGEX = re.compile(r'(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\\\]\r\n])*\]|[^\\/\r\n\[])+/[a-zA-Z]*')
+JS_LANGUAGES = frozenset({'ets', 'ts'})
 
 
 @lru_cache(maxsize=None)
 def span_pattern(language, interpolated):
+    if language in JS_LANGUAGES:
+        # TypeScript / ArkTS has no triple-quoted or #-raw strings, and supports /.../ regex literals.
+        pattern = r'//[^\n]*|/\*|(?P<quote>["\'`])|(?P<regex>/)'
+        return re.compile(pattern + (r'|[(){}]' if interpolated else ''))
     # Swift's opening triple quote requires a newline. A raw string can itself start with quotes.
     triple = r'"""(?=[\r\n])' if language == 'swift' else '"""'
     pattern = r'//[^\n]*|/\*|(?P<quote>#*(?:' + triple + r'|["\'`]))'
@@ -54,7 +61,14 @@ def literal_end(text, match, language):
     offset = match.end()
     while marker := pattern.search(text, offset):
         if marker[0] == quote + raw:
-            return marker.end()
+            end = marker.end()
+            if raw == '' and quote == '"""':
+                # A raw string that ends with a literal quote joins that quote to the
+                # closing delimiter (e.g. Kotlin's """" ): the whole quote run is the
+                # end, with its last three quotes closing the literal.
+                while end < len(text) and text[end] == '"':
+                    end += 1
+            return end
         offset = marker.end()
         if marker[0] == interpolation and (language in ('swift', 'loom', 'kt') or quote == '`'):
             _, offset = scan(text, language, offset, interpolated=True)
@@ -72,6 +86,12 @@ def scan(text, language, offset=0, *, interpolated=False):
         if match[0].startswith('//'):
             continue
         if match[0] == '/*':
+            if language in JS_LANGUAGES:
+                end = text.find('*/', offset)
+                if end < 0:
+                    raise ValueError('unterminated comment')
+                offset = end + 2
+                continue
             depth = 1
             while depth:
                 marker = COMMENT.search(text, offset)
@@ -84,7 +104,9 @@ def scan(text, language, offset=0, *, interpolated=False):
             offset = literal_end(text, match, language)
         elif match[0] == '/':
             # A slash after a value is division, even if another slash follows on this line.
-            if (not words or words[-1] in REGEX_PREFIX) and (regex := BARE_REGEX.match(text, offset)):
+            prefixes = JS_REGEX_PREFIX if language in JS_LANGUAGES else REGEX_PREFIX
+            regex_pattern = JS_REGEX if language in JS_LANGUAGES else BARE_REGEX
+            if (not words or words[-1] in prefixes) and (regex := regex_pattern.match(text, offset)):
                 offset = regex.end()
         elif match.lastgroup == 'regex':
             delimiter = '/' + match[0][:-1]
@@ -209,7 +231,8 @@ def regions(path, source, builders):
         if word not in candidates:
             continue
         previous = words[index - 1] if index else ''
-        if word in builders and (previous in ('struct', 'enum', 'func', 'fun', 'var', 'get', 'function') or
+        if word in builders and (previous in ('struct', 'enum', 'func', 'fun', 'var', 'get', 'function', 'component') or
+                                 language == 'kt' and previous == 'class' or
                                  previous == '.' and index >= 3 and words[index - 3] == 'fun' or
                                  language == 'ets' and previous != '.' and words[index + 1] == '('):
             if word == 'navigationItems':
@@ -262,8 +285,43 @@ def jaction(source, start):
     return operation(target, multiple=True).removeprefix('::')
 
 
-def control(source, index):
+def _is_coordinate_tap(words, fields, target):
+    """Whether an ``onTapGesture`` is spatial point picking rather than a page action.
+
+    SwiftUI has no separate pointer-input gesture, so chart/canvas/calendar coordinate
+    picking uses ``onTapGesture(coordinateSpace:)`` and reads the supplied point's ``x``
+    or ``y``. This is the SwiftUI counterpart of Android's ``pointerInput {
+    detectTapGestures }``. It must explicitly name a coordinate space and actually read
+    the coordinate; dropping the point (``_ in``) or never touching ``x``/``y`` fails
+    closed so an ordinary business tap keeps being counted.
+    """
+    if 'coordinateSpace' not in fields:
+        return False
+    body = target
+    if 'in' in body:
+        cut = body.index('in')
+        if cut and body[cut - 1] == ')':
+            # A single parenthesized parameter: `(point) in ...`.
+            if cut < 3 or body[cut - 3] != '(':
+                return False
+            param = body[cut - 2]
+        else:
+            param = body[cut - 1] if cut else ''
+        if param == '_' or not re.fullmatch(r'[\w$]+', param):
+            return False
+        tokens = body[cut + 1:]
+        return any(tokens[k] == param and tokens[k + 1:k + 2] == ['.']
+                   and tokens[k + 2:k + 3] in (['x'], ['y'])
+                   for k in range(len(tokens) - 2))
+    # Anonymous shorthand has no `in`: `{ select($0.x, ...) }`.
+    return any(body[k] == '$0' and body[k + 1:k + 2] == ['.']
+               and body[k + 2:k + 3] in (['x'], ['y'])
+               for k in range(len(body) - 2))
+
+
+def control(source, index, strict=False):
     words = source.words
+    atomic = discovery.shell_atomic if strict else discovery.atomic
     start = index + 1
     after = source.after(start, '(')
     fields = source.fields(start) if after != start else {}
@@ -295,11 +353,16 @@ def control(source, index):
         if words[after + 1] == 'onClick':
             target = words[after + 3:end]
         after = end + 1
+    # Coordinate picking is a canvas/chart/calendar gesture, not an optional page
+    # control. Registered core shell hosts stay strict: never exempt them here.
+    if (not strict and words[index] == 'onTapGesture'
+            and _is_coordinate_tap(words, fields, target)):
+        return after, None
     action = jaction(source, start) if words[index] == 'JAction' and words[start] == '(' else operation(target)
     if words[index] == 'Button' and not action and words[start:start + 1] == ['(']:
         if 'role' in fields and identity(fields['role']) == '.cancel':
             return after, None
-    if discovery.atomic(action or words[index]):
+    if atomic(action or words[index]):
         return after, None
     return after, ' '.join(filter(None, (name, action)))
 
@@ -321,8 +384,20 @@ HOST_CONTROLS = {'MenuRow', 'SidebarPageEntry', 'SidebarPageRow', 'SidebarMoreTo
                  'selectable', 'AssistPickerChip', 'startActivityAndCollapse', 'setContentIntent', 'addAction'}
 
 
-def actions(path, source, start, end, scope, binding=''):
+def kotlin_argument(source, start, name, position):
+    """Kotlin callers can name and reorder arguments after the positional ones."""
+    for number, (first, end) in enumerate(source.arguments(start)):
+        if source.words[first + 1] == '=':
+            if source.words[first] == name:
+                return source.words[first + 2:end]
+        elif number == position:
+            return source.words[first:end]
+    return []
+
+
+def actions(path, source, start, end, scope, binding='', strict=False):
     words = source.words
+    atomic = discovery.shell_atomic if strict else discovery.atomic
     index = start
     while index < end:
         word = words[index]
@@ -335,7 +410,7 @@ def actions(path, source, start, end, scope, binding=''):
             if 'action' in fields and fields.keys() & {'identity', 'title', 'value'}:
                 name = identity(fields.get('identity', []))
                 target = operation(fields['action'])
-                if not discovery.atomic(target):
+                if not atomic(target):
                     yield scope, 'action', (name + ' ' + target).strip(), name if scope in FILTERED else ''
                 index = source.ends[index] + 1
                 continue
@@ -360,11 +435,11 @@ def actions(path, source, start, end, scope, binding=''):
             if 'content' in fields:
                 for first, last in source.arguments(index + 1):
                     if words[first] == 'content':
-                        yield from actions(path, source, first + 2, last, inner)
+                        yield from actions(path, source, first + 2, last, inner, strict=strict)
                 index = body
                 continue
             if words[body:body + 1] == ['{']:
-                yield from actions(path, source, body + 1, source.ends[body], inner, binding)
+                yield from actions(path, source, body + 1, source.ends[body], inner, binding, strict)
                 index = source.ends[body] + 1
                 continue
         elif word == 'headerVisibility' and words[index + 2] == '.':
@@ -375,7 +450,8 @@ def actions(path, source, start, end, scope, binding=''):
                 if words[body:body + 1] == [',']:
                     body = source.body(body)
                 if body is not None and words[body:body + 1] == ['{']:
-                    yield from actions(path, source, body + 1, source.ends[body], scope + '.' + words[after + 2], name)
+                    yield from actions(path, source, body + 1, source.ends[body], scope + '.' + words[after + 2], name,
+                                       strict=strict)
                     index = source.ends[body] + 1
                     continue
         elif path.startswith('apple/Mac/') and word in ('add', 'addItem', 'Shortcut'):
@@ -404,7 +480,7 @@ def actions(path, source, start, end, scope, binding=''):
             continue
         elif scope == 'ChatPageTopBar' and word in ('ChatHeader', 'ChatSlimHeader'):
             for prop, value in source.fields(index + 1).items():
-                if prop.startswith('on') and not discovery.atomic(prop):
+                if prop.startswith('on') and not atomic(prop):
                     yield scope, word, prop, operation(value)
         elif word in POSITIONAL_ACTIONS and words[index + 1] == '(':
             # Match the ID and dispatch, never the title, icon or other presentation arguments.
@@ -413,14 +489,34 @@ def actions(path, source, start, end, scope, binding=''):
             if len(args) > max(key, target):
                 yield scope, word, identity(args[key]), operation(args[target])
         elif word in CONTROLS:
-            index, name = control(source, index)
+            index, name = control(source, index, strict)
             if name is not None:
                 yield scope, word, name, binding
             continue
         elif word in HOST_CONTROLS or extra_control(word):
-            _, name = control(source, index)
+            _, name = control(source, index, strict)
             if name is not None:
                 yield scope, word, name, binding
+        elif source.language == 'kt' and words[index + 1] == '(':
+            # These suppliers forward existing actions. Compare the dispatch key even at equal counts.
+            if word == 'SidebarOrganizerPage':
+                yield scope, word, operation(kotlin_argument(source, index + 1, 'key', 0)), binding
+            elif word == 'actions' and words[index - 4:index] == ['LocalModuleActions', '.', 'current', '.']:
+                yield scope, word, identity(kotlin_argument(source, index + 1, 'slot', 0)), binding
+            elif word == 'StatusLine':
+                click = kotlin_argument(source, index + 1, 'onClick', 2)
+                if click and click != ['null']:
+                    yield scope, word, operation(click), binding
+            elif scope == 'ConversationShell' and word in ('ChatActionPlacement', 'SecondaryPlacement'):
+                # Only class properties own placements, even when a lazy initializer has local variables.
+                owner = scope
+                for i in source.direct(start - 1):
+                    if i >= index:
+                        break
+                    if words[i] in ('val', 'var'):
+                        owner = f'{scope}.{words[i + 1]}'
+                field = 'region' if word == 'ChatActionPlacement' else 'surface'
+                yield owner, word, identity(kotlin_argument(source, index + 1, field, 2)), binding
         index += 1
 
 
@@ -491,6 +587,19 @@ def composer_edges(source):
                     cases.clear()
 
 
+# Collections whose mutations are display/ordering edges. The ID suffixes name explicit UI
+# action/menu/tool/shortcut/placement/slot/tab/button sets. The bare `ids` alternative is an exact
+# identifier match: managed hosts name their local menu/tool action-id lists `ids` (see
+# Conversation.ets), while a broad `ids$` suffix would also match non-UI state/transport sets such
+# as `acceptedClientIds` or `mergedNoticeIds`.
+DISPLAY_COLLECTION_RE = re.compile(
+    r"(?:actions|filters|tools|menuItems|shortcuts|options|buttons|tabs)$"
+    r"|(?:menu|action|tool|shortcut|placement|slot|tab|button)Ids$"
+    r"|^ids$",
+    re.I,
+)
+
+
 def display_edges(source):
     """Inputs to visibility, ordering and direct-pass branches, including helpers outside the named slots."""
     w = source.words
@@ -511,7 +620,7 @@ def display_edges(source):
             ordered[w[i - 4]] = min((b for a, b in source.ends.items() if a < i < b and w[a] == '{'), default=len(w))
         if word in ('push', 'append', 'add') and following == '(' and i >= 2 and w[i - 1] == '.':
             owner = w[i - 2]
-            if re.search('(?:actions|filters|tools|menuItems|shortcuts|options|buttons|tabs|ids)$', owner, re.I):
+            if DISPLAY_COLLECTION_RE.search(owner):
                 for first, end in source.arguments(i + 1):
                     if w[first] == '{':
                         fields = source.fields(first)
@@ -567,7 +676,7 @@ def message_filter(source, start):
         index += 1
 
 
-def projections(path, source):
+def projections(path, source, *, row_host=False):
     """Keep the provenance of a display filter even when its action count stays constant."""
     w = source.words
     for i, word in enumerate(w[:-1]):
@@ -593,7 +702,10 @@ def projections(path, source):
             if w[i - 2:i + 2] == ['ordered', '.', 'filter', '(']:
                 predicate = w[i + 2:source.ends[i + 1]]
                 yield 'filter', 'ordered switch' if 'switch' in predicate else 'ordered'
-        if word in ('shows', 'headerVisibility', 'deviceVisibility', 'messageMore', 'choice', 'nativeActionOrder',
+        if row_host and w[i:i + 3] == ['pinned', '(', 'SecondaryAction']:
+            yield 'secondary placement', identity(w[i + 2:source.ends[i + 1]])
+        if word in ('showDirectionBadges', 'showDirectionMark', 'showsDirectionBadge',
+                    'shows', 'headerVisibility', 'deviceVisibility', 'messageMore', 'choice', 'nativeActionOrder',
                     'pinnedDeviceEntries', 'placedChatMenuActions', 'guardConversationLayoutActions') or (
                 word in ('order', 'menu', 'visibility', 'pinned', 'more') and i >= 2 and
                 w[i - 1] in ('.', '::') and re.search('placement|layout', w[i - 2], re.I)):
@@ -619,7 +731,26 @@ def extra_control(word):
         r'[A-Z]\w*(?:Button|Toggle|Shortcut|MenuItem|Badge|Widget|LiveActivity|Control|Complication)', word)
 
 
-def page_actions(source, covered):
+_TYPE_DECL_PREV = frozenset({'interface', 'type'})
+_TYPE_ANNOTATION_PREV = frozenset({':', 'as', 'implements', 'extends'})
+
+
+def in_type_position(words, index):
+    """A capitalized name that is a TypeScript/ArkTS type, not a rendered component.
+
+    Declaration heads (``interface Badge {``, ``type Badge = ...``) and annotation/extends clauses
+    (``: Badge``, ``as Badge``, ``implements Badge``, ``extends Badge``) name types. A name in an
+    annotation slot that is immediately called with ``(`` is a real value/component argument such
+    as ``fields: Badge({...})`` and must stay visible, so only the non-call shapes are suppressed.
+    """
+    prev = words[index - 1] if index else ''
+    if prev in _TYPE_DECL_PREV:
+        return True
+    following = words[index + 1] if index + 1 < len(words) else ''
+    return prev in _TYPE_ANNOTATION_PREV and following != '('
+
+
+def page_actions(source, covered, strict=False):
     """Continue through the rest of a registered file. Exact slots own controls they already inspected."""
     w = source.words
     guards = []
@@ -636,14 +767,75 @@ def page_actions(source, covered):
                 guards.append((source.ends[body], ''.join(w[i + 1:body])))
         if w[i + 1] not in ('(', '{') or w[i - 1] in ('fun', 'func', 'class', 'struct'):
             continue
+        if source.language in JS_LANGUAGES and in_type_position(w, i):
+            continue
         if word in CONTROLS:
             if i in covered:
                 continue
         elif not extra_control(word):
             continue
-        _, name = control(source, i)
+        _, name = control(source, i, strict)
         if name is not None:
             yield 'page', word, name, ' && '.join(g for _, g in guards)
+
+
+def row_marks(source, block, visibility, condition=''):
+    """Count leaf views in a row builder. Skip arguments, layout wrappers and styling modifiers."""
+    w = source.words
+    guards = {}
+    for i in source.direct(block):
+        word = w[i]
+        guard = guards.get(i, condition)
+        if word == 'if':
+            body = source.after(i + 1, '(')
+            if body == i + 1:  # Swift and Loom use an unparenthesized condition.
+                body = w.index('{', body, source.ends[block])
+            predicate = ''.join(w[i + 1:body])
+            predicate = visibility.get(predicate, predicate)
+            guards[body] = ' && '.join(filter(None, (guard, predicate)))
+            # The next branch runs only if every earlier test in this chain failed.
+            following = source.after(body, '{') if w[body] == '{' else source.after(body + 1, '(')
+            if w[following] == 'else':
+                guards[following + 1] = ' && '.join(filter(None, (guard, f'!({predicate})')))
+        elif word == '{':
+            if w[i - 2:i] != ['.', 'background']:
+                yield from row_marks(source, i, visibility, guard)
+        elif word[0].isupper() and w[i + 1] == '(' and w[i - 1] not in ('.', '='):
+            end = source.ends[i + 1]
+            # Named Compose slots live inside the row call's argument list.
+            for first, last in source.arguments(i + 1):
+                if (w[first] in ('accessory', 'titleAccessory', 'leading', 'trailing', 'trailingAccessory')
+                        and w[first + 1:first + 3] == ['=', '{']):
+                    yield from row_marks(source, first + 2, visibility, guard)
+                if w[first:first + 2] == ['symbol', ':'] or source.language == 'ets' and first == i + 2:
+                    if '?' in w[first:last]:
+                        guard += ''.join(w[first:w.index('?', first, last)])
+            if w[end + 1] == '{' or word in ('Text', 'Span', 'Spacer', 'EmptyView', 'Divider') or word in CONTROLS:
+                continue
+            yield word, guard
+
+
+def row_entries(path, source, hosts):
+    w = source.words
+    for start, _, name in regions(path, source, hosts):
+        if name not in hosts:
+            continue
+        block = start - 1
+        visibility = {}
+        if source.language == 'swift':
+            # A SwiftUI Button's label contains the whole row. Its action and menus are separate.
+            for i in source.direct(block):
+                if w[i] == 'let' and w[i + 2] == '=' and w[i + 4:i + 7] == ['.', 'isVisible', '(']:
+                    visibility[w[i + 1]] = ''.join(w[i + 3:source.ends[i + 6] + 1])
+                if w[i - 2:i + 1] == ['label', ':', '{']:
+                    block = i
+                    break
+        elif source.language == 'ets':
+            block = next((source.body(i) for i in source.direct(block) if w[i] == 'build'), block)
+        for view, guard in row_marks(source, block, visibility):
+            yield name, view, guard
+    if source.language == 'loom':
+        yield from loom.row_symbols(source, hosts)
 
 
 def snapshot(files, catalog, parse, discover):
@@ -657,8 +849,16 @@ def snapshot(files, catalog, parse, discover):
         platform = next((client for client, hosts in consumers.items() if path in hosts), None)
         try:
             source = parse(files[path], path.rsplit('.', 1)[1])
+            # Registered core shell hosts reject the broad verb-name exemption; ordinary discover
+            # pages keep it because their bodies are covered by the page policy/page_roots. Compute
+            # this before every language branch, including Loom, which otherwise `continue`s early.
+            strict = path in catalog.native_paths
+            if path in catalog.row_hosts:
+                for owner, view, guard in row_entries(path, source, set(catalog.row_hosts[path])):
+                    entries[path, catalog.location(path, owner), 'row mark', view, guard] += 1
             if source.language == 'loom':
-                for kind, name in loom.actions(source):
+                is_atomic = discovery.shell_atomic if strict else discovery.atomic
+                for kind, name in loom.actions(source, is_atomic=is_atomic):
                     entries[path, 'macos/screen/loom', kind, name, ''] += 1
                 continue
             if path in catalog.placements.values():
@@ -670,8 +870,12 @@ def snapshot(files, catalog, parse, discover):
                     else:
                         entries[path, 'default must be hidden', name, wire, ''] += 1
                 continue
-            for kind, name in display_edges(source):
-                entries[path, 'display', kind, name, ''] += 1
+            # display_edges guard managed shell/placement hosts against ordering and display-filter
+            # bypasses. Ordinary discovered pages are covered by page_actions/page policy; state and
+            # transport files must not be read as UI display collections.
+            if strict:
+                for kind, name in display_edges(source):
+                    entries[path, 'display', kind, name, ''] += 1
             if path == STATUS_MENU:
                 for _, target in status_menu_targets(source):
                     entries[path, 'display', 'menu target', target, ''] += 1
@@ -685,7 +889,7 @@ def snapshot(files, catalog, parse, discover):
                     continue
                 covered = end
                 inspected.update(range(start, end))
-                for surface, kind, name, binding in actions(path, source, start, end, scope):
+                for surface, kind, name, binding in actions(path, source, start, end, scope, strict=strict):
                     offer = ('harmony', 'overflow', binding) if surface in FILTERED else (path, surface, binding)
                     if (platform, binding) in hidden and offer not in offered:
                         offered.add(offer)
@@ -693,19 +897,28 @@ def snapshot(files, catalog, parse, discover):
                     location = catalog.location(path, scope)
                     entries[path, f'{location} {surface}', kind, name, binding] += 1
             if path in discover:
-                for surface, kind, name, binding in page_actions(source, inspected):
+                for surface, kind, name, binding in page_actions(source, inspected, strict=strict):
                     entries[path, surface, kind, name, binding] += 1
         except (IndexError, KeyError, ValueError, StopIteration) as error:
             raise ValueError(f'{path}: cannot verify native host: {error}') from error
     return entries
 
 
-def compare(base, head, catalog=None, discover=None):
+def compare(base, head, catalog=None, discover=None, *, moved=()):
     catalog = catalog or slots.local()
     # A binding-only change compares unchanged consumers with two different sets of defaults.
     parse = lru_cache(maxsize=None)(Source)
     if discover is None:
         discover = {p for p in base.keys() | head.keys() if slots.native_source(p) or discovery.loom_screen(p)}
+    for path in sorted(set(catalog.placements.values()).intersection(moved)):
+        # Hidden entries do not appear in the visible action count. Keep their local-to-wire bindings too.
+        language = path.rsplit('.', 1)[1]
+        try:
+            old, new = (Counter(placements(path, parse(files[path], language))) for files in (base, head))
+        except (IndexError, KeyError, ValueError, StopIteration) as error:
+            raise ValueError(f'{path}: cannot verify migrated header placements: {error}') from error
+        if not old or old != new:
+            return [f'{path}: migration changes header placement bindings']
     if base == head:
         # Validate the catalog anchors once even when the trees are identical.
         snapshot(base, catalog, parse, discover)
@@ -714,7 +927,8 @@ def compare(base, head, catalog=None, discover=None):
     before_entries = snapshot(base, catalog, parse, discover)
     added = after_entries - before_entries
     removed = before_entries - after_entries
-    failures = []
+    failures = [f'{path}: migration loses {kind} {name} {binding} in {scope}'
+                for path, scope, kind, name, binding in sorted(removed) if path in moved]
     for path in sorted((base.keys() & head.keys()) & (catalog.native_paths | discover)):
         if base[path] == head[path] or discovery.loom_screen(path):
             continue
@@ -727,16 +941,20 @@ def compare(base, head, catalog=None, discover=None):
             for row, target in new - old:
                 if row in changed:
                     failures.append(f'{path}: {row} changed menu target to {target}')
-        before = Counter(projections(path, parse(base[path], lang)))
-        after = Counter(projections(path, parse(head[path], lang)))
+        row_host = path in catalog.row_hosts
+        before = Counter(projections(path, parse(base[path], lang), row_host=row_host))
+        after = Counter(projections(path, parse(head[path], lang), row_host=row_host))
         for name, key in before - after:
             # A shared candidate filter can replace the per-group attachment checks.
             if name == 'inMore' and ('choice.placed filter', 'layout') in after - before:
                 continue
             failures.append(f'{path}: lost visibility or ordering source {name} {key[:80]}')
     for (path, scope, kind, name, binding), count in sorted(added.items()):
-        # Even a required operation cannot lose an existing placement binding.
-        if kind == 'null to JAction' and discovery.atomic(name):
+        # Even a required operation cannot lose an existing placement binding. Managed shell hosts
+        # only honour the narrow dismiss-only name set here too, so a renamed `onConfirm`/`onStop`
+        # cannot ride this display-edge suppression.
+        is_atomic = discovery.shell_atomic if path in catalog.native_paths else discovery.atomic
+        if kind == 'null to JAction' and is_atomic(name):
             if not any(p == path and k.endswith(' to JAction') and n == name for p, _, k, n, _ in removed):
                 continue
         if scope == 'page' and binding:
@@ -751,7 +969,7 @@ def compare(base, head, catalog=None, discover=None):
     return failures
 
 
-def check(change, catalog, discover=()):
+def check(change, catalog, discover=(), *, moved=()):
     touched = catalog.native_paths.intersection(change.touched) | set(discover)
     if not touched:
         return []
@@ -764,6 +982,8 @@ def check(change, catalog, discover=()):
             paths.add(placement)
     before = change.repo.blobs(change.base, sorted(paths))
     after = {**before, **change.as_merged(sorted(touched))}
+    for path in touched.intersection(moved):
+        before[path], after[path] = moved[path]
 
     def decode(blobs):
         for path, data in blobs.items():
@@ -771,4 +991,4 @@ def check(change, catalog, discover=()):
                 raise ValueError(f'{path}: resolve the merge conflict before checking native hosts')
         return {path: data.decode('utf-8') for path, data in blobs.items() if data is not None}
 
-    return compare(decode(before), decode(after), catalog, set(discover))
+    return compare(decode(before), decode(after), catalog, set(discover), moved=moved)

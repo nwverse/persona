@@ -220,6 +220,30 @@ func (m *Manifest) RepositoryHosts() []string {
 	return out
 }
 
+// DeploymentVerifiers are the manifest's contributions to deployment_verifiers that hold to the point's rules.
+func (m *Manifest) DeploymentVerifiers() []DeploymentVerifierItem {
+	var items []DeploymentVerifierItem
+	_ = json.Unmarshal(m.Contributes["deployment_verifiers"], &items)
+	var out []DeploymentVerifierItem
+	for _, it := range items {
+		if checkDeploymentVerifier(it) == nil {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// DeploymentVerifierScopes are the canonical (environment, host/repository) scope keys claimed by the manifest's
+// deployment_verifiers contributions, sorted and deduplicated.
+func (m *Manifest) DeploymentVerifierScopes() []string {
+	var out []string
+	for _, p := range m.DeploymentVerifiers() {
+		out = append(out, deploymentVerifierScopeKeys(p)...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // TextLookups are the manifest's contributions to text_lookup whose languages hold to the point's rules. An omitted
 // languages list means ["en"]; any other list claims nothing.
 func (m *Manifest) TextLookups() []TextLookupItem {
@@ -311,6 +335,13 @@ func (m *Manifest) Channels() []channel.Item {
 	return out
 }
 
+// TerminalSessions are the plugin's contributions to terminal_sessions (#16741).
+func (m *Manifest) TerminalSessions() []wire.TerminalSessionItem {
+	var out []wire.TerminalSessionItem
+	_ = json.Unmarshal(m.Contributes["terminal_sessions"], &out)
+	return out
+}
+
 // Contributions are the ids by extension point, the points this hub has only.
 func (m *Manifest) Contributions() map[string][]string {
 	out := map[string][]string{}
@@ -348,7 +379,7 @@ var catalogCategoryRules = []struct {
 	icon   string
 	points []string
 }{
-	{"channels", "channels", []string{"channel", "messaging", "notification_categories"}},
+	{"channels", "channels", []string{"channel", "messaging", "outbound", "notification_categories"}},
 	{"data", "archive", []string{"connectors", "inbox_scopes", "memory_sources"}},
 	{"apps", "byApp", []string{"ui", "web_surfaces", "track_kinds"}},
 	{skillsToolsCategory, "skills", []string{
@@ -359,7 +390,7 @@ var catalogCategoryRules = []struct {
 	{"models_engines", "model", []string{"providers", "model_channels", "agent_sources"}},
 	{"appearance", "lightMode", []string{"themes", "looks", "web_shells"}},
 	{"devices_infra", "machine", []string{
-		"iphone", "computer", "browser", "tunnels", "cloud_hosts", "secret_providers", "lark_token_providers", "repository_providers", "disk_offload",
+		"iphone", "computer", "browser", "terminal_sessions", "tunnels", "cloud_hosts", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "disk_offload",
 		"auth_relay",
 	}},
 	{"governance_ops", "diagnostics", []string{"error_reports", "quota", "usage"}},

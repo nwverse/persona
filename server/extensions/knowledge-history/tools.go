@@ -142,6 +142,16 @@ func (s *Driver) BusyElsewhere(data string) bool {
 	return ok && time.Since(lease.Heartbeat) < LeaseStale
 }
 
+func (s *Driver) reviewPlan(ctx context.Context, e Assets, p Plan, refreshed bool) (int, error) {
+	n, err := p.Review(refreshed)
+	if err == nil && n > 0 {
+		d := s.newRun(e.DataDir())
+		d.zone = e.Zone()
+		d.blocked(ctx, p.Source(), NewReason("plan_changed", "count", strconv.Itoa(n)))
+	}
+	return n, err
+}
+
 // historyPlanText refreshes the source's plan from its list (unless the import runs or is stopped) and lists it by
 // what the selection reads of each chat. An approval the selection now reads more than is taken back.
 func (s *Driver) historyPlanText(ctx context.Context, l Language, e Assets, src history.KBHistorySource) string {
@@ -156,6 +166,7 @@ func (s *Driver) historyPlanText(ctx context.Context, l Language, e Assets, src 
 	}
 	_, stopped := readStop(e)
 	status := readStatus(data)[src.Name]
+	before := p.ChatCount()
 	refreshed := false
 	switch {
 	case stopped:
@@ -178,10 +189,16 @@ func (s *Driver) historyPlanText(ctx context.Context, l Language, e Assets, src 
 			refreshed = true
 		}
 	}
-	sel := e.Selection()
-	n, err := p.Review(refreshed)
+	n, err := s.reviewPlan(ctx, e, p, refreshed)
+	if errors.Is(err, history.ErrHistorySelectionUnavailable) {
+		return l.T("assistant-kb_history.selection_unavailable")
+	}
 	if err != nil {
 		return l.T("assistant-kb_history.plan_unreadable", Args{"source": src.Name})
+	}
+	sel := e.Selection()
+	if sel.Stopgap() {
+		return l.T("assistant-kb_history.selection_unavailable")
 	}
 	if n > 0 {
 		notes = append(notes, l.T("assistant-kb_history.plan_changed", Args{"count": n}))
@@ -195,6 +212,9 @@ func (s *Driver) historyPlanText(ctx context.Context, l Language, e Assets, src 
 		"generated": p.GeneratedAt().In(loc).Format("2006-01-02 15:04")}))
 	b.WriteString("\n")
 	if approved := p.ApprovedAt(); approved != nil {
+		if added := p.ChatCount() - before; added > 0 {
+			_ = appendLog(data, e.Zone(), logLine{At: time.Now(), Source: src.Name, Event: "plan_expanded", New: added})
+		}
 		b.WriteString(l.T("assistant-kb_history.plan_approved", Args{"at": approved.In(loc).Format("2006-01-02 15:04")}))
 	} else {
 		b.WriteString(l.T("assistant-kb_history.plan_not_approved"))
@@ -450,7 +470,9 @@ func (s *Driver) historySetItems(ctx context.Context, l Language, e Assets, src 
 		}
 	}
 	// The engine reads the stored document: what it reads now decides whether the approval still holds.
-	if n, err := p.Review(false); err != nil {
+	if n, err := s.reviewPlan(ctx, e, p, false); errors.Is(err, history.ErrHistorySelectionUnavailable) {
+		return l.T("assistant-kb_history.selection_unavailable"), nil
+	} else if err != nil {
 		return "", err
 	} else if n > 0 {
 		out = append(out, l.T("assistant-kb_history.set_revoked"))
@@ -521,7 +543,7 @@ func (s *Driver) historyResume(ctx context.Context, l Language, e Assets, src hi
 			_ = lock.beat(now, src.Name)
 			func() {
 				defer lock.release()
-				requeued, err = requeueDeferredChats(e, src.Name, p, sel, now)
+				requeued, err = requeueDeferredChats(e, src.Name, p, sel, now, src.DeferChats...)
 				if err == nil && observed.RequeueDeferred {
 					err = updateStatus(data, src.Name, func(st *sourceStatus) { st.acknowledgeRequeue(observed) })
 				}
@@ -534,6 +556,7 @@ func (s *Driver) historyResume(ctx context.Context, l Language, e Assets, src hi
 	if err := e.RemoveStop(); err != nil {
 		return "", err
 	}
+	s.alerts.clear(data, src.Name)
 	changeStatus(data, src.Name, func(st *sourceStatus) {
 		// slow: the slowest pace for two hours from the first call (it may come later: a quiet period, a rest).
 		st.SlowUntil, st.SlowPending = time.Time{}, slow
@@ -543,7 +566,7 @@ func (s *Driver) historyResume(ctx context.Context, l Language, e Assets, src hi
 		if st.LocalPace != nil {
 			st.LocalPace.PausedSince = time.Time{}
 		}
-		if st.State == "stopped" || (requeued > 0 && st.State == "deferred") {
+		if st.State == "stopped" || st.State == "not_approved" || st.State == "no_plan" || st.State == "plan_unreadable" || (requeued > 0 && st.State == "deferred") {
 			st.State = "idle"
 		}
 	})
@@ -569,13 +592,13 @@ func (s *Driver) historyResume(ctx context.Context, l Language, e Assets, src hi
 }
 
 // requeueDeferredChats returns deferred conversations of the approved plan to running with the read/write counters intact. Only a deferred state whose saved plan still covers what the
-// selection reads now is requeued; a widened selection already starts over on its own.
-func requeueDeferredChats(e Assets, source string, p Plan, sel Rules, now time.Time) (int, error) {
-	released, err := releaseDeferredChats(context.Background(), e, source, p, sel, now)
+// selection reads now (and is not currently listed in defer_chats) is requeued; a widened selection already starts over on its own.
+func requeueDeferredChats(e Assets, source string, p Plan, sel Rules, now time.Time, deferChats ...string) (int, error) {
+	released, err := releaseDeferredChats(context.Background(), e, source, p, sel, now, normalizeChatList(deferChats))
 	return len(released), err
 }
 
-func releaseDeferredChats(ctx context.Context, e Assets, source string, p Plan, sel Rules, now time.Time) ([]historyWork, error) {
+func releaseDeferredChats(ctx context.Context, e Assets, source string, p Plan, sel Rules, now time.Time, deferChats []string) ([]historyWork, error) {
 	var released []historyWork
 	key, err := logKey(e.DataDir())
 	if err != nil {
@@ -585,6 +608,9 @@ func releaseDeferredChats(ctx context.Context, e Assets, source string, p Plan, 
 	for _, r := range planReading(p, sel) {
 		if err := ctx.Err(); err != nil {
 			return released, err
+		}
+		if matchesChatList(deferChats, r.chat.ID) {
+			continue
 		}
 		id := archiveID(r.chat.FiledAs, r.chat.ID)
 		st, ok, err := e.HistoryState(id)
@@ -604,7 +630,7 @@ func releaseDeferredChats(ctx context.Context, e Assets, source string, p Plan, 
 			return released, err
 		}
 		d.recordChatProgress(r.chat.FiledAs, r.chat.ID, st)
-		released = append(released, historyWork{chat: r.chat, id: id, need: r.need})
+		released = append(released, queued(historyWork{chat: r.chat, id: id, need: r.need}, st, false))
 	}
 	return released, nil
 }

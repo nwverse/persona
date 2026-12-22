@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -24,6 +25,10 @@ func (n *Node) assistantAgent(ctx context.Context, launcher string) (string, err
 	switch launcher {
 	case "claude", traexAgent:
 		return launcher, nil
+	case cursorAgent:
+		if n.cursorAssistantCapable() {
+			return cursorAgent, nil
+		}
 	}
 	if n.assistantRuntime(launcher) != nil {
 		return assistantOnRuntime, nil
@@ -35,9 +40,9 @@ func (n *Node) assistantAgent(ctx context.Context, launcher string) (string, err
 	if _, ok := n.codexArgv(launcher); ok {
 		return "codex", nil
 	}
-	d := n.launcherProbeCached(ctx, launcher)
-	if err := ctx.Err(); err != nil {
-		return "", fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %w", launcher, err)
+	d, err := n.launcherProbeCached(ctx, launcher)
+	if err != nil { // the caller's or the probe's: one that ran out of time sent nothing, a coded, retryable refusal
+		return "", nodekit.PreparationFailed(fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %w", launcher, err))
 	}
 	if d.Error != "" {
 		return "", fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %s", launcher, d.Error)
@@ -66,6 +71,12 @@ func (n *Node) assistantResumeLauncher(ctx context.Context, id, launcher string,
 		return launcher, false, nil // explicit adapter picks must be refused, not silently replaced
 	}
 	if n.runtimeAssistant(id) {
+		if n.isCursorACPSession(id) || st.Launcher == cursorAgent {
+			if !n.cursorAssistantLauncher(launcher) {
+				return "", true, nil
+			}
+			return launcher, false, nil
+		}
 		if n.assistantRuntime(launcher) == nil {
 			return "", true, nil
 		}
@@ -97,10 +108,13 @@ func (n *Node) assistantResumeLauncher(ctx context.Context, id, launcher string,
 // conversationAgent preserves the engine that owns a conversation across a cold resume.
 func (n *Node) conversationAgent(id string) string {
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p != nil {
 		return p.agent
+	}
+	if n.isCursorACPSession(id) {
+		return cursorAgent
 	}
 	path := n.transcriptPath(id)
 	rollout := strings.HasPrefix(filepath.Base(path), "rollout-")

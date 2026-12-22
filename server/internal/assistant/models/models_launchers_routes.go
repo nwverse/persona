@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
+	"github.com/nwverse/persona/server/internal/assistant/models/fallback"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -168,6 +169,12 @@ func (c *Component) LauncherRoutes() {
 					d := c.presetDisplayName(ctx, in.Preset, n)
 					in.DisplayName = &d
 				}
+			} else if in.Kind == proto.KindFallback {
+				in.Name, n = customLauncherName(display, "fallback", taken)
+				if display == "" {
+					d := numberedName("Fallback", n)
+					in.DisplayName = &d
+				}
 			} else {
 				// Without a preset (launcher_auto_name, #5029): named after the display name, else after the gateway's
 				// host, which then is the display name too.
@@ -178,6 +185,10 @@ func (c *Component) LauncherRoutes() {
 					in.DisplayName = &d
 				}
 			}
+		}
+		if in.Kind == proto.KindFallback && in.Fallbacks == nil {
+			empty := []proto.FallbackTarget{}
+			in.Fallbacks = &empty
 		}
 		if err := in.Check(); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -202,7 +213,7 @@ func (c *Component) LauncherRoutes() {
 		l, err := c.SaveLauncher(ctx, in, nil)
 		if err != nil {
 			status := http.StatusInternalServerError
-			if errors.Is(err, ErrAPITransport) || errors.Is(err, ErrChatTransport) || errors.Is(err, errChatLaunchSettings) || errors.Is(err, errRuntimeHeaders) || errors.Is(err, errScopeEmpty) {
+			if errors.Is(err, ErrAPITransport) || errors.Is(err, ErrChatTransport) || errors.Is(err, errChatLaunchSettings) || errors.Is(err, errRuntimeHeaders) || errors.Is(err, errScopeEmpty) || errors.Is(err, fallback.ErrValidation) {
 				status = http.StatusBadRequest
 			}
 			apierr.Write(w, status, err)
@@ -235,14 +246,21 @@ func (c *Component) LauncherRoutes() {
 				break
 			}
 		}
-		if old != nil && in.Agent == "" && in.Kind != "api" {
+		if old != nil && old.Kind == proto.KindFallback && in.Kind == "" {
+			in.Kind = proto.KindFallback
+		}
+		if old != nil && in.Agent == "" && in.Kind != "api" && in.Kind != proto.KindFallback {
 			in.Agent = old.Agent
 		}
-		if old == nil && in.DefaultPermissionMode != nil && c.isCursorLauncher(r.Context(), in.Name) {
-			mode, err := c.SetCursorDefaultPermissionMode(r.Context(), *in.DefaultPermissionMode)
-			if err != nil {
-				apierr.Write(w, http.StatusBadRequest, err)
-				return
+		if old == nil && (in.DefaultPermissionMode != nil || !in.hasManagedPayload()) && c.isCursorLauncher(r.Context(), in.Name) {
+			mode := c.CursorDefaultPermissionMode(r.Context())
+			if in.DefaultPermissionMode != nil {
+				var err error
+				mode, err = c.SetCursorDefaultPermissionMode(r.Context(), *in.DefaultPermissionMode)
+				if err != nil {
+					apierr.Write(w, http.StatusBadRequest, err)
+					return
+				}
 			}
 			views := c.LauncherViewsFrom(r.Context(), c.ZshrcLaunchers(r.Context(), false), stored)
 			for _, v := range views {
@@ -281,8 +299,11 @@ func (c *Component) LauncherRoutes() {
 		}
 		saved, err := c.SaveLauncher(r.Context(), in, old)
 		if err != nil {
+			if c.writeTriageError(r.Context(), w, err) {
+				return
+			}
 			status := http.StatusInternalServerError
-			if errors.Is(err, errChatProtocolChange) || errors.Is(err, ErrAPITransport) || errors.Is(err, ErrChatTransport) || errors.Is(err, errChatLaunchSettings) || errors.Is(err, errRuntimeHeaders) || errors.Is(err, errScopeEmpty) {
+			if errors.Is(err, errChatProtocolChange) || errors.Is(err, ErrAPITransport) || errors.Is(err, ErrChatTransport) || errors.Is(err, errChatLaunchSettings) || errors.Is(err, errRuntimeHeaders) || errors.Is(err, errScopeEmpty) || errors.Is(err, fallback.ErrValidation) {
 				status = http.StatusBadRequest
 			}
 			apierr.Write(w, status, err)
@@ -328,17 +349,16 @@ func (c *Component) LauncherRoutes() {
 			return
 		}
 		// an rc-file launcher, or plain claude (#4384): hidden in Persona, the file is not touched; a start that names it,
-		// or a default that runs it, still runs it. Under the lock, like an import's hiding and a restore.
-		hidden, err := c.readHiddenLaunchers(ctx)
-		if err == nil && !slices.Contains(hidden, name) {
-			err = c.PutSetting(ctx, LaunchersHiddenKey, append(hidden, name))
-		}
+		// or a default that runs it, still runs it. The shared writer takes the same lock as imports and restores.
 		c.models.Mu.Unlock()
-		if err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
+		if err := c.updateHiddenLauncher(ctx, name, true); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errHiddenLauncherName) {
+				status = http.StatusBadRequest
+			}
+			apierr.Write(w, status, err)
 			return
 		}
-		c.InvalidateLauncherListCache("")
 		apierr.WriteJSON(w, map[string]any{"ok": true, "hidden": true})
 	})
 	// "Test": one real request through the launcher on a machine (default: the assistant's).
@@ -352,8 +372,8 @@ func (c *Component) LauncherRoutes() {
 		defer cancel()
 		provider := ModelProvider{ID: LauncherProvider(name), Kind: "launcher"}
 		for _, l := range c.StoredLaunchers(ctx) {
-			if l.Name == name && l.Kind == "api" {
-				provider.Kind, provider.Model = "api", l.Model
+			if l.Name == name && (l.Kind == "api" || l.Kind == proto.KindFallback) {
+				provider.Kind, provider.Model = l.Kind, l.Model
 				break
 			}
 		}
@@ -401,18 +421,14 @@ func (c *Component) LauncherRoutes() {
 		apierr.WriteJSON(w, map[string]any{"uses": append([]string{}, uses...)})
 	})
 	c.host.Handle("POST /api/v1/launchers/{name}/restore", func(w http.ResponseWriter, r *http.Request) {
-		ctx, name := r.Context(), r.PathValue("name")
-		c.models.Mu.Lock() // launchers.hidden changes one at a time (the import, hiding, restoring)
-		hidden, err := c.readHiddenLaunchers(ctx)
-		if err == nil {
-			err = c.PutSetting(ctx, LaunchersHiddenKey, slices.DeleteFunc(hidden, func(n string) bool { return n == name }))
-		}
-		c.models.Mu.Unlock()
-		if err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
+		if err := c.updateHiddenLauncher(r.Context(), r.PathValue("name"), false); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errHiddenLauncherName) {
+				status = http.StatusBadRequest
+			}
+			apierr.Write(w, status, err)
 			return
 		}
-		c.InvalidateLauncherListCache("")
 		apierr.WriteJSON(w, map[string]any{"ok": true})
 	})
 }
@@ -614,8 +630,8 @@ func (c *Component) MachineLauncherRoutes() {
 		switch purpose {
 		case "assistant", PurposeSupervise:
 			if !d.ExternalInventory {
-				// Leave a short window for own-service checks even when the shell uses its full sync timeout.
-				ctx = context.WithValue(ctx, PickerDiscoveryDeadline{}, time.Now().Add(LauncherSyncTimeout+time.Second))
+				// Own-service checks keep a slack past the shell's full sync timeout and the node's held list's slack.
+				ctx = context.WithValue(ctx, PickerDiscoveryDeadline{}, time.Now().Add(LauncherSyncTimeout+2*PickerSlack()))
 			}
 			all, list, unavailable, err = c.AssistantPickerLaunchers(ctx, d, refresh, c.host.RequestLang(r))
 		case "task":
@@ -804,6 +820,7 @@ func (c *Component) pickMachine(ctx context.Context, has []string, want string) 
 // launcher (pickMachine), and the answer says which. Other providers have no list to ask for: a plugin's comes with
 // it, an API connection has none.
 func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
+	extension := r.Header.Get(assistantwire.RoleHeader) == roleExtension
 	ctx, cancel := context.WithTimeout(r.Context(), 70*time.Second)
 	defer cancel()
 	// pickMachine chooses the node to query from a live inventory. WithRequestDeviceMemo also enables WithSettingsMemo.
@@ -852,14 +869,26 @@ func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 			has = append(has, d.ID)
 		}
 	}
-	machine, ok := c.pickMachine(ctx, has, r.URL.Query().Get("machine"))
+	wantMachine := r.URL.Query().Get("machine")
+	if extension {
+		wantMachine = "" // The extension gets the default online reader, never a machine of its choosing.
+	}
+	machine, ok := c.pickMachine(ctx, has, wantMachine)
 	if !ok {
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("assistant-models_launchers.err_all_offline"))
 		return
 	}
 	res, err := c.AskLauncherModels(ctx, machine, name, r.URL.Query().Get("refresh") == "1")
 	if err != nil {
+		if extension {
+			writeExtensionModelCatalogError(w, http.StatusBadGateway)
+			return
+		}
 		writeLauncherModelsErr(w, err)
+		return
+	}
+	if extension {
+		apierr.WriteJSON(w, providerModelsForExtension(res))
 		return
 	}
 	apierr.WriteJSON(w, struct {

@@ -26,30 +26,12 @@ import (
 // The channels' pipeline end to end (the hub's transport, the bus, the assistant) is the hub's channels_test.go and
 // bots_test.go; these are the assistant's own parts.
 
-func TestBotStepAndStripContext(t *testing.T) {
+func TestBotStep(t *testing.T) {
 	if s := turnread.BotStep("", proto.Item{Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"go test ./...\nmore"}`)}); s != "运行 `go test ./...`" {
 		t.Fatalf("bash step %q", s)
 	}
 	if s := turnread.BotStep("", proto.Item{Kind: proto.KindText}); s != "" {
 		t.Fatalf("text step %q", s)
-	}
-	in := "<persona-context kind=\"context\" title=\"x\" url=\"\">\n快照\n</persona-context>\n真正的问题"
-	if got := stripContext(in); got != "真正的问题" {
-		t.Fatalf("strip %q", got)
-	}
-	for in, want := range map[string]string{
-		"<persona-context kind=\"context\" title=\"x\" url=\"\">\n快照\n</persona-context>\n真正的问题":                                      "真正的问题",
-		"<persona-context>\n快照\n</persona-context>\n<persona-context kind=\"doc\">文档</persona-context>\n问题":                           "问题",
-		"问题\n<persona-context kind=\"context\">\n被截断":                                                                                 "问题",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 <persona-context> 标签\n</persona-context>\n\n修":                         "修",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 <persona-context>x</persona-context>\n</persona-context>\n\n修":         "修",
-		"<persona-context kind=\"quote\" title=\"Persona\">\n含 &lt;persona-context> 和 &lt;/persona-context>\n</persona-context>\n\n修": "修",
-		"请修 <persona-context> 标签问题": "请修 <persona-context> 标签问题",
-		"<persona-context> 标签裸露，修":  "<persona-context> 标签裸露，修",
-	} {
-		if got := stripContext(in); got != want {
-			t.Fatalf("strip %q = %q, want %q", in, got, want)
-		}
 	}
 }
 
@@ -850,46 +832,6 @@ func TestFeishuPushIsLaidOutAndWhole(t *testing.T) {
 	}
 	if got := s.larkModule().Route("om_card", ""); got.Kind != targetPersona || got.SessionID != "m1" {
 		t.Fatalf("thread %+v", got)
-	}
-}
-
-// What the progress card is drawn from (the lark module draws it): the open calls and their age, the counters, the
-// subagents' tasks, each as noted from the items as they come (liveNote) and within its bounds.
-func TestRunProgressViewsTheLiveNotes(t *testing.T) {
-	t0 := time.Date(2026, 11, 6, 10, 0, 0, 0, time.UTC)
-	use := func(id, name, in string, ts time.Time) proto.Item {
-		return proto.Item{Kind: proto.KindToolUse, ToolUseID: id, ToolName: name, ToolInput: json.RawMessage(in), TS: ts}
-	}
-	res := func(id string) proto.Item { return proto.Item{Kind: proto.KindToolResult, ToolUseID: id} }
-	p := &chanLive{}
-	for _, it := range []proto.Item{
-		use("1", "Bash", `{"command":"a"}`, t0.Add(-time.Minute)), use("2", "Bash", `{"command":"b"}`, t0.Add(-time.Minute)),
-		use("3", "Read", `{"file_path":"/x/c.go"}`, t0.Add(-5*time.Second)), res("2"), use("4", "Read", `{"file_path":"/x/c.go"}`, t0), res("4"),
-		use("5", "Edit", `{"file_path":"/a.go"}`, t0), res("5"), use("6", "Task", `{"description":"查 *日志*","subagent_type":"Explore"}`, t0),
-		use("7", "Agent", `{"description":"写测试"}`, t0), res("6"),
-		use("8", "Bash", `{"command":"ls"}`, time.Time{}),
-	} {
-		p.liveNote("", it, t0)
-	}
-	v := p.progress(t0)
-	if v.Now != t0 || v.Calls != 8 || v.Read != 1 || v.Edited != 1 || v.SubsMore != 0 {
-		t.Fatalf("view %+v", v)
-	}
-	if n := len(v.Open); n != 4 || v.Open[0].Step != "运行 `a`" || !v.Open[0].Since.Equal(t0.Add(-time.Minute)) || v.Open[1].Step != "读 `c.go`" ||
-		!v.Open[1].Since.Equal(t0.Add(-5*time.Second)) || v.Open[3].Step != "运行 `ls`" || !v.Open[3].Since.Equal(t0) {
-		t.Fatalf("open %+v", v.Open)
-	}
-	if len(v.Subs) != 2 || v.Subs[0] != (assistantwire.RunSubtask{Desc: "查 *日志*", Kind: "Explore", Done: true}) || v.Subs[1].Desc != "写测试" || v.Subs[1].Done {
-		t.Fatalf("subs %+v", v.Subs)
-	}
-	if empty := (*chanLive)(nil).progress(t0); empty.Calls != 0 || len(empty.Open) != 0 || empty.Now != t0 {
-		t.Fatalf("a run with no notes: %+v", empty)
-	}
-	for i := range 60 {
-		p.liveNote("", proto.Item{Kind: proto.KindToolUse, ToolUseID: fmt.Sprint("t", i), ToolName: "Task", ToolInput: json.RawMessage(fmt.Sprintf(`{"description":"t%d"}`, i))}, t0)
-	}
-	if v := p.progress(t0); len(v.Subs) != liveSubsMost || v.SubsMore != 12 || len(v.Open) != liveOpenMost || v.Subs[len(v.Subs)-1].Desc != "t59" {
-		t.Fatalf("bounds: %d subs, %d more, %d open", len(v.Subs), v.SubsMore, len(v.Open))
 	}
 }
 

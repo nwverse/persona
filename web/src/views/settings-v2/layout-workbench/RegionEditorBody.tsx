@@ -2,6 +2,7 @@
 import { useState } from "react";
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/icons";
+import { MESSAGE_BACKGROUND_ACTIVITY } from "../../chat/message-process-blocks-placements";
 import { supportsWorkbenchReorder, type ResolvedWorkbenchItem, type ResolvedWorkbenchRegion } from "../interface-layout-model";
 import {
   EntryDestinationPicker,
@@ -21,11 +22,15 @@ import {
   visibilityModesFor,
 } from "./workbenchFormatters";
 
+const EMPTY_RETAINED_IDS: ReadonlySet<string> = new Set();
+
 export interface RegionEditorBodyProps {
   resolved: ResolvedWorkbenchRegion;
   compact: boolean;
   onlyHidden?: boolean;
   controller: WorkbenchController;
+  externalRetainedItemIds?: ReadonlySet<string>;
+  onFilterInteraction?: (regionId: string) => void;
 }
 
 export function visibleRegionVariants({ region, variant, offeredVariants }: ResolvedWorkbenchRegion) {
@@ -99,20 +104,22 @@ export function RegionEditorBody({
   compact,
   onlyHidden = false,
   controller,
+  externalRetainedItemIds,
+  onFilterInteraction,
 }: RegionEditorBodyProps) {
-  const { navigation, layout, sidebar, status, edits } = controller;
+  const { navigation, layout, sidebar, status, adoption, overallAdoption, edits } = controller;
   const { deckFilter, setDeckFilter, focusedItemId, syncCanvasToRegion, jumpToManagement } = navigation;
   const { assistantName } = layout;
   const { canWritePlacements, canResetEntry } = status;
   const {
-    handleVisibilityChange,
-    handleEntryDestinationChange,
-    handleEntryVariantChange,
-    handleResetEntry,
+    handleVisibilityChange: commitVisibilityChange,
+    handleEntryDestinationChange: commitEntryDestinationChange,
+    handleEntryVariantChange: commitEntryVariantChange,
+    handleResetEntry: commitResetEntry,
     handleReorder,
     handleMoveItem,
-    handleVariantChange,
-    handleOverviewVisibilityChange,
+    handleVariantChange: commitVariantChange,
+    handleOverviewVisibilityChange: commitOverviewVisibilityChange,
     handleOverviewReorder,
     handleOverviewMoveItem,
   } = edits;
@@ -122,10 +129,86 @@ export function RegionEditorBody({
 
   const { region, items, variant, offeredVariants } = resolved;
   const variants = visibleRegionVariants(resolved);
+  const adoptionPlan = !onlyHidden ? adoption.plansByRegion.get(region.id) : undefined;
+  const canShowAdoptionBanner = Boolean(
+    adoptionPlan &&
+    adoptionPlan.safeCount > 0 &&
+    layout.publicWritable &&
+    !overallAdoption?.dismissed,
+  );
 
   const hiddenCount = items.filter((e) => e.visibility === "hidden").length;
   const showOnlyHidden = onlyHidden || (compact && deckFilter === "hidden");
-  const visibleItems = showOnlyHidden ? items.filter((e) => e.visibility === "hidden") : items;
+
+  // Retain entries edited during an active Hidden filter session so switching an item back to
+  // visible/more never causes the row to disappear mid-interaction; resets on filter/region/scope change.
+  const filterSessionKey = `${showOnlyHidden ? "hidden" : "all"}\0${region.id}\0${layout.effectiveScope ?? ""}`;
+  const [retainedState, setRetainedState] = useState<{ key: string; ids: ReadonlySet<string> }>({
+    key: filterSessionKey,
+    ids: EMPTY_RETAINED_IDS,
+  });
+  if (retainedState.key !== filterSessionKey) {
+    setRetainedState({ key: filterSessionKey, ids: EMPTY_RETAINED_IDS });
+  }
+  const retainedInFilterIds = retainedState.key === filterSessionKey ? retainedState.ids : EMPTY_RETAINED_IDS;
+
+  const recordRowInteraction = (itemId: string) => {
+    onFilterInteraction?.(region.id);
+    if (!showOnlyHidden) return;
+    setRetainedState((prev) => {
+      const base = prev.key === filterSessionKey ? prev.ids : EMPTY_RETAINED_IDS;
+      if (base.has(itemId)) return prev.key === filterSessionKey ? prev : { key: filterSessionKey, ids: base };
+      const next = new Set(base);
+      next.add(itemId);
+      return { key: filterSessionKey, ids: next };
+    });
+  };
+
+  const handleVisibilityChange: typeof commitVisibilityChange = (r, entry, mode) => {
+    recordRowInteraction(entry.item.id);
+    commitVisibilityChange(r, entry, mode);
+  };
+  const handleEntryDestinationChange: typeof commitEntryDestinationChange = (r, entry, dest) => {
+    recordRowInteraction(entry.item.id);
+    commitEntryDestinationChange(r, entry, dest);
+  };
+  const handleEntryVariantChange: typeof commitEntryVariantChange = (r, entry, variantId) => {
+    recordRowInteraction(entry.item.id);
+    commitEntryVariantChange(r, entry, variantId);
+  };
+  const handleResetEntry: typeof commitResetEntry = (r, entry) => {
+    recordRowInteraction(entry.item.id);
+    commitResetEntry(r, entry);
+  };
+  const handleOverviewVisibilityChange: typeof commitOverviewVisibilityChange = (itemId, mode) => {
+    recordRowInteraction(itemId);
+    commitOverviewVisibilityChange(itemId, mode);
+  };
+  const handleVariantChange: typeof commitVariantChange = (r, id) => {
+    onFilterInteraction?.(region.id);
+    commitVariantChange(r, id);
+  };
+  const stepperController: WorkbenchController = onFilterInteraction
+    ? {
+        ...controller,
+        edits: {
+          ...controller.edits,
+          handleLimitChange: (r, next) => {
+            onFilterInteraction(region.id);
+            controller.edits.handleLimitChange(r, next);
+          },
+        },
+      }
+    : controller;
+
+  const visibleItems = showOnlyHidden
+    ? items.filter(
+        (e) =>
+          e.visibility === "hidden" ||
+          retainedInFilterIds.has(e.item.id) ||
+          Boolean(externalRetainedItemIds?.has(e.item.id)),
+      )
+    : items;
 
   const isOverviewCards = region.containerKind === "overview_cards";
   const supportsReorder = supportsWorkbenchReorder(region.id);
@@ -140,7 +223,7 @@ export function RegionEditorBody({
     const isAdoptable = source === "adoptable";
     const isDraggable = isOverviewCards
       ? items.length > 1
-      : supportsReorder && (isLive || isAdoptable) && canWritePlacements && reorderableCount > 1;
+      : supportsReorder && item.id !== MESSAGE_BACKGROUND_ACTIVITY && (isLive || isAdoptable) && canWritePlacements && reorderableCount > 1;
     const isDragging = dragId === item.id;
     const dropPos = dropTarget?.id === item.id ? dropTarget.pos : undefined;
     const canEditRow = isOverviewCards ? true : canWritePlacements && (isLive || isAdoptable);
@@ -432,7 +515,7 @@ export function RegionEditorBody({
                     else handleVisibilityChange(region, entry, mode);
                   }}
                 >
-                  {visibilityLabelFor(region, mode)}
+                  {visibilityLabelFor(region, mode, item.id)}
                 </button>
               ))}
             </div>
@@ -460,6 +543,59 @@ export function RegionEditorBody({
 
   return (
     <>
+      {/* Restrained single-region grouped recommendation update banner (shown only when safe updates exist and version is not dismissed) */}
+      {canShowAdoptionBanner && adoptionPlan && (
+        <div
+          className="uil-adopt-banner"
+          data-testid="uil-region-adopt-banner"
+          data-adopt-region={region.id}
+        >
+          <div className="uil-adopt-banner-copy">
+            <Icon name="spark" size={13} stroke={1.9} className="shrink-0 text-accent-ink" />
+            <div className="uil-adopt-banner-text">
+              <span className="uil-adopt-banner-title">
+                {t("settings-ui-layout.adopt_banner_title", { count: adoptionPlan.changes.length })}
+              </span>
+              <span className="uil-adopt-banner-meta">
+                {adoptionPlan.safeCount > 0 && (
+                  <span>{t("settings-ui-layout.adopt_banner_safe", { count: adoptionPlan.safeCount })}</span>
+                )}
+                {adoptionPlan.safeCount > 0 && adoptionPlan.overrideCount > 0 && (
+                  <span aria-hidden="true">·</span>
+                )}
+                {adoptionPlan.overrideCount > 0 && (
+                  <span>{t("settings-ui-layout.adopt_banner_custom_kept", { count: adoptionPlan.overrideCount })}</span>
+                )}
+              </span>
+            </div>
+          </div>
+          <div className="uil-adopt-banner-actions">
+            <button
+              type="button"
+              className="uil-adopt-review-btn"
+              data-testid="uil-region-adopt-trigger"
+              data-adopt-trigger={region.id}
+              disabled={!canWritePlacements || status.busy}
+              onClick={() => adoption.expand(region.id)}
+            >
+              {t("settings-ui-layout.adopt_review_btn")}
+            </button>
+            {overallAdoption?.dismiss && (
+              <button
+                type="button"
+                className="uil-subtle-btn uil-adopt-dismiss-btn"
+                data-testid="uil-region-adopt-dismiss"
+                data-adopt-dismiss={region.id}
+                disabled={status.busy}
+                onClick={overallAdoption.dismiss}
+              >
+                {t("settings-ui-layout.overall_adopt_dismiss_btn")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Compact 1-row visual style thumbnails */}
       {!onlyHidden && variants.length > 0 && (
         <div
@@ -499,7 +635,7 @@ export function RegionEditorBody({
       {!onlyHidden && region.limitConfig && (
         <div className="uil-limit-row" data-testid={compact ? "uil-limit-control" : `uil-limit-${region.id}`}>
           <span className="uil-limit-row-label">{t(region.limitConfig.labelKey)}</span>
-          <RegionLimitStepper resolved={resolved} controller={controller} />
+          <RegionLimitStepper resolved={resolved} controller={stepperController} />
         </div>
       )}
 
@@ -556,89 +692,9 @@ export function RegionEditorBody({
             {visibleItems.length === 0 ? (
               <p className="uil-empty-note">{t("settings-ui-layout.filter_empty")}</p>
             ) : (
-              (() => {
-                const hasSlotSections =
-                  !showOnlyHidden &&
-                  region.containerKind === "ordered_with_more" &&
-                  visibleItems.some((e) => (e.entryChoices?.slots?.length ?? 0) > 0);
-                const hasOverflowSections =
-                  !showOnlyHidden &&
-                  region.containerKind === "ordered_with_more" &&
-                  visibleItems.some((e) => e.visibility === "more" || e.item.defaultVisibility === "more");
-
-                if (!hasSlotSections && !hasOverflowSections) {
-                  return (
-                    <div className="uil-linear-list" role="list">
-                      {visibleItems.map(renderActionRow)}
-                    </div>
-                  );
-                }
-
-                if (hasSlotSections) {
-                  const inComposerList: ResolvedWorkbenchItem[] = [];
-                  const bottomBarList: ResolvedWorkbenchItem[] = [];
-                  const moreList: ResolvedWorkbenchItem[] = [];
-                  const hiddenList: ResolvedWorkbenchItem[] = [];
-                  for (const entry of visibleItems) {
-                    if (entry.visibility === "more") moreList.push(entry);
-                    else if (entry.visibility === "hidden") hiddenList.push(entry);
-                    else if (entry.slot === "bottom-bar") bottomBarList.push(entry);
-                    else inComposerList.push(entry);
-                  }
-                  const slotSections = [
-                    { key: "in-composer", label: t("settings-ui-layout.dest_in_composer"), items: inComposerList },
-                    { key: "bottom-bar", label: t("settings-ui-layout.dest_bottom_bar"), items: bottomBarList },
-                    { key: "more", label: t("settings-ui-layout.dest_in_plus"), items: moreList },
-                    { key: "hidden", label: t("settings-ui-layout.section_hidden"), items: hiddenList },
-                  ].filter((sec) => sec.items.length > 0);
-
-                  return (
-                    <div className="uil-nav-groups" data-testid="uil-action-sections">
-                      {slotSections.map((sec) => (
-                        <div key={sec.key} className="uil-nav-group-sec" data-action-section={sec.key}>
-                          <div className="uil-nav-group-head">
-                            <span className="uil-nav-group-name">{sec.label}</span>
-                            <span className="uil-nav-group-count">{sec.items.length}</span>
-                          </div>
-                          <div className="uil-linear-list" role="list">
-                            {sec.items.map(renderActionRow)}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  );
-                }
-
-                const pinnedList: ResolvedWorkbenchItem[] = [];
-                const moreList: ResolvedWorkbenchItem[] = [];
-                const hiddenList: ResolvedWorkbenchItem[] = [];
-                for (const entry of visibleItems) {
-                  if (entry.visibility === "pinned") pinnedList.push(entry);
-                  else if (entry.visibility === "more") moreList.push(entry);
-                  else hiddenList.push(entry);
-                }
-                const sections = [
-                  { key: "pinned", label: t("settings-ui-layout.section_exposed"), items: pinnedList },
-                  { key: "more", label: t("settings-ui-layout.section_in_more"), items: moreList },
-                  { key: "hidden", label: t("settings-ui-layout.section_hidden"), items: hiddenList },
-                ].filter((sec) => sec.items.length > 0);
-
-                return (
-                  <div className="uil-nav-groups" data-testid="uil-action-sections">
-                    {sections.map((sec) => (
-                      <div key={sec.key} className="uil-nav-group-sec" data-action-section={sec.key}>
-                        <div className="uil-nav-group-head">
-                          <span className="uil-nav-group-name">{sec.label}</span>
-                          <span className="uil-nav-group-count">{sec.items.length}</span>
-                        </div>
-                        <div className="uil-linear-list" role="list">
-                          {sec.items.map(renderActionRow)}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                );
-              })()
+              <div className="uil-linear-list" role="list">
+                {visibleItems.map(renderActionRow)}
+              </div>
             )}
           </div>
         )

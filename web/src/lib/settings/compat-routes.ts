@@ -5,7 +5,7 @@ import { decodeURIComponentSafe } from "../uri";
 
 export const SETTINGS_CATEGORY_GROUPS = {
   preferences: ["general", "appearance", "interface-layout", "notifications", "shortcuts"],
-  intelligence: ["assistant", "memory", "knowledge", "automation", "safety"],
+  intelligence: ["assistant", "memory", "knowledge", "automation", "safety", "background-ai"],
   capabilities: ["models", "agents", "repositories", "skills", "integrations"],
   system: ["devices", "hub", "labs"],
 } as const;
@@ -57,15 +57,21 @@ const ANCHORED_CATEGORIES = {
     "typography", "font", "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "sidebar-pages",
     "phone-nav", "turn-loading", "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
     "recent-chats", "directions-max-visible", "directions-order", "sidebar-time-sort", "sidebar-usage", "sidebar-usage-alert", "usage",
+    "sidebar-keep-place",
   ],
   "interface-layout": ["interface-layout"],
-  notifications: ["messages-entry", "messages-sources", "messages-collab", "messages-collab-lark", "messages-collab-lark-template", "messages-agents", "system", "notify-system", "notify-quiet", "done", "extension-alerts"],
+  notifications: ["messages-entry", "messages-sources", "messages-collab", "messages-collab-lark", "messages-collab-lark-template", "messages-agents", "system", "notify-system", "notify-quiet", "done", "attention-decay", "extension-alerts"],
   shortcuts: ["shortcuts-all", "shortcuts-terminal"],
   assistant: ["avatar", "managers"],
-  memory: ["knows", "memory-dreaming", "standing-memory", "direction-notes", "task-lessons"],
+  memory: [
+    "knows", "memory-files", "memory-dreaming", "memory-dreaming-switch", "standing-memory", "direction-notes", "task-lessons",
+    "memory-quality", "memory-quality-repeat-memory-cooldown", "memory-quality-preference-source-evidence",
+    "memory-quality-task-outcome-evidence", "memory-quality-style-regression-gate", "memory-quality-weighted-lexical-ranking",
+    "memory-quality-unique-project-alias", "memory-quality-budget-fairness", "memory-quality-quality-report",
+  ],
   knowledge: ["knowledge-topics", "knowledge-items", "knowledge-messages", "knowledge-docs", "knowledge-source-overrides"],
   automation: [
-    "proactive", "routines", "watches", "park-watch-auto-approve", "inbox-twin", "quiet-tasks", "background-folded", "follow-up-behavior",
+    "proactive", "routines", "watches", "park-watch-auto-approve", "watch-stall-guard", "inbox-twin", "quiet-tasks", "background-folded", "follow-up-behavior",
     "relay-replies", "recent-task-chats", "next-suggestions", "dashboards", "main-auto-rotate", "auto-fresh-segment",
     "dispatch-tasks", "admission", "admission-gate", "start-requested", "workspace-preference", "workspace-cleanup-retention", "workspace-naming", "task-trust", "task-attention", "task-workspace-moved", "task-workspace-enable", "agents", "wait-until", "inbox-todo-forward",
     "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
@@ -80,14 +86,15 @@ const ANCHORED_CATEGORIES = {
   ],
   safety: [
     "default-permissions", "outward-confirmation", "readonly-mode", "approval-mirror-main", "owner-reply-approval",
-    "standing-authorizations", "assistant-write-boundary",
+    "standing-authorizations", "assistant-write-boundary", "coding-agent-permission", "coding-agent-role-permissions", "agent-approval-routing",
   ],
+  "background-ai": [],
   models: [
     "settings-providers", "settings-model-config", "settings-runtimes", "settings-execution-channels",
     "settings-model-groups", "model-profiles", "discovered-tools", "settings-discovered-tools", "execution-channels",
     "main-compact-window", "idle-auto-compact", "agy-idle-auto-compact", "idle-release",
   ],
-  agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-details"],
+  agents: ["settings-claude", "settings-codex", "settings-agy", "settings-omp", "settings-grok", "agent-preferences", "agent-open", "agent-details", "highlights"],
   repositories: ["repositories", "repository-mirror-defaults", "repository-mirror-default-mode", "repository-mirror-default-interval"],
   skills: ["skills", "cli-skills", "saved-prompts", "context-budget", "tools-mcp", "main-tool-surface"],
   integrations: ["integrations"],

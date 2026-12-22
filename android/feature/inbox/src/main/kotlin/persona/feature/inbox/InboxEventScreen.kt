@@ -125,7 +125,7 @@ fun InboxEventScreen(
     } else null
     fun openHandOff(destination: HandOffDestination) {
         val target = destination.target
-        if (target != null) {
+        if (target?.kind == HandOffKind.Agent) {
             navigator.navigate(ChatRoute(target.machineId, target.sessionId, ConversationKind.Agent))
         } else {
             val session = destination.session
@@ -254,6 +254,8 @@ fun InboxEventScreen(
             InboxHandOffBar(
                 repository = repository,
                 model = handOff,
+                record = record,
+                newAgent = record?.let { item -> { navigator.navigate(newAgentForInbox(item, handOff.state.value.input)) } },
                 // A completed item opened from history can still be handed off; live Done rows stay read-only.
                 enabled = canHandOff,
                 offerHandOff = handOffShown,
@@ -597,6 +599,11 @@ internal fun SuggestionCard(repository: InboxRepository, itemId: String, suggest
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs)) {
             JIcon(PhIcons.Sparkle, null, size = Tokens.Space.l, tint = palette.accent, decorative = true)
             Text(stringResource(suggestionKindLabel(suggestion)), style = PersonaTheme.type.caption, color = palette.ink2, maxLines = 1)
+        }
+        suggestion.replyPublisher?.let {
+            Spacer(Modifier.padding(top = Tokens.Space.xs))
+            Text(stringResource(R.string.inbox_suggestion_reply_publisher, it), style = PersonaTheme.type.caption,
+                color = palette.ink2, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         Spacer(Modifier.padding(top = Tokens.Space.xs))
         Text(suggestion.text, style = PersonaTheme.type.body, color = palette.ink)

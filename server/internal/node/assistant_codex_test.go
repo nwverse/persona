@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
 	"io"
 	"log"
 	"maps"
@@ -178,12 +179,46 @@ func newFakeCodex(t *testing.T, n *Node, cwd string) (*assistantProc, *codexConn
 	c := &codexConn{n: n, p: p, key: "proc-test", pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{},
 		files: map[string][]string{}}
 	p.cx = c
-	f := &fakeAppServer{t: t, out: outW, replies: map[string]codexMessage{}, results: map[string]any{},
+	f := &fakeAppServer{t: t, out: outW, replies: map[string]codexMessage{}, results: map[string]any{"mcpServerStatus/list": json.RawMessage(`{"data":[{"name":"persona","tools":{"kb_search":1,"kb_get":1,"decisions_query":1}}]}`)},
 		waiting: map[string]chan codexMessage{}, ended: make(chan struct{})}
 	go f.serve(inR)
 	go c.read(outR)
 	t.Cleanup(func() { _ = inW.Close(); _ = outW.Close(); <-f.ended })
 	return p, c, f
+}
+
+func TestAssistantCodexLiveChecklist(t *testing.T) {
+	n := codexTestNode(t)
+	p, conn, _ := newFakeCodex(t, n, t.TempDir())
+	p.id = testThread
+	conn.mu.Lock()
+	conn.threadID, conn.turnID = testThread, "turn-1"
+	conn.mu.Unlock()
+	n.processes.Register(testThread, "", p)
+	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: p.cwd, OriginKnown: true})
+
+	notify := func(thread, plan string) {
+		conn.notification("turn/plan/updated", json.RawMessage(fmt.Sprintf(`{"threadId":%q,"turnId":"turn-1","plan":%s}`, thread, plan)))
+	}
+	row := func() proto.Session {
+		t.Helper()
+		for _, session := range n.assistantSessions() {
+			if session.SessionID == testThread {
+				return session
+			}
+		}
+		t.Fatal("headless Codex session missing from snapshot")
+		return proto.Session{}
+	}
+	notify(testThread, `[{"step":"Inspect parser","status":"completed"},{"step":"Run tests","status":"inProgress"}]`)
+	notify("other-thread", `[]`)
+	if plan := row().Plan; plan == nil || plan.Done != 1 || plan.Total != 2 || plan.Current != "Run tests" {
+		t.Fatalf("headless live checklist = %+v", plan)
+	}
+	notify(testThread, `[]`)
+	if plan := row().Plan; plan != nil {
+		t.Fatalf("headless clear left a checklist: %+v", plan)
+	}
 }
 
 func TestCodexInterruptReportsBackgroundCleanupFailure(t *testing.T) {
@@ -412,6 +447,7 @@ func TestCodexTerminalCleanupSkipsCanceledRequest(t *testing.T) {
 // fakeHub answers the node's calls the way the hub would: the Feishu gate config, the snapshot, and the phone's answers.
 type fakeHub struct {
 	modeSets      []proto.ModeSetEvent
+	events        []string // every event's name, in order
 	mu            sync.Mutex
 	asked         []proto.Interaction
 	answer        func(proto.Interaction) proto.Resolution
@@ -572,6 +608,9 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 		return map[string]any{}, nil
 	}
 	hub.OnEvent = func(event string, params json.RawMessage) {
+		fh.mu.Lock()
+		fh.events = append(fh.events, event)
+		fh.mu.Unlock()
 		if event == proto.EventModeSet {
 			var e proto.ModeSetEvent
 			_ = json.Unmarshal(params, &e)
@@ -618,7 +657,7 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 
 func codexTestNode(t testing.TB) *Node {
 	n, _ := testNode(t)
-	n.akeys = map[string]*assistantProc{}
+
 	n.modes = map[string]sessionModes{}
 	n.metas = map[string]quickMeta{}
 	n.bgScans = map[string]*bgScan{}
@@ -673,8 +712,8 @@ func TestCodexStartAndTurns(t *testing.T) {
 	if err := c.start(ctx, "", cwd, false); err != nil {
 		t.Fatal(err)
 	}
-	if p.id != testThread || n.transcriptPath(testThread) != rollout {
-		t.Fatalf("thread not adopted: id %q path %q", p.id, n.transcriptPath(testThread))
+	if p.id != testThread || n.transcriptPath(testThread) != rollout || c.title == nil {
+		t.Fatalf("thread not adopted: id %q path %q naming %t", p.id, n.transcriptPath(testThread), c.title != nil)
 	}
 	var start struct {
 		Params struct {
@@ -768,9 +807,7 @@ func TestCodexStartAndTurns(t *testing.T) {
 func TestCodexApprovals(t *testing.T) {
 	n := codexTestNode(t)
 	fh := withFakeHub(t, n)
-	n.mu.Lock()
-	n.larkCfg, n.larkCfgAt = olCfg(), time.Now().Add(time.Hour) // a plugin's gated command as the hub hands it over
-	n.mu.Unlock()
+	n.setPolicy(olCfg(), time.Now().Add(time.Hour)) // a plugin's gated command as the hub hands it over
 	cwd := t.TempDir()
 	p, c, f := newFakeCodex(t, n, cwd)
 	p.id = testThread
@@ -901,7 +938,7 @@ func TestCodexArgsAndShell(t *testing.T) {
 func TestResolveAssistantKey(t *testing.T) {
 	n := codexTestNode(t)
 	p := &assistantProc{id: testThread}
-	n.akeys["proc-1"] = p
+	n.processes.Register("", "proc-1", p)
 	if got := n.resolveAssistantKey("proc-1"); got != testThread {
 		t.Errorf("key → %s", got)
 	}
@@ -916,14 +953,14 @@ func TestResolveAssistantKey(t *testing.T) {
 func TestModeFromCodex(t *testing.T) {
 	for _, mode := range []string{"default", "auto", "plan", proto.ModeBypass} {
 		a, s := codexPolicy(mode)
-		if got := modeFromCodex(a, s); got != mode {
+		if got := modelpool.ModeFromCodex(a, s); got != mode {
 			t.Errorf("%s → (%s, %s) → %s", mode, a, s, got)
 		}
 	}
-	if got := modeFromCodex("untrusted", "danger-full-access"); got != proto.ModeBypass {
+	if got := modelpool.ModeFromCodex("untrusted", "danger-full-access"); got != proto.ModeBypass {
 		t.Errorf("historical full access read as %q", got)
 	}
-	if got := modeFromCodex("untrusted", "read-only"); got != proto.ModePlan {
+	if got := modelpool.ModeFromCodex("untrusted", "read-only"); got != proto.ModePlan {
 		t.Errorf("historical plan read as %q", got)
 	}
 }
@@ -1207,7 +1244,7 @@ func TestAssistantCodexTurnError(t *testing.T) {
 	p, c, f := newFakeCodex(t, n, cwd)
 	p.id = testThread
 	c.threadID = testThread
-	n.procs[testThread] = p
+	n.processes.Register(testThread, "", p)
 	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: cwd, OriginKnown: true})
 
 	turn := func(id string) {
@@ -1351,8 +1388,8 @@ func TestAssistantCodexResumeUnarchivesArchivedThreadOnce(t *testing.T) {
 		}
 		f.mu.Unlock()
 
-		if err := c.start(t.Context(), testThread, cwd, true); err != nil {
-			t.Fatalf("resume after unarchive failed: %v", err)
+		if err := c.start(t.Context(), testThread, cwd, true); err != nil || c.title != nil {
+			t.Fatalf("resume after unarchive: %v, naming enabled = %t", err, c.title != nil)
 		}
 		if got := len(f.sent("thread/unarchive")); got != 1 {
 			t.Fatalf("thread/unarchive calls = %d, want 1", got)

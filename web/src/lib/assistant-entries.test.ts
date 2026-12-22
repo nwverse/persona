@@ -6,10 +6,22 @@ import { parkedTaskRoots } from "./parked-task-roots";
 import { backgroundSupervisorTitle } from "./background-supervisor";
 import { directUserWaiting } from "./direct-waiting";
 import { ownerBadge, triageTodos } from "./todo-triage";
-import { makeSessionLookup } from "./todos";
+import { isAgentTask, makeSessionLookup } from "./todos";
 import type { FeedItem, TaskPlan } from "./feed";
 import type { Todo } from "./todos";
 import type { Interaction, Session } from "./types";
+
+it("keeps a partially started plan with deferred tasks in Needs you", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const partial: TaskPlan = { id: "partial", conversation: "main", state: "started", created_at: at, tasks: [
+    { title: "Started work", prompt: "p", cwd: "/w", machine: "box", todo_id: "t1" },
+    { title: "Deferred work", prompt: "p", cwd: "/w", machine: "box", permission_deferred: true },
+  ] };
+  const started: Todo = { id: "t1", title: "Started work", origin: "main", plan_id: "partial", created_at: at, updated_at: at,
+    agents: [{ machine_id: "box", session_id: "s1", linked_at: at }] };
+  const got = assistantEntries({ conversation: "main", main: "main", todos: [started], sessions: [], interactions: [], plans: { partial }, feed: [], now: Date.parse(at) });
+  expect(got.needsYou.some((item) => item.kind === "plan" && item.key === "plan:partial")).toBe(true);
+});
 
 it("keeps a closed to-do with a stale Needs you view out of the tray", () => {
   const at = "2026-11-10T08:00:00Z";
@@ -165,6 +177,20 @@ describe("the background supervisor's own requests", () => {
 
   it.each(["direction", backgroundSupervisor])("does not add the supervisor's card to %s", (conversation) => {
     expect(entries({ conversation }).needsYou).toEqual([]);
+  });
+
+  it("homes sessionless owner cards to the main conversation Needs you (D18)", () => {
+    const base: Interaction = { id: "ix-1", machine_id: "hub", session_id: "", kind: "permission", created_at: at };
+    const approval: Interaction = { ...base };
+    const ask: Interaction = { ...base, id: "ix-2", kind: "question", created_at: "2026-11-10T08:01:00Z" };
+    const held: Interaction = { ...base, id: "ix-3", delegating: true };
+    const mirror: Interaction = { ...base, id: "ix-4", mirror_of: "ix-1" };
+    const result = entries({ interactions: [approval, ask, held, mirror] });
+    expect(result.needsYou.map((i) => i.key)).toEqual(["card:ix-1", "card:ix-2"]);
+    expect(result.needsYou[0]).toMatchObject({ kind: "card", key: "card:ix-1" });
+    // A non-main conversation does not claim the global sessionless cards.
+    const other = assistantEntries({ conversation: "other", main: "main", todos: [], sessions: [], interactions: [approval], plans: {}, feed: [], now: Date.parse(at) });
+    expect(other.needsYou.map((i) => i.key)).toEqual([]);
   });
 
   it("keeps a supervisor request already shown by a task in that one row", () => {
@@ -927,5 +953,100 @@ describe("a parked task's subtree in the Assistant's entries", () => {
     const got = entries([parent, first, other]);
     expect(keys(got.running)).toEqual(["task:t-other"]);
     expect(keys(got.parked)).toEqual(["task:t-first", "task:t-parent"]);
+  });
+});
+
+describe("expired ask_user todo stays in its asking conversation's Needs you (#1617)", () => {
+  const at = "2026-12-18T08:00:00Z";
+  const asked: Todo = {
+    id: "todo_ask_ixabc",
+    title: "Merge the release PR now?",
+    created_at: at,
+    updated_at: at,
+    // no origin, no conversation_id, no agents or supervision: it is a personal question, not a task
+    ask: {
+      verdict: "Merge the release PR now?", outcome: "decide", asked_at: at, ask_conversation: "c-asker",
+      questions: [{ question: "Merge the release PR now?", options: [{ label: "Merge" }, { label: "Wait" }] }],
+    },
+    view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+  } as Todo;
+  const run = (conversation: string, todo: Todo = asked) => {
+    const got = assistantEntries({ conversation, main: "main", todos: [todo], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+    return { got, waiting: directUserWaiting(got.needsYou) };
+  };
+
+  it("shows the open question in the asking conversation's tray and direct waiting", () => {
+    const { got, waiting } = run("c-asker");
+    expect(got.needsYou.map((i) => i.key)).toEqual(["task:todo_ask_ixabc"]);
+    expect(waiting.map((i) => i.key)).toEqual(["task:todo_ask_ixabc"]);
+  });
+
+  it("does not show it in another conversation", () => {
+    const { got, waiting } = run("c-other");
+    expect(got.needsYou).toEqual([]);
+    expect(waiting).toEqual([]);
+  });
+
+  it("still shows it in Main (everyTodo watches every open item)", () => {
+    const { got } = run("main");
+    expect(got.needsYou.map((i) => i.key)).toEqual(["task:todo_ask_ixabc"]);
+  });
+
+  it("disappears once answered or closed", () => {
+    const closed: Todo = { ...asked, done_at: at, ask: undefined, view: { phase: "done", section: "done", reason: "completed", rank: 0 } };
+    const { got, waiting } = run("c-asker", closed);
+    expect(got.needsYou).toEqual([]);
+    expect(waiting).toEqual([]);
+  });
+
+  it("is not classified as an agent task and never enters In progress as work", () => {
+    expect(isAgentTask(asked)).toBe(false);
+    const { got } = run("c-asker");
+    expect(got.running).toEqual([]);
+    expect(got.parked).toEqual([]);
+  });
+
+  it("keeps a quiet owner decision ask with an open PR in Needs you rather than spilling it to Parked", () => {
+    const quietDecisionWithPR: Todo = {
+      id: "todo_quiet_pr_decide",
+      title: "Merge or fix blocking finding?",
+      origin: "dir-meridian",
+      quiet: true,
+      created_at: at,
+      updated_at: at,
+      ask: { verdict: "Approve merge or rework?", outcome: "decide", asked_at: at },
+      pr_url: "https://github.com/example/app/pull/42",
+      pr_status: { url: "https://github.com/example/app/pull/42", state: "open", checks: "failure", checked_at: at },
+      supervision: { supervisor: "dir-meridian", state: "rework" },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    } as Todo;
+    for (const conversation of ["main", "dir-meridian"]) {
+      const got = assistantEntries({ conversation, main: "main", todos: [quietDecisionWithPR], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+      expect(got.needsYou.map((i) => i.key)).toEqual(["task:todo_quiet_pr_decide"]);
+      expect(got.parked).toEqual([]);
+      expect(directUserWaiting(got.needsYou).map((i) => i.key)).toEqual(["task:todo_quiet_pr_decide"]);
+    }
+  });
+
+  it("keeps quiet delivery approval in Needs you even when its prior user_check review was deferred or dismissed", () => {
+    const quietDeliveryAfterDeferredReview: Todo = {
+      id: "todo_quiet_delivery_after_defer",
+      title: "Deploy release PR",
+      origin: "dir-meridian",
+      quiet: true,
+      created_at: at,
+      updated_at: at,
+      ask: { verdict: "Verify earlier preview?", asked_at: at },
+      decision_later: { round_at: at, later_until: "2099-01-01T00:00:00Z", receipt: "dl_1" as Todo["decision_later"] extends infer T ? T extends { receipt: infer R } ? R : never : never },
+      delivery: { state: "pr", unblock: "user", gate: "Merge release PR" },
+      pr_url: "https://github.com/example/app/pull/43",
+      pr_status: { url: "https://github.com/example/app/pull/43", state: "open", checks: "success", checked_at: at },
+      supervision: { supervisor: "dir-lead", state: "user_check", reviews: [{ at, verdict: "accepted" }] },
+      decision_review: { dismissal_id: "dis_1", review_at: at },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    } as Todo;
+    const got = assistantEntries({ conversation: "main", main: "main", todos: [quietDeliveryAfterDeferredReview], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+    expect(got.needsYou.map((i) => i.key)).toEqual(["task:todo_quiet_delivery_after_defer"]);
+    expect(directUserWaiting(got.needsYou).map((i) => i.key)).toEqual(["task:todo_quiet_delivery_after_defer"]);
   });
 });

@@ -12,10 +12,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const workspaceDirectoryCacheTTL = 30 * time.Second
+
+var errWorkspaceNotDirectory = errors.New("workspace path is not a directory")
 
 type workspaceDirectoryEntry struct {
 	cwd string
@@ -260,13 +263,13 @@ func (n *Node) resolveWorkspace(asked string, terminal bool) (proto.Workspace, e
 		return proto.Workspace{}, fmt.Errorf("stat workspace directory: %w", err)
 	}
 	if !st.IsDir() {
-		return proto.Workspace{}, fmt.Errorf("workspace path is not a directory")
+		return proto.Workspace{}, errWorkspaceNotDirectory
 	}
 	cwd := real
 	if terminal {
 		cwd = n.visiblePath(real)
-		if top := worktreeTop(real); top != "" {
-			n.portableWorktreeLinks(top)
+		if top := localws.WorktreeTop(real); top != "" {
+			n.localWorkspace().PortableWorktreeLinks(top)
 		}
 	}
 	return proto.Workspace{ID: real, Source: "directory", SourceID: real, Title: filepath.Base(real),

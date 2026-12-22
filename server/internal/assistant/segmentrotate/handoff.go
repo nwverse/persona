@@ -79,6 +79,28 @@ func openTodoPriority(status, blocker string) int {
 // bounded to <= OpenTodosMaxBytes (2048) valid UTF-8 bytes. Returns "" when items has no usable
 // open to-dos so conversations without open to-dos incur zero handoff overhead.
 func FormatOpenTodoPointers(language string, items []OpenTodoPointer) string {
+	return FormatRecoveryPointers(language, items, "")
+}
+
+// FormatRecoveryPointers reserves the receipt section before fitting task pointers.
+func FormatRecoveryPointers(language string, items []OpenTodoPointer, receipts string) string {
+	if len(receipts) > 768 {
+		receipts = ""
+	}
+	budget := OpenTodosMaxBytes
+	if receipts != "" {
+		budget -= len(receipts) + 1
+	}
+	body := formatPointers(language, items, budget)
+	if receipts == "" {
+		return body
+	}
+	if body == "" {
+		return receipts
+	}
+	return receipts + "\n" + body
+}
+func formatPointers(language string, items []OpenTodoPointer, budget int) string {
 	type cleanedItem struct {
 		id        string
 		title     string
@@ -154,13 +176,13 @@ func FormatOpenTodoPointers(language string, items []OpenTodoPointer) string {
 		if remainingAfter > 0 {
 			reserve = 1 + len(prompts.RenderSegmentOpenTodosOmitted(language, remainingAfter))
 		}
-		if len(out)+1+len(line)+reserve <= OpenTodosMaxBytes {
+		if len(out)+1+len(line)+reserve <= budget {
 			out += "\n" + line
 			included++
 			continue
 		}
 		if included == 0 {
-			avail := OpenTodosMaxBytes - len(out) - 1 - reserve
+			avail := budget - len(out) - 1 - reserve
 			if avail > 3 {
 				out += "\n" + ClipUTF8Bytes(line, avail)
 				included++
@@ -170,14 +192,14 @@ func FormatOpenTodoPointers(language string, items []OpenTodoPointer) string {
 	}
 	if omitted := len(cleaned) - included; omitted > 0 {
 		footer := prompts.RenderSegmentOpenTodosOmitted(language, omitted)
-		if len(out)+1+len(footer) <= OpenTodosMaxBytes {
+		if len(out)+1+len(footer) <= budget {
 			out += "\n" + footer
 		} else {
-			out = ClipUTF8Bytes(out, OpenTodosMaxBytes)
+			out = ClipUTF8Bytes(out, budget)
 		}
 	}
-	if len(out) > OpenTodosMaxBytes {
-		return ClipUTF8Bytes(out, OpenTodosMaxBytes)
+	if len(out) > budget {
+		return ClipUTF8Bytes(out, budget)
 	}
 	return out
 }
@@ -449,7 +471,8 @@ func ClipSummaryUTF8Bytes(s string, maxBytes int) string {
 }
 
 // BoundHandoff sanitizes and enforces UTF-8 byte limits on every cross-segment handoff field.
-func BoundHandoff(fromLauncher, fromModel, summary string, recent []prompts.HandoffTurn, partial bool) (launcher, model, outSummary string, outRecent []prompts.HandoffTurn, outPartial bool) {
+// keepSourcePartial leaves partial describing source completeness instead of prompt budgeting when true.
+func BoundHandoff(fromLauncher, fromModel, summary string, recent []prompts.HandoffTurn, partial bool, keepSourcePartial ...bool) (launcher, model, outSummary string, outRecent []prompts.HandoffTurn, outPartial bool) {
 	outPartial = partial
 	if fromLauncher != "" {
 		launcher = ClipUTF8Bytes(SanitizeText(fromLauncher), MetaMaxBytes)
@@ -497,6 +520,9 @@ func BoundHandoff(fromLauncher, fromModel, summary string, recent []prompts.Hand
 			cleaned = cleaned[cut:]
 		}
 		outRecent = cleaned
+	}
+	if len(keepSourcePartial) > 0 && keepSourcePartial[0] {
+		outPartial = partial
 	}
 	return launcher, model, outSummary, outRecent, outPartial
 }

@@ -25,13 +25,13 @@ func TestMainEntityMemoryTriggersAndGuards(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "qa-main" })
 	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
 		{ID: "qa-standing", Text: "qa: standing rule for acme-gateway", Subjects: []string{"acme-gateway"}, Standing: true, Rank: 950, Status: "active"},
-		{ID: "qa-gateway", Text: "qa: acme-gateway runs on port 8443", Subjects: []string{"acme-gateway", "org/acme-gateway"}, Rank: 800, Status: "active"},
+		{ID: "qa-gateway", Domain: "work", Text: "qa: acme-gateway runs on port 8443", Subjects: []string{"acme-gateway", "org/acme-gateway"}, Rank: 800, Status: "active"},
 		{ID: "qa-short-ascii", Text: "qa: short ascii should not match substrings", Subjects: []string{"ST", "launch"}, Rank: 900, Status: "active"},
 		{ID: "qa-generic", Text: "qa: generic stopword should not trigger", Subjects: []string{"Persona", "任务", "测试", "文档", "workflow"}, Rank: 900, Status: "active"},
 		{ID: "qa-person", Text: "qa: 甲某负责发布评审", Subjects: []string{"甲某"}, Rank: 750, Status: "active"}, // i18n-ignore: test fixture
 		{ID: "qa-sensitive", Text: "qa: acme-gateway private billing account", Subjects: []string{"acme-gateway"}, Categories: []string{categoryFinance}, OriginSpace: "qa-finance", Rank: 999, Status: "active"},
 	}}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{page})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 	got := s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-main", Query: "帮我看一下 acme-gateway 和甲某最近的安排"}).Text // i18n-ignore: test fixture
 	if !strings.Contains(got, "qa: acme-gateway runs on port 8443") || !strings.Contains(got, "qa: 甲某负责发布评审") {                    // i18n-ignore: test fixture
 		t.Fatalf("main context missing entity entries:\n%s", got)
@@ -55,7 +55,7 @@ func TestMainEntityMemoryTriggersAndGuards(t *testing.T) {
 	if space := s.Context(ctx, ContextParams{MachineID: "qa-machine", SessionID: "qa-plain-1", Query: "acme-gateway"}).Text; !strings.Contains(space, "qa: acme-gateway runs on port 8443") {
 		t.Fatalf("space Context missing entity section:\n%s", space)
 	}
-	if err := s.guestPut(ctx, "qa-guest", &guestConv{MachineID: "qa-machine", Tools: []string{"qa-tool"}, At: time.Now()}); err != nil {
+	if err := s.guestSet(ctx, "qa-machine", "qa-guest", []string{"qa-tool"}); err != nil {
 		t.Fatal(err)
 	}
 	if sec := s.entityMemorySection(ctx, "qa-machine", "qa-guest", "acme-gateway"); sec != "" {
@@ -88,7 +88,7 @@ func TestMainEntityMemoryRespectsBudget(t *testing.T) {
 			Status:   "active",
 		})
 	}
-	s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{{Tagged: true, Entries: entries}})}
+	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{{Tagged: true, Entries: entries}})}
 	section := s.entityMemorySection(ctx, "qa-machine", "qa-main", "check buildbox status")
 	if section == "" {
 		t.Fatal("expected entity memory section")
@@ -197,8 +197,8 @@ func TestSnapshotEntityMemoryKBCommunicationStyle(t *testing.T) {
 		t.Fatalf("legacy chat unexpectedly contains communication_style:\n%s", gotLegacy)
 	}
 
-	// kbWriteCheckOf enforces sensitivity check on communication_style writes.
-	checkedCtx := withKBWriteCheck(ctx, func(text string) error {
+	// kb.WriteCheckOf enforces the sensitivity check on communication_style writes.
+	checkedCtx := kb.WithWriteCheck(ctx, func(text string) error {
 		if strings.Contains(text, "blood-pressure-secret") {
 			return errors.New("sensitive health content blocked")
 		}
@@ -468,7 +468,7 @@ func TestEntityProvenanceTailAndWholeLineBudget(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.Main = "qa-main"; v.MemoryApplicability = &on })
 	where := &wire.MemoryWhere{Mode: "unstated", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "qa-origin", Name: "QA Origin"}}}
 	setEntry := func(text string) {
-		s.memoryExtension = &memExtensionSource{batch: memoryExtensionBatchOf([]wire.MemoryEntriesResult{{Tagged: true,
+		s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{{Tagged: true,
 			Entries: []wire.MemoryEntry{{ID: "qa-tail", Text: text, Subjects: []string{"qa-origin"}, Status: "active", Where: where}}}})}
 	}
 	setEntry("qa origin rule")

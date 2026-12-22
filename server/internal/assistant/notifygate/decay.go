@@ -16,9 +16,8 @@ import (
 )
 
 const (
-	decayEventsSetting = "assistant.attention_decay.events"
-	decayAuditPrefix   = "assistant.attention_decay_policy.audit."
-	decayRestorePrefix = "assistant.attention_decay_policy.restore."
+	decayEventsSetting = attentiondecay.EventsSetting
+	decayAuditPrefix   = attentiondecaypolicy.AuditSettingPrefix
 )
 
 type decayConfigContextKey struct{}
@@ -84,6 +83,7 @@ func (s decayEventStore) DeleteBefore(ctx context.Context, cutoff time.Time) (in
 	}
 	var removed int64
 	_, err := updater.UpdateSetting(ctx, decayEventsSetting, func(raw json.RawMessage) (json.RawMessage, error) {
+		removed = 0
 		events, err := decodeDecayEvents(raw)
 		if err != nil {
 			return nil, err
@@ -101,7 +101,10 @@ func (s decayEventStore) DeleteBefore(ctx context.Context, cutoff time.Time) (in
 		}
 		return json.Marshal(kept)
 	})
-	return removed, err
+	if err != nil {
+		return 0, err
+	}
+	return removed, nil
 }
 
 func decodeDecayEvents(raw json.RawMessage) ([]assistantwire.AttentionDecayEvent, error) {
@@ -118,7 +121,7 @@ func decodeDecayEvents(raw json.RawMessage) ([]assistantwire.AttentionDecayEvent
 type decayAuditStore struct{ store platform.Store }
 
 func decayRestoreKey(source assistantwire.AttentionDecaySourceKey, kind assistantwire.NotificationKind) string {
-	return decayRestorePrefix + string(source) + "." + string(kind)
+	return attentiondecaypolicy.RestoreKey(source, kind)
 }
 
 func (s decayAuditStore) Append(ctx context.Context, audit assistantwire.AttentionDecayAudit) error {

@@ -1,10 +1,11 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"github.com/nwverse/persona/server/internal/testkit"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 
 	"github.com/nwverse/persona/server/internal/compat"
 )
@@ -169,7 +172,7 @@ func TestAssistantCodexThreadConfig(t *testing.T) {
 					want[prefix+"args"] = []any{"mcp"}
 					want[prefix+"env"] = map[string]any{"PERSONA_ASSISTANT": "1", "PERSONA_HOME": n.dir, "PERSONA_SESSION_ID": conn.key}
 					want[prefix+"tool_timeout_sec"] = float64(86400)
-					want[prefix+"startup_timeout_sec"] = float64(30)
+					want[prefix+"startup_timeout_sec"] = float64(60)
 				}
 				if !reflect.DeepEqual(got.Config, want) {
 					t.Fatalf("%s config = %#v, want %#v", method, got.Config, want)
@@ -177,15 +180,6 @@ func TestAssistantCodexThreadConfig(t *testing.T) {
 			})
 		}
 	}
-}
-
-func mcpFlag(t *testing.T, flags []string, key string) string {
-	t.Helper()
-	i := slices.Index(flags, key)
-	if i < 0 || i+1 >= len(flags) {
-		t.Fatalf("missing %s in %v", key, flags)
-	}
-	return flags[i+1]
 }
 
 // The shared Agent mcp.json follows the same hub-capability snapshot as the Agent --allowedTools list and the

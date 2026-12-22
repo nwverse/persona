@@ -1,4 +1,6 @@
 #if os(iOS)
+import PersonaModuleAPI
+import PersonaWire
 import SwiftUI
 
 // Add as Context › in the composer's + (#3721): a knowledge note, a to-do or an Inbox item picked from a searchable list
@@ -10,6 +12,18 @@ import SwiftUI
 nonisolated enum ContextPickKind: String, CaseIterable, Identifiable, Sendable {
     case knowledge, todo, inbox
     var id: String { rawValue }
+
+    var placement: ComposerActionPlacement {
+        switch self {
+        case .knowledge: .referenceKnowledge
+        case .todo: .referenceTodo
+        case .inbox: .referenceInbox
+        }
+    }
+
+    static func offered(in projection: UIPlacementProjection?) -> [Self] {
+        allCases.filter { $0.placement.shows(in: projection) }
+    }
 }
 
 extension ContextPickKind {
@@ -115,6 +129,9 @@ struct ContextPickRow: Identifiable, Hashable {
                     rows = found.map { ContextPickRow(source: .note($0.entry)) }
                 }
             case .todo:
+                // The merged list reads both domains (#34278): Core `/tasks` for Agent tasks and the Personal To-dos
+                // module `/items` for personal rows, dropping schedule-only projections and degrading when the module
+                // is off.
                 if todos == nil { todos = try await api.todos() }
                 rows = Self.todos(todos ?? [], matching: q).map { ContextPickRow(source: .todo($0)) }
             case .inbox:

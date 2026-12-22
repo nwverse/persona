@@ -28,7 +28,7 @@ import (
 // spread of those lines for a hand check.
 //
 // What it reads: the chat search index's user lines (assistant_search_items, kept as the owner's by
-// chatsearch.IndexText when the index read them; their client message ids are not stored there, and conversation
+// searchtext.IndexText when the index read them; their client message ids are not stored there, and conversation
 // titles live on the computers, so neither is filled in) and the owner-input record (session_work_events of kind
 // owner_input, kept 30 days; only the app's sends to an Agent, never the assistant's own conversations). Lines the
 // index or the record never had (a conversation the index has not read yet, a send from before #22076) are not found.
@@ -150,6 +150,36 @@ var (
 	inputKey = backfillKey{string(modapi.OwnerUtteranceChannelPersona), string(modapi.OwnerUtteranceSourceOwnerApp), string(modapi.OwnerUtteranceRuleOwnerInput)}
 )
 
+// backfillInheritedItems applies the live writer's ancestor rule to the window already read, without more database
+// queries. The result is keyed by session, then by the item ids that session inherited rather than wrote itself.
+func backfillInheritedItems(ctx context.Context, origins map[string]db.ConversationOrigin, lines []db.SearchHitRow) (map[string]map[string]bool, error) {
+	indexed := map[conversationPlace]map[string][]string{}
+	wanted := map[conversationPlace]map[string]string{}
+	var sessions []conversationPlace
+	for _, l := range lines {
+		place := conversationPlace{machine: l.MachineID, session: l.SessionID}
+		if indexed[place] == nil {
+			indexed[place] = map[string][]string{}
+			wanted[place] = map[string]string{}
+			sessions = append(sessions, place)
+		}
+		indexed[place][l.ItemID] = append(indexed[place][l.ItemID], l.Body)
+		wanted[place][l.ItemID] = l.Body
+	}
+	read := func(_ context.Context, machine, session string, _ []string) (map[string][]string, error) {
+		return indexed[conversationPlace{machine: machine, session: session}], nil
+	}
+	out := map[string]map[string]bool{}
+	for _, place := range sessions {
+		present, err := inheritedSideItems(ctx, origins, place.machine, place.session, wanted[place], read)
+		if err != nil {
+			return nil, err
+		}
+		out[place.session] = present
+	}
+	return out, nil
+}
+
 // readWindow reads the window [since, until) from st and keeps the owner's lines as the writers at arrival would.
 func readWindow(ctx context.Context, st BackfillStore, since, until time.Time) (window, error) {
 	type candidate struct {
@@ -172,12 +202,17 @@ func readWindow(ctx context.Context, st BackfillStore, since, until time.Time) (
 	if err != nil {
 		return w, fmt.Errorf("read the guest conversations: %w", err)
 	}
+	inherited, err := backfillInheritedItems(ctx, origins, lines)
+	if err != nil {
+		return w, fmt.Errorf("read the conversations' inherited items: %w", err)
+	}
 	for _, l := range lines {
 		w.count(chatKey).read++
 		text, ok := ownerWordsLine(l.Body)
+		copied := inherited[l.SessionID][l.ItemID]
 		// A conversation an extension opened, or a guest answering someone else, holds their words, not the owner's,
-		// as the writer at arrival leaves it out.
-		if !ok || l.TS.IsZero() || conversationOfSomeoneElse(origins, guests, l.SessionID) {
+		// as the writer at arrival leaves it out. A side chat's inherited history is a copy too, not a new utterance.
+		if !ok || l.TS.IsZero() || copied || conversationOfSomeoneElse(origins, guests, l.SessionID) {
 			w.count(chatKey).refused++
 			continue
 		}

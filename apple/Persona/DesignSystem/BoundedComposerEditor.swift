@@ -358,18 +358,18 @@ final class ComposerTextView: UITextView {
             }
             let modifiers = key.modifierFlags.subtracting([.alphaShift, .numericPad])
 
-            // Physical keyboard navigation for the open `@` mention list.
+            // Physical keyboard navigation for open composer suggestion lists (`@` mention and `/` slash).
             if let listKeys, !composing, modifiers.isEmpty {
                 let handled: Bool
                 switch key.keyCode {
                 case .keyboardUpArrow:
-                    handled = listKeys.keys.press(.up, token: listKeys.token)
+                    handled = listKeys.press(.up)
                 case .keyboardDownArrow:
-                    handled = listKeys.keys.press(.down, token: listKeys.token)
+                    handled = listKeys.press(.down)
                 case .keyboardReturnOrEnter, .keypadEnter, .keyboardTab:
-                    handled = listKeys.keys.press(.pick, token: listKeys.token)
+                    handled = listKeys.press(.pick)
                 case .keyboardEscape:
-                    handled = listKeys.keys.press(.escape, token: listKeys.token)
+                    handled = listKeys.handleEscape()
                 default:
                     handled = false
                 }
@@ -416,6 +416,7 @@ final class ComposerTextView: UITextView {
     private(set) var committedWidth: CGFloat = 0
     private(set) var committedHeight: CGFloat
     private(set) var singleLineHeight: CGFloat
+    private(set) var exceedsMaxLines: Bool = false
     private(set) var currentTypography: BoundedComposerTypography
     private(set) var currentFont: UIFont
 
@@ -430,6 +431,9 @@ final class ComposerTextView: UITextView {
     var pendingExternalSelection: NSRange?
     /// True while restoring `pendingExternalSelection` across `becomeFirstResponder()`, preventing transient caret echoes.
     var isRestoringFocusSelection: Bool = false
+    private var pendingResignRequest: Bool = false
+    private var focusTransitionScheduled: Bool = false
+    private var focusTransitionGeneration: UInt64 = 0
 
     var onMetricsPublish: ((BoundedComposerMetrics) -> Void)?
 
@@ -439,7 +443,6 @@ final class ComposerTextView: UITextView {
         let reservedTrailingWidth: CGFloat
         let typography: BoundedComposerTypography
         let maximumLines: Int
-        let needsUnreservedCheck: Bool
     }
 
     private var lastMeasuredInput: MeasurementInput?
@@ -500,7 +503,9 @@ final class ComposerTextView: UITextView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
-            fulfillPendingFocusIfNeeded()
+            if pendingFocusRequest {
+                scheduleFocusTransition(focused: true, retriesRemaining: 12)
+            }
             reconcileMeasurementIfNeeded()
         }
     }
@@ -569,11 +574,69 @@ final class ComposerTextView: UITextView {
         }
     }
 
-    func fulfillPendingFocusIfNeeded(retriesRemaining: Int = 0) {
+    func cancelPendingFocusTransitions() {
+        focusTransitionGeneration &+= 1
+        pendingFocusRequest = false
+        pendingResignRequest = false
+        focusTransitionScheduled = false
+    }
+
+    /// Schedules UIKit first-responder changes outside SwiftUI's `updateUIView` / `didMoveToWindow`
+    /// AttributeGraph update pass. Calling `becomeFirstResponder()` or `resignFirstResponder()`
+    /// synchronously inside `AG::Graph::UpdateStack::update()` re-enters SwiftUI's responder bridge
+    /// (`AGGraphGetWeakValue`) and can deadlock in an AttributeGraph cycle (`AG::Graph::print_cycle`).
+    /// Uses `RunLoop.main.perform` so transitions remain strictly asynchronous off the update pass while
+    /// also draining during nested main-thread run-loop spins.
+    func scheduleFocusTransition(focused: Bool, retriesRemaining: Int = 12) {
+        if focused {
+            if pendingFocusRequest && focusTransitionScheduled && !pendingResignRequest {
+                return
+            }
+            focusTransitionGeneration &+= 1
+            let generation = focusTransitionGeneration
+            pendingFocusRequest = true
+            pendingResignRequest = false
+            focusTransitionScheduled = true
+            RunLoop.main.perform { [weak self] in
+                guard let self, self.focusTransitionGeneration == generation else { return }
+                self.focusTransitionScheduled = false
+                self.fulfillPendingFocusIfNeeded(retriesRemaining: retriesRemaining, generation: generation)
+            }
+        } else {
+            if pendingResignRequest && focusTransitionScheduled && !pendingFocusRequest {
+                return
+            }
+            focusTransitionGeneration &+= 1
+            let generation = focusTransitionGeneration
+            pendingFocusRequest = false
+            guard textView.isFirstResponder else {
+                pendingResignRequest = false
+                focusTransitionScheduled = false
+                return
+            }
+            pendingResignRequest = true
+            focusTransitionScheduled = true
+            RunLoop.main.perform { [weak self] in
+                guard let self, self.focusTransitionGeneration == generation else { return }
+                self.focusTransitionScheduled = false
+                guard self.pendingResignRequest else { return }
+                self.pendingResignRequest = false
+                if self.textView.isFirstResponder {
+                    self.textView.resignFirstResponder()
+                }
+            }
+        }
+    }
+
+    func fulfillPendingFocusIfNeeded(retriesRemaining: Int = 0, generation: UInt64? = nil) {
+        if let generation, generation != focusTransitionGeneration {
+            return
+        }
         guard pendingFocusRequest, window != nil, textView.isEditable, !textView.isFirstResponder else {
             if textView.isFirstResponder { pendingFocusRequest = false }
             return
         }
+        let activeGeneration = generation ?? focusTransitionGeneration
         let restoringRange = pendingExternalSelection
         isRestoringFocusSelection = restoringRange != nil
         defer { isRestoringFocusSelection = false }
@@ -601,7 +664,7 @@ final class ComposerTextView: UITextView {
         } else if retriesRemaining > 0 {
             // A dismissing modal sheet (e.g. ComposerPageEditor) may temporarily reject first responder for a few frames.
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50)) { [weak self] in
-                self?.fulfillPendingFocusIfNeeded(retriesRemaining: retriesRemaining - 1)
+                self?.fulfillPendingFocusIfNeeded(retriesRemaining: retriesRemaining - 1, generation: activeGeneration)
             }
         }
     }
@@ -618,16 +681,17 @@ final class ComposerTextView: UITextView {
         guard width > 0 else { return }
 
         let quantizedReserved = BoundedComposerQuantize.floorToPixel(reservedTrailingWidth, scale: currentTypography.effectiveScale)
-        // Unreserved width only affects `ComposerGrowth.showsExpandButton` for unfocused single-paragraph drafts.
-        let needsUnreserved = quantizedReserved > 0 && !isFocusedState && !currentText.isEmpty && !currentText.contains("\n")
+        // Unreserved width only affects `ComposerGrowth.showsExpandButton` for single-paragraph drafts that reach the
+        // expand threshold at the narrower reserved width; keeping it current avoids both redundant passes on short
+        // drafts and a 1-frame expand-button flicker when blurring a boundary-length draft (#32104).
+        let couldNeedUnreserved = quantizedReserved > 0 && !currentText.isEmpty && !currentText.contains("\n")
 
         let input = MeasurementInput(
             revision: draftRevision,
             width: width,
-            reservedTrailingWidth: needsUnreserved ? quantizedReserved : 0,
+            reservedTrailingWidth: couldNeedUnreserved ? quantizedReserved : 0,
             typography: currentTypography,
-            maximumLines: maximumLines,
-            needsUnreservedCheck: needsUnreserved
+            maximumLines: maximumLines
         )
         guard input != lastMeasuredInput else { return }
         lastMeasuredInput = input
@@ -641,7 +705,8 @@ final class ComposerTextView: UITextView {
         )
 
         let expandTextHeight: CGFloat
-        if needsUnreserved {
+        if couldNeedUnreserved,
+           ComposerGrowth.offersExpansion(textHeight: visible.textHeight, lineHeight: visible.lineHeight, maximumLines: maximumLines) {
             let unreserved = unreservedMeasurer.measure(
                 text: currentText,
                 width: width + quantizedReserved,
@@ -665,6 +730,7 @@ final class ComposerTextView: UITextView {
         if heightChanged {
             committedHeight = metrics.committedHeight
         }
+        exceedsMaxLines = metrics.exceedsMaxLines
         if textView.showsVerticalScrollIndicator != metrics.exceedsMaxLines {
             textView.showsVerticalScrollIndicator = metrics.exceedsMaxLines
         }
@@ -675,6 +741,13 @@ final class ComposerTextView: UITextView {
         ChatBaseline.count("heightPublication")
         #endif
         scheduleMetricsPublish(metrics, invalidateSize: heightChanged)
+    }
+
+    /// Requests post-layout caret settling only when the editor overflows or is displaced from its resting
+    /// origin, avoiding responder-chain walks and synchronous `layoutIfNeeded()` on single-line typing (#32101).
+    func settleEditScrollIfNeeded() {
+        guard isActive, textView.isFirstResponder else { return }
+        TextViewScroll.scheduleSettling(textView, revealCaret: true, exceedsMaxLines: exceedsMaxLines)
     }
 
     private func scheduleMetricsPublish(_ metrics: BoundedComposerMetrics, invalidateSize: Bool) {
@@ -818,6 +891,7 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
         // Never overwrite `textView.text` or `selectedRange` while IME composition has marked text,
         // while SwiftUI is echoing our own in-flight typed text back, or while inactive (full-page sheet up,
         // dictation bar covering, or background).
+        var appliedExternalText = false
         if effectivelyActive, textView.markedTextRange == nil {
             let currentUIText = textView.text ?? ""
             let desiredSelection = selection?.fitting(text)
@@ -829,6 +903,7 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
                     coordinator.lastIncomingSelection = desiredSelection
                 }
             } else if currentUIText != text {
+                appliedExternalText = true
                 coordinator.pendingPublishedTexts.removeAll()
                 coordinator.isApplyingExternalUpdate = true
                 textView.text = text
@@ -884,11 +959,13 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
             }
         }
 
-        // Synchronize programmatic focus transitions without racing user taps or mutating SwiftUI state synchronously.
+        // Synchronize programmatic focus transitions without racing user taps, `Keyboard.dismiss()`, or mutating SwiftUI state synchronously.
         if isFocused {
             coordinator.pendingBeginEditingSync = false
+        } else {
+            coordinator.pendingEndEditingSync = false
         }
-        if !coordinator.pendingBeginEditingSync {
+        if !coordinator.pendingBeginEditingSync && !coordinator.pendingEndEditingSync {
             let wantsFocus = isFocused && effectivelyActive
             let shouldSyncFocus = wantsFocus != coordinator.lastRequestedFocus
                 || (wantsFocus && becameActive && !textView.isFirstResponder)
@@ -896,19 +973,18 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
             if shouldSyncFocus {
                 coordinator.lastRequestedFocus = wantsFocus
                 if wantsFocus {
-                    container.pendingFocusRequest = true
-                    container.fulfillPendingFocusIfNeeded(retriesRemaining: 12)
+                    container.scheduleFocusTransition(focused: true, retriesRemaining: 12)
                 } else {
-                    container.pendingFocusRequest = false
-                    if textView.isFirstResponder {
-                        textView.resignFirstResponder()
-                    }
+                    container.scheduleFocusTransition(focused: false)
                 }
             }
         }
 
         // Reconcile bounded measurement if inputs changed (no-op when unchanged or inactive).
         container.reconcileMeasurementIfNeeded()
+        if appliedExternalText {
+            container.settleEditScrollIfNeeded()
+        }
     }
 
     private func uiTextAlignment(_ alignment: TextAlignment, direction: UIUserInterfaceLayoutDirection) -> NSTextAlignment {
@@ -931,6 +1007,7 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
         var pendingPublishedTexts: [String] = []
         var lastRequestedFocus: Bool = false
         var pendingBeginEditingSync: Bool = false
+        var pendingEndEditingSync: Bool = false
 
         init(parent: BoundedComposerEditorRepresentable) {
             self.parent = parent
@@ -953,7 +1030,7 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
 
             // Fallback hardware Tab pick when `@` list is open.
             if text == "\t", let listKeys = parent.listKeys, MentionMenuKeys.hardwareKeyboard, !composing,
-               listKeys.keys.press(.pick, token: listKeys.token) {
+               listKeys.press(.pick) {
                 return false
             }
 
@@ -963,7 +1040,7 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
                 composerView.allowNextLineBreak = false
                 if !allowed, !composing, !ComposerTextView.hardwareLineBreakKeyHeld {
                     if let listKeys = parent.listKeys, MentionMenuKeys.hardwareKeyboard,
-                       listKeys.keys.press(.pick, token: listKeys.token) {
+                       listKeys.press(.pick) {
                         return false
                     }
                     if parent.returnSendsEnabled, !parent.returnSendsPaused {
@@ -997,6 +1074,7 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
                 parent.setSelection(nextSelection)
             }
             container.reconcileMeasurementIfNeeded()
+            container.settleEditScrollIfNeeded()
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
@@ -1021,8 +1099,9 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
 
         func textViewDidBeginEditing(_ textView: UITextView) {
             lastRequestedFocus = true
+            pendingEndEditingSync = false
             pendingBeginEditingSync = true
-            container?.pendingFocusRequest = false
+            container?.cancelPendingFocusTransitions()
             container?.isFocusedState = true
             if let container, !container.isRestoringFocusSelection {
                 container.pendingExternalSelection = nil
@@ -1049,12 +1128,26 @@ struct BoundedComposerEditorRepresentable: UIViewRepresentable {
         func textViewDidEndEditing(_ textView: UITextView) {
             lastRequestedFocus = false
             pendingBeginEditingSync = false
-            container?.pendingFocusRequest = false
+            container?.cancelPendingFocusTransitions()
             container?.isFocusedState = false
-            guard parent.isFocused else { return }
+            guard parent.isFocused else {
+                pendingEndEditingSync = false
+                return
+            }
+            // Prevent synchronous `updateUIView` (e.g. from `KeyboardState.isUp` changing inside `resignFirstResponder()`)
+            // from bouncing focus back up before the deferred `setFocused(false)` runs (#32104).
+            pendingEndEditingSync = true
             RunLoop.main.perform { [weak self] in
-                guard let self, !self.lastRequestedFocus, self.parent.isFocused else { return }
-                self.parent.setFocused(false)
+                guard let self else { return }
+                guard !self.lastRequestedFocus else {
+                    self.pendingEndEditingSync = false
+                    return
+                }
+                if self.parent.isFocused {
+                    self.parent.setFocused(false)
+                } else {
+                    self.pendingEndEditingSync = false
+                }
             }
         }
     }

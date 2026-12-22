@@ -4,6 +4,7 @@
 // its title; an Agent's row is one line, so its draft is in its hover card, in place of what it last said, and the main
 // chat (the home icon beside the assistant's head) has it in its hover card too.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -26,8 +27,8 @@ vi.mock("../lib/drafts", async (load) => {
 import { addQuote, setQuotes } from "../lib/drafts";
 import { refresh, reset } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
-import { Composer } from "./chat/Composer";
-import { PersonaRow, Sidebar } from "./Sidebar";
+import { Composer } from "./shell/chat/Composer";
+import { PersonaRow, Sidebar } from "./shell/navigation/Sidebar";
 import { SidebarRowHoverHost } from "./SidebarRowHover";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -55,6 +56,7 @@ const flush = async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   setQuotes("hub/s1", []);
   setQuotes("hub/s2", []);
   vi.stubGlobal("fetch", vi.fn((url: string) => Promise.resolve(new Response(JSON.stringify(answers[new URL(url, "http://x").pathname] ?? {}), { headers: { "Content-Type": "application/json" } }))));
@@ -189,7 +191,7 @@ describe("a sidebar row with an unsent draft (#5568)", () => {
     await show("s1");
     typeInto("  \n\t ");
     await show("s2");
-    expect(localStorage.getItem("draft:hub/s1")).toBe("  \n\t ");
+    expect(localStorage.getItem("draft:hub/s1")).toBeNull(); // a whitespace-only draft is not saved (#32761)
     expect(draftOf("s1")).toBeUndefined();
   });
 

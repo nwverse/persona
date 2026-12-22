@@ -22,7 +22,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -64,7 +63,7 @@ func newTP1Host(t *testing.T) *tp1Host {
 	t.Helper()
 	h := &tp1Host{FakeBase: platformtest.NewBase(t), nodes: map[string]nodeAnswerTP1{}}
 	h.HandleCalls(h.nodeCall)
-	h.history = logicalhistory.New(logicalHistoryHostTP1{FakeBase: h.FakeBase})
+	h.history = logicalhistory.New(logicalHistoryHostTP1{FakeBase: h.FakeBase}, nil)
 	return h
 }
 
@@ -132,34 +131,8 @@ func (h *tp1Host) ConversationEvent(_ context.Context, _ string, ev any) {
 	h.events = append(h.events, ev)
 }
 
-// HistoryNotReady is the root's isConversationTopicHistoryNotReady (topics_wire.go), verbatim. Its first check is true
-// only on tp2Host (host_tp2_test.go): in the root, the logical history makes that refusal through its Host's Refusal,
-// which logicalHistoryHostTP1 leaves nil (a test on tp1Host that reached one would panic there) and
-// logicalHistoryHostTP2 answers as the root does.
-func (h *tp1Host) HistoryNotReady(ctx context.Context, err error) bool {
-	if err == nil {
-		return false
-	}
-	if isLogicalRefusalTP1(err, "missing_generation") ||
-		errors.Is(err, durablehistory.ErrGenerationUnavailable) ||
-		errors.Is(err, db.ErrConversationHistoryChanged) ||
-		errors.Is(err, db.ErrConversationSwitchBusy) {
-		return true
-	}
-	var callErr *rpc.Error
-	if errors.As(err, &callErr) {
-		if callErr.Code == "missing_generation" {
-			return true
-		}
-		if callErr.Message == i18n.T(i18n.From(ctx), "assistant-conversation_segments.missing_generation") {
-			return true
-		}
-	}
-	return false
-}
-
-// logicalRefusalErrorTP1 and isLogicalRefusalTP1 are the root's logicalRefusalError and isLogicalRefusal
-// (logical_calls.go), which HistoryNotReady asks. logicalHistoryHostTP2's Refusal (host_tp2_test.go) makes one.
+// logicalRefusalErrorTP1 is the root's logicalRefusalError (logical_calls.go). logicalHistoryHostTP2's Refusal
+// (host_tp2_test.go) makes one for the history-not-ready classification test.
 type logicalRefusalErrorTP1 struct {
 	code string
 	rpc  *rpc.Error
@@ -168,10 +141,8 @@ type logicalRefusalErrorTP1 struct {
 func (e *logicalRefusalErrorTP1) Error() string { return e.rpc.Error() }
 func (e *logicalRefusalErrorTP1) Unwrap() error { return e.rpc }
 
-func isLogicalRefusalTP1(err error, code string) bool {
-	var re *logicalRefusalErrorTP1
-	return errors.As(err, &re) && re.code == code
-}
+// AutoOn keeps the worker tests' automatic organization enabled.
+func (h *tp1Host) AutoOn(context.Context) bool { return true }
 
 // HistoryEligible is the root's historyEligible (durablehistory_wire.go) on what these tests set: none of their
 // conversations is deleted or shadowed by another assistant's, so it is the listed row's (an assistant's, outside a
@@ -194,32 +165,8 @@ func (h *tp1Host) historySession(ctx context.Context, machine, sid string) (prot
 	return h.Session(ctx, machine, sid)
 }
 
-// physicalAliases is the root's physicalAliases (logical_aliases.go) on the fake hub's machines, which have no other
-// name: the machine alone. It answers PhysicalLogicalConversation only: the component does not ask the Host's.
-func (h *tp1Host) physicalAliases(machine string) []string { return []string{machine} }
-
-// PhysicalLogicalConversation is the root's physicalLogicalConversation (logical_aliases.go), verbatim: every alias
-// read, and conflicting roots fail closed.
-func (h *tp1Host) PhysicalLogicalConversation(ctx context.Context, st LogicalStore, machine, session string) (*db.LogicalConversation, error) {
-	var found *db.LogicalConversation
-	for _, alias := range h.physicalAliases(machine) {
-		c, err := st.LogicalConversation(ctx, alias, session)
-		if err != nil {
-			return nil, err
-		}
-		if c == nil {
-			continue
-		}
-		if c.Deleted {
-			return nil, db.ErrConversationDeleted
-		}
-		if found != nil && (found.MachineID != c.MachineID || found.SessionID != c.SessionID) {
-			return nil, db.ErrConversationEpoch
-		}
-		found = c
-	}
-	return found, nil
-}
+// The fake hub lists each physical machine under a single id.
+func (h *tp1Host) PhysicalAliases(machine string) []string { return []string{machine} }
 
 // SpaceConversationOnMachine is the root's spaceConversationOnMachine (conversations.go), which is its
 // lookupConversationOnMachines on the one machine: machine's listed assistant conversation id in the space in names

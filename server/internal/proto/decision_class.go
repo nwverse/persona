@@ -106,6 +106,8 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 	switch key {
 	case "assistant.outbound_identity",
 		"assistant.outbound_voice_gate",
+		"assistant.outbound_compose_mode",
+		"assistant.outbound_doc_brief_mode",
 		"assistant.chat_reply_relay",
 		"assistant.chat_reply_relay_muted_chats":
 		return DecisionOutward
@@ -117,6 +119,7 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		key == "assistant.limit_fallbacks",
 		key == "assistant.meeting_transcription_default",
 		key == "execution.discovered_opt_in",
+		key == "launchers.hidden",
 		strings.HasPrefix(key, "model_profiles."),
 		strings.HasPrefix(key, "model_config."),
 		strings.HasPrefix(key, "models."):
@@ -134,8 +137,10 @@ func SettingDecisionClass(key, action string, hasFields bool) DecisionClass {
 		key == "assistant.urgent_call_rules",
 		key == "assistant.main_tasks_quiet",
 		key == "assistant.approval_mirror_main",
+		key == "appearance.ui_placements",
 		key == "assistant.main_background_folded",
 		key == "assistant.fold_routine_relay_replies",
+		key == "assistant.main_background_to_notifications",
 		key == "assistant.recent_task_chats",
 		key == "assistant.briefing_waits",
 		key == "assistant.interject_background",

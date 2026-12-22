@@ -250,7 +250,8 @@ Because a missing flag means off, every flag a client gates on has to be announc
   `server/internal/modules/all/node` runs `server/internal/moduleswitch/switchtest` over the root: every seam each
   module of the build recorded must hand out its provider with the module on and nothing with it switched off, and every
   call the root's `init` makes must be such a seam. The only calls allowed otherwise are the root's own
-  (`kernel.Provide`) and the binary-only ones below; an entry no longer called fails.
+  (`kernel.Provide`; `builtinext.RegisterBuiltinProgramModule`, the program → module ownership every build registers
+  so a trimmed one still gates the program off) and the binary-only ones below; an entry no longer called fails.
 - **Checked on a running hub**: `python3 scripts/ci/core-only-smoke.py --switched-off <ids>` builds by default, starts
   a hub on a disposable Postgres, checks every module but the opt-in ones is on, writes the row (enabling the opt-in
   modules the ids leave out), restarts and checks the ids are gone (the manager's loaded modules, their flags,
@@ -264,12 +265,15 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, schedule facts) | every module | Not loaded: no setting, route, tool or job, and its `module.<id>` flag is gone from the hello |
 | `server/internal/builtinext` (`RegisterStandard`, `ProvideVoice`) | `volc`, `voice` | The built-in extension is not registered or started; no meeting transcribes with it |
 | `server/internal/builtinext` (`AddProgram`) | `volc`, `voice` | The extension host starts no `personad volc` / `personad voice`, a `hub.json` entry's included (`ProgramOff`: it fails as the unknown subcommand would). The subcommand stays in the binary |
+| `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use` | The extension manager withdraws the programs the module owns (`ego`, `cua`): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present |
 | `server/internal/botport` | `lark` | No bot client is made: the bot cannot be bound, registered or started |
+| `server/internal/botport` (`MeetingService.MeetingProvider`, the core's `meetingwire.Provider` seam) | `lark` | No meeting provider: the meetings routes (`/api/v1/meetings/`) answer `meetings_off`, `meetings_join` is gone from the hello, and the kept bookings stay untouched until the module returns |
 | `server/internal/cliport` | `lark` | `lark.cli` is not read (logged at start), the extension host's lark-cli integration is off and the knowledge base's Lark import (`kb.lark_minutes`) logs that and skips its runs |
 | `server/internal/larkhost` | `lark` | The outbound channel port is `larkhost.None`, as without the module; the core's pushes to the chat return `nil` without a log or a retry, and `notify_user`'s copy report records the Feishu copy as `skipped` (told nowhere in its answer) |
 | `server/internal/knowledgeuihost` | `knowledge-history` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history; the core-owned `kb.import_checkpoint` still reads host-held consent state, while `kb.sent_markers` is refused without the importer seam; days keep their sent marks (the core's) |
 | `server/internal/healthhost` | `health` | No layer: the intake and items routes answer 404, no `health_intake` tool, no `health_intake` or `health_items` capability, no water reminders |
 | `server/internal/recordinghost` | `recording` | No layer: the recording routes answer 404, no audio socket, room tools, final passes or meeting capabilities |
+| `server/internal/captureshost` | `captures` | No layer: `POST /api/v1/assistant/captures` is unbound and answers 405 and the sort/file loop does not start; the Core read plane (`GET /api/v1/assistant/captures`, `BriefLines`, sensitivity redaction) keeps serving existing rows |
 | `server/internal/execpoolhost` | `execution-pools` | Off by default (opt-in). No layer: the pool and topology routes answer 404, the pool bus methods and a task's `pool` are refused, no pool caps admission and the hello leaves out `execution_pools` and `execution_pool_reserve`; the saved pools stay stored |
 | `server/internal/node/engineport` | `engines-extra` | `node.info` reports Tern and Rex with `available: false` without invoking external binaries; selecting Tern/Rex returns an error; codex takeover falls back cleanly; core engines keep working |
 | `server/internal/node/imessageport` | `imessage` | The node's built-in Messages reader follows `module.imessage` (the approved package decides the flag once it takes the id): with the module off the node answers as a computer without Messages, the manager sends it no `connector.*` call and drops `imessage` from the node's built-in programs. On a node announcing `builtin_handoffs: ["imessage"]` a running official package reader answers `plugin.node.call {id: imessage}` instead of the built-in |
@@ -549,8 +553,7 @@ platform compiles cannot hide a violation (`TestModuleGuardsSeeEveryBuild` prove
   through the kernel, never imported. Each module directory has a `module.json` whose id is the directory's name.
   Known exceptions are debt in `testdata/module_services.txt`, which only shrinks (a stale line fails): `<module id>
   <core package>` for any of the module's files, `<module id> (test) <core package>` for its tests only, no wildcards.
-  Recording still uses the knowledge base's storage handle (`recording internal/kb`). The assistant, hub and extension
-  host are never listed.
+  The list is empty. The assistant, hub and extension host are never listed.
 - **`TestLibrariesAreLeaves`**: the leaf libraries (`testdata/libraries.txt`) are the core's packages a module may use
   that hold no state and own no feature (localization, the extension SDK, small helpers). Each depends only on the
   standard library, third-party packages, the contracts and the other libraries, so a module that uses one reaches no
@@ -709,18 +712,32 @@ manifest declares `feature: module.recording`, which the kernel announces while 
 - **The host is the surface to shrink**: about 75 methods (`recordinghost.Host`: settings rows, conversations and
   their origins, guests, the computers, pushes and channels, to-dos, models, the transcription choice, tracks). Each
   group becomes a narrower port as the core serves one.
-- **Shared with the core**: the knowledge base (`recording internal/kb`, above), the transcription job's socket
+- **Shared with the core**: the knowledge base (through `recordingwire` interfaces), the transcription job's socket
   (`server/internal/transcribejob`, a leaf library the core's transcription for extensions uses too) and the meeting
   transcription choice, which stays in the core (`meeting_transcription_settings.go`, the extension host's
   `transcription` point).
+- **Wave B seams landed (#34719)**: the read side now crosses domain-neutral contracts rather than recording-shaped
+  Core methods. `sdk/go/kbdoc` holds the pure DTOs and strong identifiers; Core's `kb.KBDoc` use cases
+  (`server/internal/kb/kbdoc_usecases.go`: `CommitDomain`, `UpdateBook`, `PutAsset`, `GetAsset`, `ReadSnapshot`,
+  `ReadPart`, `ReadBook`, `List`) back `server/internal/kb/kbdocadapt`, which satisfies the eight-method
+  `kbport.Store`. `server/internal/meetingsession` is the hot-path authority for meeting sessions, read in process with
+  no RPC, and `meetingsessionapp.PortAdapter` binds it to the extension's `sessionport.Port`. The standalone
+  `server/extensions/recording` module (its own Go module, 60 production files) imports only the public SDK and the
+  standard library — never `server/internal` — and carries `kbport`, `sessionport` and the pure `echo`, `livealgo`,
+  `materialalgo`, `minutesalgo` and `recapalgo` rule packages; the module's writers call the same `kbport.Store` through
+  `core.KBDoc()`. The extension stays bundled but off by default. The heavy runtime cutover — writers and write path,
+  the HTTP routes and the audio WebSocket moving behind these ports, and retiring `internal/modules/recording` — is
+  tracked separately as Wave C; until then the recordinghost seam and the module above stay the active path and the
+  Core read routes keep recordings readable with the module off.
 - **Times as configuration**: the module's times (its `timings.go`, pinned by `TestDefaultTimings`) and the
   attending feeder's clock and timer come through `Host.Timings` and `Host.FeedClock` from
   `assistant.Options.RecordingTimings`, `RecordingTimingLists`, `RecordingFeedNow` and `RecordingFeedAfter`: a test and
   tuning knob of the code that builds the manager, never a user setting, read from no settings, `hub.json` or route.
   `Layer.Wait` ends the live hub runs and waits for the module's background work; the manager calls it when it stops
   (`kbEnd`).
-- **Tests**: the module's own tests run on a fake core (`fakecore_test.go`, with the assistant's fake hub ported as
-  `fakehub_test.go` and a real knowledge base on the test's directory); the core's tests of how the module meets the
+- **Tests**: the module's own tests use a fake core (`fakecore_test.go`), a fake hub (`fakehub_test.go`) and an
+  in-memory knowledge base (`memory_kb_test.go`). Storage integration tests use the real knowledge base in
+  `internal/modules/all`. The core's tests of how the module meets the
   rest of the manager (day-recap pushes over the channels, the evening facts, `kb_get`, the fleet's attendee facts,
   meeting turns against tool calls, hub transcription end to end) stay in `internal/assistant` and skip without the
   module (`needsRecordingModule`).
@@ -766,7 +783,7 @@ manifest declares `feature: module.recording`, which the kernel announces while 
   retention days, whether the hub can transcribe, whether an answer may hold earlier meetings). `Writer` is the
   write primitives (`CommitRecording`, the upload's commit under the undo journal; `PutMeta`, `PutSummary`,
   `WriteFile`, `WriteDurable`,
-  `RecoverRecording`, `BumpPhotosRev`, `PutPhotoBook`, `PutPhotoText`, `UpdateMeetingLocked`), the change feed, the
+  `RecoverRecording`, `PutPhotoBook`, `PutArtifactBook`, `UpdateMeetingLocked`), the change feed, the
   index and its purge, the engine's clock, log, models and output language, and `Locks`: the store's locks the
   writers take themselves (recordings, then meeting, then files, then meta, and the files lock's read side for an
   audio append; the order is the store's and did not change). **The live log's lock and the audio writers' state
@@ -812,7 +829,7 @@ manifest declares `feature: module.recording`, which the kernel announces while 
   when read and never written, so the files do not change and the module resumes from the stored state.
 - **Checked** by `TestRecordingsStayReadableWithoutTheModule`, `TestRecordingInFlightIsPausedWithoutTheModule` and
   `TestRecordingDeleteAndRetentionWithoutTheModule` (`internal/kb`, black-box over the stored files with no
-  provider), `TestMinutesResumeWhenTheModuleIsBack` (`internal/modules/recording/writers`),
+  provider), `TestMinutesResumeWhenTheModuleIsBack` (`internal/modules/all`),
   `TestStoredRecordingsOutliveTheirModule` (`internal/assistant`, in every build), and on running hubs by the two gates above, which compare every file under
   `recordings/` before and after the module is off.
 

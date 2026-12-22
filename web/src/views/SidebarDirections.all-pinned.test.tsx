@@ -14,7 +14,7 @@ import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
 import { resetManagerChoice } from "../lib/manager-choice";
 import { connect, flushPushes, getState, refresh, reset } from "../lib/store";
 import type { Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 import { resolveSidebarDirections, sidebarConversations, SidebarDirectionsSection } from "./SidebarDirections";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -320,7 +320,9 @@ describe("Controlled SidebarDirectionsSection and pure sidebar direction helpers
     const toggle = host.querySelector<HTMLButtonElement>('[data-direction="dir-1"] button[aria-expanded]')!;
     await act(async () => { toggle.click(); });
     await act(async () => { await vi.dynamicImportSettled(); });
-    expect(host.querySelector('a[href="/todos?id=todo-1"]')?.textContent).toContain("Synthetic task");
+    const todoLink = host.querySelector<HTMLAnchorElement>('a[href^="/todos?id=todo-1"]');
+    expect(todoLink?.getAttribute("href")).toBe("/todos?id=todo-1&standalone=1");
+    expect(todoLink?.textContent).toContain("Synthetic task");
     expect(fetcher).not.toHaveBeenCalled();
   });
 });

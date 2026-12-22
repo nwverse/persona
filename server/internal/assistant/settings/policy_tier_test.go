@@ -9,7 +9,7 @@ func TestGuidedTier1SettingRisk(t *testing.T) {
 		}
 	}
 	for _, key := range []string{DeliveryGateKey, DoneNeedsDeliveryKey, ParkWatchAutoApproveKey, OrchestrationPolicyKey, "mail.accounts", "assistant.password", "assistant.recording_days",
-		CrossSpaceBorrowKey, DiscoveredOptInKey, AutoApproveReversibleSettingsKey,
+		CrossSpaceBorrowKey, DiscoveredOptInKey, LaunchersHiddenKey, AutoApproveReversibleSettingsKey,
 		"assistant.outbound_privacy", "assistant.outbound_identity", "assistant.agent_communication",
 		"assistant.standing_authorizations", "assistant.modules", "assistant.recording_audio_days",
 		"assistant.recording_text_days", "assistant.minutes_days",
@@ -18,7 +18,9 @@ func TestGuidedTier1SettingRisk(t *testing.T) {
 			t.Fatal(key)
 		}
 	}
-	if SettingRiskTier("extension.example.enabled", "set", false, true) != Tier2OwnerSixClassSoft {
-		t.Fatal("enabled switch")
+	for _, key := range []string{"extension.example.enabled", "assistant.leaders", "assistant.leader_acceptance_prompt", "direction.lead1.prompt"} {
+		if SettingRiskTier(key, "set", false, true) != Tier2OwnerSixClassSoft {
+			t.Fatal(key)
+		}
 	}
 }

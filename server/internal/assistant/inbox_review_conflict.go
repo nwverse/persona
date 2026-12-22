@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
@@ -24,20 +25,10 @@ func (s *Service) publishReviewConflict(ctx context.Context, todoID string, stat
 		return nil
 	}
 	excluded, err := s.stagePRExclusions(ctx, todoID)
-	if err != nil {
+	if err != nil || excluded[normalizePRKey(status.URL)] {
 		return err
 	}
-	if excluded[normalizePRKey(status.URL)] {
-		return nil
-	}
-	bound := false
-	for _, u := range polledPRs(t) {
-		if normalizePRKey(u) == normalizePRKey(status.URL) {
-			bound = true
-			break
-		}
-	}
-	if !bound {
+	if !slices.ContainsFunc(append([]string{t.PRURL}, t.PRs...), func(u string) bool { return normalizePRKey(u) == normalizePRKey(status.URL) }) { // its own PR alone
 		return nil
 	}
 	identity, link, err := repository.ParseTaskLink(status.URL)
@@ -94,11 +85,11 @@ func (s *Service) publishSyntheticInbox(ctx context.Context, source, kind, ident
 	b.srcMu.RLock()
 	name := b.names[source]
 	b.srcMu.RUnlock()
+	syncExtRuleVis(ctx, s)
 	b.mu.Lock()
 	b.externalCapture = s.externalInboxDB() != nil
 	b.batch = newInboxBatch()
-	// This hub-generated, already-tiered activity is admitted immediately even
-	// when the forge connector is an extension. Never strand it in batch.items.
+	// This already-tiered activity skips model admission, including on an extension.
 	b.batch.only = map[string]bool{}
 	changed := b.applyConnector(source, name, []connector.InboxThing{thing}, thing.At)
 	// Keep the ordinary mute and rollback rules, scoped to this new activity.
@@ -111,6 +102,7 @@ func (s *Service) publishSyntheticInbox(ctx context.Context, source, kind, ident
 	// this finishes, externalChecking deliberately excludes legacy forwarding.
 	s.prepareExternalInbox(ctx, changed)
 	b.mu.Lock()
+	changed, _ = b.sortBatch(b.batch, changed, thing.At)
 	b.settleRound()
 	writes := b.roundSaved(changed)
 	b.batch = nil

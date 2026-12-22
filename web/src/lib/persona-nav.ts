@@ -25,6 +25,8 @@ export function sidebarActiveKey(route: Route, main?: string, from?: string): st
       return !r.sid || r.sid === main ? "persona" : `j:${r.sid}`;
     case "persona-new":
       return "j:new";
+    case "agent-new":
+      return "agent-new";
     case "module":
       return moduleNavKey(r);
     case "track":
@@ -38,7 +40,7 @@ export function sidebarActiveKey(route: Route, main?: string, from?: string): st
       return r.id ? `a:${r.id}` : "agents";
     case "terminal":
       return r.mid && r.id ? `term:${r.mid}/${r.id}` : "terminal";
-    // the Terminal page: its row (lit on any of its addresses, views/Sidebar.tsx), and a shell's own row where the opt-in
+    // the Terminal page: its row (lit on any of its addresses, views/shell/navigation/Sidebar.tsx), and a shell's own row where the opt-in
     // shell listing draws My terminals
     case "shell":
       return r.mid && r.id ? `term:${r.mid}/${r.id}` : "shell";
@@ -47,6 +49,8 @@ export function sidebarActiveKey(route: Route, main?: string, from?: string): st
     // Personal To-dos' address while its module is not up (lib/todos-split.ts): its row, as its page lights it
     case "not-found":
       return isPersonalTodosAddress(r) ? PERSONAL_TODOS_PAGE : r.name;
+    case "ext-terminal":
+      return `ext-term:${r.extension}/${r.target}`;
     default:
       return r.name;
   }
@@ -96,7 +100,7 @@ export function routeAfterSwitch(route: Route): Route | null {
       return route.id ? { name: "kb", ...(route.kind && { kind: route.kind }) } : null;
     case "todos": {
       if (!route.id) return null;
-      const { id: _id, ...list } = route;
+      const { id: _id, standalone: _standalone, ...list } = route;
       return list;
     }
     case "tasks":

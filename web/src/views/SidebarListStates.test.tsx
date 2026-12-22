@@ -4,6 +4,7 @@
 // blank; By to-do whose to-dos cannot be read lists by status, saying why with Retry, instead of putting every Agent
 // under one name; a hub not reached since the page opened is said, not "Loading…" for good.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { seedAgentsDisplay } from "../lib/agents-display";
@@ -15,7 +16,7 @@ import { t } from "../i18n";
 import { connect, getState, reconnectNow, reset } from "../lib/store";
 import type { Todo } from "../lib/todos";
 import type { Machine, Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 import { chatListParts } from "./agents/AgentFilterEntry";
 import { checkedGrouping, openGroupingMenu } from "./sidebar-grouping.testkit";
 
@@ -106,6 +107,7 @@ const online = (features: string[] = []) => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   reset();
   // Settings › Agents: the Filter is on for these tests (it is off until the hub says so)
   seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: true });
@@ -208,11 +210,11 @@ describe("a list drawn while the socket tries again after giving up (audit item 
       if (i < 2) act(() => reconnectNow());
     }
     expect(getState().conn).toBe("offline");
-    // a socket that opens and closes before the hub says hello: connecting again, and the page stays Offline; a list
-    // drawn now (the phone's drawer opened) reads the page's flag
+    // a socket that opens and closes before the hub says hello keeps the backoff, so the page stays Offline (#32670);
+    // a list drawn now (the phone's drawer opened) reads the page's flag
     act(() => reconnectNow());
     await act(async () => { last().open(); last().drop(); });
-    expect(getState().conn).toBe("connecting");
+    expect(getState().conn).toBe("offline");
     await render();
     expect(agentsBlock().textContent).toContain(t("sidebar.agents_offline"));
     expect(agentsBlock().textContent).not.toContain(t("sidebar.loading"));

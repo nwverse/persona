@@ -296,6 +296,16 @@ func (s *Store) GetTodo(_ context.Context, id string) (*db.TodoRow, error) {
 	return nil, db.ErrTodoNotFound
 }
 
+// ReadTodoState is the task's state in Execution and Supervision.
+func (s *Store) ReadTodoState(_ context.Context, id string) (db.TodoStateRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !slices.ContainsFunc(s.Tasks, func(t db.TriageTask) bool { return t.ID == id }) {
+		return db.TodoStateRow{}, db.ErrTodoNotFound
+	}
+	return db.TodoStateRow{State: db.TodoStateRecord{ExecutionState: s.Execution[id]}, SupervisionState: s.Supervision[id]}, nil
+}
+
 // SetBusy says whether another holder has the background lease, while a triage may run.
 func (s *Store) SetBusy(busy bool) {
 	s.mu.Lock()
@@ -460,11 +470,11 @@ func (h *TriageHost) PurposeModel(string) *ai.Client { return h.Model }
 func (h *TriageHost) TasksKernelOn(context.Context) bool { return !h.kernelOff.Load() }
 
 // CreateTask adds the task to Database's Tasks, or answers CreateErr.
-func (h *TriageHost) CreateTask(_ context.Context, id, title, notes, project string) error {
+func (h *TriageHost) CreateTask(_ context.Context, id, title, notes, project, _, directionID string) error {
 	if h.CreateErr != nil {
 		return h.CreateErr
 	}
-	t := db.TriageTask{ID: id, Title: title, Notes: notes, Project: project, UpdatedAt: time.Now().UTC()}
+	t := db.TriageTask{ID: id, Title: title, Notes: notes, Project: project, DirectionID: directionID, UpdatedAt: time.Now().UTC()}
 	h.Database.mu.Lock()
 	h.Database.Tasks = append(h.Database.Tasks, t)
 	h.Database.mu.Unlock()

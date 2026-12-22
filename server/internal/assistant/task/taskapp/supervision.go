@@ -2,10 +2,13 @@ package taskapp
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -32,6 +35,20 @@ func ValidReworkKind(kind string) bool {
 	default:
 		return false
 	}
+}
+
+// ValidateReworkClassification validates the shared review arguments before the ledger is updated.
+func ValidateReworkClassification(verdict, kind string, qualityDefect bool) error {
+	if kind != "" && verdict != reviewReworkState {
+		return fmt.Errorf("rework_kind applies to rework only")
+	}
+	if !ValidReworkKind(kind) {
+		return fmt.Errorf("rework_kind must be external_input, substantive_new, repeated_error or low_roi_edge")
+	}
+	if qualityDefect && (verdict != reviewReworkState || kind != reworkSubstantiveNew) {
+		return fmt.Errorf("quality_defect requires a substantive_new rework")
+	}
+	return nil
 }
 
 // IsStalledReworkKind reports whether kind counts toward the tight stalled/low-ROI rework cap.
@@ -161,7 +178,24 @@ func ApplySupervisedWorking(
 
 // ResumedWorkError returns the refusal when task_review accepted answers an earlier round while newer work is unjudged.
 func ResumedWorkError(todoID string) error {
-	return fmt.Errorf("task %s cannot be accepted: its agent started a new round of work that has not been judged yet. Leave the task open and wait for the next supervision message", todoID)
+	return ResumedWorkErrorWithHint(todoID, "")
+}
+
+// ResumedWorkErrorWithDetail returns ResumedWorkError, replacing the generic wait hint when waitDetail explains
+// specifically what acceptance is waiting for (for example when all agents have stopped).
+func ResumedWorkErrorWithDetail(todoID, waitDetail string) error {
+	if waitDetail == "" {
+		return ResumedWorkError(todoID)
+	}
+	return fmt.Errorf("task %s cannot be accepted: its agent started a new round of work that has not been judged yet (%s)", todoID, waitDetail)
+}
+
+// NotHandedOutError refuses a task_review from a conversation that does not supervise the task, with the way forward:
+// only the supervising conversation reviews it (task_get names it as review.supervisor), so a finding goes there (#36515).
+func NotHandedOutError(todoID string) error {
+	return fmt.Errorf("task %s was not handed out from this conversation: only the conversation supervising it can review it "+
+		"(task_get shows it as review.supervisor). Send what you found there with conversation_send, or leave the review to it; "+
+		"nothing was written", todoID)
 }
 
 // CloneTime returns a copy of p, or nil when p is nil.
@@ -206,8 +240,13 @@ func FormatJudgeStopDetail(verdictWord, reason string, rawReasonOnly, deliveryHe
 
 // StaleAcceptRefusal refuses task_review accepted on an open task while resumed_at holds (#10839).
 func StaleAcceptRefusal(todoID, verdict string, openSnap, openNow bool, resumedAt *time.Time) error {
+	return StaleAcceptRefusalWithDetail(todoID, verdict, openSnap, openNow, resumedAt, "")
+}
+
+// StaleAcceptRefusalWithDetail is StaleAcceptRefusal with an optional specific wait explanation.
+func StaleAcceptRefusalWithDetail(todoID, verdict string, openSnap, openNow bool, resumedAt *time.Time, waitDetail string) error {
 	if verdict == "accepted" && (openSnap || openNow) && resumedAt != nil {
-		return ResumedWorkError(todoID)
+		return ResumedWorkErrorWithDetail(todoID, waitDetail)
 	}
 	return nil
 }
@@ -233,6 +272,42 @@ func PendingSince(before, after string, since *time.Time, now time.Time) *time.T
 		return &now
 	}
 	return since
+}
+
+// RestatedDecisionError checks a needs_user review against an earlier "You decide" owner response.
+func RestatedDecisionError(
+	verdict, prevVerdict, prevOwnerResponse, prevWhyOwner, prevHead, prevReason, headline, reason, decisionElse string,
+	neverDefault bool,
+	optionCount int,
+) error {
+	if verdict != reviewNeedsUserState || prevVerdict != reviewNeedsUserState || prevOwnerResponse != "decide_yourself" {
+		return nil
+	}
+	if neverDefault {
+		if optionCount != 2 {
+			return fmt.Errorf("the user answered this decision \"You decide\", and it cannot be taken for them (%s): restate it as a "+
+				"plain approval with exactly two options (go ahead, or not), each leads_to spelling out the consequence", prevWhyOwner)
+		}
+		return nil
+	}
+	sameQuestion := (headline != "" && prevHead != "" && strings.EqualFold(headline, prevHead)) ||
+		(reason != "" && prevReason != "" && strings.EqualFold(reason, prevReason))
+	if sameQuestion {
+		return errors.New("the user answered this decision \"You decide\": don't ask them the same thing again. Decide it, tell the " +
+			"task's agent (agent_send) and say in a line what you assumed. " + decisionElse)
+	}
+	return nil
+}
+
+// WithdrawNeedsUserError validates task_review withdraw_needs_user authorization and task state.
+func WithdrawNeedsUserError(id string, hasSup, isMain bool, supervisor, self string, done bool, state string, hasWaits bool) error {
+	if !hasSup || !isMain && supervisor != self {
+		return fmt.Errorf("task %s: only its supervisor or the main conversation withdraws its needs_user", id)
+	}
+	if done || state != reviewNeedsUserState && !hasWaits {
+		return fmt.Errorf("task %s does not wait for the user (needs_user): nothing to withdraw; review it as usual", id)
+	}
+	return nil
 }
 
 // ReviewSince is when a task in pending_review began to wait for its review: since (its PendingSince), or its last
@@ -298,6 +373,19 @@ func OwnerActionHeld(effectiveState string) bool {
 	return false
 }
 
+// OwnerDecisionHeld reports whether the owner personally holds the action: an owner-only decision
+// (needs_user) or the owner's own verification (user_check). Unlike OwnerActionHeld it does not
+// include pending_review, which is the supervisor conversation's review turn. A worker bound to its
+// own task may attach a new external watch while the supervisor's review is pending; the watch wake
+// returns the task to pending_review. Worker watch admission must still refuse the two owner states.
+func OwnerDecisionHeld(effectiveState string) bool {
+	switch effectiveState {
+	case "needs_user", UserCheckState:
+		return true
+	}
+	return false
+}
+
 // TaskHealthByState maps a task's effective supervision state to its prompt snapshot health label and rank.
 func TaskHealthByState(state string, triageNeedsUser bool, parkedHealth func() string) (label string, rank int, ok bool) {
 	switch state {
@@ -346,4 +434,58 @@ func TaskHealthByAgents(
 		}
 	}
 	return "", 0, false
+}
+
+// PendingOwnerQuestion also finds questions opened after a judge-held wait. Registration
+// preserves the existing wait, so it has no interaction ID for these questions.
+func PendingOwnerQuestion(todoID string, pending []proto.Interaction) bool {
+	return slices.ContainsFunc(pending, func(ix proto.Interaction) bool {
+		return string(ix.TodoID) == todoID && ix.ToolName == "ask_user" && cardpolicy.QuestionOwnerSource(ix) != ""
+	})
+}
+
+// DoneSupersedesOwnerWait requires a new assignment to the reporting worker and a confirmed
+// supervisor follow-up between the judge's wait and the report. A bound question needs its own answer.
+func DoneSupersedesOwnerWait(state, interactionID string, waitAt, assignedAt time.Time, followedUpAt *time.Time, reportedAt time.Time) bool {
+	return (state == "" || state == reviewReworkState) && interactionID == "" && !waitAt.IsZero() &&
+		assignedAt.After(waitAt) && followedUpAt != nil && !followedUpAt.Before(assignedAt) && reportedAt.After(*followedUpAt)
+}
+
+// OwnerWaitError refuses accepting task id while its latest stretch of work stopped on a decision only the owner can
+// make (OwnerWait, #1277): closing it would drop the decision, the way a task whose drafts wait for the owner to pick one
+// was once accepted as done.
+func OwnerWaitError(id string, reason string) error {
+	why := ""
+	if reason != "" {
+		why = fmt.Sprintf(" (the done judge: %q)", reason)
+	}
+	return fmt.Errorf("task %s stopped on a decision its agent says only the owner can make%s: accepting it would close "+
+		"the task and lose that decision. If it is the owner's (goals, what only they know, speaking as them, spending, "+
+		"an irreversible step they have not agreed to, an action only they can do), review it needs_user as a decision "+
+		"they can answer (why_owner, reason, recommend, options, cost_of_waiting). If you can decide or the owner "+
+		"already decided, send the answer with agent_send and review the resulting work. If the wait is resolved "+
+		"or no longer needs owner input, verify the work is complete, then use task_review with verdict=accepted "+
+		"and withdraw_needs_user=true to silently withdraw the wait and close the task. Explain why in note. "+
+		"Use cancelled if the task is no longer wanted.", id, why)
+}
+
+// ReworkCapError refuses a rework past its cap (either the strict stalled/low-ROI cap or the overall
+// safety valve) that states no decision: the task goes to the owner only as a decision they can answer (#3804).
+func ReworkCapError(id string, safetyCap bool, count, limit, defaultLimit int) error {
+	if safetyCap {
+		return fmt.Errorf("task %s was sent back %d times already (overall rework safety cap %d): further rework is refused regardless of rework_kind. "+
+			"Review it needs_user with why_owner, reason (what is to be decided: how it should go on), recommend, options "+
+			"(2 to 4, each {label, leads_to}: one more round, taking it as it is, dropping it) and cost_of_waiting; or accept it as it "+
+			"is (accepted), or end it (cancelled)", id, count, maxTotalReworkRounds)
+	}
+
+	sentCount := cmp.Or(count, limit)
+	nextRound := "another"
+	if limit == defaultLimit && sentCount == defaultLimit {
+		nextRound = "a third"
+	}
+	return fmt.Errorf("task %s was sent back %d times already (stalled/low-ROI cap %d): %s stalled/low-ROI rework goes to the user, and only as a decision they can "+
+		"answer. Review it needs_user with why_owner, reason (what is to be decided: how it should go on), recommend, options "+
+		"(2 to 4, each {label, leads_to}: one more round, taking it as it is, dropping it) and cost_of_waiting; or accept it as it "+
+		"is (accepted; prefer accepted with a brief note over low-ROI edge cases), or end it (cancelled)", id, sentCount, limit, nextRound)
 }

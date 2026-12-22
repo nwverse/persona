@@ -26,9 +26,12 @@ import (
 // conversations, knowledge base, models or Inbox behind it, and every source blocked.
 type fakeHost struct {
 	*platformtest.FakeBase
-	binding Binding
-	store   platform.Store
-	allowKB bool
+	binding       Binding
+	store         platform.Store
+	allowKB       bool
+	rowSpace      string
+	rowSpaceKnown bool
+	idle          bool
 }
 
 var errNoFake = errors.New("memorydream test: not faked")
@@ -40,13 +43,30 @@ func (h fakeHost) Store() platform.Store {
 	return h.FakeBase.Store()
 }
 
-func (h fakeHost) Binding(context.Context) Binding { return h.binding }
+func (h fakeHost) Binding(ctx context.Context) Binding {
+	b := h.binding
+	if b.manager == "" {
+		b.manager = "manager"
+	}
+	if b.sameMachine == nil {
+		b.sameMachine = h.SameMachine
+	}
+	if b.sessionBusy == nil {
+		b.sessionBusy = h.SessionBusy
+	}
+	if b.spaceCwd == nil {
+		b.spaceCwd = h.SpaceCwd
+	}
+	return b
+}
 
 func (fakeHost) ConversationAvailable(context.Context, string, string) error { return errNoFake }
 
 func (fakeHost) ConversationIDAvailable(context.Context, string) error { return errNoFake }
 
-func (fakeHost) ConversationRowSpace(context.Context, proto.Session) (string, bool) { return "", false }
+func (h fakeHost) ConversationRowSpace(context.Context, proto.Session) (string, bool) {
+	return h.rowSpace, h.rowSpaceKnown
+}
 
 func (fakeHost) HasBotInboxItem(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool {
 	return true
@@ -96,7 +116,12 @@ func (fakeHost) ReadNotedSpaces(context.Context, []string) (map[string]string, e
 
 func (fakeHost) SameMachine(a, b string) bool { return a == b }
 
-func (fakeHost) SessionBusy(context.Context, string, string) bool { return true }
+func (h fakeHost) SessionBusy(context.Context, string, string) bool {
+	if h.idle {
+		return false
+	}
+	return true
+}
 
 func (fakeHost) ShadowedAssistant(context.Context, string, string) bool { return true }
 
@@ -114,7 +139,8 @@ func TestNewTakesNoService(t *testing.T) {
 		t.Fatal("the component's Host hands it no store")
 	}
 	c.Routes()
-	want := []string{assistantwire.RouteGetMemoryDreams, assistantwire.RouteUndoMemoryDream,
+	want := []string{assistantwire.RouteGetMemoryQualitySettings, assistantwire.RoutePutMemoryQualitySettings,
+		assistantwire.RouteGetMemoryQualityReport, assistantwire.RouteGetMemoryDreams, assistantwire.RouteUndoMemoryDream,
 		assistantwire.RouteGetMemoryDreamProposals, assistantwire.RouteApproveMemoryDreamProposal,
 		assistantwire.RouteRejectMemoryDreamProposal}
 	if got := h.Patterns(); !slices.Equal(got, want) {

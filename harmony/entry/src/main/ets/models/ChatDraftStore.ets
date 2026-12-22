@@ -38,6 +38,11 @@ function savedForwardImages(raw:string):Record<string,Object>[] {
   return result;
 }
 function imageKey(target:string,id:string,index:number):string { return 'draftmedia:'+target+':'+id+':'+index; }
+// A structured chat target carries its own serialized Hub/manager tuple. It must agree
+// with the journal or receipt owner, even when a stored row is stale or malformed.
+function checkTargetScope(scope: string, target: string): void {
+  if (target.startsWith('[') && !target.startsWith('[' + JSON.stringify(scope) + ',')) throw new Error('scope_retired');
+}
 function removedMedia(target:string,before:string,after:string):string[] {
   const remaining=new Set<string>(savedForwardImages(after).map((f:Record<string,Object>)=>Wire.text(f,'id')));
   const keys:string[]=[];
@@ -65,6 +70,11 @@ export class ChatOutboxEntry {
 }
 
 /** Serialize complete read/modify/write transactions across all detail contexts sharing a database handle. */
+export interface OutboxTargetIdPair {
+  target: string;
+  id: string;
+}
+
 export class ChatDraftStore {
   private static queues: Map<LocalStore, Map<string, Promise<void>>> = new Map();
   private local: LocalStore;
@@ -99,6 +109,7 @@ export class ChatDraftStore {
   // Commit a definite held receipt before retiring its outbox copy, even if the owner switched chats or managers.
   async cacheHeldMessage(scope: string, target: string, owner: ResourceRow, id: string, held: Record<string, Object> | undefined, paired: () => boolean,
     action?: Record<string, Object>): Promise<void> {
+    checkTargetScope(scope, target);
     const key = 'snapshot:' + scope, original = Wire.record(JSON.parse(JSON.stringify(owner)) as Object);
     await this.transaction(key, async (epoch: number): Promise<void> => {
       const snapshot = decodeSessionSnapshot(await this.local.get(key)) || Wire.payload([], []);
@@ -107,17 +118,18 @@ export class ChatDraftStore {
       const same = (item: Record<string, Object>): boolean => Wire.text(item, 'target') === target && Wire.text(item, 'id') === id;
       if (action) snapshot['heldActions'] = actions.filter((item: Record<string, Object>) => !same(item)).concat([action]);
       else if (actions.some((item: Record<string, Object>) => same(item) && Wire.bool(item, 'deleted'))) return;
-      const sessions = Wire.rows(snapshot, 'sessions');
-      let saved = sessions.find((row: Record<string, Object>) => Wire.text(row, 'machine') === owner.machine &&
+      const listKey = owner.kind === 'conversation' ? 'conversations' : 'sessions';
+      const rows = Wire.rows(snapshot, listKey);
+      let saved = rows.find((row: Record<string, Object>) => Wire.text(row, 'machine') === owner.machine &&
         (Wire.text(row, 'session') || Wire.text(row, 'id')) === (owner.session || owner.id));
-      if (!saved && (held || (action && !Wire.bool(action, 'deleted')))) { saved = original; sessions.push(saved); }
+      if (!saved && (held || (action && !Wire.bool(action, 'deleted')))) { saved = original; rows.push(saved); }
       if (saved) {
         const data = Wire.parse(Wire.text(saved, 'raw', '{}')), entries = Wire.rows(data, 'undelivered');
         if (action && Wire.bool(action, 'deleted')) data['undelivered'] = entries.filter((item: Record<string, Object>) => Wire.text(item, 'id') !== id);
         else if (held && !entries.some((item: Record<string, Object>) => Wire.text(item, 'id') === id)) data['undelivered'] = entries.concat([held]);
         saved['raw'] = JSON.stringify(data);
       }
-      snapshot['sessions'] = sessions;
+      snapshot[listKey] = rows;
       await this.local.put(key, JSON.stringify(snapshot), epoch);
     });
   }
@@ -126,6 +138,23 @@ export class ChatDraftStore {
   }
   async save(target: string, draft: ChatDraft): Promise<void> {
     const key = 'draft:' + target, raw = JSON.stringify(draft); return this.transaction(key, async (epoch: number): Promise<void> => this.local.put(key, raw, epoch));
+  }
+  // The extension has one outstanding WAL slot. Keep its last receipt outside the draft:
+  // a crash between the two databases must not reinsert text after an edit, send or clear.
+  async acceptedShare(scope: string, token: string): Promise<boolean> {
+    return !!token && await this.local.get('share-receipt:' + scope) === token;
+  }
+  async saveShare(target: string, draft: ChatDraft, scope: string, token: string, until: number): Promise<void> {
+    checkTargetScope(scope, target);
+    // Legacy share callers supply a chat ID rather than a target tuple.
+    if (!scope.startsWith('[')) throw new Error('scope_retired');
+    const owned = target.startsWith('[') ? target : JSON.stringify([scope, 'conversation', '', target]);
+    const key = 'draft:' + owned;
+    const values = new Map<string, string>();
+    values.set(key, JSON.stringify(draft));
+    values.set('share-receipt:' + scope, token);
+    await this.transaction(key, (epoch: number): Promise<void> =>
+      this.local.updateRecords(key, epoch, values, [], (): boolean => Date.now() < until));
   }
   async appendForwards(target:string,references:Record<string,Object>[],images:DraftForwardImage[],revision:string,
     current:()=>boolean):Promise<ChatDraft> {
@@ -160,15 +189,17 @@ export class ChatDraftStore {
     });
   }
   async forwardedImages(target:string,context:string,available:number,current:()=>boolean):Promise<Object[]> {
+    const key = 'draft:' + target, epoch = this.local.revision(key);
+    const admitted = (): boolean => current() && this.local.accepts(key, epoch);
     const result:Object[]=[];
     for(const file of savedForwardImages(context).slice(0,Math.max(0,available))) {
       let data='';
       for(let i=0;i<Wire.number(file,'chunks');i++){
-        if(!current())throw new Error('request_updated');
+        if(!admitted())throw new Error('request_updated');
         const part=await this.local.get(imageKey(target,Wire.text(file,'id'),i));if(!part)throw new Error('chat_attachment_storage_unavailable');
         data+=part;
       }
-      if(!current())throw new Error('request_updated');
+      if(!admitted())throw new Error('request_updated');
       result.push(Wire.payload(['mime','data'],[Wire.text(file,'mime'),data]));
     }
     return result;
@@ -197,6 +228,32 @@ export class ChatDraftStore {
       return true;
     });
   }
+  async removeForwardTransfer(target: string, transfer: string): Promise<ChatDraft | undefined> {
+    if (!transfer) return undefined;
+    const key = 'draft:' + target;
+    return this.transaction(key, async (epoch: number): Promise<ChatDraft | undefined> => {
+      const current = this.decodeDraft(await this.local.get(key));
+      const refs = draftRows(current.context);
+      const kept = refs.filter((ref: Record<string, Object>): boolean => Wire.text(ref, 'local_transfer') !== transfer);
+      if (kept.length === refs.length) return undefined;
+      const next = new ChatDraft();
+      next.text = current.text;
+      next.context = kept.length ? JSON.stringify(Wire.payload(['contexts'], [kept])) : '';
+      next.revision = current.revision === transfer
+        ? (next.text || next.context ? transfer + ':settled' : '')
+        : current.revision;
+      const serialized = JSON.stringify(next);
+      const remove = removedMedia(target, current.context, next.context);
+      if (remove.length) {
+        const values = new Map<string, string>();
+        values.set(key, serialized);
+        await this.local.updateRecords(key, epoch, values, remove, (): boolean => true);
+      } else {
+        await this.local.put(key, serialized, epoch);
+      }
+      return next;
+    });
+  }
   private decodeEntry(data: Record<string, Object>): ChatOutboxEntry {
     const entry = new ChatOutboxEntry(); entry.id = Wire.text(data, 'id'); entry.target = Wire.text(data, 'target');
     entry.revision = Wire.text(data, 'revision'); entry.text = Wire.text(data, 'text'); entry.context = Wire.text(data, 'context');
@@ -209,7 +266,10 @@ export class ChatDraftStore {
     for (const id of Wire.strings(data, 'ids')) {
       const value = await this.local.get(key + ':' + id);
       if (!value) throw new Error('storage_unavailable');
-      entries.push(this.decodeEntry(Wire.record(JSON.parse(value) as Object)));
+      const entry = this.decodeEntry(Wire.record(JSON.parse(value) as Object));
+      if (entry.id !== id) throw new Error('storage_unavailable');
+      checkTargetScope(key.slice('outbox:'.length), entry.target);
+      entries.push(entry);
     }
     return entries;
   }
@@ -220,6 +280,7 @@ export class ChatDraftStore {
     const key = 'outbox:' + scope; return this.transaction(key, async (epoch: number): Promise<ChatOutboxEntry[]> => { const entries = await this.entries(key); entries.forEach((entry: ChatOutboxEntry) => entry.localEpoch = epoch); return entries; });
   }
   async stage(scope: string, entry: ChatOutboxEntry): Promise<void> {
+    checkTargetScope(scope, entry.target);
     const key = 'outbox:' + scope, captured = this.decodeEntry(Wire.record(JSON.parse(JSON.stringify(entry)) as Object));
     return this.transaction(key, async (epoch: number): Promise<void> => {
       let entries = await this.entries(key);
@@ -276,6 +337,30 @@ export class ChatDraftStore {
     return this.transaction(key, async (epoch: number): Promise<void> => {
       const entries = await this.entries(key), retained = entries.filter((entry: ChatOutboxEntry) => !ids.includes(entry.id));
       if (retained.length !== entries.length) { await this.index(key, retained, epoch); for (const entry of entries) if (ids.includes(entry.id)) { try { await this.local.remove(key + ':' + entry.id, epoch); } catch (_) {} } }
+    });
+  }
+
+  /** Target-scoped durable removal for externally withdrawn queued IDs (#32591). */
+  async discardEchoedForTargets(scope: string, pairs: readonly OutboxTargetIdPair[]): Promise<void> {
+    if (!pairs.length) return;
+    const key = 'outbox:' + scope;
+    const dropKeys = new Set<string>();
+    for (let i = 0; i < pairs.length; i++) {
+      dropKeys.add(JSON.stringify([pairs[i].target, pairs[i].id.trim().toLowerCase()]));
+    }
+    return this.transaction(key, async (epoch: number): Promise<void> => {
+      const entries = await this.entries(key);
+      const retained = entries.filter((entry: ChatOutboxEntry) => !dropKeys.has(JSON.stringify([entry.target, entry.id.trim().toLowerCase()])));
+      if (retained.length !== entries.length) {
+        const survivingIds = new Set<string>(retained.map((entry: ChatOutboxEntry) => entry.id));
+        await this.index(key, retained, epoch);
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          if (dropKeys.has(JSON.stringify([entry.target, entry.id.trim().toLowerCase()])) && !survivingIds.has(entry.id)) {
+            try { await this.local.remove(key + ':' + entry.id, epoch); } catch (_) {}
+          }
+        }
+      }
     });
   }
 }

@@ -125,6 +125,14 @@ func (s *Component) TurnEnded(ctx context.Context, machine, sid string) {
 }
 
 func (s *Component) completeSessionReviewFlight(ctx context.Context, run Review, res assistantwire.CodeReviewResult) {
+	if codereview.CleanModelID(res.Model) == "" && run.ReviewerID != "" {
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		if c, ok := s.host.Session(sctx, run.MachineID, run.ReviewerID); ok {
+			res.Model = codereview.CleanModelID(c.Model)
+		}
+		cancel()
+	}
+	res.Model = cmp.Or(codereview.CleanModelID(res.Model), codereview.CleanModelID(run.Model))
 	attempted, cleaned := s.host.CodeReviewCoord().CompleteAndClean(ctx, s.host.CodeReviewHost(), run.ID, run.MachineID, run.ReviewerID, run.Worktree, res)
 	if cleaned {
 		now := time.Now().UTC()
@@ -398,7 +406,11 @@ func (s *Component) deliverSessionReview(ctx context.Context, e *Review) error {
 	sendParams := map[string]any{"session_id": e.SessionID, "text": e.Findings, "client_msg_id": e.ID}
 	switch mode {
 	case sessionReviewAnswerResume:
-		if err = s.host.Call(sctx, e.MachineID, assistantwire.DeviceSessionStart, map[string]any{"resume_session_id": e.SessionID}, nil); err == nil {
+		resumeParams := map[string]any{"resume_session_id": e.SessionID}
+		if src := s.host.ConversationModelSource(sctx, e.MachineID, e.SessionID); src.Role != "" {
+			resumeParams["model_source"] = src
+		}
+		if err = s.host.Call(sctx, e.MachineID, assistantwire.DeviceSessionStart, resumeParams, nil); err == nil {
 			err = s.host.Call(sctx, e.MachineID, assistantwire.DeviceSessionSendOnce, sendParams, nil)
 		}
 	case sessionReviewAnswerSend:

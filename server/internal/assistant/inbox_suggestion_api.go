@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -57,7 +58,7 @@ var (
 
 func (s *Service) inboxSuggestionRoutes() {
 	s.handle("POST /api/v1/inbox/{id}/suggestion", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
+		if !inboxItemUp(s, w, r) {
 			return
 		}
 		var in suggestionReq
@@ -67,6 +68,9 @@ func (s *Service) inboxSuggestionRoutes() {
 		}
 		if key := inboxreconcile.ValidateSuggestionAction(in.Action, in.Text); key != "" {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish(key))
+			return
+		}
+		if !inboxcontext.CheckExtensionSuggestionConfirm(w, r, in.Action, suggestConfirm) {
 			return
 		}
 		if in.SelectedSender != "" && !ownFullDevice(r) {
@@ -163,7 +167,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 			}
 			checkVisLocked := func(live *InboxItem, vis *assistantwire.InboxVisibilityConfig) (InboxItem, bool) {
 				if live != nil && inboxVisibilityWithMembersExcludedLocked(b, live, vis) {
-					return live.listed(), true
+					return inboxread.Clone(live.listed()), true
 				}
 				return InboxItem{}, false
 			}
@@ -316,7 +320,8 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		defer b.mu.Unlock()
 		return it.listed(), nil
 	}
-	if g != nil && g.Conversation != nil {
+	// Older external to-do cards also carry a conversation. Dispatch by kind.
+	if g != nil && g.Conversation != nil && (g.Kind == SuggestReply || g.Kind == SuggestAgent || g.Kind == SuggestConclusion) {
 		resetInboxFollowChecks(it)
 		return s.actOnHandedSuggestion(ctx, it, g, in, text) // it lets b.mu go
 	}
@@ -330,6 +335,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		}
 	}
 	w := beginWrite(it)
+	if in.Action == suggestInstruct {
+		it.invalidateExternalReview()
+	}
 	resetInboxFollowChecks(it)
 	if it.Agent == nil { // an old draft's item, or a first instruction: its conversation's bookkeeping starts here
 		it.Agent = &InboxAgent{State: AgentSkipped}
@@ -383,25 +391,29 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 		b.setHandling(it, HandlingDone, "", now)
 		b.file(it, now, "user")
 	case g.Kind == SuggestHandoff:
-		delete(b.listMemo.kept, it.ID)
+		b.listMemo.forget(it.ID)
 	default:
 		b.chainAdd(it, confirmedEntry(l, text, edited, now))
 	}
 	if !enabled && !execute {
 		b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), now, false)
+	}
+	guarded := !execute && (!enabled || w.review != nil)
+	if guarded {
 		b.settle(w)
 	}
+	tell := enabled && it.Agent != nil && len(it.Agent.Pending) > 0
 	last, externalAsked := it.Last, it.ExternalAsked
 	b.mu.Unlock()
 	if !execute || g.Kind == SuggestConclusion {
-		if !enabled && !execute {
+		if guarded {
 			if failed := s.saveWrites(ctx, []*inboxWrite{w}, "its suggestion response"); failed[it.ID] {
 				return InboxItem{}, errInboxNotPersisted
 			}
 		} else {
 			s.saveInbox(ctx, []*InboxItem{it})
 		}
-		if enabled && it.Agent != nil && len(it.Agent.Pending) > 0 {
+		if tell {
 			s.tellSoon(ctx, it)
 		}
 		if execute && g.Kind == SuggestConclusion {
@@ -438,6 +450,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 			b.mu.Unlock()
 		}
 		return out, err
+	}
+	if g.Kind != SuggestReply {
+		return InboxItem{}, errSuggestionStale
 	}
 	return s.confirmReply(ctx, it, g, text, edited, last, in.ClientID)
 }
@@ -728,6 +743,7 @@ func clearInboxDebouncesForCfg(ctx context.Context, s *Service, cfg InboxAgentCo
 			return nil, false
 		}
 		w := beginWrite(it)
+		it.timing.Released(it.Last)
 		it.Agent.DebounceUntil = time.Time{}
 		b.settle(w)
 		return w, true

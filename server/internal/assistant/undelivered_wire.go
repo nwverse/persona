@@ -41,6 +41,10 @@ type keptMessage = undelivered.KeptMessage
 
 const undeliveredGiveUp = undelivered.GiveUp
 
+func (h undeliveredHost) ConversationDisabled(ctx context.Context, machine, session string) bool {
+	return h.s.healthWriteDisabled(ctx, machine, session)
+}
+
 func (s *Service) undeliveredLocked(ctx context.Context) bool {
 	return s.keptMessages().LoadLocked(ctx)
 }
@@ -88,7 +92,7 @@ func (h undeliveredHost) ForgetOwnerRelayLater(ctx context.Context, sid string, 
 func (h undeliveredHost) Hub() Hub { return h.s.hub }
 
 func (h undeliveredHost) LogicalOwnerAction(w http.ResponseWriter, r *http.Request, sid string, mid string, retry bool) bool {
-	return h.s.logicalOwnerAction(w, r, sid, mid, retry)
+	return h.s.logicalHistory().LogicalOwnerAction(w, r, sid, mid, retry)
 }
 
 func (h undeliveredHost) LogicalSwitchUnderWay(ctx context.Context, machine string, id string) bool {

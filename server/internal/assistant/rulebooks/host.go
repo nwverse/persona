@@ -54,7 +54,7 @@ type Host interface {
 	// DirectionProject is the project of the direction conversation id leads (Service.directionSnapshot), and whether
 	// that direction is open (it has not ended); "", false when there is none (2 uses).
 	DirectionProject(ctx context.Context, id string) (project string, open bool)
-	// EntriesReadAccess is Service.entriesReadAccess: whether the extension's live grant reads the ledger (1 uses).
+	// EntriesReadAccess is the ledger API's ReadAccess: whether the extension's live grant reads the ledger (1 uses).
 	EntriesReadAccess(id string) (bool, bool)
 	// EntriesChanged tells the extensions that subscribed that a ledger entry changed (the hub's EntriesEvent); nil
 	// when the hub takes no such events (2 uses).
@@ -64,8 +64,9 @@ type Host interface {
 // Component is the rulebooks on a Host, with the state the Service held before the move: the views' (rulebookViews).
 // A Service gets it at its first use (the root's rulebooks_wire.go).
 type Component struct {
-	host  Host
-	views rulebookViews
+	host    Host
+	views   rulebookViews
+	advisor *advisor
 }
 
 // New is the rulebooks on h.

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,6 +56,8 @@ func (otherManagersMachine) Error() string {
 	return `session.items on machine "server": another manager's`
 }
 
+func (otherManagersMachine) Unwrap() error { return assistantwire.ErrNoDevice }
+
 func (otherManagersMachine) RefusalCode() string { return devicewire.RefusalOtherManager }
 
 // ownershipRig is the component on the fake Host with one conversation, trip, on this manager's computer, an index
@@ -86,18 +89,16 @@ func retryOf(c *Component, machine, session string) (time.Time, bool) {
 	return at, ok
 }
 
-// A conversation on a machine another manager owns is refused by the hub. Its read waits out the refusal's backoff (not
-// the minute of an ordinary failure) even while the conversation keeps changing, and is asked for again at once when
-// the machine becomes this manager's.
+// A conversation on a machine another manager owns is refused by the hub. Its read stays blocked without a deadline
+// even as the conversation changes, and resumes as soon as the machine becomes this manager's.
 func TestSearchWaitsForAnotherManagersMachine(t *testing.T) {
 	c, h, node := ownershipRig(t)
 	ctx := t.Context()
 	node.fail = otherManagersMachine{}
 	h.list[0].Rev = 2
-	before := time.Now()
 	c.searchSweep(ctx)
-	if at, ok := retryOf(c, "server", "trip"); !ok || at.Sub(before) < 4*time.Minute {
-		t.Fatalf("the refused read waits until %v (%v), want the refusal backoff", at, ok)
+	if at, ok := retryOf(c, "server", "trip"); ok {
+		t.Fatalf("refusal has a retry deadline %v", at)
 	}
 	for rev := int64(3); rev <= 5; rev++ {
 		h.list[0].Rev = rev

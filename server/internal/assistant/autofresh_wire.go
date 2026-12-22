@@ -72,11 +72,11 @@ func (h autofreshHost) ConversationSwitchBusy(machine string, id string, row pro
 func (h autofreshHost) Convswitch() *convswitch.Component { return h.s.convswitch() }
 
 func (h autofreshHost) ExecutionNow(machine string, row proto.Session, c *db.LogicalConversation) models.ConversationExecution {
-	return conversationExecutionNow(machine, row, c)
+	return models.ExecutionNow(machine, row, c)
 }
 
 func (h autofreshHost) HasPendingMainInteraction(machine string, sid string) bool {
-	return h.s.hasPendingMainInteraction(machine, sid)
+	return h.s.autoCompact().HasPendingInteraction(machine, sid)
 }
 
 func (autofreshHost) HistoryTimeout() time.Duration { return historyTimeout }
@@ -88,7 +88,7 @@ func (h autofreshHost) IsGuest(ctx context.Context, machine string, session stri
 func (h autofreshHost) IsStopping() bool { return h.s.isStopping() }
 
 func (h autofreshHost) IsZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalConversation, seg logwire.Segment) bool {
-	return h.s.isZeroTurnPreparedSegment(ctx, c, seg)
+	return h.s.logicalHistory().IsZeroTurnPreparedSegment(ctx, c, seg)
 }
 
 func (h autofreshHost) LogicalHistory() *logicalhistory.Component { return h.s.logicalHistory() }

@@ -16,7 +16,7 @@ import { preserveSafeUi } from "./settings/safe-ui";
 /** What the middle of an agent's page shows (docs/web/web.md "Terminal ⇄ chat"): its conversation, or its terminal in place. */
 export type SessionView = "chat" | "term";
 
-type TaskAddress = { id?: string; manager?: string; conversation?: string; direction?: string };
+type TaskAddress = { id?: string; manager?: string; conversation?: string; direction?: string; standalone?: true };
 
 export type Route =
   | { name: "home" }
@@ -59,6 +59,8 @@ export type Route =
   | { name: "artifact-sign-in"; returnTo?: string }
   // tokenless file open / download handoff (/file?machine=...&path=... or /file?target=...)
   | { name: "file-open"; mid?: string; path?: string; cwd?: string; inline?: boolean; target?: string; download?: boolean; fileName?: string }
+  // task-private Markdown report rendered full-page from a decision/acceptance card link (/report/<todo>/<id>)
+  | { name: "report"; todoId: string; reportId: string; manager?: string }
   | { name: "routines" }
   | { name: "kb"; kind?: string; id?: string }
   | { name: "machines" }
@@ -77,6 +79,8 @@ export type Route =
   | { name: "agents"; id?: string }
   // the phone's "Agents" page (#1996): the sidebar's Agents block on a page of its own, next to the assistant
   | { name: "agent-list" }
+  // the staged new-agent conversation page (/agents/new)
+  | { name: "agent-new" }
   // the agents archived from the Agents list (lib/agent-archives.ts), to find and restore
   | { name: "agent-archives" }
   // the runs of one New agent start side by side (#8916, lib/compare-runs.ts)
@@ -89,6 +93,7 @@ export type Route =
   // Core Task Kernel flat list and independent (manager, id) cold-read detail (#19908).
   | ({ name: "tasks" } & TaskAddress)
   | { name: "extension"; extension: string; ui: string; state?: string }
+  | { name: "ext-terminal"; extension: string; target: string }
   // the source subscription pages (#2041), their first state in ?state=
   | { name: "subscriptions" }
   // where Feishu / Lark sends the owner back after allowing a bot's app to read as them (`?code=&state=`, the daily sync's
@@ -144,13 +149,21 @@ function taskAddress(q: URLSearchParams, pathId?: string): TaskAddress {
   const manager = q.get("manager");
   const conversation = q.get("conversation");
   const direction = q.get("direction");
-  return { ...(id && { id }), ...(manager && { manager }), ...(conversation && { conversation }), ...(direction && { direction }) };
+  const standalone = Boolean(id) && q.get("standalone") === "1";
+  return {
+    ...(id && { id }),
+    ...(manager && { manager }),
+    ...(conversation && { conversation }),
+    ...(direction && { direction }),
+    ...(standalone && { standalone: true as const }),
+  };
 }
 
 function writeTaskScope(q: URLSearchParams, route: TaskAddress) {
   if (route.direction) q.set("direction", route.direction);
   if (route.conversation) q.set("conversation", route.conversation);
   if (route.manager) q.set("manager", route.manager);
+  if (route.id && route.standalone) q.set("standalone", "1");
 }
 
 export function parse(path: string, search = "", hash = ""): Route {
@@ -181,6 +194,11 @@ export function parse(path: string, search = "", hash = ""): Route {
   if (p[0] === "authorize-browser" && !p[1]) return authorizeBrowserRoute(search);
   if (p[0] === "history") return p[1] ? { name: "history", origin: p[1] } : { name: "history" };
   if (p[0] === "review-center") return p[1] ? { name: "review-center", id: p[1] } : { name: "review-center" };
+  if (p[0] === "report" && p[1] && p[2]) {
+    const q = new URLSearchParams(search);
+    const manager = q.get("manager")?.trim() || undefined;
+    return { name: "report", todoId: p[1], reportId: p[2], ...(manager && { manager }) };
+  }
   // External Review Center owns `/review-center/...` plus legacy `/reviews` and `/reviews/<snapshot_id>`, while the
   // weekly-review module owns ISO-week paths (`/reviews/YYYY-WNN/...`). Handled via helper so `reviews` stays out of CORE_PATHS.
   const legacyReview = legacyReviewCenterRoute(p);
@@ -255,13 +273,16 @@ export function parse(path: string, search = "", hash = ""): Route {
   }
   if (p[0] === "shell") return p[1] ? { name: "shell", mid: p[1], ...(p[2] && { id: p[2] }) } : { name: "shell" };
   if (p[0] === "a") return { name: "agents", id: p[1] };
-  if (p[0] === "agents") return p[1] === "archived" ? { name: "agent-archives" } : { name: "agent-list" };
+  if (p[0] === "agents") return p[1] === "new" && !p[2] ? { name: "agent-new" } : p[1] === "archived" ? { name: "agent-archives" } : { name: "agent-list" };
   if (p[0] === "compare" && p[1] && !p[2]) return { name: "compare", id: p[1] };
   if (p[0] === "split" && !p[1]) return { name: "split" };
   if (p[0] === "settings") return { name: "settings" };
   if (p[0] === "subscriptions") return { name: "subscriptions" };
   // /plugin/<id>/<ui>: the same page under its name before #1845 (bookmarks)
   if ((p[0] === "extension" || p[0] === "plugin") && p[1] && p[2]) {
+    if (p[2] === "terminal" && p[3] && !p[4]) {
+      return { name: "ext-terminal", extension: p[1], target: p[3] };
+    }
     // a reserved id a feature module draws is unknown while the module is off (core/module-host.ts)
     if (moduleExtensionAt(p[1]) === "absent") return notFound(path, search);
     const state = new URLSearchParams(search).get("state");
@@ -374,6 +395,12 @@ export function routePath(r: Route): string {
       const query = q.toString();
       return query ? `/file?${query}` : "/file";
     }
+    case "report": {
+      const q = new URLSearchParams();
+      if (r.manager) q.set("manager", r.manager);
+      const query = q.toString();
+      return `/report/${encodeURIComponent(r.todoId)}/${encodeURIComponent(r.reportId)}${query ? `?${query}` : ""}`;
+    }
     case "routines":
       return "/routines";
     case "kb":
@@ -398,6 +425,8 @@ export function routePath(r: Route): string {
       return r.id ? `/a/${encodeURIComponent(r.id)}` : "/a";
     case "agent-list":
       return "/agents";
+    case "agent-new":
+      return "/agents/new";
     case "agent-archives":
       return "/agents/archived";
     case "compare":
@@ -424,6 +453,8 @@ export function routePath(r: Route): string {
     }
     case "extension":
       return `/extension/${encodeURIComponent(r.extension)}/${encodeURIComponent(r.ui)}${r.state ? `?state=${encodeURIComponent(r.state)}` : ""}`;
+    case "ext-terminal":
+      return `/extension/${encodeURIComponent(r.extension)}/terminal/${encodeURIComponent(r.target)}`;
     case "subscriptions":
       return "/subscriptions";
     case "review-center":

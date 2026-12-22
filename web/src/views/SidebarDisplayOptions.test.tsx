@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { UIPlace } from "../lib/extension-ui";
@@ -38,7 +39,8 @@ import { refresh, reset } from "../lib/store";
 import { href } from "../lib/router";
 import type { Machine, Session } from "../lib/types";
 import { Toasts } from "../ui/atoms";
-import { Sidebar, SidebarRail, useNavPages } from "./Sidebar";
+import { Icon } from "../ui/icons";
+import { Sidebar, SidebarRail, useNavPages } from "./shell/navigation/Sidebar";
 import { SidebarNavVisibilityGroup } from "./settings/SidebarNavVisibility";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -157,6 +159,7 @@ const closeMenu = async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   setSidebarCollapsed(false);
   reset();
   resetSidebarPrefs();
@@ -233,7 +236,7 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     // Accessible outer trigger button
     expect(trigger().getAttribute("aria-haspopup")).toBe("menu");
     expect(trigger().getAttribute("aria-expanded")).toBe("false");
-    expect(trigger().getAttribute("aria-label")).toBe(t("sidebar.row_display_options"));
+    expect(trigger().getAttribute("aria-label")).toBe(t("sidebar.conversation_menu"));
     const restingStyle = trigger().className;
 
     await openMenuVia(trigger());
@@ -308,6 +311,44 @@ describe("sidebar display options (#27527): the rows' button in the sidebar, the
     await flush();
     expect(host.querySelector("[data-execution-machine]")).toBeNull();
     expect(host.querySelector('[data-origin-mark="spawned"]')).toBeNull();
+  });
+
+  it("draws the Persona chats menu button as a ⌄ and shows the heading's fold chevron only on hover or when folded (#32810)", async () => {
+    await mountSidebar();
+    const trigger = () => host.querySelector<HTMLButtonElement>("[data-sidebar-row-display-btn]")!;
+    // a ⌄ on a filled square, so the heading's fold chevron stays hidden until the row is hovered
+    expect(trigger().className).toContain("bg-field");
+    expect(trigger().className).toContain("bg-hover");
+    expect(trigger().className).toContain("border-line-strong");
+    expect(trigger().className).toContain("size-5");
+    expect(trigger().className).toContain("pointer-coarse:size-7");
+    expect(trigger().className).toContain("rounded-chip");
+    expect(trigger().className).toContain("touch-hit");
+
+    // chevron glyph matches sibling SectionAdd's 12px icon scale for crisp centering
+    const refBox = document.createElement("div");
+    const refRoot = createRoot(refBox);
+    act(() => refRoot.render(<Icon name="chevron" size={12} stroke={2} />));
+    const expectedSvg = refBox.querySelector("svg")!;
+    const actualSvg = trigger().querySelector("svg")!;
+    expect(actualSvg.innerHTML).toBe(expectedSvg.innerHTML);
+    expect(actualSvg.getAttribute("width")).toBe("12");
+    expect(actualSvg.getAttribute("height")).toBe("12");
+    expect(actualSvg.getAttribute("stroke-width")).toBe("2");
+    act(() => refRoot.unmount());
+
+    const heading = trigger().closest(".group\\/sec")!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+    expect(heading.querySelector("svg")!.getAttribute("class")).toContain("opacity-0");
+    // folded, the chevron is the only way to see the section opens again: always drawn
+    act(() => heading.click());
+    expect(heading.getAttribute("aria-expanded")).toBe("false");
+    expect(heading.querySelector("svg")!.getAttribute("class")).not.toContain("opacity-0");
+    act(() => heading.click());
+    expect(heading.getAttribute("aria-expanded")).toBe("true");
+    // the menu itself is unchanged: the row options under their header
+    await openMenuVia(trigger());
+    expect(document.body.querySelector('[role="menu"]')!.textContent).toContain(t("sidebar-display.row_header"));
+    expect(menuCheckbox(t("sidebar-display.todo_tag"))).toBeDefined();
   });
 
   it("keeps the navigation display button out of the sidebar and the folded rail", async () => {

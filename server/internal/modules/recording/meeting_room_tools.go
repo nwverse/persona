@@ -4,13 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
-	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/extensions/recording/livealgo"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -91,8 +89,8 @@ func meetingRoomTools() []proto.Tool {
 	return out
 }
 
-// meetingLinesRunes is how much meeting_lines gives at most, the newest kept.
-const meetingLinesRunes = 12000
+// meetingLinesRunes is how much meeting_lines gives at most, the newest kept. The limit has one home in livealgo.
+const meetingLinesRunes = livealgo.MeetingLinesRunes
 
 // roomToolCall runs a room's call of tool name for recording.
 func (s *Recordings) roomToolCall(ctx context.Context, recording, name string, args json.RawMessage) proto.ToolResult {
@@ -129,7 +127,7 @@ func (s *Recordings) roomToolCall(ctx context.Context, recording, name string, a
 		for _, em := range earlier {
 			srcs = append(srcs, recordingwire.AskSource{Kind: recordingwire.KindRecording, ID: em.ID, Name: em.Name, When: em.When})
 			for _, p := range em.Projects {
-				srcs = append(srcs, recordingwire.AskSource{Kind: askProjectKind, ID: p.Slug, Name: p.Name})
+				srcs = append(srcs, recordingwire.AskSource{Kind: recordingwire.KindProject, ID: p.Slug, Name: p.Name})
 			}
 		}
 		s.room.noteSources(recording, srcs)
@@ -140,7 +138,7 @@ func (s *Recordings) roomToolCall(ctx context.Context, recording, name string, a
 		}
 		return proto.TextResult(string(out), false)
 	case "meeting_photo_note":
-		return photoNoteTool(e, recording, args) // meeting_photos.go
+		return photoNoteTool(writersOf(e), recording, args) // meeting_photos.go
 	case toolTopicsSet:
 		return topicsSetTool(writersOf(e), recording, args, s.attendNow())
 	case toolHighlightsSet:
@@ -148,35 +146,19 @@ func (s *Recordings) roomToolCall(ctx context.Context, recording, name string, a
 	case toolMeetingArtifacts:
 		return artifactsTool(writersOf(e), recording, args, string(s.lang(ctx))) // meeting_artifacts.go
 	case toolMeetingReadDoc:
-		return s.readDocTool(ctx, writersOf(e), meetingDocsOf(e), recording, args) // meeting_artifacts.go
+		return s.readDocTool(ctx, writersOf(e), e.FilterMeetingDocument, recording, args) // meeting_artifacts.go
 	}
 	return proto.TextResult("unknown tool "+name, true)
 }
 
 // meetingLinesText is recording r's live lines said between from and to (seconds; nil: open) as "[m:ss · HH:MM]
 // text", the offset from the start and then the clock time a batch gives the line in loc (writers.LiveClock, what a
-// highlight's said_at copies), at most meetingLinesRunes, the newest kept.
+// highlight's said_at copies), at most meetingLinesRunes, the newest kept. The selection and rendering rule is
+// livealgo.MeetingLinesText; the wall-clock callback stays here so the host's writers.LiveClock is reused.
 func meetingLinesText(r recordingwire.Recording, segs []recordingwire.LiveSegment, from, to *float64, loc *time.Location) string {
-	var lines []string
-	runes := 0
-	for i := len(segs) - 1; i >= 0; i-- {
-		sg := segs[i]
-		if sg.Text == "" || from != nil && sg.End < *from || to != nil && sg.Start > *to {
-			continue
-		}
-		line := fmt.Sprintf("[%s · %s] %s", meetingClock(sg.Start), writers.LiveClock(r, sg.Start, loc), oneLine(sg.Text))
-		n := utf8.RuneCountInString(line) + 1
-		if runes+n > meetingLinesRunes {
-			break
-		}
-		runes += n
-		lines = append(lines, line)
-	}
-	if len(lines) == 0 {
-		return "(nothing said in that time)"
-	}
-	slices.Reverse(lines)
-	return strings.Join(lines, "\n")
+	return livealgo.MeetingLinesText(toLiveSegments(segs), from, to, func(sec float64) string {
+		return writers.LiveClock(r, sec, loc)
+	})
 }
 
 // roomState is what the manager holds in memory for the rooms: the asks waiting for a room to come up (woken when it
@@ -190,8 +172,8 @@ type roomState struct {
 	photoTries map[string]int                       // by client_msg_id: failed sends of a photo's message (meeting_photos.go)
 }
 
-// wait is a channel closed when recording's room changes (wake).
-func (r *roomState) wait(recording string) <-chan struct{} {
+// wait is a channel closed when recording's room changes (wake), and a cleanup that removes it when no longer waited on.
+func (r *roomState) wait(recording string) (<-chan struct{}, func()) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.waiters == nil {
@@ -199,7 +181,21 @@ func (r *roomState) wait(recording string) <-chan struct{} {
 	}
 	ch := make(chan struct{})
 	r.waiters[recording] = append(r.waiters[recording], ch)
-	return ch
+	return ch, func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		list := r.waiters[recording]
+		i := slices.Index(list, ch)
+		if i < 0 {
+			return
+		}
+		list = slices.Delete(list, i, i+1)
+		if len(list) == 0 {
+			delete(r.waiters, recording)
+		} else {
+			r.waiters[recording] = list
+		}
+	}
 }
 
 // wake: recording's room changed (ready, unavailable, ended).

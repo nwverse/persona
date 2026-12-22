@@ -16,11 +16,13 @@ import type { ScopedAssistantClient } from "../../lib/scoped-assistant-api";
 import { extIdOf } from "../../lib/extension-api";
 import { uuid } from "../../lib/format";
 import { openLink } from "../../lib/links";
+import { openTarget, requiresOpenConfirmation } from "../../lib/assistant-card-actions";
 import { openTargetOf } from "../../ui/AssistantCard";
 import {
-  actUI, fieldValues, httpOnlyUI, isUnsupported, numberProblem, pushPage, refreshDelay, renderUI, submitValues, uiPlaces, UI_VERSION,
+  actUI, fieldValues, httpOnlyUI, isUnsupported, pushPage, refreshDelay, renderUI, submitValues, uiPlaces, UI_VERSION,
   type ExtensionSettingsIntent, type UIAction, type UIContext, type UIFilter, type UIItem, type UIMore, type UIPage, type UIPlace, type UIPush, type UISearch, type UITabs, type UIView,
 } from "../../lib/extension-ui";
+import { numberProblem } from "../../lib/extension-ui-presentation";
 import { captureReturnTarget, pageOutcome } from "../../lib/extension-conversation";
 import { takeOverlayEntry, withoutOverlayState } from "../../lib/back-close";
 import { navigate } from "../../lib/router";
@@ -246,7 +248,7 @@ export function ExtensionUI({ client, manager, webBundlePlace, onFullViewport, .
   );
 }
 
-function ExtensionView({ remember, target, partition, ...props }: ExtensionUIProps & { target?: string; partition: string }) {
+function ExtensionView({ remember, target, partition, onView: onViewProp, ...props }: ExtensionUIProps & { target?: string; partition: string }) {
   const supported = useStore((s) => canTryUIStream(s.features));
   const known = useStore((s) => s.features.length > 0);
   const group = useStore((s) => s.mesh?.find((h) => h.self)?.hub_id) ?? (typeof location !== "undefined" ? location.origin : "offline");
@@ -291,7 +293,8 @@ function ExtensionView({ remember, target, partition, ...props }: ExtensionUIPro
   const placeholder = kept ? <KeptView view={kept.view} native={Boolean(kept.key.native)} compact={props.compact} bare={props.bare} title={props.title} onWide={props.onWide} onTitle={props.onTitle} /> : undefined;
   const onView = useCallback((view: UIView, version: number, manager?: string, ui = page.ui, native = false) => {
     if (remember || view.no_cache) keepView({ ...page, ui, version, manager, ...(native ? { native: true } : {}) }, view, scope, rememberState);
-  }, [page, scope, remember, rememberState]);
+    onViewProp?.(view, version, manager, ui, native);
+  }, [page, scope, remember, rememberState, onViewProp]);
   const onRememberedStateFailed = useCallback((manager?: string) => {
     if (!rememberState) return;
     const mgr = manager ?? target;
@@ -904,6 +907,11 @@ export function LegacyExtensionUI({
     // A full page may open an existing Persona session or to-do (#14617): route locally, like an assistant card.
     // The hub only keeps session and task targets on extension pages; other forms still go through ui.action.
     if (action.open) {
+      const to = openTarget(action.open);
+      if (to?.kind === "ext-terminal" && to.extension !== extension) {
+        toast(t("ui-assistantcard.cannot_open"), "error");
+        return false;
+      }
       openTargetOf(action.open, linkManager);
       return true;
     }
@@ -1045,10 +1053,19 @@ export function LegacyExtensionUI({
     if (on) on.queued = { c, value };
     else void sendControl(c, value);
   };
+  const confirmTextFor = (action: UIAction): string => {
+    if (action.confirm?.trim()) return action.confirm;
+    if (action.open) {
+      const to = openTarget(action.open);
+      if (to?.kind === "terminal") return t("settings-extensionview.confirm_open_terminal", { machine: to.mid });
+      if (to?.kind === "ext-terminal") return t("settings-extensionview.confirm_open_ext_terminal", { extension: to.extension, target: to.target });
+    }
+    return "";
+  };
   const changeControl = (c: UIRowControl, value: string) => {
     if (c.disabled) return;
     // asked first when the action says so; cancelled, nothing changed
-    if (c.action.confirm?.trim()) setConfirming({ action: c.action, destructive: false, control: { c, value } });
+    if (confirmTextFor(c.action)) setConfirming({ action: c.action, destructive: false, control: { c, value } });
     else applyControl(c, value);
   };
   // a hub picture that does not load may have outlived its token (15 minutes): the page is drawn again, which signs
@@ -1067,7 +1084,7 @@ export function LegacyExtensionUI({
       return;
     }
     if (busy) return;
-    if (action.confirm?.trim()) setConfirming({ action, destructive });
+    if (action.confirm?.trim() || requiresOpenConfirmation(action.open)) setConfirming({ action, destructive });
     else void run(action);
   };
   // a code hosting component's action (UI version 4): with its own values (a path, a line, a comment), confirmed first
@@ -1076,7 +1093,7 @@ export function LegacyExtensionUI({
   const act = (action: UIAction, extra?: Record<string, string>): Promise<boolean> => {
     if (action.copy) return triggerCopy(action);
     if (busy) return Promise.resolve(false);
-    if (action.confirm?.trim()) return new Promise((done) => setConfirming({ action, destructive: false, values: extra, done }));
+    if (action.confirm?.trim() || requiresOpenConfirmation(action.open)) return new Promise((done) => setConfirming({ action, destructive: false, values: extra, done }));
     return run(action, extra);
   };
   const cancelConfirm = () => {
@@ -1304,7 +1321,7 @@ export function LegacyExtensionUI({
             </>
           }
         >
-          <p className="text-meta leading-relaxed whitespace-pre-line break-words text-ink-2">{confirming.action.confirm}</p>
+          <p className="text-meta leading-relaxed whitespace-pre-line break-words text-ink-2">{confirmTextFor(confirming.action)}</p>
         </Dialog>
       )}
       {sheet && (

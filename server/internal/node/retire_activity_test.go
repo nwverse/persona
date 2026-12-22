@@ -30,6 +30,7 @@ func testAutomaticStopDoesNotOvertakeInput(t *testing.T, closeTerminal bool) {
 	f.reply("session.snapshot", snapshot(nil, nil, []any{idle}, nil))
 	listSessions(t, n)
 	f.reset()
+	tok := bindReadonlyReport(t, n, "w1:p1", sidA)
 	quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA))
 	entered := make(chan struct{})
 	var once sync.Once
@@ -38,7 +39,7 @@ func testAutomaticStopDoesNotOvertakeInput(t *testing.T, closeTerminal bool) {
 			once.Do(func() { close(entered) })
 		}
 	})
-	held := n.typing.lock(sidA)
+	held := n.execution().Writes().Take(sidA)
 	defer func() {
 		if held != nil {
 			held()
@@ -69,9 +70,7 @@ func testAutomaticStopDoesNotOvertakeInput(t *testing.T, closeTerminal bool) {
 		input <- err
 	}()
 	waitFor(t, "the incoming message waiting behind the typing lock", func() bool {
-		n.typing.mu.Lock()
-		defer n.typing.mu.Unlock()
-		return n.typing.inputs[sidA].pending > 0
+		return !n.execution().Input().Idle(sidA, 0)
 	})
 	held()
 	held = nil
@@ -90,6 +89,9 @@ func testAutomaticStopDoesNotOvertakeInput(t *testing.T, closeTerminal bool) {
 	if st, _ := n.state.get(sidA); st.StopCause.AllowsSupervisorResume() {
 		t.Fatal("a refused stop granted automatic recovery")
 	}
+	if !n.readonlyReports.Has(tok) {
+		t.Fatal("a refused stop revoked its reporting grant")
+	}
 	closesNothing(t, f)
 }
 
@@ -103,6 +105,7 @@ func TestAutomaticStopRechecksFreshRuntimeAndInputGrace(t *testing.T) {
 			f.reply("session.snapshot", snapshot(nil, nil, []any{idle}, nil))
 			listSessions(t, n)
 			f.reset()
+			tok := bindReadonlyReport(t, n, "w1:p1", sidA)
 			quitsOn(f, "w1:p1", sidA, nil, shellPane("w1:p1", "w1:t1", "w1", cwd, sidA))
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -117,11 +120,8 @@ func TestAutomaticStopRechecksFreshRuntimeAndInputGrace(t *testing.T) {
 				}
 				unlock()
 				if change == "expired input" {
-					n.typing.mu.Lock()
-					v := n.typing.inputs[sidA]
-					v.last = time.Now().Add(-stopInputIdle - time.Second)
-					n.typing.inputs[sidA] = v
-					n.typing.mu.Unlock()
+					// Advance the grace window in this fixture only.
+					n.execution().Input().UseClock(func() time.Time { return time.Now().Add(stopInputIdle + time.Second) })
 				} else if change == "explicit stop" {
 					method = "session.stop"
 				} else if change == "cancelled" {
@@ -145,9 +145,15 @@ func TestAutomaticStopRechecksFreshRuntimeAndInputGrace(t *testing.T) {
 				if st, _ := n.state.get(sidA); st.StopCause != wantCause {
 					t.Fatalf("confirmed stop lost its provenance: %v, want %v", st.StopCause, wantCause)
 				}
+				if n.readonlyReports.Has(tok) {
+					t.Fatal("a confirmed stop kept its reporting grant")
+				}
 			} else {
 				if err == nil || len(f.trace("pane.send_keys")) != 0 {
 					t.Fatalf("refused stop sent an interrupt: %v, keys=%v", err, f.trace("pane.send_keys"))
+				}
+				if !n.readonlyReports.Has(tok) {
+					t.Fatal("a refused stop revoked its reporting grant")
 				}
 				if change == "cancelled" && !errors.Is(err, context.Canceled) {
 					t.Fatalf("cancelled stop: %v", err)

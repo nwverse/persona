@@ -26,7 +26,7 @@ interface Flight {
   at?: string; echoed?: boolean; queuedAccepted?: boolean; settled?: boolean; stopped?: boolean; handoff?: boolean; retry?: boolean; retired?: boolean; text?: string;
   since?: string; state?: string; failure?: string; work?: string; baseSeq?: number; queued: string[]; timer?: ReturnType<typeof setTimeout>;
 }
-const observed = new Map<string, { scope: string; mid: string; sid: string; seq: number; done: boolean }>();
+const observed = new Map<string, { scope: string; mid: string; sid: string; seq: number; done: boolean; wentIn?: boolean }>();
 const pages = new Map<string, { scope: string; seq: number }>();
 const flights = new Map<string, Flight>();
 // Pending requests are not a UI cache: eviction must not cancel dispatch or discard its HTTP result.
@@ -170,24 +170,28 @@ export function resumeMessageHandoff(mid: string, sid: string, id: string, text?
   listenOwners();
   const k = key(mid, sid, id);
   if (scopedObservation(k)?.done) return;
-  const row = deps.getSession(mid, sid);
   let e = flights.get(k);
-  if (e && (!current(e) || e.echoed || e.settled)) return;
+  if (e && (!current(e) || e.echoed)) return;
   if (!e) {
     e = create(mid, sid, id);
     if (text) e.text = text;
     e.phase = "delivered";
   }
   if (e.phase === "failed") return;
-  e.handoff = true;
-  e.state = row ? activityOf(row) : e.state;
-  e.since = row?.state_since ?? e.since;
-  e.work = row?.work?.phase ?? e.work;
-  e.failure = row?.failure_reason ?? e.failure;
-  if (e.phase !== "sending") e.phase = "delivered";
-  e.feedback = e.phase === "sending" ? "sending" : "processing";
-  wait(e);
-  publish();
+  // The session becoming active can settle feedback before an echo reaches the transcript.
+  if (!e.settled) {
+    const row = deps.getSession(mid, sid);
+    e.handoff = true;
+    e.state = row ? activityOf(row) : e.state;
+    e.since = row?.state_since ?? e.since;
+    e.work = row?.work?.phase ?? e.work;
+    e.failure = row?.failure_reason ?? e.failure;
+    if (e.phase !== "sending") e.phase = "delivered";
+    e.feedback = e.phase === "sending" ? "sending" : "processing";
+    wait(e);
+    publish();
+  }
+  return () => Boolean(e.echoed);
 }
 export function settleMessageEcho(mid: string, sid: string, id: string, queued = false) {
   const e = requests.get(key(mid, sid, id)) ?? flights.get(key(mid, sid, id));
@@ -199,6 +203,34 @@ export function settleMessageEcho(mid: string, sid: string, id: string, queued =
   if (e.settled) end(e);
   else { e.feedback = "processing"; wait(e); }
   publish();
+}
+export function settleMessageWithdrawn(mid: string, sid: string, ids: readonly string[]) {
+  if (!ids.length) return;
+  const owner = scope();
+  const wanted = new Set<string>();
+  for (const raw of ids) {
+    const norm = raw.trim().toLowerCase();
+    if (!norm) continue;
+    wanted.add(norm);
+    const k = key(mid, sid, raw);
+    const known = scopedObservation(k, owner);
+    observed.set(k, { scope: owner, mid, sid, seq: known?.seq ?? 0, done: true, wentIn: false });
+  }
+  if (!wanted.size) return;
+  let changed = false;
+  const settle = (e: Flight) => {
+    if (e.mid !== mid || e.sid !== sid || !owned(e) || !wanted.has(e.id.toLowerCase())) return;
+    if (e.settled && e.stopped && !e.feedback && !e.handoff) return;
+    e.echoed = true;
+    e.handoff = false;
+    e.stopped = true;
+    e.settled = true;
+    end(e);
+    changed = true;
+  };
+  for (const e of flights.values()) settle(e);
+  for (const e of requests.values()) settle(e);
+  if (changed) publish();
 }
 export function stopMessageFeedback(mid: string, sid: string) {
   for (const e of flights.values()) if (e.mid === mid && e.sid === sid && current(e) && (e.phase === "delivered" || e.echoed || e.handoff)) { e.stopped = true; e.settled = true; end(e); }
@@ -230,10 +262,11 @@ export function observeMessageItems(mid: string, sid: string, items: Item[]) {
     const known = scopedObservation(id, owner);
     // a message Claude Code took back (#24231) is over: nothing processes it, and no later receipt opens it again
     const over = Boolean(item.queued || item.withdrawn);
-    observed.set(id, { scope: owner, mid, sid, seq: known ? Math.min(known.seq, item.seq) : item.seq, done: known?.done || over || assistant > item.seq });
+    observed.set(id, { scope: owner, mid, sid, seq: known ? Math.min(known.seq, item.seq) : item.seq, done: known?.done || over || assistant > item.seq,
+      wentIn: item.withdrawn ? false : known?.wentIn || !item.queued || assistant > item.seq || undefined }); // undefined: queued, no work after it yet
     settleMessageEcho(mid, sid, item.client_msg_id, over);
   }
-  for (const known of observed.values()) if (known.scope === owner && known.mid === mid && known.sid === sid && assistant > known.seq) known.done = true;
+  for (const known of observed.values()) if (known.scope === owner && known.mid === mid && known.sid === sid && assistant > known.seq) { known.done = true; known.wentIn ??= known.seq > 0; }
   while (observed.size > 256) observed.delete(observed.keys().next().value!);
   let changed = false;
   for (const e of flights.values()) {
@@ -242,6 +275,8 @@ export function observeMessageItems(mid: string, sid: string, items: Item[]) {
   }
   if (changed) publish();
 }
+/** Whether this page has seen the message go in: its line in the transcript, or for one still queued, the work after it. */
+export const messageWentIn = (mid: string, sid: string, id: string): boolean => scopedObservation(key(mid, sid, id))?.wentIn === true;
 export function resetMessageFeedback() {
   managerGeneration++; requests.clear();
   observed.clear(); pages.clear();
@@ -265,6 +300,15 @@ function handoffAuthority() {
     if (!e.feedback || !current(e)) continue;
     const row = deps.getSession(e.mid, e.sid);
     if (!row) continue;
+    if (row.withdrawn_queued_ids?.some((id) => id.trim().toLowerCase() === e.id.toLowerCase())) {
+      e.echoed = true;
+      e.handoff = false;
+      e.stopped = true;
+      e.settled = true;
+      end(e);
+      changed = true;
+      continue;
+    }
     const state = activityOf(row);
     const queued = !e.handoff && !e.echoed && e.text && (row.queued ?? []).filter(q => sameMessage(q, e.text!)).length > e.queued.filter(q => sameMessage(q, e.text!)).length;
     if (queued) { end(e); changed = true; continue; }

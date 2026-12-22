@@ -29,6 +29,7 @@ import { Tokens } from '../design/Tokens';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { Haptics } from '../platform/Haptics';
@@ -88,6 +89,7 @@ export struct SessionTools {
   @Local private gitHistoryRevealed: boolean = false;
   @Param initialFile: string = '';
   @Param initialTab: number = 0;
+  @Param surfaceVisible: boolean = true;
   @Param phoneSheetHeight: number | SheetSize = SheetSize.LARGE;
   @Param compactHeader: boolean = false;
   @Local private paneWidth: number = 0;
@@ -198,12 +200,20 @@ export struct SessionTools {
   @Monitor('initialTab') initialTabChanged(): void {
     if (this.workspace) {
       this.workspace.selectTab(this.initialTab);
+      this.workspace.setTerminalRenderVisible(this.surfaceVisible && this.workspace.tab === 2);
+    }
+  }
+
+  @Monitor('surfaceVisible', 'workspace.tab') terminalSurfaceVisibilityChanged(): void {
+    if (this.workspace) {
+      this.workspace.setTerminalRenderVisible(this.surfaceVisible && this.workspace.tab === 2);
     }
   }
 
   private bindWorkspace(): void {
     this.workspace.bind(this.model);
     this.workspace.selectTab(this.initialFile ? 0 : this.initialTab);
+    this.workspace.setTerminalRenderVisible(this.surfaceVisible && this.workspace.tab === 2);
     this.syncRowBindings();
     this.pathDraft = this.workspace.currentPath;
     this.workspace.show();
@@ -1614,7 +1624,7 @@ export struct SessionTools {
       this.folderBar()
       this.codeIntelHeaderPill()
       if (this.workspace.trashUndo.length && this.workspace.canEditFiles()) Row({ space: Tokens.gap }) {
-        Text(tr('session_tools_trashed_count').replace('{count}', String(this.workspace.trashUndo.length)))
+        Text(formatCount(tr, 'session_tools_trashed_count_one', 'session_tools_trashed_count', this.workspace.trashUndo.length))
           .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact)).fontFeature(Tokens.tabularNumerals).layoutWeight(1)
         Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('session_tools_restore')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('session_tools_restore', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('session_tools_restore')).bindTips(tr('session_tools_restore')).onClick(() => this.restoreTrash())
@@ -2439,8 +2449,9 @@ export struct SessionTools {
   @Builder gitSheetHeader() {
     Row({space:Tokens.gap}) {
       Button({type:ButtonType.Circle}) {
-        SymbolGlyph(this.patchSubpage() ? Symbols.collapse : $r('sys.symbol.xmark')).fontSize('19vp').fontColor([Colors.ink])
-          .width(this.phoneGitReader ? 36 : 44).height(this.phoneGitReader ? 36 : 44)
+        Stack({alignContent:Alignment.Center}) {
+          SymbolGlyph(this.patchSubpage() ? Symbols.collapse : $r('sys.symbol.xmark')).fontSize('19vp').fontColor([Colors.ink])
+        }.width(this.phoneGitReader ? 36 : 44).height(this.phoneGitReader ? 36 : 44)
           .backgroundColor(Colors.surface)
           .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:this.cardRim(),radius:Tokens.radiusCapsule})
           .shadow(PhoneStyle.floatingElevation(this.env.dark))
@@ -2609,7 +2620,7 @@ export struct SessionTools {
       Column({space:1}) {
         Text(!Wire.text(this.workspace.gitStatus,'branch') ? tr('session_git_detached_commit') :
           this.filterCount('staged') ? tr('session_git_staged_count').replace('{count}',String(this.filterCount('staged'))) : tr('session_git_choose_files')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-        Text(tr('session_git_changes_count').replace('{count}',String(this.workspace.gitFiles.length))).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
+        Text(formatCount(tr, 'session_git_changes_count_one', 'session_git_changes_count', this.workspace.gitFiles.length)).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       Button({type:ButtonType.Capsule}) {
         Text(tr('session_git_commit_action')).fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.navigationTextMaxScale).fontColor(Colors.onAction)
@@ -2680,6 +2691,7 @@ export struct SessionTools {
           if (this.showGitHistory && this.workspace.gitHistoryBusy) ListItem() { LoadingProgress().width(25).height(25) }
           if (this.workspace.gitHistoryError) ListItem() { Text(tr('session_git_history_error')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.danger).padding(9) }
         }.width('100%').layoutWeight(1).padding({left:this.paneHorizontalPadding(),right:this.paneHorizontalPadding(),top:this.phoneSheetHeight !== SheetSize.LARGE ? 35 : this.paneTopPadding(this.env.fontScale>=1.5 ? 10 : 27),bottom:12})
+          .id('session.git.files')
         if (this.workspace.gitFiles.length > 0 && this.workspace.canWriteGit()) Row() { this.stagedCommitBar() }
           .width('100%').padding({left:this.paneHorizontalPadding(),right:this.paneHorizontalPadding(),top:2,bottom:this.gitMetric(14,14,8)})
       } else if (Object.keys(this.workspace.gitStatus).length) {
@@ -2954,7 +2966,7 @@ export struct SessionTools {
           List({space:0}) {
             ListItem() { this.commitInfo(Wire.object(this.workspace.gitShow,'commit')) }
             ListItem() {
-              Text(tr('session_git_file_count').replace('{count}',String(Wire.rows(this.workspace.gitShow,'files').length)))
+              Text(formatCount(tr, 'session_git_file_count_one', 'session_git_file_count', Wire.rows(this.workspace.gitShow,'files').length))
                 .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
                 .width('100%').constraintSize({minHeight:this.phoneGitReader ? PhoneStyle.formSize(40.3,47.7,this.env.fontScale) : 0})
                 .padding({left:this.phoneGitReader ? 20 : 9,top:18,bottom:7}).margin({top:this.phoneGitReader ? 18 : 0})

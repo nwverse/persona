@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -13,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/writeboundary/ossandbox"
 )
 
 // codexBoundaryTestCall sends one Codex write hook call for the process with key over the node socket, as
@@ -53,8 +56,9 @@ func TestCodexWriteBoundaryWithoutAPolicy(t *testing.T) {
 	p.writeLaunchPolicy = proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}
 	c.threadID, c.turnID = testThread, "active-turn"
 	n.mu.Lock()
-	n.akeys[c.key] = p
-	n.larkCfg.WriteBoundary, n.larkCfgAt = proto.AssistantWriteBoundary{}, time.Time{} // nothing fetched yet
+	n.processes.Register("", c.key, p)
+	n.editPolicy(func(c *proto.AssistantLark) { c.WriteBoundary = proto.AssistantWriteBoundary{} })
+	n.setPolicy(n.policyConfig(), time.Time{}) // nothing fetched yet
 	n.mu.Unlock()
 	fh.mu.Lock()
 	fh.larkErr = errors.New("the manager cannot answer now")
@@ -72,9 +76,6 @@ func TestCodexWriteBoundaryWithoutAPolicy(t *testing.T) {
 		if got := call(tc.tool, "w-"+tc.tool, tc.input); !got.Known() || got.Allowed() || got.Reason() != unknownPolicyReason(context.Background()) {
 			t.Errorf("%s without a policy: %+v, want refused as unverifiable", tc.tool, got)
 		}
-	}
-	if got := call("Bash", "read", "git status"); !got.Known() || !got.Allowed() {
-		t.Fatalf("a read-only command without a policy was blocked: %+v", got)
 	}
 	c.mu.Lock()
 	c.files["approval-edit"] = []string{outside}
@@ -99,9 +100,7 @@ func TestCodexWriteBoundaryWithoutAPolicy(t *testing.T) {
 		t.Fatalf("a process started without the boundary was checked: %+v", got)
 	}
 	p.writeLaunchPolicy = proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}
-	n.mu.Lock()
-	n.larkCfgAt = time.Now() // a policy fetched with the boundary off
-	n.mu.Unlock()
+	n.setPolicy(n.policyConfig(), time.Now()) // a policy fetched with the boundary off
 	if got := call("Bash", "off", "git clone https://example.com/repo"); !got.Known() || !got.Allowed() {
 		t.Fatalf("a fetched policy with the boundary off still refused: %+v", got)
 	}
@@ -120,13 +119,20 @@ func TestCodexWriteBoundaryWithoutTheMainMark(t *testing.T) {
 	st.IsMain = false
 	n.state.put(testThread, st)
 	n.mu.Lock()
-	n.akeys[c.key] = p
+	n.processes.Register("", c.key, p)
 	n.mu.Unlock()
-	if got := codexBoundaryTestCall(t, n, c.key, cwd, testThread, "active-turn", "Bash", "read", "git status"); !got.Known() || !got.Allowed() {
-		t.Fatalf("a read-only command was blocked: %+v", got)
+	if got := codexBoundaryTestCall(t, n, c.key, cwd, testThread, "active-turn", "Bash", "unconfined", "git status"); !got.Known() || got.Allowed() {
+		t.Fatalf("unconfined Bash went through: %+v", got)
 	}
-	if got := codexBoundaryTestCall(t, n, c.key, cwd, testThread, "active-turn", "Bash", "write", "echo x > "+filepath.Join(repo, "a.cc")); !got.Known() || got.Allowed() {
-		t.Fatalf("a write outside went through: %+v", got)
+	defer ossandbox.SetSupportedForTest(func() bool { return true })()
+	p.writeLaunchPolicy.OSSandbox = true
+	n.editPolicy(func(c *proto.AssistantLark) { c.WriteBoundary.OSSandbox = true })
+	if got := codexBoundaryTestCall(t, n, c.key, cwd, testThread, "active-turn", "Bash", "confined", "git status"); !got.Known() || !got.Allowed() {
+		t.Fatalf("OS-confined Bash was blocked: %+v", got)
+	}
+	patch := "*** Begin Patch\n*** Add File: " + filepath.Join(repo, "a.cc") + "\n+content\n*** End Patch"
+	if got := codexBoundaryTestCall(t, n, c.key, cwd, testThread, "active-turn", "apply_patch", "write", patch); !got.Known() || got.Allowed() {
+		t.Fatalf("a file write outside went through: %+v", got)
 	}
 }
 
@@ -138,7 +144,8 @@ func TestCodexWriteBoundaryHookTrustedWithoutAPolicy(t *testing.T) {
 	p.model.IsMain = true
 	p.writeLaunchPolicy = proto.AssistantWriteBoundary{Mode: proto.AssistantWriteEnforce}
 	n.mu.Lock()
-	n.larkCfg.WriteBoundary, n.larkCfgAt = proto.AssistantWriteBoundary{}, time.Time{}
+	n.editPolicy(func(c *proto.AssistantLark) { c.WriteBoundary = proto.AssistantWriteBoundary{} })
+	n.setPolicy(n.policyConfig(), time.Time{})
 	n.mu.Unlock()
 	fh.mu.Lock()
 	fh.larkErr = errors.New("the manager cannot answer now")
@@ -171,7 +178,8 @@ func TestCodexWriteBoundaryHookTrustedWithoutAPolicy(t *testing.T) {
 func TestCodexBoundaryRootsWithoutAPolicy(t *testing.T) {
 	n, fh, cwd, _ := newMainWriteBoundaryNode(t, proto.AssistantWriteEnforce)
 	n.mu.Lock()
-	n.larkCfg.WriteBoundary, n.larkCfgAt = proto.AssistantWriteBoundary{}, time.Time{}
+	n.editPolicy(func(c *proto.AssistantLark) { c.WriteBoundary = proto.AssistantWriteBoundary{} })
+	n.setPolicy(n.policyConfig(), time.Time{})
 	n.mu.Unlock()
 	fh.mu.Lock()
 	fh.larkErr = errors.New("the manager cannot answer now")

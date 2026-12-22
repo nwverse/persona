@@ -53,8 +53,8 @@ type Host interface {
 	// PurposeModel is the client of the model use id (Purpose).
 	PurposeModel(id string) *ai.Client
 	// CreateTask creates a task through the Task Kernel's create path (the one task_create uses: item type task), with
-	// the id the triage chose for it, its title, notes (the owner's words) and project ("" for none).
-	CreateTask(ctx context.Context, id, title, notes, project string) error
+	// the id the triage chose for it, its title, notes (the owner's words), project, origin, and direction ("" for none).
+	CreateTask(ctx context.Context, id, title, notes, project, origin, directionID string) error
 	// TasksKernelOn says the Task Kernel experiment is on: without it the triage writes nothing into the Task Workspace.
 	TasksKernelOn(ctx context.Context) bool
 	// TriageSetting is one of the triage's module settings as stored, in JSON, nil when never set: its opt-in
@@ -81,6 +81,8 @@ type Store interface {
 	SuggestedOwnerUtterances(ctx context.Context, since time.Time, limit int) ([]db.OwnerUtteranceRow, error)
 	PruneTaskWords(ctx context.Context) error
 	GetTodo(ctx context.Context, id string) (*db.TodoRow, error)
+	// ReadTodoState reads whether a task has an owner ask open (wake.go waitsOnOwner, #33400).
+	ReadTodoState(ctx context.Context, id string) (db.TodoStateRow, error)
 	AcquireManagerBackgroundLease(ctx context.Context, name, holder string, ttl time.Duration) (*db.ManagerBackgroundLease, error)
 	RenewManagerBackgroundLease(ctx context.Context, l *db.ManagerBackgroundLease, ttl time.Duration) error
 	ReleaseManagerBackgroundLease(ctx context.Context, l *db.ManagerBackgroundLease) error

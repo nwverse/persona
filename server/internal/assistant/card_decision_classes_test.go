@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -143,7 +144,7 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 	t.Run("health_tell_failure_counts_as_in_person", func(t *testing.T) {
 		s, f, st := healthTellService(t)
 		_ = tellHealth(t, s, "failure-ledger", "private note")
-		st.rows[0].CreatedAt = time.Now().Add(-25 * time.Hour)
+		st.Rows[0].CreatedAt = time.Now().Add(-25 * time.Hour)
 		s.healthTell().TellRound(t.Context(), st)
 		if len(f.pushed()) != 1 {
 			t.Fatalf("expected 1 health failure push, got %d", len(f.pushed()))
@@ -163,6 +164,7 @@ func TestUntaggedFixesSideHandoverAndHealthTell(t *testing.T) {
 // settings skip pushing, and the card ledger records 0 "none of the six" entries.
 func TestPersonaSettingsDecisionClassesAndZeroBugs(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
+	e.f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Update setting"})
 	ctx := t.Context()
 	setSettings(t, e.s, func(v *Settings) { v.Main = "other" })
 
@@ -448,7 +450,7 @@ func TestGenuineOwnerDecisionsPushAndHaveZeroLedgerBugs(t *testing.T) {
 			},
 		},
 	}
-	trustScreen.DecisionClass = screenDecisionClass(trustScreen)
+	trustScreen.DecisionClass = ownercard.ScreenClass(trustScreen)
 
 	deleteScreen := proto.Interaction{
 		ID: "scr_owner_delete", MachineID: "mac", SessionID: "standalone-scr2",
@@ -465,7 +467,7 @@ func TestGenuineOwnerDecisionsPushAndHaveZeroLedgerBugs(t *testing.T) {
 			},
 		},
 	}
-	deleteScreen.DecisionClass = screenDecisionClass(deleteScreen)
+	deleteScreen.DecisionClass = ownercard.ScreenClass(deleteScreen)
 
 	cards := []struct {
 		ix      proto.Interaction
@@ -607,41 +609,40 @@ func TestOutboundSettingsApprovalStampsDecisionClass(t *testing.T) {
 	}
 }
 
-// TestMemoryStandingBytesAndExtensionSettingsZeroCategoryZero pins the settings_change
-// regressions (assistant.memory_extension_standing_bytes and extension.<id> writes): both still require
-// owner approval and push to the phone, while recording categories 1 and 2 with 0 settings_change bugs.
+// TestMemoryStandingBytesAndExtensionSettingsZeroCategoryZero pins guided cardless behavior for
+// assistant.memory_extension_standing_bytes while confirming owner-approved settings and extension.<id> writes
+// still push to the phone and record categories 1 and 2 with 0 settings_change bugs.
 func TestMemoryStandingBytesAndExtensionSettingsZeroCategoryZero(t *testing.T) {
-	e := newRouteEnv(t, nil, true)
-	ctx := context.Background()
-
-	// 1. assistant.memory_extension_standing_bytes (4096 -> 16384) via toolPersonaSettings.
-	rawArgs, _ := json.Marshal(map[string]any{
-		"action": "set",
-		"key":    memoryExtensionStandingSettingKey,
-		"value":  16384,
-	})
+	e, ctx := newRouteEnv(t, nil, true), context.Background()
+	e.f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Update memory bytes"})
+	rawArgs, _ := json.Marshal(map[string]any{"action": "set", "key": memoryExtensionStandingSettingKey, "value": 16384})
+	res := e.s.toolPersonaSettings(ctx, ToolCall{MachineID: "server", SessionID: "conv1"}, rawArgs)
+	if got := e.s.settings(ctx).MemoryExtensionStandingBytes; res.IsError || len(e.s.pendingQuestions()) != 0 || got == nil || *got != 16384 {
+		t.Fatalf("memory standing bytes guided write failed: %+v (pending=%d got=%v)", res, len(e.s.pendingQuestions()), got)
+	}
+	leaderArgs, _ := json.Marshal(map[string]any{"action": "set", "key": "assistant.leader_acceptance_prompt", "value": "Check every criterion."})
 	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = e.s.toolPersonaSettings(outsideDataTurn(callCtx), ToolCall{MachineID: "server", SessionID: "conv1"}, rawArgs)
+		_ = e.s.toolPersonaSettings(callCtx, ToolCall{MachineID: "server", SessionID: "conv1"}, leaderArgs)
 	}()
-	var memIX proto.Interaction
-	waitFor(t, "memory standing bytes card pushed", func() bool {
+	var leaderIX proto.Interaction
+	waitFor(t, "leaders card pushed", func() bool {
 		for _, q := range e.s.pendingQuestions() {
 			if q.ToolName == "persona_settings" && e.pushesOf(q.ID) == 1 {
-				memIX = q
+				leaderIX = q
 				return true
 			}
 		}
 		return false
 	})
-	if memIX.DecisionClass != proto.DecisionDirection {
-		t.Fatalf("memory standing bytes DecisionClass = %q, want %q", memIX.DecisionClass, proto.DecisionDirection)
+	if leaderIX.DecisionClass != proto.DecisionDirection {
+		t.Fatalf("leaders DecisionClass = %q, want %q", leaderIX.DecisionClass, proto.DecisionDirection)
 	}
 	allow := false
-	if err := e.s.resolve(memIX.ID, proto.Resolution{Allow: &allow}); err != nil {
+	if err := e.s.resolve(leaderIX.ID, proto.Resolution{Allow: &allow}); err != nil {
 		t.Fatal(err)
 	}
 	<-done
@@ -762,8 +763,8 @@ func TestUnparsedAndNonSupervisableScreenCardsClassifyInPerson(t *testing.T) {
 			},
 		}
 		for _, tc := range cases {
-			if got := screenDecisionClass(tc.ix); got != tc.want {
-				t.Errorf("%s: screenDecisionClass = %q, want %q", tc.name, got, tc.want)
+			if got := ownercard.ScreenClass(tc.ix); got != tc.want {
+				t.Errorf("%s: ownercard.ScreenClass = %q, want %q", tc.name, got, tc.want)
 			}
 		}
 	})
@@ -810,75 +811,6 @@ func TestUnparsedAndNonSupervisableScreenCardsClassifyInPerson(t *testing.T) {
 //  2. Ordinary permissions, local file edits, and Skill loads stay untagged and route to supervisors.
 //  3. Spoofed DecisionClass/OutwardWrite from untrusted nodes/Codex cannot bypass supervisor routing.
 func TestNodeAndCodexPermissionDecisionClassAndAntiSpoofing(t *testing.T) {
-	t.Run("permissionClass_matrix", func(t *testing.T) {
-		cases := []struct {
-			name string
-			ix   proto.Interaction
-			want proto.DecisionClass
-		}{
-			{
-				name: "bash_delete_word",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: "delete user records permanently"},
-				want: proto.DecisionIrreversible,
-			},
-			{
-				name: "bash_outward_word",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"gh pr comment 12 --body ok"}`)},
-				want: proto.DecisionOutward,
-			},
-			{
-				name: "bash_money_word",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: "购买云主机套餐"}, // i18n-ignore: synthetic owner-decision test payload
-				want: proto.DecisionMoney,
-			},
-			{
-				name: "tool_verb_delete",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "records_delete"},
-				want: proto.DecisionIrreversible,
-			},
-			{
-				name: "tool_verb_buy",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "plan_purchase"},
-				want: proto.DecisionMoney,
-			},
-			{
-				name: "tool_verb_send",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "chat_send"},
-				want: proto.DecisionOutward,
-			},
-			{
-				name: "ordinary_bash_stays_untagged",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"set -euo pipefail\nNAS_HOST=example.local\nssh $NAS_HOST uptime"}`)},
-				want: "",
-			},
-			{
-				name: "skill_load_stays_untagged",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", ToolInput: json.RawMessage(`{"skill":"check","args":"不发送邮件"}`)}, // i18n-ignore: synthetic skill payload
-				want: "",
-			},
-			{
-				name: "local_file_edit_stays_untagged",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "Write", ToolInput: json.RawMessage(`{"content":"delete old comment"}`)},
-				want: "",
-			},
-			{
-				name: "secret_permission_keeps_secret_form",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Summary: "delete", Secret: true},
-				want: "",
-			},
-			{
-				name: "outward_write_keeps_outbound_write",
-				ix:   proto.Interaction{Kind: proto.IxPermission, ToolName: "Feishu", OutwardWrite: true, Summary: "delete"},
-				want: "",
-			},
-		}
-		for _, tc := range cases {
-			if got := permissionClass(tc.ix); got != tc.want {
-				t.Errorf("%s: permissionClass = %q, want %q", tc.name, got, tc.want)
-			}
-		}
-	})
-
 	t.Run("nodeInteraction_six_class_pushes_with_zero_agent_permission_bugs", func(t *testing.T) {
 		e := newRouteEnv(t, nil, true)
 		now := time.Now().UTC()

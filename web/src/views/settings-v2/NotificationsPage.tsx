@@ -41,6 +41,7 @@ import {
 import { Button, cx, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { HeldPushesDialog } from "../assistant/HeldPushes";
+import { AttentionDecaySettings } from "../settings/AttentionDecaySettings";
 import { ExtensionAlertSettings } from "../settings/ExtensionAlertSettings";
 import {
   Group,
@@ -62,6 +63,14 @@ const DONE: readonly { v: DonePref; key: string }[] = [
   { v: "long", key: "settings-notifications.done_long" },
   { v: "always", key: "settings-notifications.done_always" },
 ];
+
+const SOUND_QUIET_HASHES = new Set([
+  "notify-sound-quiet",
+  "notify-sound",
+  "notify-quiet",
+  "notify-quiet-start",
+  "notify-quiet-end",
+]);
 
 type UrgentSettings = Record<string, unknown> & { ring_computers?: boolean };
 type LowDistractionState = "loading" | "unsupported" | { on: boolean } | { error: string };
@@ -119,6 +128,8 @@ export function NotificationsPage() {
   }>({ generation, state: "loading" });
   const state = loaded.generation === generation ? loaded.state : "loading";
   const [asking, setAsking] = useState(false);
+  const [urgentAvailable, setUrgentAvailable] = useState(false);
+  const markUrgentAvailable = useCallback(() => setUrgentAvailable(true), []);
   const reconciled = useRef(false);
 
   const load = useCallback(() => {
@@ -218,6 +229,16 @@ export function NotificationsPage() {
   const pushActive = !!push.status?.subscribed;
   const browserActive = systemActive || pushActive;
   const quiet = prefs.quiet ?? DEFAULT_QUIET;
+  const hash = typeof window === "undefined" ? "" : window.location.hash.slice(1);
+  // The urgent row arrives after its own request; also rerender the parent for Group's hash scan.
+  const revealSoundQuiet =
+    sound ||
+    quiet.enabled ||
+    quiet.start !== DEFAULT_QUIET.start ||
+    quiet.end !== DEFAULT_QUIET.end ||
+    typeof state === "object" ||
+    SOUND_QUIET_HASHES.has(hash) ||
+    (urgentAvailable && hash === "notify-urgent-computers");
   const saveQuiet = (patch: Partial<QuietHours>) =>
     void save({ quiet: { ...quiet, tz: browserZone(), ...patch } });
   const long = durationText(prefs.long_turn_seconds, {
@@ -280,7 +301,12 @@ export function NotificationsPage() {
         <DesktopIslandRow />
       </Group>
 
-      <Group title={t("settings-v2.section_notify_sound_quiet")} anchor="notify-sound-quiet">
+      <Group
+        title={t("settings-v2.section_notify_sound_quiet")}
+        anchor="notify-sound-quiet"
+        collapsible
+        reveal={revealSoundQuiet}
+      >
         <Row
           icon="volume"
           anchor="notify-sound"
@@ -295,7 +321,7 @@ export function NotificationsPage() {
           />
         </Row>
 
-        <UrgentCallRingRow />
+        <UrgentCallRingRow onAvailable={markUrgentAvailable} />
 
         {state === "loading" && (
           <Row
@@ -469,9 +495,11 @@ export function NotificationsPage() {
         <LowDistractionRows />
       </Group>
 
+      <AttentionDecaySettings />
+
       <ExtensionAlertSettings />
 
-      <Group title={t("settings-v2.section_notify_messages")} anchor="messages-sources">
+      <Group title={t("settings-v2.section_notify_messages")} anchor="messages-sources" collapsible>
         <Suspense
           fallback={
             <div className="px-4 py-3">
@@ -540,24 +568,30 @@ function DesktopIslandRow() {
   );
 }
 
-function UrgentCallRingRow() {
+function UrgentCallRingRow({ onAvailable }: { onAvailable: () => void }) {
   const [urgent, setUrgent] = useState<UrgentSettings | null>(null);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     let live = true;
     api<{ settings?: UrgentSettings; can_write?: boolean }>("/assistant/urgent-call").then(
-      (r) =>
-        live &&
-        r.can_write !== false &&
-        typeof r.settings?.ring_computers === "boolean" &&
-        setUrgent(r.settings),
+      (r) => {
+        if (
+          !live ||
+          r.can_write === false ||
+          typeof r.settings?.ring_computers !== "boolean"
+        ) {
+          return;
+        }
+        setUrgent(r.settings);
+        onAvailable();
+      },
       () => {},
     );
     return () => {
       live = false;
     };
-  }, []);
+  }, [onAvailable]);
 
   if (!urgent) return null;
 

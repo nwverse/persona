@@ -33,8 +33,8 @@ func (n *Node) desktopSession(id string) bool {
 		return false
 	}
 	x := readClaudeDesktopIndex(n.home)
-	_, named := x.visible[id]
-	return named || len(x.earlier[id]) > 0
+	_, named := x.Visible[id]
+	return named || len(x.Earlier[id]) > 0
 }
 
 // stoppedRefusal refuses a send to session id's stopped agent: nothing was typed.
@@ -95,18 +95,10 @@ func (n *Node) markStoppedIn(s *proto.Session, pass *codexListPass) {
 	}
 	kind := s.Host
 	if kind == "" {
-		st, _ := n.state.get(s.SessionID)
-		pane := st.Pane
-		if pane == "" {
-			n.mu.Lock()
-			pane = n.lastPanes[s.SessionID]
-			n.mu.Unlock()
-		}
-		if pane != "" {
-			kind = host.ParsePane(pane).Kind
-		} else {
-			kind = n.defaultKind() // Older transcripts may have no recorded host.
-		}
+		kind = n.recordedTerminalHost(s.SessionID)
+	}
+	if kind == "" {
+		kind = n.defaultKind()
 	}
 	if _, runtime := engineRuntimes[kind]; runtime || n.hosts.Get(kind) == nil {
 		return
@@ -250,7 +242,7 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 		func() {
 			t := finishedTerminal{Pane: c.p.PaneID, SessionID: c.id, TabID: c.p.TabID, WorkspaceID: c.p.WorkspaceID}
 			if !preview {
-				release := n.recovery.lock(t.SessionID)
+				release := n.execution().Recovery().Take(t.SessionID)
 				defer release()
 			}
 			st, _ := n.state.get(t.SessionID)
@@ -261,7 +253,7 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 					target, _, checkErr := n.orcaStoppedTarget(ctx, h, t.SessionID, t.Pane, st)
 					closedOrVerified, err = target.Handle != "", checkErr
 				} else {
-					unlock := n.typing.lock(t.SessionID)
+					unlock := n.execution().Writes().Take(t.SessionID)
 					defer unlock()
 					closedOrVerified, err = n.closeStoppedOrca(ctx, h, t.SessionID, t.Pane, st, func() error {
 						return n.saveStopCause(ctx, t.SessionID, proto.StopUser)

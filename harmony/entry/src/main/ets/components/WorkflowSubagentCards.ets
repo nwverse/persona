@@ -34,6 +34,7 @@ import type {
 import { Colors } from '../design/Colors';
 import { Motion } from '../design/Motion';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
@@ -407,7 +408,7 @@ export struct WorkflowCallCard {
       }.width('100%')
 
       if (info.unlisted > 0) {
-        Text(tr('workflow_unlisted_earlier').replace('{count}', String(info.unlisted)))
+        Text(formatCount(tr, 'workflow_unlisted_earlier_one', 'workflow_unlisted_earlier', info.unlisted))
           .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('label'))
           .maxFontScale(Tokens.typeMaxScale('label'))
@@ -491,14 +492,15 @@ export struct WorkflowCallCard {
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(workflowOutcome(this.run) === 'failed' ? Colors.danger : Colors.secondary)
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+            .fontColor(workflowOutcome(this.run) === 'failed' ? Colors.danger : (this.run.running ? Colors.ink : Colors.secondary))
             .width('100%')
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         .width('100%')
         .constraintSize({ minHeight: Tokens.controlBar })
-        .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceM })
       }
       .width('100%')
       .padding(0)
@@ -527,6 +529,7 @@ export struct WorkflowCallCard {
     .borderRadius(Tokens.radiusCard)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
+    .margin({ bottom: Tokens.spaceXs })
     .id('workflow.card.' + workflowRunId(this.run))
   }
 }
@@ -579,7 +582,7 @@ export struct SubagentCard {
     const parts: string[] = [];
     if (this.subagent.model) parts.push(this.subagent.model);
     if (this.subagent.steps !== undefined && this.subagent.steps > 0) {
-      parts.push(tr('subagent_steps_count').replace('{count}', String(this.subagent.steps)));
+      parts.push(formatCount(tr, 'subagent_steps_count_one', 'subagent_steps_count', this.subagent.steps));
     }
     if (this.subagent.tokens !== undefined && this.subagent.tokens > 0) {
       parts.push(formatCompactTokens(this.subagent.tokens));

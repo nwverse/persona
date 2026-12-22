@@ -9,10 +9,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -43,7 +47,7 @@ func (t *Todo) setPlan(row db.TodoRow) {
 	t.InboxItem = row.InboxItem
 	t.PartOf, t.After = row.PartOf, slices.Clone(row.After)
 	t.RequireAcceptedAfter = row.RequireAcceptedAfter
-	t.Responsible = cloneResponsible(row.Responsible)
+	t.Responsible = todolist.CloneResponsible(row.Responsible)
 	t.Audience = row.Audience
 	t.DirectionID, t.directionStored = row.DirectionID, row.DirectionStored
 	t.ConversationID = row.ConversationID
@@ -71,7 +75,7 @@ func (t *Todo) keepPlan(row *db.TodoRow) {
 	row.InboxItem = t.InboxItem
 	row.PartOf, row.After = t.PartOf, slices.Clone(t.After)
 	row.RequireAcceptedAfter = t.RequireAcceptedAfter
-	row.Responsible = cloneResponsible(t.Responsible)
+	row.Responsible = todolist.CloneResponsible(t.Responsible)
 	row.Audience = t.Audience
 	row.DirectionID, row.DirectionStored = t.DirectionID, t.directionStored
 	row.ConversationID = t.ConversationID
@@ -105,7 +109,7 @@ func (t Todo) dueBy(loc *time.Location) (time.Time, bool) {
 // overdue: t is open and its due moment has passed.
 func (t Todo) overdue(now time.Time, loc *time.Location) bool {
 	by, ok := t.dueBy(loc)
-	return ok && t.DoneAt == nil && now.After(by)
+	return ok && t.DoneAt == nil && !now.Before(by)
 }
 
 // dueText is t's due date as the user reads it ("" without one): "11-12 18:00" or the day "11-12".
@@ -333,6 +337,9 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 			return Todo{}, err
 		}
 	}
+	if err := s.todos.warm(ctx, id); err != nil {
+		return Todo{}, err
+	}
 	cur, ok := s.todoNow(id)
 	if !ok {
 		return Todo{}, db.ErrTodoNotFound
@@ -486,6 +493,9 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 			s.categoryAfterTodoWrite(ctx, id)
 		}
 		s.todoRowSet(ctx, doneKeys)
+		if reopening {
+			s.markRound(ctx, id, time.Time{}) // its new round starts where its links are now
+		}
 		if cur.failedStart() && !out.failedStart() {
 			s.republishTodoPlan(ctx, cur)
 			if row.DoneAt != nil {
@@ -493,6 +503,9 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 				s.evaluateParentCloseoutForChild(ctx, id)
 			}
 		}
+	}
+	if applied && out.DoneAt != nil && cur.DoneAt == nil {
+		s.syncRolePipelineTaskReview(ctx, out, rolepipeline.TaskReviewClosed, "", now)
 	}
 	if wasOpen && row.DoneAt != nil {
 		// Done by THIS edit (the live row was open under the writer lock just before): what the task came to goes in
@@ -505,7 +518,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 			runningReviewID = cur.Supervision.AutoReview.ID
 		}
 		if runningReviewID != "" {
-			go s.endAutoReview(context.WithoutCancel(ctx), id, runningReviewID, reviewEnd{cancelled: whyTodoDone})
+			go s.endAutoReview(context.WithoutCancel(ctx), id, runningReviewID, reviewEnd{cancelled: codereview.WhyTodoDone})
 		}
 		s.goRecordTaskOutcome(cur, *row.DoneAt)
 		s.todoPushOver(id)
@@ -523,6 +536,18 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		s.resetParentCloseoutWake(ctx, id)
 		s.clearDriftCheck(id)
 		s.clearPlaceholderState(ctx, id, false)
+	}
+	// Unified due-commit point: every owner/API/tool/import/appointment/personal-module due edit lands here on success;
+	// the hub's own estimate-derived edit carries AutoDue and stays resettable. Mark the current plan record committed.
+	if e.SetDue && out.Supervision != nil && !out.overdue(time.Now(), s.location(ctx)) {
+		s.updateStuckLedger(ctx, func(doc *stuckLedger) bool {
+			return doc.Incidents.ForgetDeadline(id)
+		})
+	}
+	if src, due, ok := stallpolicy.OwnerDueCommit(e.SetDue, e.AutoDue, todoDueString(out)); ok {
+		if p, i, perr := s.currentPlanAssignmentIn(ctx, out, nil); perr == nil && p != nil && i >= 0 {
+			_ = s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) { pt.DueSource, pt.Due = src, due })
+		}
 	}
 	return out, nil
 }
@@ -711,8 +736,8 @@ func (s *Service) remind(ctx context.Context, id string, at, now time.Time) {
 // todoReminderPrivate is whether a reminder of t saying text leaves as only a notice (exitPolicy: the text's own
 // categories and its origin track's), whether its origin could be told, and its track.
 func (s *Service) todoReminderPrivate(ctx context.Context, t Todo, text string) (private, known bool, space string) {
-	space, known = s.selfSpace(ctx, t.Origin)
-	return s.exitPolicy(ctx, text, t.Origin, space).Redact, known, space
+	space, known = s.todoSourceSpace(ctx, t)
+	return s.todoPolicy(ctx, t).Redact || s.exitPolicy(ctx, text, t.Origin, space).Redact, known, space
 }
 
 // reminderChannelText applies the outbound rule to the phone and channel copies of t's reminder saying title and

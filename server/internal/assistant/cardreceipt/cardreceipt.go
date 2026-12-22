@@ -255,10 +255,10 @@ func DenyResolution(lang i18n.Lang, kind string, r *proto.Resolution) string {
 	return Deny(lang, kind, actor, note)
 }
 
-// ReadonlyPolicyText is the child-facing instruction for a capability denial. The plan-exit and write cases differ:
+// readonlyPolicyText is the child-facing instruction for a capability denial. The plan-exit and write cases differ:
 // a plan denial must not tell the Agent to keep planning when it was refused for a write. Both are localized with the
 // receipt prefix and label, so no English-only prompt is appended after a localized "Feedback:" label.
-func ReadonlyPolicyText(lang i18n.Lang, reason string) string {
+func readonlyPolicyText(lang i18n.Lang, reason string) string {
 	if reason == "readonly_plan_exit" {
 		return i18n.T(lang, "agent-receipts.readonly_plan_exit_feedback")
 	}
@@ -268,14 +268,15 @@ func ReadonlyPolicyText(lang i18n.Lang, reason string) string {
 // PolicyDenyResolution builds the pre-card capability-policy denial for kind (KindPlan or KindPermission): the card
 // is refused before it is created, carries the policy instruction as the feedback/message, and stamps the
 // policy-attributed receipt the node hook renders verbatim. Keeping the proto.Resolution construction here keeps
-// the root card route to a single call per verdict.
-func PolicyDenyResolution(lang i18n.Lang, kind, policyText string) proto.Resolution {
+// the root card route to a single call per verdict. Reason distinguishes the policy text from owner feedback.
+func PolicyDenyResolution(lang i18n.Lang, kind, reason string) proto.Resolution {
+	policyText := readonlyPolicyText(lang, reason)
 	receipt := Deny(lang, kind, ActorPolicy, policyText)
 	deny := false
 	if kind == KindPlan {
-		return proto.Resolution{Approve: &deny, Feedback: policyText, ReceiptMessage: receipt}
+		return proto.Resolution{Approve: &deny, Feedback: policyText, ReceiptMessage: receipt, Reason: reason}
 	}
-	return proto.Resolution{Allow: &deny, Message: policyText, ReceiptMessage: receipt}
+	return proto.Resolution{Allow: &deny, Message: policyText, ReceiptMessage: receipt, Reason: reason}
 }
 
 // StampDenyResolution stamps r.ReceiptMessage with the rendered denial receipt for kind when the interaction call
@@ -332,6 +333,12 @@ func Delivery(sent bool) string {
 }
 
 func ApprovalResult(plan, allow, sent bool, todo string) string {
+	return ApprovalResultForMode(plan, allow, sent, proto.ModeDefault, todo)
+}
+
+// ApprovalResultForMode describes an assistant approval result, omitting the write-permission caveat when the approved
+// plan keeps or restores bypassPermissions.
+func ApprovalResultForMode(plan, allow, sent bool, planMode, todo string) string {
 	verb := "Allowed"
 	switch {
 	case plan && allow:
@@ -346,7 +353,7 @@ func ApprovalResult(plan, allow, sent bool, todo string) string {
 		actor = fmt.Sprintf("your supervising decision (task %s)", todo)
 	}
 	result := fmt.Sprintf("%s for the agent as %s, not the user's own; %s.", verb, actor, Delivery(sent))
-	if plan && allow {
+	if plan && allow && proto.PlanAfterMode(planMode) != proto.ModeBypass {
 		result += " Writes may still require separate permission."
 	}
 	return result
@@ -354,13 +361,23 @@ func ApprovalResult(plan, allow, sent bool, todo string) string {
 
 // Approval keeps native answer fields separate from the localized attribution.
 func Approval(lang i18n.Lang, plan bool, actor string, allow bool, reason, sanitized string) proto.Resolution {
+	return ApprovalForMode(lang, plan, actor, allow, proto.ModeDefault, reason, sanitized)
+}
+
+// ApprovalForMode builds a supervisor Resolution for a permission or plan card, using planMode when approving a plan
+// (defaulting to "default" when no valid non-plan mode is known).
+func ApprovalForMode(lang i18n.Lang, plan bool, actor string, allow bool, planMode, reason, sanitized string) proto.Resolution {
 	r := proto.Resolution{AnsweredBy: proto.AnsweredByAssistant, Reason: sanitized}
 	kind := KindPermission
 	if plan {
 		kind = KindPlan
 		r.Approve = &allow
 		if allow {
-			r.Mode = "default"
+			mode := proto.PlanAfterMode(planMode)
+			if mode == "" {
+				mode = proto.ModeDefault
+			}
+			r.Mode = mode
 		} else {
 			r.Feedback = reason
 		}

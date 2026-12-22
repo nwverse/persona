@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -38,12 +37,13 @@ import (
 const handoffsMax = 5
 
 type handoffReq struct {
-	Text         string      `json:"text"`
-	ClientID     string      `json:"client_id"`
-	Session      *SessionRef `json:"session"`
-	Kind         string      `json:"kind"`
-	Title        string      `json:"title"`
-	ReusePending bool        `json:"reuse_pending,omitempty"`
+	Text         string        `json:"text"`
+	Images       []proto.Image `json:"images,omitempty"`
+	ClientID     string        `json:"client_id"`
+	Session      *SessionRef   `json:"session"`
+	Kind         string        `json:"kind"`
+	Title        string        `json:"title"`
+	ReusePending bool          `json:"reuse_pending,omitempty"`
 	reused       *bool
 	durable      bool
 	markDone     bool
@@ -58,7 +58,7 @@ func (s *Service) inboxHandoffRoutes() {
 			apierr.Write(w, http.StatusForbidden, errAnswerOnly)
 			return
 		}
-		if !s.inboxUp(w, r) {
+		if !inboxItemUp(s, w, r) {
 			return
 		}
 		in, err := inboxcontext.DecodeDraftAgentRequest(http.MaxBytesReader(w, r.Body, 1<<20))
@@ -91,43 +91,36 @@ func (s *Service) inboxHandoffRoutes() {
 		}
 	})
 	s.handle("POST /api/v1/inbox/{id}/handoff", func(w http.ResponseWriter, r *http.Request) {
-		if !s.inboxUp(w, r) {
-			return
-		}
 		var in handoffReq
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
+		if !inboxItemUp(s, w, r) || !inboxcontext.DecodeHandoffBody(w, r, &in) {
 			return
 		}
-		reused := false
-		in.reused = &reused
+		in.reused = new(bool)
 		var mid, sid string
 		if in.Session != nil {
 			mid, sid = in.Session.MachineID, in.Session.SessionID
 		}
-		if err := taskapp.ValidateHandoffRouteInput(in.Session != nil, mid, sid, in.Kind, in.Text); err != nil {
+		if err := taskapp.ValidateHandoffRouteInput(in.Session != nil, mid, sid, in.Kind, in.Text, len(in.Images) > 0); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if apierr.ImagesOverLimit(w, proto.HubImageLimits.For(""), len(in.Images)) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 110*time.Second) // a main conversation may have to start
 		defer cancel()
-		var (
-			it  InboxItem
-			to  SessionRef
-			err error
-		)
+		fn := s.handOff
 		if in.Session != nil {
-			it, to, err = s.recordHandoff(ctx, r.PathValue("id"), in)
-		} else {
-			it, to, err = s.handOff(ctx, r.PathValue("id"), in)
+			fn = s.recordHandoff
 		}
+		it, to, err := fn(ctx, r.PathValue("id"), in)
 		switch {
 		case errors.Is(err, errNoInboxItem):
 			apierr.Write(w, http.StatusNotFound, err)
 		case err != nil:
 			apierr.Call(w, err)
 		default:
-			apierr.WriteJSON(w, map[string]any{"item": it, "session": to, "reused": reused})
+			apierr.WriteJSON(w, map[string]any{"item": it, "session": to, "reused": *in.reused})
 		}
 	})
 }
@@ -139,7 +132,7 @@ func (s *Service) inboxHandoffRoutes() {
 func (s *Service) handOff(ctx context.Context, id string, in handoffReq) (InboxItem, SessionRef, error) {
 	b := &s.inbox
 	text := strings.TrimSpace(in.Text)
-	op := inboxcontext.NormalizeClientOp(in.ClientID, "inbox handoff\n"+id+"\n"+text, validClientID, namedClientID)
+	op := inboxcontext.NormalizeClientOp(in.ClientID, inboxcontext.HandoffOpSeed(id, text, in.Images), validClientID, namedClientID)
 	v, _ := b.handingOff.LoadOrStore(id, &sync.Mutex{})
 	mu := v.(*sync.Mutex)
 	mu.Lock()
@@ -213,7 +206,7 @@ func (s *Service) handOff(ctx context.Context, id string, in handoffReq) (InboxI
 	title := clip(oneLine(it.Title), 80)
 	source := suggestionReplyTarget(it) // captured before I/O: a newer incoming message was not part of this request
 	b.mu.Unlock()
-	to, err := s.sendHandoff(ctx, prompts.RenderInboxHandoff(prompts.InboxHandoff{Language: answerLanguage(s.hello(ctx).Locale), ID: id, Title: title, Text: text}), op)
+	to, err := s.sendHandoff(ctx, prompts.RenderInboxHandoff(prompts.InboxHandoff{Language: answerLanguage(s.hello(ctx).Locale), ID: id, Title: title, Text: text}), op, in.Images...)
 	if err != nil {
 		return InboxItem{}, SessionRef{}, err
 	}
@@ -279,6 +272,11 @@ func (s *Service) recordHandoff(ctx context.Context, id string, in handoffReq) (
 		b.mu.Unlock()
 		return InboxItem{}, SessionRef{}, errNoInboxItem
 	}
+	// A delivery receipt is not a second grant to decide an active review.
+	if it.externalChecking || it.ExternalReview != nil {
+		b.mu.Unlock()
+		return InboxItem{}, SessionRef{}, errSuggestion{"the Inbox supervisor is reviewing this item"}
+	}
 	it.Handoffs = inboxreconcile.AppendHandoff(it.Handoffs, InboxHandoff{MachineID: to.MachineID, SessionID: to.SessionID, At: now, Op: op}, handoffsMax)
 	isAgent, text := taskapp.HandoffRecordChainCopy(b.userLang(), in.Kind, in.Title)
 	chainKind := ChainHandling
@@ -306,12 +304,14 @@ func (s *Service) recordHandoff(ctx context.Context, id string, in handoffReq) (
 	return out, to, nil
 }
 
+func handoffCapabilities() []string { return []string{assistantwire.CapabilityHandoffImages} }
+
 // sendHandoff sends text to the main conversation once per op (session.send_once, the client's message id), or
 // starts the main conversation with it when there is none. The conversation it answers on an error means nothing.
-func (s *Service) sendHandoff(ctx context.Context, text, op string) (SessionRef, error) {
-	to, started, err := s.handoffMainConversation(ctx, text)
+func (s *Service) sendHandoff(ctx context.Context, text, op string, images ...proto.Image) (SessionRef, error) {
+	to, started, err := s.handoffMainConversation(ctx, text, images...)
 	if err == nil && !started {
-		err = s.sendHandoffTo(ctx, to, text, op)
+		err = s.sendHandoffTo(ctx, to, text, op, images...)
 	}
 	return to, err
 }
@@ -321,7 +321,7 @@ func mainHandoffTarget(cfg Settings) SessionRef {
 }
 
 // handoffMainConversation opens Main if needed. firstText, when supplied, goes with the start and is not sent again.
-func (s *Service) handoffMainConversation(ctx context.Context, firstText string) (SessionRef, bool, error) {
+func (s *Service) handoffMainConversation(ctx context.Context, firstText string, images ...proto.Image) (SessionRef, bool, error) {
 	if to := mainHandoffTarget(s.settings(ctx)); to != (SessionRef{}) {
 		return to, false, nil
 	}
@@ -330,7 +330,7 @@ func (s *Service) handoffMainConversation(ctx context.Context, firstText string)
 	if to := mainHandoffTarget(s.settings(ctx)); to != (SessionRef{}) {
 		return to, false, nil
 	}
-	params := StartParams{Main: true}
+	params := StartParams{Main: true, Images: images}
 	if firstText != "" {
 		params.Text = s.withWorkspaces(ctx, firstText) // as SendParams does for follow-up messages
 	}
@@ -339,11 +339,11 @@ func (s *Service) handoffMainConversation(ctx context.Context, firstText string)
 }
 
 // sendHandoffTo sends text to an existing assistant conversation once per op (session.send_once).
-func (s *Service) sendHandoffTo(ctx context.Context, to SessionRef, text, op string) error {
+func (s *Service) sendHandoffTo(ctx context.Context, to SessionRef, text, op string, images ...proto.Image) error {
 	preparing := time.Now()
 	s.UserSpoke(ctx, to) // unarchived, and its title the user's to keep
-	params, err := s.SendParams(ctx, SendParams{MachineID: to.MachineID, SessionID: to.SessionID,
-		Params: map[string]any{"session_id": to.SessionID, "text": text, "client_msg_id": op}})
+	p := inboxcontext.HandoffSendParams(to.SessionID, text, op, images)
+	params, err := s.SendParams(ctx, SendParams{MachineID: to.MachineID, SessionID: to.SessionID, Params: p})
 	if err != nil {
 		return err
 	}
@@ -446,7 +446,15 @@ func (b *inboxBook) handedItem(id, sid string) (*InboxItem, *SessionRef, error) 
 	if errMsg != "" {
 		return nil, nil, errSuggestion{errMsg}
 	}
+	if ref != nil && it.hasExternalReviewHistory() {
+		return nil, nil, errStaleInboxTurn
+	}
 	return it, ref, nil
+}
+
+// A receipt predating a supervisor review cannot outlive the one-turn grant.
+func (it *InboxItem) hasExternalReviewHistory() bool {
+	return it.externallyRouted() && it.ExternalAsked != ""
 }
 
 // clearDraft takes an earlier reply suggestion's mirror off the item's Agent (the old apps' draft): a hand-off
@@ -547,6 +555,7 @@ func (s *Service) actOnHandedSuggestion(ctx context.Context, it *InboxItem, g *I
 		b.chainAdd(it, rejectedEntry(l, g.Text, now))
 		note = &inboxNote{Name: prompts.NoteRejected, Text: g.Text}
 	case in.Action == suggestInstruct:
+		it.invalidateExternalReview()
 		words := strings.TrimSpace(*in.Text)
 		b.chainAdd(it, instructedEntry(l, words, now))
 		instruction := it.Chain[len(it.Chain)-1]
@@ -578,6 +587,9 @@ func (s *Service) actOnHandedSuggestion(ctx context.Context, it *InboxItem, g *I
 	}
 	if g.Kind == SuggestAgent {
 		return s.confirmHandedAgent(ctx, it, g, text, edited, in.StartNew, in.Readonly, to, title)
+	}
+	if g.Kind != SuggestReply {
+		return InboxItem{}, errSuggestionStale
 	}
 	return s.confirmHandedReply(ctx, it, g, text, edited, in.ClientID, to, title)
 }

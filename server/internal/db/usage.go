@@ -86,7 +86,32 @@ type UsageWrite struct {
 	Dirs []proto.UsageDir
 	// Directions is indexed like Buckets. An absent partition leaves the entire bucket not split.
 	Directions [][]devicewire.UsageAllocation
+	// SessionShards is indexed like Buckets. Each map is the node's local-session
+	// decomposition of that bucket (proto.UsageReportBucket.Sessions), persisted
+	// for task attribution. It is a split of the parent totals, never extra
+	// counts. Nil means the notification carried no session partition.
+	SessionShards []map[string]proto.UsageCounts
+	// OwnerLookup resolves a session's direction and role for per-session delta
+	// attribution during shard-aware replay. Nil disables shard delta replay.
+	OwnerLookup func(machine, session string, minute int64) devicewire.UsageOwner
+	// DeferOwnership preserves the last confirmed parts and shard checkpoint on a lookup error.
+	DeferOwnership bool
 }
+
+const putUsageSessionShardSQL = `INSERT INTO usage_session_shards (machine_id, ts, model, launcher, agent, dir,
+		session_id, input, cache_write, cache_read, output, requests)
+	VALUES ($1, to_timestamp($2), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+	ON CONFLICT (machine_id, ts, model, launcher, agent, dir, session_id) DO UPDATE SET
+		input = EXCLUDED.input, cache_write = EXCLUDED.cache_write, cache_read = EXCLUDED.cache_read,
+		output = EXCLUDED.output, requests = EXCLUDED.requests`
+
+const addUsageSessionShardSQL = `INSERT INTO usage_session_shards AS s (machine_id, ts, model, launcher, agent, dir,
+		session_id, input, cache_write, cache_read, output, requests)
+	VALUES ($1, to_timestamp($2), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+	ON CONFLICT (machine_id, ts, model, launcher, agent, dir, session_id) DO UPDATE SET
+		input = s.input + EXCLUDED.input, cache_write = s.cache_write + EXCLUDED.cache_write,
+		cache_read = s.cache_read + EXCLUDED.cache_read, output = s.output + EXCLUDED.output,
+		requests = s.requests + EXCLUDED.requests`
 
 func queueUsage(b *pgx.Batch, w UsageWrite, prior usageSnapshot) {
 	for _, x := range w.Dirs {
@@ -102,17 +127,44 @@ func queueUsage(b *pgx.Batch, w UsageWrite, prior usageSnapshot) {
 		if i < len(w.Directions) {
 			parts = w.Directions[i]
 		}
+		var shards map[string]proto.UsageCounts
+		if i < len(w.SessionShards) {
+			shards = w.SessionShards[i]
+		}
 		if !w.Add {
 			key := usageKeyOf(x)
 			total := devicewire.UsageTokens{Input: x.Input, CacheWrite: x.CacheWrite, CacheRead: x.CacheRead, Output: x.Output, Requests: x.Requests}
 			old, exists := prior[key]
-			if exists || moved[x.Minute] {
-				parts = old.reconcile(total, parts, moved[x.Minute])
+			if w.DeferOwnership {
+				parts, shards = old.parts, nil
+			} else if exists || moved[x.Minute] {
+				parts = old.reconcileWithShards(w.Machine, x.Minute, total, parts, shards, w.OwnerLookup, moved[x.Minute])
 			}
-			prior[key] = usageCredit{total, parts}
+			nextShards := old.shards
+			if len(shards) > 0 {
+				for session := range old.shards {
+					if _, ok := shards[session]; !ok {
+						b.Queue(`DELETE FROM usage_session_shards WHERE machine_id = $1 AND ts = to_timestamp($2)
+							AND model = $3 AND launcher = $4 AND agent = $5 AND dir = $6 AND session_id = $7`,
+							w.Machine, x.Minute, x.Model, x.Launcher, x.Agent, x.Dir, session)
+					}
+				}
+				nextShards = usageShardTokens(shards)
+			}
+			prior[key] = usageCredit{total: total, parts: parts, shards: nextShards}
 		}
 		b.Queue(sql, w.Machine, x.Minute, x.Model, x.Launcher, x.Agent, x.Input, x.CacheWrite, x.CacheRead, x.Output,
 			x.Requests, x.Dir, parts)
+		// Persist the node's session decomposition as the same transaction's
+		// sibling rows. It is a split of this parent bucket, never extra totals.
+		for session, c := range shards {
+			shardSQL := putUsageSessionShardSQL
+			if w.Add {
+				shardSQL = addUsageSessionShardSQL
+			}
+			b.Queue(shardSQL, w.Machine, x.Minute, x.Model, x.Launcher, x.Agent, x.Dir, session,
+				c.Input, c.CacheWrite, c.CacheRead, c.Output, c.Requests)
+		}
 	}
 }
 
@@ -161,20 +213,34 @@ func (d *DB) RollupUsageHours(ctx context.Context, before time.Time) (int64, err
 }
 
 // rollupUsage moves the rows of step from before before (rounded down to step to) into rows of step to.
+// Literal step predicates for 60 and 600 ensure pgx generic plans match the partial indexes
+// machine_usage_minutes (WHERE step = 60) and machine_usage_rolled (WHERE step = 600).
 func (d *DB) rollupUsage(ctx context.Context, from, to int, before time.Time) (int64, error) {
-	tag, err := d.pool.Exec(ctx, `WITH moved AS (
-			DELETE FROM machine_usage WHERE step = $2 AND ts < to_timestamp($1) RETURNING *
-		)
+	cutoff := before.Truncate(time.Duration(to) * time.Second).Unix()
+	const tail = `
 		INSERT INTO machine_usage AS u (machine_id, ts, step, model, launcher, agent, dir, input, cache_write, cache_read,
 			output, requests, directions)
-		SELECT machine_id, date_bin(make_interval(secs => $3), ts, timestamptz 'epoch'), $3, model, launcher, agent, dir,
+		SELECT machine_id, date_bin(make_interval(secs => $2), ts, timestamptz 'epoch'), $2, model, launcher, agent, dir,
 			sum(input), sum(cache_write), sum(cache_read), sum(output), sum(requests), usage_direction_sum(array_agg(directions))
 		FROM moved GROUP BY 1, 2, 4, 5, 6, 7
 		ON CONFLICT (machine_id, ts, step, model, launcher, agent, dir) DO UPDATE SET input = u.input + excluded.input,
 			cache_write = u.cache_write + excluded.cache_write, cache_read = u.cache_read + excluded.cache_read,
 			output = u.output + excluded.output, requests = u.requests + excluded.requests,
-			directions = usage_direction_sum(ARRAY[u.directions, excluded.directions])`,
-		before.Truncate(time.Duration(to)*time.Second).Unix(), from, to)
+			directions = usage_direction_sum(ARRAY[u.directions, excluded.directions])`
+	var query string
+	var args []any
+	switch from {
+	case UsageMinuteStep:
+		query = `WITH moved AS (DELETE FROM machine_usage WHERE step = 60 AND ts < to_timestamp($1) RETURNING *)` + tail
+		args = []any{cutoff, to}
+	case UsageRolledStep:
+		query = `WITH moved AS (DELETE FROM machine_usage WHERE step = 600 AND ts < to_timestamp($1) RETURNING *)` + tail
+		args = []any{cutoff, to}
+	default:
+		query = `WITH moved AS (DELETE FROM machine_usage WHERE step = $3 AND ts < to_timestamp($1) RETURNING *)` + tail
+		args = []any{cutoff, to, from}
+	}
+	tag, err := d.pool.Exec(ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -187,6 +253,10 @@ func (d *DB) PruneUsage(ctx context.Context, before time.Time) (int64, error) {
 	tag, err := d.pool.Exec(ctx, `DELETE FROM machine_usage WHERE ts < to_timestamp($1)`, before.Unix())
 	if err != nil {
 		return 0, err
+	}
+	// Session shards are minute-only decomposition and follow the same retention.
+	if _, err := d.DeleteUsageSessionShardsBefore(ctx, before); err != nil {
+		return tag.RowsAffected(), err
 	}
 	return tag.RowsAffected(), nil
 }

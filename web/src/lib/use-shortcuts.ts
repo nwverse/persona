@@ -14,7 +14,7 @@ import { splitSubagentLink } from "./subagent-link";
 import { inWorkView, navigate, withWorkView, type Route } from "./router";
 import { canShowTerminal, readView, rememberView, resolveView } from "./session-view";
 import { cycleGrouping, groupingLabel, locateInSidebar, setAllFolded, stepSidebarRow, type SidebarLocateTarget } from "./sidebar-api";
-import { focusWaitingCard } from "./card-keys";
+import { focusWaitingCard } from "./waiting-card-focus";
 import { COMPOSER_INPUT } from "./dock-focus";
 import { dispatchKey, registerShortcut } from "./shortcuts";
 import { HOME_FEATURE } from "./shell-entry";
@@ -71,7 +71,7 @@ const enabledInput = (el: HTMLElement) => !el.matches(":disabled,[aria-disabled=
 
 /** ⌘I: the conversation's input box, else the terminal that is showing. */
 function focusInput(route: Route): boolean {
-  const chat = ["session", "tab", "persona", "persona-new", "agents", "split"].includes(route.name);
+  const chat = ["session", "tab", "persona", "persona-new", "agent-new", "agents", "split"].includes(route.name);
   let box: HTMLElement | undefined;
   if (chat) {
     const scopeRoot: ParentNode =

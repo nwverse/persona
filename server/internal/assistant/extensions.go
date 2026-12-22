@@ -196,6 +196,7 @@ type domainTrackKinds interface {
 // SetExtensions gives the service the extensions' tools (before Run).
 func (s *Service) SetExtensions(e ExtensionTools) {
 	s.ext = e
+	s.extEvents.jobs.Bind(e)
 	history, _ := e.(knowledge.HistoryProvider)
 	s.knowledge.BindHistory(history)
 	aliases, _ := e.(settings.ModuleAliases)
@@ -204,7 +205,7 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	s.trackKindsExt, _ = e.(domainTrackKinds)
 	s.heard, _ = e.(ownerHeard)
 	if r, ok := e.(models.LauncherSecrets); ok {
-		s.refs = r
+		s.refs = r // Hand-off and storage need the original provider. Only modelsHost adapts it.
 	}
 	s.trans, _ = e.(transcribers)
 	s.repoExt, _ = e.(repository.Extensions)
@@ -228,6 +229,7 @@ func (s *Service) AskCard(ctx context.Context, ix proto.Interaction) (proto.Reso
 func (s *Service) AskPreparedCard(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
 	ix.SenderOptions, ix.DefaultSender = nil, ""
 	outboundvoice.ScrubIngress(&ix)
+	exttools.PrepareCard(s.ext, &ix, &op, outboundVoiceGateMode(s, ctx), s.lang(ctx))
 	return s.waitPreparedCard(ctx, ix, op)
 }
 
@@ -248,13 +250,13 @@ func (b *BusHub) applyPreparedHub(ctx context.Context, interactionID string, r p
 }
 
 func (b *BusHub) discardPreparedHub(ctx context.Context, interactionID, status string) {
+	if b == nil || b.client == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	_, _ = buswire.Call(ctx, b.client, assistantwire.FleetApprovalDiscardMethod,
-		assistantwire.FleetApprovalDiscard{
-			InteractionID: wireids.InteractionID(interactionID),
-			Status:        assistantwire.FleetApprovalDiscardStatus(status),
-		})
+		assistantwire.FleetApprovalDiscard{InteractionID: wireids.InteractionID(interactionID), Status: assistantwire.FleetApprovalDiscardStatus(status)})
 }
 
 // askPreparedHub coordinates a hub-owned retained setting. Only its opaque ID

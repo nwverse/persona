@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -193,6 +192,9 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 		}
 		var err error
 		added, err = convpins.Promote(ctx, write, &v.PinnedConversations, &v.Leaders, id, machine, leadersMost, s.sameMachine)
+		if err == nil && convpins.DropPlacement(&v.AgentConversations, id) {
+			added = true
+		}
 		return err
 	}, profileEditOptions{changed: &added}); err != nil {
 		return nil, err
@@ -470,59 +472,65 @@ func (s *Service) routeRoutes() {
 		}
 		return "", "", "", false, nil
 	})
-	convpins.Register(s.handle, s.managerIdentity(), validSessionID, s.editPin)
+	convpins.RegisterAll(s.handle, s.managerIdentity(), validSessionID, s.editPin, func(ctx context.Context, id string, listed bool) (receipt assistantwire.ConversationPlacementReceipt, err error) {
+		var touched string
+		_, err = s.updateProfile(ctx, func(value *Settings, write settings.ProfileEdit) error {
+			value.PinnedConversations = value.normalizedPins()
+			value.AgentConversations = convpins.NormalizePlacements(value.AgentConversations, value.Main, value.BackgroundSupervisor, validSessionID)
+			receipt, touched, err = convpins.ApplyPlacement(ctx, write, &value.AgentConversations, &value.PinnedConversations, s.supervisors(ctx).ActiveIDs(ctx), value.Main, value.BackgroundSupervisor, id, listed, false, s.sameMachine, func(id string) (string, string, string, error) {
+				return resolveEditableConversation(ctx, s, *value, id, convpins.ErrPlacementRole, convpins.ErrPlacementRole)
+			})
+			return err
+		}, profileEditOptions{changed: &receipt.Changed})
+		if err == nil {
+			cctx := context.WithoutCancel(ctx)
+			convpins.FinishPlacement(receipt.Changed, touched, func() { s.publishSnapshot(cctx, false) }, s.sessionsChanged)
+		}
+		return receipt, err
+	})
 	convpins.DirectionHandoffRoute(s.handle, validSessionID, func(ctx context.Context, id string, req assistantwire.DirectionHandoffRequest) (assistantwire.DirectionHandoffResponse, error) {
+		if err := s.repairDirectionLeaders(ctx); err != nil {
+			return assistantwire.DirectionHandoffResponse{}, err
+		}
 		return s.directions.handoffs.Run(ctx, directionHandoffHost{s}, id, req)
 	})
+}
+
+func resolveEditableConversation(ctx context.Context, s *Service, value Settings, id string, outsideErr, ineligibleErr error) (string, string, string, error) {
+	direction, _, loaded := s.directionSnapshot(ctx, id)
+	cfg := s.effective(ctx, value)
+	readLogical := func() ([]db.LogicalConversation, error) {
+		l, _, err := s.logicalHistory().ReadLogicalIndex(false)
+		return l, err
+	}
+	lookup := func(machine string) (proto.Session, bool) {
+		if s.devs == nil {
+			return s.session(ctx, machine, id)
+		}
+		session, ok := s.devs.Session(machine, id)
+		host, known := s.fleetMachine(machine)
+		return convpins.ClassifyAssistant(session, ok && known, func() bool { return host.isAssistant(session) })
+	}
+	inspect := func(machine string, row proto.Session) (string, string, string, bool, bool, bool) {
+		_, guest, guestErr := s.guestOf(ctx, machine, id)
+		origin, ref, _, _, recorded, originErr := s.conversationOriginOf(ctx, machine, id)
+		origin, ref = convpins.EffectiveOrigin(row, origin, ref, recorded)
+		space, known := s.logicalHistory().ConversationRowSpace(ctx, row)
+		return origin, ref, space, guest, isMeetingRoomCwd(row.Cwd), known && originErr == nil && guestErr == nil
+	}
+	return convpins.ResolveConversation(id, cfg.MachineID, direction.MachineID, s.managerIdentity(), loaded, direction.Outside != nil, outsideErr, ineligibleErr, s.assistantMachines(ctx, cfg), readLogical, s.sameMachine, lookup, s.canonical, inspect)
 }
 
 func (s *Service) editPin(ctx context.Context, command convpins.Command) (receipt assistantwire.ConversationPinReceipt, err error) {
 	_, err = s.updateProfile(ctx, func(value *Settings, write settings.ProfileEdit) error {
 		value.PinnedConversations = value.normalizedPins()
 		receipt, err = command.Apply(ctx, write, &value.PinnedConversations, &value.Leaders, value.Main, value.BackgroundSupervisor, s.sameMachine, func(id string) (string, error) {
-			direction, _, loaded := s.directionSnapshot(ctx, id)
-			if !loaded {
-				return "", convpins.ErrUnavailable
-			}
-			if direction.Outside != nil {
-				return "", convpins.ErrRole
-			}
-			logical, _, err := s.readLogicalIndex(false)
-			if err != nil {
-				return "", convpins.ErrUnavailable
-			}
-			cfg := s.effective(ctx, *value)
-			row, err := convpins.Target(id, cfg.MachineID, direction.MachineID, s.assistantMachines(ctx, cfg), logical, s.sameMachine, func(machine string) (proto.Session, bool) {
-				if s.devs == nil {
-					return s.session(ctx, machine, id)
-				}
-				session, ok := s.devs.Session(machine, id)
-				host, known := s.fleetMachine(machine)
-				if !ok || !known {
-					return proto.Session{}, false
-				}
-				// Target consumes the manager's Assistant classification, which raw device rows can lack.
-				session.Assistant = host.isAssistant(session) || session.LogicalPlaceholder && session.Assistant
-				return session, session.Assistant
-			})
-			if err != nil {
-				return "", err
-			}
-			machine := row.MachineID
-			_, guest, guestErr := s.guestOf(ctx, machine, id)
-			origin, ref, _, _, recorded, err := s.conversationOriginOf(ctx, machine, id)
-			space, known := s.conversationRowSpace(ctx, row)
-			if !known || err != nil || guestErr != nil {
-				return "", convpins.ErrUnavailable
-			}
-			if !recorded {
-				origin, ref = row.Origin, row.OriginRef
-			}
-			if guest || isMeetingRoomCwd(row.Cwd) || space != "" || !convpins.Eligible(row, s.managerIdentity(), origin, ref) {
-				return "", convpins.ErrMissing
-			}
-			return s.canonical(machine), nil
+			machine, _, _, err := resolveEditableConversation(ctx, s, *value, id, convpins.ErrRole, convpins.ErrMissing)
+			return machine, err
 		})
+		if err == nil && (receipt.Pinned || command.IsInternal()) && convpins.DropPlacement(&value.AgentConversations, string(receipt.ConversationID)) {
+			receipt.Changed = true
+		}
 		return err
 	}, profileEditOptions{changed: &receipt.Changed})
 	if err == nil {
@@ -546,27 +554,19 @@ func (h directionHandoffHost) ConversationAvailable(ctx context.Context, machine
 
 func (h directionHandoffHost) ValidateSource(ctx context.Context, oldID string) (string, string, string, bool, error) {
 	s := h.s
-	if err := s.repairDirectionLeaders(ctx); err != nil {
-		return "", "", "", false, err
-	}
 	seat, ok := s.activeSupervisor(ctx, oldID)
 	d, _, loaded := s.directionSnapshot(ctx, oldID)
-	if !ok || !seat.IsDirection() {
-		return "", "", "", false, convpins.ErrHandoffNotFound
-	}
-	if !loaded {
-		return "", "", "", false, convpins.ErrUnavailable
-	}
-	if d.Outside != nil || d.EndedAt != nil {
-		return "", "", "", false, convpins.ErrHandoffNotFound
+	if err := convpins.CheckHandoffSource(ok && seat.IsDirection(), loaded, d.Outside != nil, d.EndedAt != nil, false, false); err != nil {
+		return "", "", "", false, err
 	}
 	machine := s.directionMachine(ctx, s.settings(ctx), oldID)
 	foundMachine, c, found := s.findSession(ctx, oldID, machine)
 	if found {
 		machine = foundMachine
-		if c.Status == proto.StatusWorking || (c.Compaction != nil && c.Compaction.State == proto.CompactionRunning) {
-			return "", "", "", false, convpins.ErrHandoffBusy
-		}
+	}
+	busy := c.Status == proto.StatusWorking || (c.Compaction != nil && c.Compaction.State == proto.CompactionRunning)
+	if err := convpins.CheckHandoffSource(true, true, false, false, found, busy); err != nil {
+		return "", "", "", false, err
 	}
 	name := d.Name
 	if n := s.leaderNames(ctx, []string{oldID})[oldID]; n != "" && n != oldID {
@@ -577,20 +577,14 @@ func (h directionHandoffHost) ValidateSource(ctx context.Context, oldID string) 
 
 func (h directionHandoffHost) ReadContext(ctx context.Context, machine, oldID string) (string, []prompts.HandoffTurn, error) {
 	raw, err := h.s.prepareMainHandoff(ctx, machine, oldID)
-	recent := make([]prompts.HandoffTurn, len(raw.Recent))
-	for i, t := range raw.Recent {
-		recent[i] = prompts.HandoffTurn{Role: t.Role, Text: t.Text}
-	}
-	return raw.Summary, recent, err
+	return raw.Summary, convpins.HandoffTurns(len(raw.Recent), func(i int) (string, string) { return raw.Recent[i].Role, raw.Recent[i].Text }), err
 }
 
 func (h directionHandoffHost) ValidateTarget(ctx context.Context, oldID, targetID string) (string, string, string, error) {
 	s, cfg := h.s, h.s.settings(ctx)
-	if targetID == "" || targetID == oldID || targetID == cfg.Main || targetID == cfg.BackgroundSupervisor {
-		return "", "", "", convpins.ErrRole
-	}
-	if seat, ok := s.activeSupervisor(ctx, targetID); ok && (seat.IsDirection() || seat.IsSpace()) {
-		return "", "", "", convpins.ErrRole
+	seat, ok := s.activeSupervisor(ctx, targetID)
+	if err := convpins.CheckHandoffTargetID(oldID, targetID, cfg.Main, cfg.BackgroundSupervisor, ok && (seat.IsDirection() || seat.IsSpace())); err != nil {
+		return "", "", "", err
 	}
 	c, machine, ok := s.leaderCandidateSession(ctx, cfg, targetID)
 	if !ok || s.runtimeWithoutSupervisionPolicy(ctx, machine, targetID) {
@@ -606,17 +600,20 @@ func (h directionHandoffHost) StartReplacement(ctx context.Context, machine, tex
 	if err != nil {
 		return "", "", "", err
 	}
-	if h.s.runtimeWithoutSupervisionPolicy(ctx, sess.MachineID, sess.SessionID) {
+	if !validSessionID(sess.SessionID) || h.s.runtimeWithoutSupervisionPolicy(ctx, sess.MachineID, sess.SessionID) {
 		return "", "", "", convpins.ErrHandoffConflict
 	}
 	return sess.SessionID, sess.MachineID, sess.Agent, nil
 }
 
-func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine, newID, newMachine string, now time.Time, archiveOld bool) (string, string, bool, error) {
+func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine, newID, newMachine string, now time.Time, archiveOld bool, swap convpins.Swap) (string, string, bool, error) {
 	s := h.s
 	var dirName, project string
 	var nextArchives map[string]*convArchived
 	_, err := s.updateProfile(context.WithoutCancel(ctx), func(v *Settings, write settings.ProfileEdit) error {
+		if err := swap.Guard(write); err != nil {
+			return err
+		}
 		if oldID == v.Main || oldID == v.BackgroundSupervisor || newID == v.Main || newID == v.BackgroundSupervisor {
 			return convpins.ErrRole
 		}
@@ -630,9 +627,7 @@ func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine,
 		if err != nil && !errors.Is(err, convpins.ErrArchived) {
 			return err
 		}
-		if nextArchives = maps.Clone(rows); nextArchives == nil {
-			nextArchives = map[string]*convArchived{}
-		}
+		nextArchives = rows
 		convpins.DropPin(&v.PinnedConversations, oldID)
 		nextArchives[oldID] = &convArchived{MachineID: oldMachine, At: now, By: titleByUser}
 		return nil
@@ -646,16 +641,27 @@ func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine,
 			if !s.directionsLocked(ctx) {
 				return convpins.ErrUnavailable
 			}
-			oldRec := b.m[oldID]
-			if oldRec != nil && oldRec.Outside != nil {
+			var nextDirs map[string]*direction
+			if err := w.ReadGuarded(ctx, directionsKey, &nextDirs); err != nil {
+				return err
+			}
+			if nextDirs == nil {
+				nextDirs = map[string]*direction{}
+			}
+			for id, d := range nextDirs {
+				if d != nil && b.m[id] != nil {
+					d.Outside = b.m[id].Outside
+				}
+			}
+			oldRec := nextDirs[oldID]
+			if oldRec != nil && (oldRec.Outside != nil || oldRec.EndedAt != nil) {
 				return convpins.ErrHandoffNotFound
 			}
 			oldCopy := direction{MachineID: oldMachine, By: directionByUser, At: now}
 			if oldRec != nil {
 				oldCopy = *oldRec
 			}
-			endedAt := now
-			oldCopy.EndedAt = &endedAt
+			oldCopy.EndedAt = &now
 			newDir := &direction{
 				MachineID: newMachine, Project: oldCopy.Project, By: cmp.Or(oldCopy.By, directionByUser), At: now,
 				Name: oldCopy.Name, NameBy: oldCopy.NameBy, Notes: oldCopy.Notes, NotesAt: oldCopy.NotesAt,
@@ -670,19 +676,18 @@ func (h directionHandoffHost) CommitSwap(ctx context.Context, oldID, oldMachine,
 					newDir.Name, newDir.NameBy = clip(oneLine(shown), directionNameMost), directionByAssistant
 				}
 			}
-			nextDirs := maps.Clone(b.m)
-			if nextDirs == nil {
-				nextDirs = map[string]*direction{}
-			}
 			nextDirs[oldID], nextDirs[newID] = &oldCopy, newDir
 			updates := map[string]any{settings.ProfileKey: profile, directionsKey: nextDirs}
 			if archiveOld {
 				updates[convpins.ArchiveKey] = nextArchives
 			}
-			if w.Store() != nil {
-				if err := convpins.PutUpdates(ctx, w, updates); err != nil {
-					return err
+			if err := swap.Save(ctx, w, newID, func(pending convpins.Pending) error {
+				if pending != nil {
+					updates[convpins.DirectionHandoffsKey] = pending
 				}
+				return w.Put(ctx, updates)
+			}); err != nil {
+				return err
 			}
 			b.m = nextDirs
 			b.seats.Invalidate()
@@ -784,7 +789,7 @@ func (h directionHandoffHost) TransferSupervision(ctx context.Context, oldID, ne
 					if m := s.todos.todos[cur.ID]; m != nil {
 						m.Origin = newID
 					}
-					s.todos.mu.Unlock()
+					s.todos.unlockMutated()
 					s.todosChanged(ctx)
 				}
 				moved = true
