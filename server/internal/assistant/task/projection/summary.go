@@ -158,15 +158,11 @@ func workingOf(f *todoview.Facts, view assistantwire.TodoSummary) *assistantwire
 	working := func(reason assistantwire.CoreTaskWorkingReason, at time.Time) *assistantwire.CoreTaskWorking {
 		return &assistantwire.CoreTaskWorking{Reason: reason, Since: utcTime(at)}
 	}
-	var since time.Time
-	if view.Phase == assistantwire.TodoPhaseWorking {
-		since = view.Since
-	}
 	switch {
 	case view.Reason == assistantwire.TodoReasonStarting:
-		return working(assistantwire.CoreTaskWorkingReasonStarting, since)
+		return working(assistantwire.CoreTaskWorkingReasonStarting, view.Since)
 	case view.Reason == assistantwire.TodoReasonBackground:
-		return working(assistantwire.CoreTaskWorkingReasonBackground, since)
+		return working(assistantwire.CoreTaskWorkingReasonBackground, view.Since)
 	case view.Reason != assistantwire.TodoReasonAgentRunning && f.Supervision != nil && f.Supervision.State == "pending_review":
 		return working(assistantwire.CoreTaskWorkingReasonReviewing, utcPtr(f.Supervision.PendingSince))
 	}
@@ -183,11 +179,7 @@ func needsOf(view assistantwire.TodoSummary) *assistantwire.CoreTaskNeeds {
 	if !kind.Valid() {
 		return nil
 	}
-	var since time.Time
-	if view.Phase == assistantwire.TodoPhaseNeedsYou {
-		since = view.Since
-	}
-	return &assistantwire.CoreTaskNeeds{Kind: kind, Since: utcTime(since)}
+	return &assistantwire.CoreTaskNeeds{Kind: kind, Since: utcTime(view.Since)}
 }
 
 func startFailed(f *todoview.Facts) bool {
