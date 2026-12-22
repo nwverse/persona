@@ -20,6 +20,9 @@ func OpenManagedSecrets(ctx context.Context, tx pgx.Tx, scope extension.StorageS
 	if scope.Owner || scope.Start || scope.Secrets == nil || scope.Run == "" {
 		return nil, extension.ErrStorageDenied
 	}
+	if _, err := tx.Exec(ctx, extensionLockTimeoutSQL); err != nil {
+		return nil, err
+	}
 	if err := storageOwner(ctx, tx, scope); err != nil {
 		return nil, err
 	}

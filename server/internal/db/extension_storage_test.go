@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/extension"
 )
 
@@ -659,5 +661,326 @@ func TestPurgeLegacySpaceCannotClaimUnlinkedSettings(t *testing.T) {
 	}
 	if rows, err := d.RetainedExtensionStorage(ctx, target); err != nil || len(rows) != 0 {
 		t.Fatal(rows, err)
+	}
+}
+
+func storageAndSecretsFixture(t *testing.T, d *DB, id string) (extension.Record, extension.StorageScope) {
+	t.Helper()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	storageGrant := &extension.StoragePermission{Patterns: []string{"state/*", "queue/*", "media/*"}, Queues: true, Blobs: true}
+	secretsGrant := &extension.SecretsPermission{Keys: []string{"api_key"}}
+	r := extension.Record{
+		ID: id, Source: extension.SourceInstalled, Origin: "market:example/" + id, MarketKey: "fixture-key", Version: "1.0.0",
+		Manifest: json.RawMessage(`{"id":"` + id + `"}`),
+		Granted:  extension.Permissions{Storage: storageGrant, Secrets: secretsGrant},
+		Enabled:  true, NewInstallation: true, InstalledAt: at, UpdatedAt: at,
+	}
+	if err := d.PrepareExtensionReinstall(t.Context(), &r); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutExtension(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	scope := extension.StorageScope{
+		Plugin: id, PublicID: id, InstalledAt: at, UpdatedAt: at, Run: "fixture-run",
+		Granted: storageGrant, Secrets: secretsGrant, Start: true,
+	}
+	if _, err := d.ExtensionStorage(t.Context(), scope, fixtureInitial(), fixtureStorageUpdate("initial")); err != nil {
+		t.Fatal(err)
+	}
+	scope.Start = false
+	return r, scope
+}
+
+// TestExtensionStorageConcurrentReadsAndManagedSecretsNoBlock verifies that
+// concurrent read-only storage operations (get/list), lightweight scope checks
+// (storage.request), and OpenManagedSecrets for the same plugin hold FOR SHARE
+// locks concurrently without blocking one another.
+func TestExtensionStorageConcurrentReadsAndManagedSecretsNoBlock(t *testing.T) {
+	d := open(t)
+	row, scope := storageAndSecretsFixture(t, d, "fixture-concurrent-for-share")
+	cleanupStorageFixture(t, d, row.ID)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Three overlapping transactions (two ExtensionStorageRead + one OpenManagedSecrets)
+	// synchronize on a barrier while holding their locks; any FOR UPDATE on plugins or
+	// extension_storage_spaces would deadlock until ctx expires.
+	entered := make(chan struct{}, 3)
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+
+	for i := range 2 {
+		wg.Go(func() {
+			val, err := d.ExtensionStorageRead(ctx, scope, func(data json.RawMessage, _ string) (json.RawMessage, any, bool, error) {
+				entered <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, nil, false, ctx.Err()
+				}
+				return fixtureStorageUpdate("read")(data, "")
+			})
+			if err != nil {
+				errs <- fmt.Errorf("read %d: %w", i, err)
+				return
+			}
+			if val != "initial" {
+				errs <- fmt.Errorf("read %d = %v, want initial", i, val)
+			}
+		})
+	}
+
+	wg.Go(func() {
+		err := d.Transaction(ctx, func(tx pgx.Tx) error {
+			store, err := OpenManagedSecrets(ctx, tx, scope)
+			if err != nil {
+				return err
+			}
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			_, err = store.List(ctx)
+			return err
+		})
+		if err != nil {
+			errs <- fmt.Errorf("OpenManagedSecrets: %w", err)
+		}
+	})
+
+	for i := range 3 {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			close(release)
+			wg.Wait()
+			t.Fatalf("concurrent FOR SHARE holders blocked at %d/3: %v", i, ctx.Err())
+		}
+	}
+
+	// While all three FOR SHARE holders are active, storage.request's lightweight
+	// scope check must also complete immediately without blocking.
+	if err := d.ExtensionStorageCheckScope(ctx, scope); err != nil {
+		close(release)
+		wg.Wait()
+		t.Fatalf("ExtensionStorageCheckScope blocked behind FOR SHARE holders: %v", err)
+	}
+
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+// TestExtensionStoragePutAndUninstallStrictlyFenceUnderForShare proves that
+// downgrading storageOwner to FOR SHARE still strictly blocks and fences
+// PutExtension and DeleteExtensionRecordRetainingData (both acquire FOR UPDATE).
+func TestExtensionStoragePutAndUninstallStrictlyFenceUnderForShare(t *testing.T) {
+	d := open(t)
+	row, scope := storageAndSecretsFixture(t, d, "fixture-forshare-fence")
+	cleanupStorageFixture(t, d, row.ID)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Phase 1: PutExtension (FOR UPDATE) must wait for an active FOR SHARE read,
+	// and once it commits a new revision, the old scope must be rejected.
+	readEntered := make(chan struct{})
+	readRelease := make(chan struct{})
+	var wg sync.WaitGroup
+	readErr := make(chan error, 1)
+	wg.Go(func() {
+		_, err := d.ExtensionStorageRead(ctx, scope, func(data json.RawMessage, _ string) (json.RawMessage, any, bool, error) {
+			close(readEntered)
+			select {
+			case <-readRelease:
+			case <-ctx.Done():
+				return nil, nil, false, ctx.Err()
+			}
+			return data, "ok", false, nil
+		})
+		readErr <- err
+	})
+	<-readEntered
+
+	updated := row
+	updated.ExpectedID = row.ID
+	updated.ExpectedVersion = row.Version
+	updated.ExpectedUpdatedAt = row.UpdatedAt
+	updated.UpdatedAt = row.UpdatedAt.Add(time.Second)
+	updated.NewInstallation = false
+
+	putDone := make(chan error, 1)
+	wg.Go(func() {
+		putDone <- d.PutExtension(ctx, updated)
+	})
+
+	waitCheck := time.NewTimer(150 * time.Millisecond)
+	select {
+	case err := <-putDone:
+		waitCheck.Stop()
+		close(readRelease)
+		wg.Wait()
+		t.Fatalf("PutExtension bypassed active FOR SHARE lock (err=%v)", err)
+	case <-waitCheck.C:
+	}
+
+	close(readRelease)
+	wg.Wait()
+	if err := <-readErr; err != nil {
+		t.Fatalf("read failed: %v", err)
+	}
+	if err := <-putDone; err != nil {
+		t.Fatalf("PutExtension after FOR SHARE release failed: %v", err)
+	}
+	if _, err := d.ExtensionStorageRead(ctx, scope, fixtureStorageUpdate("read")); !errors.Is(err, extension.ErrStorageScope) {
+		t.Fatalf("stale scope after PutExtension = %v, want ErrStorageScope", err)
+	}
+	if err := d.ExtensionStorageCheckScope(ctx, scope); !errors.Is(err, extension.ErrStorageScope) {
+		t.Fatalf("stale checkScope after PutExtension = %v, want ErrStorageScope", err)
+	}
+
+	// Phase 2: DeleteExtensionRecordRetainingData (uninstall FOR UPDATE) must also
+	// wait for an active FOR SHARE read and fence subsequent storage access.
+	scope.UpdatedAt = updated.UpdatedAt
+	readEntered2 := make(chan struct{})
+	readRelease2 := make(chan struct{})
+	readErr2 := make(chan error, 1)
+	wg.Go(func() {
+		_, err := d.ExtensionStorageRead(ctx, scope, func(data json.RawMessage, _ string) (json.RawMessage, any, bool, error) {
+			close(readEntered2)
+			select {
+			case <-readRelease2:
+			case <-ctx.Done():
+				return nil, nil, false, ctx.Err()
+			}
+			return data, "ok", false, nil
+		})
+		readErr2 <- err
+	})
+	<-readEntered2
+
+	uninstallDone := make(chan error, 1)
+	wg.Go(func() {
+		uninstallDone <- d.DeleteExtensionRecordRetainingData(ctx, updated, true)
+	})
+
+	waitCheck2 := time.NewTimer(150 * time.Millisecond)
+	select {
+	case err := <-uninstallDone:
+		waitCheck2.Stop()
+		close(readRelease2)
+		wg.Wait()
+		t.Fatalf("uninstall bypassed active FOR SHARE lock (err=%v)", err)
+	case <-waitCheck2.C:
+	}
+
+	close(readRelease2)
+	wg.Wait()
+	if err := <-readErr2; err != nil {
+		t.Fatalf("phase-2 read failed: %v", err)
+	}
+	if err := <-uninstallDone; err != nil {
+		t.Fatalf("uninstall after FOR SHARE release failed: %v", err)
+	}
+	if err := d.ExtensionStorageCheckScope(ctx, scope); !errors.Is(err, extension.ErrStorageScope) {
+		t.Fatalf("scope after uninstall = %v, want ErrStorageScope", err)
+	}
+}
+
+// TestExtensionStorageLockTimeoutReturns55P03AndReusesBackendPID verifies that
+// SET LOCAL lock_timeout = '2000ms' in ExtensionStorage, ExtensionStorageRead,
+// and OpenManagedSecrets fails fast with SQLSTATE 55P03 before a 5s Go RPC
+// timeout, increments LockNotAvailableTotal, and keeps the pooled Postgres
+// backend PID alive and reused without connection teardown.
+func TestExtensionStorageLockTimeoutReturns55P03AndReusesBackendPID(t *testing.T) {
+	url := os.Getenv("PERSONA_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("PERSONA_TEST_DATABASE_URL not set")
+	}
+	base := open(t)
+	row, scope := storageAndSecretsFixture(t, base, "fixture-lock-timeout-pid")
+	cleanupStorageFixture(t, base, row.ID)
+
+	ctx := t.Context()
+	d, err := Open(ctx, url, ManagerSet, WithPoolRole(PoolForeground), WithMaxConns(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	var beforePID int32
+	if err := d.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&beforePID); err != nil {
+		t.Fatalf("read initial backend pid: %v", err)
+	}
+
+	blocker, err := pgx.Connect(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close(context.Background())
+	btx, err := blocker.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer btx.Rollback(context.Background())
+	var lockedID string
+	if err := btx.QueryRow(ctx, `SELECT id FROM plugins WHERE id=$1 FOR UPDATE`, row.ID).Scan(&lockedID); err != nil {
+		t.Fatal(err)
+	}
+
+	checkLockTimeout := func(name string, fn func(context.Context) error) {
+		t.Helper()
+		before55P03 := d.PoolStats().LockNotAvailableTotal
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		start := time.Now()
+		err := fn(callCtx)
+		elapsed := time.Since(start)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "55P03" {
+			t.Fatalf("%s error = %v (elapsed %s), want SQLSTATE 55P03", name, err, elapsed)
+		}
+		if elapsed >= 4500*time.Millisecond {
+			t.Fatalf("%s waited %s, expected SET LOCAL lock_timeout (2000ms) well below 5s", name, elapsed)
+		}
+		stats := d.PoolStats()
+		if stats.LockNotAvailableTotal != before55P03+1 {
+			t.Fatalf("%s LockNotAvailableTotal = %d, want %d", name, stats.LockNotAvailableTotal, before55P03+1)
+		}
+		if stats.AbnormalDestroyTotal != 0 {
+			t.Fatalf("%s tore down pooled connection: AbnormalDestroyTotal=%d", name, stats.AbnormalDestroyTotal)
+		}
+		var afterPID int32
+		if err := d.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&afterPID); err != nil {
+			t.Fatalf("%s post-55P03 query failed: %v", name, err)
+		}
+		if afterPID != beforePID {
+			t.Fatalf("%s replaced pooled backend pid %d -> %d, want reuse", name, beforePID, afterPID)
+		}
+	}
+
+	checkLockTimeout("ExtensionStorage", func(c context.Context) error {
+		_, err := d.ExtensionStorage(c, scope, fixtureInitial(), fixtureStorageUpdate("blocked"))
+		return err
+	})
+	checkLockTimeout("ExtensionStorageRead", func(c context.Context) error {
+		_, err := d.ExtensionStorageRead(c, scope, fixtureStorageUpdate("read"))
+		return err
+	})
+	checkLockTimeout("OpenManagedSecrets", func(c context.Context) error {
+		return d.Transaction(c, func(tx pgx.Tx) error {
+			_, err := OpenManagedSecrets(c, tx, scope)
+			return err
+		})
+	})
+
+	if err := btx.Rollback(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -17,6 +17,10 @@ const (
 	extensionStorageDocumentMost  = 12 << 20
 	extensionStorageAggregateMost = 128 << 20
 	extensionStorageSpacesMost    = 512
+	// extensionLockTimeoutSQL bounds lock waits inside extension storage and managed secrets
+	// transactions below extmgr's 5s Go RPC context deadline so Postgres returns 55P03 and
+	// keeps the pooled connection reusable instead of triggering pgconn.asyncClose().
+	extensionLockTimeoutSQL = `SET LOCAL lock_timeout = '2000ms'`
 )
 
 // One fixed transaction lock protects aggregate quotas across manager processes.
@@ -203,7 +207,7 @@ func storageOwner(ctx context.Context, tx pgx.Tx, scope extension.StorageScope) 
 	var installed, updated time.Time
 	var enabled bool
 	var granted json.RawMessage
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(NULLIF(public_id,''),id), installed_at, updated_at, enabled, granted FROM plugins WHERE id=$1 FOR UPDATE`, scope.Plugin).Scan(&publicID, &installed, &updated, &enabled, &granted); err != nil {
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(NULLIF(public_id,''),id), installed_at, updated_at, enabled, granted FROM plugins WHERE id=$1 FOR SHARE`, scope.Plugin).Scan(&publicID, &installed, &updated, &enabled, &granted); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return extension.ErrStorageScope
 		}
@@ -245,6 +249,9 @@ func (d *DB) ExtensionStorage(ctx context.Context, scope extension.StorageScope,
 		return nil, err
 	}
 	defer storageRollback(tx)
+	if _, err := tx.Exec(ctx, extensionLockTimeoutSQL); err != nil {
+		return nil, err
+	}
 	if err := storageOwner(ctx, tx, scope); err != nil {
 		return nil, err
 	}
@@ -292,6 +299,81 @@ func (d *DB) ExtensionStorage(ctx context.Context, scope extension.StorageScope,
 		return nil, err
 	}
 	return result, nil
+}
+
+// ExtensionStorageRead executes a read-only storage operation under FOR SHARE locks on
+// both plugins and extension_storage_spaces so concurrent reads of the same installation
+// do not block each other while still fencing against writes, disable, uninstall and
+// grant/revision updates.
+func (d *DB) ExtensionStorageRead(ctx context.Context, scope extension.StorageScope, read StorageUpdate) (any, error) {
+	if scope.Plugin == "" || scope.PublicID == "" || scope.Run == "" || scope.InstalledAt.IsZero() || scope.Granted == nil || scope.Start {
+		return nil, extension.ErrStorageDenied
+	}
+	tx, err := d.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer storageRollback(tx)
+	if _, err := tx.Exec(ctx, extensionLockTimeoutSQL); err != nil {
+		return nil, err
+	}
+	if err := storageOwner(ctx, tx, scope); err != nil {
+		return nil, err
+	}
+	var previousRun string
+	var data json.RawMessage
+	err = tx.QueryRow(ctx, `SELECT runtime, state FROM extension_storage_spaces WHERE plugin=$1 AND installed_at=$2 AND NOT retained FOR SHARE`, scope.Plugin, scope.InstalledAt).Scan(&previousRun, &data)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, extension.ErrStorageScope
+	}
+	if err != nil {
+		return nil, err
+	}
+	if previousRun != scope.Run {
+		return nil, extension.ErrStorageScope
+	}
+	_, result, changed, err := read(data, previousRun)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		return nil, extension.ErrStorageDenied
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ExtensionStorageCheckScope verifies the active installation, grants and bound runtime
+// under FOR SHARE locks without reading or detoasting the stored JSONB state document.
+func (d *DB) ExtensionStorageCheckScope(ctx context.Context, scope extension.StorageScope) error {
+	if scope.Plugin == "" || scope.PublicID == "" || scope.Run == "" || scope.InstalledAt.IsZero() || scope.Granted == nil || scope.Start {
+		return extension.ErrStorageDenied
+	}
+	tx, err := d.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer storageRollback(tx)
+	if _, err := tx.Exec(ctx, extensionLockTimeoutSQL); err != nil {
+		return err
+	}
+	if err := storageOwner(ctx, tx, scope); err != nil {
+		return err
+	}
+	var previousRun string
+	err = tx.QueryRow(ctx, `SELECT runtime FROM extension_storage_spaces WHERE plugin=$1 AND installed_at=$2 AND NOT retained FOR SHARE`, scope.Plugin, scope.InstalledAt).Scan(&previousRun)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return extension.ErrStorageScope
+	}
+	if err != nil {
+		return err
+	}
+	if previousRun != scope.Run {
+		return extension.ErrStorageScope
+	}
+	return tx.Commit(ctx)
 }
 
 type ExtensionStorageRetained struct {
