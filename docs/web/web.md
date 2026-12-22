@@ -3019,7 +3019,9 @@ The hub's shared `grouping` (#18750) wins over an ordinary one kept in the brows
 Highlights, once chosen, stays in that browser until it chooses another grouping, also when another device changes the shared
 one (#38983). `shownGrouping` in `web/src/lib/sidebar-api.ts` is the only place that decides this: the sidebar, the local
 Agents tab and the command palette read it through `useShownGrouping` (`web/src/lib/agents-grouping.ts`), and the
-switch-grouping shortcut starts from it. Every choice goes through `setAgentGrouping`, which shares all but Highlights.
+switch-grouping shortcut starts from it. A choice in the menu or by the shortcut goes through `chooseAgentGrouping`, which
+shares all but Highlights. Leaving Highlights by **View all Agents** or a 404 (`leaveHighlights`), and opening a workspace in
+the tree (`setAgentGrouping`), change this browser alone and save nothing to the hub.
 
 ### Adding, graduating and removing an entry
 

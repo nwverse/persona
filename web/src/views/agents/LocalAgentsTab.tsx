@@ -34,7 +34,7 @@ import { isMuted } from "../../lib/session-actions";
 import { heldGroupForSession, JUST_FINISHED_KEY, SESSIONS_AGENT_INTRODUCED_FEATURE, SESSIONS_CATALOG_FEATURE, SESSIONS_JUST_FINISHED_FEATURE, SESSIONS_QUICK_FILTERS_FEATURE, SESSIONS_TODO_FEATURE, type GroupDimension, type TodoNames } from "../../lib/session-groups";
 import { filterQuery, SESSIONS_LIST_FEATURE, type ListCounts, type ListFilters } from "../../lib/session-list";
 import { boundedCounts, retryFullAgentSessions, useAgentSessions, useFullAgentSessions } from "../../lib/sessions";
-import { AGENTS_FOLD, pagedAgentList, setAgentGrouping } from "../../lib/sidebar-api";
+import { AGENTS_FOLD, chooseAgentGrouping, leaveHighlights, pagedAgentList } from "../../lib/sidebar-api";
 import { isSidebarAgent } from "../../lib/sidebar-agent";
 import { useSidebarEngaged } from "../../lib/sidebar-engaged";
 import { selectSidebarMachines } from "../../lib/sidebar-machines";
@@ -355,11 +355,11 @@ export function LocalAgentsTab(props: LocalAgentsTabProps) {
   const dimFilters = useAgentListFilters();
   const chatList = useChatList();
   const displayValue = useAgentsDisplay().value;
-  const { grouping: rawGrouping, ordinary: fallbackGrouping } = useShownGrouping();
+  const { grouping: rawGrouping } = useShownGrouping();
   const grouping: AgentGrouping = rawGrouping === "todo" ? "machine" : rawGrouping;
   const display: AgentsDisplayProps = { dimFilters, chatList, displayValue };
   const chooseGrouping = useCallback((g: AgentGrouping) => {
-    setAgentGrouping(g);
+    chooseAgentGrouping(g);
     const { todosError, todos } = getState();
     if (g === "todo" && todosError !== null && todos.length === 0) void refreshTodos();
     props.hover(null);
@@ -378,7 +378,6 @@ export function LocalAgentsTab(props: LocalAgentsTabProps) {
         {...props}
         {...display}
         chooseGrouping={chooseGrouping}
-        fallbackGrouping={fallbackGrouping === "todo" ? "machine" : fallbackGrouping}
       />
     );
   }
@@ -390,8 +389,8 @@ export function LocalAgentsTab(props: LocalAgentsTabProps) {
 
 function HighlightsAgentsBlock({
   reg, hover, activeKey, go, onNewAgent, onNavigate, add = true,
-  hubUnreachable, chooseGrouping, fallbackGrouping, dimFilters, displayValue, agentsPlacement = DEFAULT_SIDEBAR_AGENTS,
-}: InternalBlockProps & AgentsDisplayProps & { fallbackGrouping: OrdinaryAgentGrouping }) {
+  hubUnreachable, chooseGrouping, dimFilters, displayValue, agentsPlacement = DEFAULT_SIDEBAR_AGENTS,
+}: InternalBlockProps & AgentsDisplayProps) {
   const groupings = useGroupings();
   const groupsRef = useRef<HTMLDivElement>(null);
   const listMenu = useMenu();
@@ -415,11 +414,11 @@ function HighlightsAgentsBlock({
     }),
   ];
   const { mod, error, retry } = useHighlightsModule(true);
-  const onViewAll = useCallback(() => chooseGrouping(fallbackGrouping), [chooseGrouping, fallbackGrouping]);
+  const onViewAll = useCallback(() => { leaveHighlights(); hover(null); }, [hover]);
   const onUnsupported = useCallback(() => {
     markHighlightsUnsupported();
-    chooseGrouping(fallbackGrouping);
-  }, [chooseGrouping, fallbackGrouping]);
+    leaveHighlights();
+  }, []);
   const clearQuery = useCallback(() => setAgentListFilters({ ...dimFilters, query: "" }), [dimFilters]);
 
   return (

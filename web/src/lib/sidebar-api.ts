@@ -111,14 +111,24 @@ export function nextGrouping(current: AgentGrouping, offered: readonly AgentGrou
   return offered[(i + 1) % offered.length] ?? current;
 }
 
-/** Chooses a grouping, from a list's menu or another navigation surface: kept in this browser, shown by every mounted
- *  list, and shared through the hub unless it is Highlights, which the hub has no word for. */
+/** Sets this browser's grouping alone, keeping its mounted lists in sync: for navigation, which is no choice of how
+ *  every device groups its list. */
 export function setAgentGrouping(grouping: AgentGrouping): void {
   if (grouping !== "highlights") storeValue(PREVIOUS_GROUPING_KEY, grouping);
   storeValue(GROUPING_KEY, grouping);
   groupingListeners.forEach((listener) => listener(grouping));
+}
+
+/** The user's own choice, from a list's menu or the shortcut: this browser's, and every device's through the hub unless
+ *  it is Highlights, which the hub has no word for. */
+export function chooseAgentGrouping(grouping: AgentGrouping): void {
+  setAgentGrouping(grouping);
   if (grouping !== "highlights") shareGrouping(grouping);
 }
+
+/** Leaves Highlights without choosing a grouping (a 404, "View all Agents"): back to this browser's last ordinary one,
+ *  under the hub's as always. Nothing is saved to the hub, so no other device changes. */
+export const leaveHighlights = (): void => setAgentGrouping(agentGrouping(storedValue(PREVIOUS_GROUPING_KEY)));
 
 /** Switches the list to the grouping after the one it shows, as the menu's choice would; returns it. */
 export function cycleGrouping(offered?: readonly AgentGrouping[]): AgentGrouping {
@@ -127,7 +137,7 @@ export function cycleGrouping(offered?: readonly AgentGrouping[]): AgentGrouping
     highlights: offered?.includes("highlights") ?? false,
   });
   const next = nextGrouping(grouping, offered);
-  setAgentGrouping(next);
+  chooseAgentGrouping(next);
   return next;
 }
 

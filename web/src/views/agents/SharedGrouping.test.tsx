@@ -30,6 +30,7 @@ import { LocalAgentsTab } from "./LocalAgentsTab";
 const HIGHLIGHTS = t("lib-agent-groups.by_highlights");
 const MACHINE = t("lib-agent-groups.by_machine");
 const PROJECT = t("lib-agent-groups.by_project");
+const TODO = t("lib-agent-groups.by_todo");
 const STATE = t("lib-agent-groups.by_state");
 
 const localOnly = { includeDispatched: true, onToggleIncludeDispatched: () => {}, dispatchedKeys: new Set<string>() };
@@ -43,6 +44,8 @@ let root: Root;
 /** The made-up hub: its shared grouping, whether Labs has Highlights on, and how its endpoint answers. */
 let hub: { grouping: string; highlights: boolean; highlightsStatus: number; saveStatus: number };
 let saves: string[];
+/** Every save of a display setting, whatever it says. */
+let puts: number;
 let highlightsReads: number;
 /** Holds the next saves open until released. */
 let holdSave: Promise<void> | undefined;
@@ -52,12 +55,14 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
 beforeEach(() => {
   hub = { grouping: "machine", highlights: true, highlightsStatus: 200, saveStatus: 200 };
   saves = [];
+  puts = 0;
   highlightsReads = 0;
   holdSave = undefined;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
     const path = new URL(url, "http://fixture").pathname;
     if (path.endsWith("/agents/display-settings")) {
       if (init?.method === "PUT") {
+        puts++;
         const body = JSON.parse(String(init.body)) as { grouping?: string };
         if (body.grouping !== undefined) saves.push(body.grouping);
         await holdSave;
@@ -140,7 +145,7 @@ async function choose(label: string) {
   await settle();
 }
 
-describe.each(VIEWS)("Highlights with a grouping shared by the hub, in $name", ({ draw }) => {
+describe.each(VIEWS)("Highlights with a grouping shared by the hub, in $name", ({ name, draw }) => {
   it("switches to Highlights at once, tells the hub nothing, and is still there after a reload", async () => {
     await open(draw);
     expect(await checked()).toBe(MACHINE);
@@ -233,6 +238,45 @@ describe.each(VIEWS)("Highlights with a grouping shared by the hub, in $name", (
     await reload(draw);
     expect(highlightsReads).toBe(1);
     expect(await checked()).toBe(MACHINE);
+  });
+
+  // no grouping saved, one only the phone offers, and one the local tab draws by machine: leaving Highlights is no
+  // choice of grouping, so none of them is written over
+  describe.each(["todo", "", "recent"])("with the hub's grouping %j", (shared) => {
+    const back = shared === "todo" ? (name === "the sidebar" ? TODO : MACHINE) : PROJECT;
+    beforeEach(() => {
+      hub.grouping = shared;
+      localStorage.setItem(PREVIOUS_GROUPING_KEY, "space");
+      localStorage.setItem(GROUPING_KEY, "space");
+    });
+
+    it("saves nothing to the hub on a 404", async () => {
+      hub.highlightsStatus = 404;
+      await open(draw);
+      expect(await checked()).toBe(back);
+      await choose(HIGHLIGHTS);
+      expect(highlightsReads).toBe(1);
+      expect(await checked()).toBe(back);
+      await reload(draw);
+      expect(highlightsReads).toBe(1);
+      expect(await checked()).toBe(back);
+      expect(puts).toBe(0);
+      expect(hub.grouping).toBe(shared);
+    });
+
+    it("saves nothing to the hub on View all", async () => {
+      await open(draw);
+      await choose(HIGHLIGHTS);
+      expect(highlightsShown()).toBe(true);
+      await act(async () => host.querySelector<HTMLButtonElement>("[data-highlights-view-all]")!.click());
+      await settle();
+      expect(highlightsShown()).toBe(false);
+      expect(await checked()).toBe(back);
+      await reload(draw);
+      expect(await checked()).toBe(back);
+      expect(puts).toBe(0);
+      expect(hub.grouping).toBe(shared);
+    });
   });
 
   it("follows the switch-grouping shortcut from the grouping shown, and shares its choice", async () => {
