@@ -17,11 +17,13 @@
 // workspace shows when its last tab closes with no tab to go back to. It lists what the conversation can open; a page
 // with a tab of its own shows that tab as it was (one of each), any other takes the New tab's place.
 import { useSyncExternalStore } from "react";
+import type { AgentPhase } from "./agent-view-wire";
+import { stateOf } from "./format";
 import { executionMachineId } from "./mesh";
 import { taskChatAgents, taskRoute } from "./handoff";
 import { canGoBack, closePanel, getPanel, openPanel, popPanel, subscribePanel, type Panel } from "./panel";
 import { routeAt, type Route } from "./router";
-import { getSession } from "./store";
+import { getSession, type State } from "./store";
 import { splitSubagentLink } from "./subagent-link";
 import type { Todo, TodoAgent } from "./todos";
 
@@ -76,6 +78,36 @@ export function chatTasks<T extends { manager?: string; origin?: string; supervi
   todos: readonly T[], sid: string, manager: string, fallbackManager: string,
 ): T[] {
   return todos.filter((todo) => (todo.manager ?? fallbackManager) === manager && (todo.origin === sid || todo.supervision?.supervisor === sid));
+}
+
+/** One of a Persona chat's Agents: an Agent working on one of its to-dos. Kept here (not views/WorkspaceTabs.tsx) so
+ *  ChatView's first-screen graph does not statically pull the side panel's tab module and its `sidepanel.*` words. */
+export interface ChatAgent {
+  key: string;
+  todo: Todo;
+  mid: string;
+  sid: string;
+  label: string;
+  cwd?: string;
+  state?: AgentPhase;
+}
+
+const CHAT_AGENT_RANK: Partial<Record<AgentPhase, number>> = { needs_you: 0, working: 1 };
+
+/** A Persona chat's Agents, the most pressing first: waiting for you, then working, then the rest, newest first. */
+export function chatAgents(todos: readonly Todo[], sessions: State["sessions"]): ChatAgent[] {
+  const list = todos.flatMap((todo) => {
+    const agents = taskChatAgents(todo);
+    return agents.map((a): ChatAgent => {
+      const session = (sessions[a.machine_id] ?? []).find((x) => x.session_id === a.session_id);
+      const own = session?.title || a.title || a.agent || "";
+      return {
+        key: `${a.machine_id}/${a.session_id}`, todo, mid: a.machine_id, sid: a.session_id, cwd: session?.cwd?.trim() || a.cwd?.trim(),
+        label: agents.length > 1 && own ? `${todo.title} · ${own}` : todo.title, state: session ? stateOf(session) : undefined,
+      };
+    });
+  });
+  return list.sort((a, b) => (CHAT_AGENT_RANK[a.state!] ?? 2) - (CHAT_AGENT_RANK[b.state!] ?? 2) || Date.parse(b.todo.updated_at) - Date.parse(a.todo.updated_at));
 }
 
 /** The conversation `route` shows: an Agent's (a session's page, or a tab's page at its pane, `/t/…/<sid>`, where an
