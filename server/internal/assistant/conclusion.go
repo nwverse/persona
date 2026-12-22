@@ -274,11 +274,18 @@ func (s *Service) decisionConclusionCard(ctx context.Context, t Todo, a acceptAs
 		}
 	}
 
+	// Never fit consent scope into the truncated option preview or folded evidence.
+	for i, o := range a.Options {
+		if len(o.DropsFindings) > 0 {
+			c.Markdown(botcard.EscapeMarkdown(findingDropNotice(l, i, o)))
+		}
+	}
+
 	var deadlineLine string
 	if a.AcceptedAt.IsZero() {
 		if d := a.deadlineText(l, loc, time.Now(), t.Agents); d != "" && a.AgentReply == nil {
 			deadlineLine = d
-		} else if (neverDefault(a.WhyOwner) || optionFollowUpMessage(&a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
+		} else if (findingDropCard(a.Reason, a.Options) || neverDefault(a.WhyOwner) || optionFollowUpMessage(&a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
 			deadlineLine = i18n.T(l, "assistant-reports.decision_never_default")
 		}
 	}
@@ -491,7 +498,8 @@ type conclusionInput struct {
 	Check string
 	// Verified: the supervisor checked the evidence (supervisorVerified): a done or cannot conclusion tells the owner and
 	// is not left for them to acknowledge (#3240).
-	Verified bool
+	Verified    bool
+	KeepOffChat bool // the notification for this result was held, dropped or not confirmed
 }
 
 // ownerResultNotice uses the ordinary conversation feed, which keeps notices outside supervision folds.
@@ -562,7 +570,7 @@ func (s *Service) askConclusion(ctx context.Context, t Todo, in conclusionInput)
 		}
 	}
 	a := acceptAsk{Conclusion: true, Outcome: in.Outcome, Headline: headline, Reason: cleanedReason,
-		EvidenceDetail: evidenceDetail, Recommend: clipWordSafe(oneLine(in.Recommend), 120),
+		EvidenceDetail: evidenceDetail, Recommend: clipWordSafe(oneLine(in.Recommend), 120), NoCard: in.KeepOffChat,
 		Link: s.conclusionLink(ctx, t, in), AskedAt: askedAt, Earlier: earlier}
 	if len(in.Links) > 0 {
 		a.Links = normalizedCardLinks(in.Link, in.Links)
@@ -848,6 +856,9 @@ func (s *Service) userDecided(ctx context.Context, id string, askedAt time.Time)
 	_, _, err := s.updateSupervisionGuarded(ctx, id, nil, func(v *Supervision) bool {
 		if v.State != reviewNeedsUser {
 			return false
+		}
+		if n := len(v.Reviews); n > 0 && v.Reviews[n-1].DecisionKey != "" {
+			v.Reviews[n-1].OwnerResponseAt = time.Now().UTC()
 		}
 		v.State = ""
 		if v.Round > 0 {

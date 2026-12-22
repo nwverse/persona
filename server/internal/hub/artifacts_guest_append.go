@@ -7,13 +7,11 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/artifactrules"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The guest-append scope of page storage (#27556; docs/server/web-publishing.md "Guest entries"). It is off for every
@@ -50,11 +48,7 @@ func (h *Hub) artifactGuestAppendLimits(preview bool) db.ArtifactStateLimits {
 }
 
 func artifactGuestAppendWireLimits() assistantwire.ArtifactGuestAppendLimits {
-	return assistantwire.ArtifactGuestAppendLimits{
-		MaxValueBytes: artifactGuestAppendMaxValue,
-		MaxEntries:    artifactGuestAppendMaxKeys,
-		MaxBytes:      artifactGuestAppendMaxBytes,
-	}
+	return artifactrules.GuestAppendWireLimits()
 }
 
 // serveArtifactStateAppend adds one guest-append entry for anyone who reached the page (visitor, owner or previewer).
@@ -126,7 +120,7 @@ func (h *Hub) serveArtifactStateAppend(ctx context.Context, w http.ResponseWrite
 		h.writeArtifactStateErr(w, r, err, true)
 	default:
 		w.Header().Set("ETag", `"1"`)
-		artifactrules.WriteStateJSON(w, r, http.StatusCreated, artifactStateItemOf(it, false))
+		artifactrules.WriteStateJSON(w, r, http.StatusCreated, artifactrules.StateItemOf(it, false))
 	}
 }
 
@@ -164,37 +158,24 @@ func (h *Hub) handleArtifactsGuestAppendSet(ctx context.Context, caller artifact
 	if !p.Enabled || art.GuestAppendEnabled {
 		if art.GuestAppendEnabled != p.Enabled {
 			if _, err := s.SetArtifactGuestAppend(ctx, issuer, ownerSubject, art.ArtifactID, false, now); err != nil {
-				return assistantwire.ArtifactGuestAppendSetResult{}, mapArtifactStateDBError(err)
+				return assistantwire.ArtifactGuestAppendSetResult{}, artifactrules.StateBusError(err)
 			}
 		}
 		return out, nil
 	}
-	op, err := h.stagePendingArtifactStateOp(&pendingArtifactStateOp{
-		PendingID:     "st_" + randomHex(12),
-		Issuer:        issuer,
-		OwnerSubject:  ownerSubject,
-		SourceKind:    artifactrules.DefaultSourceKind(p.SourceKind),
-		SourceManager: caller.storedManagerID(),
-		SourceMachine: strings.TrimSpace(string(p.MachineID)),
-		SourceSession: strings.TrimSpace(string(p.ConversationID)),
-		ArtifactID:    art.ArtifactID,
-		ArtifactTitle: art.Title,
-		Op:            assistantwire.ArtifactStateOpEnableGuestAppend,
-		Scope:         db.ArtifactStateGuestAppend,
-		CreatedAt:     now,
-		ExpiresAt:     now.Add(artifactStateConfirmTTL),
-	}, now)
+	op, err := h.artifacts.pending.StageGuestAppend(now, h.artifactLimits().MaxPendingDraftsPerOwner,
+		issuer, ownerSubject, caller.storedManagerID(), art, p.ArtifactStateCaller)
 	if err != nil {
 		return assistantwire.ArtifactGuestAppendSetResult{}, err
 	}
 	out.Status = assistantwire.ArtifactStateStatusPendingConfirmation
-	out.PendingID = assistantwire.ArtifactStatePendingID(op.PendingID)
-	out.ExpiresAt = op.ExpiresAt
+	out.PendingID = assistantwire.ArtifactStatePendingID(op.PendingID())
+	out.ExpiresAt = op.ExpiresAt()
 	return out, nil
 }
 
-// errArtifactGuestAppendWrite is the bus answer to an assistant write into the guest-append scope: only visitors and
-// the owner's page add entries there, and nobody edits one.
+// errArtifactGuestAppendWrite is the bus answer to an assistant write into the guest-append scope: only visitors
+// and the owner's page add entries there, and nobody edits one. The pure error lives in artifactrules.
 func errArtifactGuestAppendWrite() error {
-	return &rpc.Error{Code: "append_only", Message: "guest-append entries are added by the page's visitors; read them with state_list or state_get, remove one with state_delete"}
+	return artifactrules.GuestAppendWriteError()
 }

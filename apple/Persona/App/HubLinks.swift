@@ -60,6 +60,20 @@ final class HubLink: Identifiable {
         placementsCredential == config.token ? uiPlacements.projection : nil
     }
 
+    /// The governed background-activity fold leaf (`core/message.background-activity`) for this hub: `true` when the
+    /// managed entry is `hidden` (folded by default), `false` when `pinned` (expanded). Nil when the hub does not
+    /// send the entry, so callers fall back to `assistant.main_background_folded`.
+    var backgroundActivityFolded: Bool? {
+        MessageProcessLayout.foldsBackgroundActivity(uiPlacementProjection(in: MessageProcessBlock.regionID),
+                                                      on: Self.placementScope)
+    }
+
+    /// Re-reads placements after a canonical settings change so a profile-side fold toggle converges with the
+    /// governed leaf on the next projection.
+    func refreshBackgroundActivityPlacement() {
+        uiPlacements.recommendationChanged()
+    }
+
     func uiPlacementProjection(in region: UIPlacementRegionID) -> UIPlacementProjection? {
         guard placementsCredential == config.token else { return nil }
         return uiPlacements.currentProjection(in: region)
@@ -171,6 +185,18 @@ final class HubLink: Identifiable {
 
     /// The hub requests go to: the one the socket is on.
     var config: ServerConfig { live.currentConfig ?? fallback }
+
+    /// A new socket must supply its own grants, even when it reuses the same credential.
+    private var awaitingHello = true
+    var currentFeatures: Set<String> { !awaitingHello && surfaceCapabilitiesConfig == config ? features : [] }
+
+    func awaitModuleHello() -> Bool {
+        guard !awaitingHello else { return false }
+        awaitingHello = true
+        return true
+    }
+
+    var loadsHealth: Bool { currentFeatures.loadsHealth }
     var api: APIClient {
         var c = APIClient(config: config, group: group)
         c.requestRoute = { [weak live] in try await live?.waitForRoute() }
@@ -257,6 +283,7 @@ final class HubLink: Identifiable {
     }
 
     func received(_ hello: HubHello) {
+        awaitingHello = false
         self.hello = hello
         if surfaceCapabilitiesConfig != config { surfaceCapabilitiesConfig = config }
         let f = Set(hello.features)
@@ -753,10 +780,23 @@ extension AppModel {
         tally(.tried(group: group, [outcome], since: start))
     }
 
-    /// The group's socket changed state (`LiveConnection.onChange`): not connected any more, for Developing Persona's
-    /// tally. Nothing while the switch is off.
+    /// Any loss of the socket invalidates live grants, including a failed reconnect or a sign-out.
     func socketChanged(_ group: String) {
         guard let link = link(group), !link.isDemo, link.live.state != .connected else { return }
+        let expired = link.awaitModuleHello()
+        if expired, hub === link {
+            ModuleState.shared.follow(group, features: [])
+            // Do not discard an in-progress capture on a transient reconnect.
+            RecordingModule.tellSurfaces(awaitingHello: true)
+            #if os(iOS)
+            HealthSampleWatcher.shared.start()
+            workoutReports.handleHello(model: self)
+            #endif
+        }
+        if expired, !link.features.isDisjoint(with: ["module.health", "module.recording"]) {
+            syncExtensionSurfaces()
+            pushWatchConfigs()
+        }
         link.stopRouteRechecks()
         if DevProbe.listening { DevProbe.link(.disconnected(group: group)) }
     }
@@ -823,6 +863,9 @@ extension AppModel {
     func removeHub(_ id: String) {
         guard let hub = registry.hubs.first(where: { $0.id == id }) else { return }
         guard registry.members(hub.group).count > 1 else { removeGroup(hub.group); return }
+        #if os(iOS)
+        workoutReports.forgetGroups([hub.group], model: self, removing: hub)
+        #endif
         closeTunnels(id)
         updateHeldRetryReceipts { receipts in receipts.filter { $0.target.pairing != id } }
         var r = registry
@@ -924,7 +967,9 @@ extension AppModel {
         Dictionary(uniqueKeysWithValues: registry.groups.compactMap { group in
             guard let primary = registry.primary(group), let link = link(group),
                   link.surfaceCapabilitiesConfig == primary.config else { return nil }
-            return (group, link.features.sorted())
+            // Other capabilities keep their offline behavior. Opt-in grants expire with the socket.
+            let grants: Set<String> = ["module.health", "module.recording"]
+            return (group, link.features.subtracting(grants.subtracting(link.currentFeatures)).sorted())
         })
     }
 

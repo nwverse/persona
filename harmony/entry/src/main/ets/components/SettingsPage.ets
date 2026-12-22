@@ -1,3 +1,5 @@
+import { SelectiveBackgroundUnreadRow } from './PhoneAgentSettingsPage';
+import { pendingModelNote } from '../core/QueuedModelChange';
 import { DeviceMark } from '../design/DeviceMark';
 import type { MachinePlatform } from '../models/DeviceIdentity';
 import { machinePlatform } from '../models/DeviceIdentity';
@@ -525,6 +527,10 @@ export struct SettingsPage {
   }
   private currentModeName(field: string): string {
     const value = Wire.text(this.model.selected.data(), field);
+    const queued = this.model.selected.modelQueue().pending;
+    if (field === 'model' && queued) {
+      return pendingModelNote(queued, this.modeName(field, value), this.management.providerModels, tr);
+    }
     if (!value && field === 'model') return tr('unknown');
     return value ? this.modeName(field, value) : tr('automatic');
   }
@@ -1139,7 +1145,7 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
           .onClick(()=>this.onOpen('launchers')).id('settings-model-providers')
       }
-    }.width('100%').height('100%').padding({left:16,right:16,top:12,bottom:16}).backgroundColor(Colors.grouped)
+    }.id('settings.model.catalog').width('100%').height('100%').padding({left:16,right:16,top:12,bottom:16}).backgroundColor(Colors.grouped)
   }
 
   @Builder modelsPage() {
@@ -1189,6 +1195,7 @@ export struct SettingsPage {
               Select(this.selectOptions(this.management.providerModels.map((item: Record<string, Object>) => Wire.text(item, 'name', Wire.text(item, 'id'))))).attributeModifier(SelectStyles.inline)
                 .selected(this.modelIndex()).value(Wire.text(this.management.providerModels[this.modelIndex()] || {}, 'name', this.management.purposeDraft.model))
                 .onSelect((index: number) => this.management.changePurposeDraft('model', Wire.text(this.management.providerModels[index], 'id')))
+                .id('model-purpose-model')
             }
           }
           if (this.fieldSupported('effort') && this.effortOptions().length > 0) ListItem() {
@@ -1248,7 +1255,7 @@ export struct SettingsPage {
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
         }
-      }.width('100%').layoutWeight(1)
+      }.id('settings.model.editor').width('100%').layoutWeight(1)
     }.width('100%').height('100%').enabled(!this.management.saving)
   }
 
@@ -1307,7 +1314,7 @@ export struct SettingsPage {
             }
           }
           ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!this.management.saving &&
-            !this.management.loading && this.modeOptionsFor(field).includes(this.modeDraft(field)) && this.modeDraft(field) !== Wire.text(this.model.selected.data(), field))
+            !this.management.loading && this.modeOptionsFor(field).includes(this.modeDraft(field)) && this.management.modeWouldChange(this.model.selected, field, this.modeDraft(field)))
             .onClick(() => this.saveMode(field)) }
         }.width('100%')
       }
@@ -4457,6 +4464,9 @@ export struct SettingsPage {
           if (this.model.hideAgentIntroducedUnreadSupported) {
             this.agentsDisplayToggle('agents_hide_agent_introduced_unread', 'agents_hide_agent_introduced_unread_hint', this.model.broadHideAgentIntroducedUnread, this.model.hideAgentIntroducedUnreadSaving, false, (v: boolean) => { this.model.setHideAgentIntroducedUnread(v); })
           }
+          if (this.model.hideBackgroundUnreadSupported) {
+            SelectiveBackgroundUnreadRow({ model: this.model, identity: 'appearance.hide-background-unread' })
+          }
           if (this.model.keepSeenUnreadSupported) {
             Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
             Row({ space: Tokens.inset }) {
@@ -4846,7 +4856,6 @@ export struct SettingsPage {
               Text(
                 tr('pushkit_diag_token_preview')
                   .replace('{masked}', this.pushKitSnapshotView().maskedToken)
-                  .replace('{fingerprint}', this.pushKitSnapshotView().tokenFingerprint)
                   .replace('{length}', String(this.pushKitSnapshotView().tokenLength))
                   .replace('{messages}', String(this.pushKitSnapshotView().messageCount))
               )

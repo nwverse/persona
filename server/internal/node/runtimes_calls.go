@@ -13,14 +13,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -666,7 +667,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		var out json.RawMessage
-		err := h.peer.Call(ctx, m, arg, &out)
+		err := h.peer.Call(runtimeextras.PropagateRuntimeTrace(ctx), m, arg, &out)
 		if err != nil && !isRPCError(err) {
 			err = fmt.Errorf("%s: %w", label, err)
 		}
@@ -774,6 +775,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			res, err := n.resumeInEngine(ctx, h, p.SessionID, argv, params)
 			return res, err, true
 		}
+		orch := p.Orchestrator.Normalized()
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
 		var retry *echoRecord
@@ -792,6 +794,8 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				return nil, echoUnconfirmed(), true
 			}
 		}
+		explicit := opts.CompactIfFull && h.agent() == agyAgent && !n.runtimeAssistant(p.SessionID)
+		var compactGeneration string
 		var said json.RawMessage // what the runtime answered: it may say the message only queued behind the turn
 		syntheticSegment := isSyntheticSegmentMsgID(opts.ClientMsgID)
 		sendCloseGen := h.closeGenOf(p.SessionID)
@@ -806,12 +810,32 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			defer release()
 			sendFn := func() error {
 				if h.closeGenOf(p.SessionID) != sendCloseGen {
+					if explicit {
+						return agyCompactFailed(ctx, "the session closed before delivery")
+					}
 					return refusal("cancelled", "session was closed before send", nil)
+				}
+				if orch != nil {
+					if h.agent() != agyAgent {
+						return refusal("unsupported", errRuntimeUnsupported(label, "Orchestrator").Error(), nil)
+					}
+					if err := runtimeextras.ValidateRuntimeOrchestratorModel(p.Model, orch, refusal); err != nil {
+						return err
+					}
+					if p.Model != "" && !caps.Model {
+						return refusal(proto.CodeOrchestratorOverrideUnsupported, "This runtime cannot select the requested Orchestrator model", map[string]any{"retryable": false})
+					}
 				}
 				if err := n.a2aSendReady(ctx, p.SessionID); err != nil {
 					return err
 				}
-				if h.agent() == agyAgent {
+				if explicit {
+					var err error
+					compactGeneration, err = n.compactIdleAgyTask(ctx, h, p.SessionID, expectGen, sendCloseGen)
+					if err != nil {
+						return err
+					}
+				} else if h.agent() == agyAgent {
 					if err := n.agyIdleCompactBeforeInput(ctx, h, p.SessionID, p.Text, p.Images, false, true); err != nil {
 						return err
 					}
@@ -824,6 +848,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				input, err := runtimeextras.BuildRuntimeSendBase(p.SessionID, p.Text, p.Model, p.PermissionMode, p.Images, opts.ClientMsgID, syntheticSegment, h.agent() == agyAgent, caps.Model, enforceRO, n.runtimeAssistant(p.SessionID), rowPerm, savedMode, func() error { return runtimeModesUnsupported(ctx) })
 				if err != nil {
 					return err
+				}
+				if orch != nil {
+					input["orchestrator"] = orch
 				}
 				launcher := ""
 				if n.state != nil {
@@ -867,14 +894,26 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					return err
 				}
 				if h.closeGenOf(p.SessionID) != sendCloseGen {
+					if explicit {
+						return agyCompactFailed(ctx, "the session closed before delivery")
+					}
 					return refusal("cancelled", "session was closed before send", nil)
+				}
+				if explicit {
+					if ctx.Err() != nil || checkLive() != nil {
+						return agyCompactFailed(ctx, "the session changed before delivery")
+					}
+					input["require_idle"] = true
+					if compactGeneration != "" {
+						input["require_compaction_generation"] = compactGeneration
+					}
 				}
 				sentAt := time.Now()
 				n.ttft.armOwned(scopeKey, h.serial, expectGen, sentAt, "")
 				finishAgy := n.runtimes.agyWorkBegin(h, method, p.SessionID)
 				out, err := call(method, input)
 				finishAgy(err, false)
-				if err = runtimeextras.NormalizeAgyAuthError(h.agent() == agyAgent, err, runtimeextras.PickLauncher(n.ownLauncher(p.SessionID))); err != nil {
+				if err = runtimeextras.NormalizeAgyPreExecError(h.agent() == agyAgent, err, runtimeextras.PickLauncher(n.ownLauncher(p.SessionID))); err != nil {
 					n.logRuntimeSendErr(h, method, p.SessionID, err)
 				}
 				said = out
@@ -917,8 +956,14 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return n.sendWithEchoKeyOwned(scopeKey, h.serial, expectGen, p.SessionID, opts.ClientMsgID, p.Text, len(p.Images), after, p.MessageSource, retry, sendFn)
 		})
 		if rpcCode(err) == runtimeHandover && ctx.Value(handingOver{}) == nil {
+			if explicit {
+				return nil, agyCompactFailed(ctx, "the local worker no longer owns the session"), true
+			}
 			res, err := n.handOver(ctx, h, p.SessionID, params)
 			return res, err, true
+		}
+		if err == nil && compactGeneration != "" && !runtimeAnswerFlag(said, "queued") {
+			return map[string]any{"ok": true, "compacted": true}, nil, true
 		}
 		return withFlag(okResult(err), said, "queued"), err, true
 	case "session.interrupt":
@@ -1048,7 +1093,23 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			w, sum := n.agySwarmInfoFor(n.agyRootForRuntime(h, conv), conv)
 			workers, hasWorkers, summary = w, len(w) > 0, sum
 		}
-		return runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.agent(), stopCause, row, mode, h.agent() == agyAgent, workers, hasWorkers, summary), nil, true
+		info := runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.agent(), stopCause, row, mode, h.agent() == agyAgent, workers, hasWorkers, summary)
+		if h.agent() == cursorAgent {
+			pc := cursor.LookupPreCompactSessionInfo(row, n.cursorPreCompactPath(), &n.cursor.preCompact)
+			if pc.ContextTokens() > 0 {
+				info["context_tokens"] = pc.ContextTokens()
+			}
+			if pc.Compactions() > 0 {
+				info["compactions"] = pc.Compactions()
+			}
+			if pc.ClearUsageUnknown() {
+				delete(info, "usage_unknown")
+			}
+			if last := pc.LastCompaction(); last != nil {
+				info["last_compaction"] = last
+			}
+		}
+		return info, nil, true
 	case "session.keys", "session.screen.before", "terminal.watch":
 		return nil, errRuntimeUnsupported(label, "终端"), true
 	case "terminal.unwatch":
@@ -1080,6 +1141,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			sendModel, sendEffort = n.agyRuntimeModelEffort(st.Launcher, sendModel, sendEffort)
 		}
 		modeParams := map[string]any{"session_id": p.SessionID, "permission_mode": sendMode, "effort": sendEffort, "model": sendModel}
+		if runtimeextras.CancelsQueuedModel(params) {
+			modeParams["cancel_queued_model"] = true
+		}
 		if orch := p.Orchestrator.Normalized(); orch != nil {
 			modeParams["orchestrator"] = orch
 		}

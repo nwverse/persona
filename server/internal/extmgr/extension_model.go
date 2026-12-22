@@ -46,10 +46,27 @@ func (h *Manager) installExtensionPlan(ctx context.Context, id, previewID, diges
 	for _, ref := range refs {
 		consent = append(consent, extension.PreviewRef{PreviewID: ref.PreviewID, Digest: ref.Digest})
 	}
-	if id == "" {
-		return ps.reg.InstallPlan(ctx, previewID, digest, consent, actor)
+	pv := ps.reg.PreviewOf(previewID)
+	guard, err := ps.preparePackageSwap(ctx, ps.packageSwapTargets(id, pv, refs))
+	if err != nil {
+		return nil, err
 	}
-	return ps.reg.UpgradePlan(ctx, id, previewID, digest, consent, actor)
+	if id == "" {
+		p, err := ps.reg.InstallPlan(ctx, previewID, digest, consent, actor)
+		if err != nil {
+			guard.Abort()
+			return nil, err
+		}
+		guard.Complete()
+		return p, nil
+	}
+	p, err := ps.reg.UpgradePlan(ctx, id, previewID, digest, consent, actor)
+	if err != nil {
+		guard.Abort()
+		return nil, err
+	}
+	guard.Complete()
+	return p, nil
 }
 
 // rollbackExtension records a user rollback while the caller holds packageMu.
@@ -61,7 +78,9 @@ func (h *Manager) rollbackExtension(ctx context.Context, id, actor string) (*ext
 	}
 	p, err := ps.reg.Rollback(ctx, id, actor)
 	if err == nil {
-		h.extensionUpgrades().rolledBackByUser(ctx, p.Record.ID, left)
+		u := h.extensionUpgrades()
+		u.rolledBackByUser(ctx, p.Record.ID, left)
+		u.clearBlock(ctx, p.Record.StorageKey()) // an explicit owner rollback resumes the slot
 	}
 	return p, err
 }

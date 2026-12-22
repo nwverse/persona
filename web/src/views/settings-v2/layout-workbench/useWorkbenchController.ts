@@ -5,14 +5,22 @@ import { saveOverview } from "../../../lib/overview-card-more";
 import { getSidebarPrefs, resetSidebarPrefs } from "../../../lib/sidebar-pages";
 import { restoreSidebarPrefs } from "../../../lib/sidebar-page-more";
 import {
-  buildGroupedAdoptEdit,
-  planRegionGroupedAdopt,
+  buildGroupedAdoptOperations,
+  buildOverallAdoptOperations,
+  COMPACT_FOCUS_PRESET_ID,
+  planOverallLayoutAdoption,
+  planPresetApply,
+  type OverallAdoptionPlan,
+  type PresetApplyPlan,
   type RegionAdoptionPlan,
+  type RegionAdoptionPlanOptions,
 } from "../../../lib/ui-placements-edits";
 import {
   uIPlacementID,
   uIPlacementRegionID,
+  uIPlacementScope,
   type UIPlacementIndent,
+  type UIPlacementPresetID,
   type UIPlacementScope,
   type UIPlacementVisibility,
 } from "../../../lib/ui-placements-wire";
@@ -20,6 +28,7 @@ import { toast } from "../../../ui/atoms";
 import { DEFAULT_SIDEBAR_CONVERSATION_INDENT } from "../../sidebar-placements";
 import { COMPOSER_ACTIONS_REGION } from "../../chat/composer-actions-placements";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
+import { MESSAGE_BACKGROUND_ACTIVITY, MESSAGE_PROCESS_BLOCKS_REGION } from "../../chat/message-process-blocks-placements";
 import { OVERVIEW_SECTION_BY_PLACEMENT_ID, type WorkbenchRegionDef } from "../interface-layout-catalog";
 import { captureTargetBeforeCopy, layoutHistoryStore } from "../interface-layout-history";
 import {
@@ -43,6 +52,10 @@ import {
   type ResolvedWorkbenchItem,
   type ResolvedWorkbenchRegion,
 } from "../interface-layout-model";
+import {
+  dismissRecommendationDigest,
+  useDismissedRecommendationDigest,
+} from "./overall-adoption-dismiss";
 import { reorderableOrderOf } from "./projection";
 import { planCopyScopeDiff, type CopyScopeDiffPlan } from "./scope-diff";
 import {
@@ -59,6 +72,10 @@ import { useWorkbenchSidebar } from "./useWorkbenchSidebar";
 export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   const [pendingPreview, setPendingPreview] = useState<PendingPublicPreview | null>(null);
   const [pendingAdoptionRegionId, setPendingAdoptionRegionId] = useState<string | null>(null);
+  const [overallAdoptOpen, setOverallAdoptOpen] = useState(false);
+  const [overallAdoptConflictNotice, setOverallAdoptConflictNotice] = useState<string | null>(null);
+  const [pendingPresetId, setPendingPresetId] = useState<UIPlacementPresetID | null>(null);
+  const [presetConflictNotice, setPresetConflictNotice] = useState<string | null>(null);
   const indentDebounceRef = useRef<{
     timer: ReturnType<typeof setTimeout>;
     regionId: string;
@@ -107,13 +124,30 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       const region_id = uIPlacementRegionID(region.id);
       const id = uIPlacementID(entry.item.id);
       const undoLabel = t("settings-ui-layout.undo_saved_item", { item: t(entry.item.titleKey) });
+      // core/message.background-activity is a single global two-state toggle bridged to assistant.main_background_folded (#36137).
+      const scope = entry.item.id === MESSAGE_BACKGROUND_ACTIVITY ? ("global" as const) : undefined;
       if (entry.source === "adoptable") {
-        void runPlacementPatch(buildAdoptEntryOps(snapshot, region_id, id, visibility), { undoLabel });
+        void runPlacementPatch(buildAdoptEntryOps(snapshot, region_id, id, visibility), { scope, undoLabel });
         return;
       }
-      void runPlacementPatch([{ op: "set_visibility", target: { region_id, id }, visibility }], { undoLabel });
+      void runPlacementPatch([{ op: "set_visibility", target: { region_id, id }, visibility }], { scope, undoLabel });
     },
     [runPlacementPatch, snapshot],
+  );
+
+  const handleToggleBackgroundActivity = useCallback(
+    (anchor: HTMLElement | null) => {
+      const resolved = regionsById.get(MESSAGE_PROCESS_BLOCKS_REGION);
+      const entry = resolved?.items.find((item) => item.item.id === MESSAGE_BACKGROUND_ACTIVITY);
+      if (!resolved || !entry) return;
+      if (!canWritePlacements || (entry.source !== "live" && entry.source !== "adoptable")) {
+        navigation.handleSelectItem(MESSAGE_PROCESS_BLOCKS_REGION, MESSAGE_BACKGROUND_ACTIVITY, anchor);
+        return;
+      }
+      const nextVisibility = entry.visibility === "pinned" ? "hidden" : "pinned";
+      handleVisibilityChange(resolved.region, entry, nextVisibility);
+    },
+    [canWritePlacements, handleVisibilityChange, navigation, regionsById],
   );
 
   const handleEntryDestinationChange = useCallback(
@@ -143,10 +177,13 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   const handleResetEntry = useCallback(
     (region: WorkbenchRegionDef, entry: ResolvedWorkbenchItem) => {
       if (!snapshot) return;
-      const ops = buildResetEntryOps(uIPlacementRegionID(region.id), uIPlacementID(entry.item.id), snapshot, effectiveScope);
+      const isGlobalBackground = entry.item.id === MESSAGE_BACKGROUND_ACTIVITY;
+      const targetScope = isGlobalBackground ? uIPlacementScope("global") : effectiveScope;
+      const ops = buildResetEntryOps(uIPlacementRegionID(region.id), uIPlacementID(entry.item.id), snapshot, targetScope);
       if (!ops.length) return;
       const label = t("settings-ui-layout.reset_entry_done", { item: t(entry.item.titleKey) });
       void runPlacementPatch(ops, {
+        ...(isGlobalBackground ? { scope: "global" as const } : {}),
         successToast: label,
         undoLabel: label,
       });
@@ -431,36 +468,57 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     return planCopyScopeDiff(snapshot, resolvedRegions, effectiveScope, pendingCopyTarget);
   }, [effectiveScope, pendingCopyTarget, resolvedRegions, snapshot]);
 
-  const adoptionPlansByRegion = useMemo(() => {
-    const map = new Map<string, RegionAdoptionPlan>();
-    if (!snapshot) return map;
+  const overallAdoptionPlan = useMemo<OverallAdoptionPlan>(() => {
+    const regionIds: ReturnType<typeof uIPlacementRegionID>[] = [];
+    const optionsByRegion = new Map<string, RegionAdoptionPlanOptions>();
     for (const resolved of resolvedRegions) {
       if (resolved.region.owner !== "ui_placements") continue;
+      const regionId = uIPlacementRegionID(resolved.region.id);
+      regionIds.push(regionId);
       const excludedEntryIds = new Set<string>();
       const visibilityLockedEntryIds = new Set<string>();
       for (const item of resolved.region.items) {
         if (item.hostProtected) excludedEntryIds.add(item.id);
         if (item.visibilityLocked) visibilityLockedEntryIds.add(item.id);
       }
-      const plan = planRegionGroupedAdopt(
-        snapshot,
-        uIPlacementRegionID(resolved.region.id),
-        effectiveScope,
-        { excludedEntryIds, visibilityLockedEntryIds },
-      );
-      if (plan.changes.length > 0) map.set(resolved.region.id, plan);
+      optionsByRegion.set(regionId, { excludedEntryIds, visibilityLockedEntryIds });
+    }
+    return planOverallLayoutAdoption(snapshot, effectiveScope, regionIds, {
+      regionOptions: (regionId) => optionsByRegion.get(regionId),
+    });
+  }, [effectiveScope, resolvedRegions, snapshot]);
+
+  const adoptionPlansByRegion = useMemo(() => {
+    const map = new Map<string, RegionAdoptionPlan>();
+    for (const group of overallAdoptionPlan.regions) {
+      map.set(group.regionId, group.plan);
     }
     return map;
-  }, [effectiveScope, resolvedRegions, snapshot]);
+  }, [overallAdoptionPlan.regions]);
+
+  const overallAdoptionDismissed = useDismissedRecommendationDigest(
+    snapshot?.layout.owner,
+    effectiveScope,
+    overallAdoptionPlan.recommendationDigest,
+  );
+  const canShowOverallAdoptionBanner =
+    publicWritable && overallAdoptionPlan.safeCount > 0 && !overallAdoptionDismissed;
+
+  useEffect(() => {
+    if (overallAdoptOpen && (!publicWritable || overallAdoptionPlan.safeCount === 0)) {
+      setOverallAdoptOpen(false);
+      setOverallAdoptConflictNotice(null);
+    }
+  }, [overallAdoptOpen, overallAdoptionPlan.safeCount, publicWritable]);
 
   const activeAdoptionPlan = pendingAdoptionRegionId ? adoptionPlansByRegion.get(pendingAdoptionRegionId) ?? null : null;
   const activeAdoptionResolved = pendingAdoptionRegionId ? regionsById.get(pendingAdoptionRegionId) ?? null : null;
 
   useEffect(() => {
-    if (pendingAdoptionRegionId && !activeAdoptionPlan) {
+    if (pendingAdoptionRegionId && (!publicWritable || !activeAdoptionPlan || activeAdoptionPlan.safeCount === 0)) {
       setPendingAdoptionRegionId(null);
     }
-  }, [activeAdoptionPlan, pendingAdoptionRegionId]);
+  }, [activeAdoptionPlan, pendingAdoptionRegionId, publicWritable]);
 
   const handleOpenAdoptPreview = useCallback(
     (regionId: string) => {
@@ -477,11 +535,11 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
   const handleConfirmGroupedAdopt = useCallback(
     async (plan: RegionAdoptionPlan, selectedKeys: ReadonlySet<string>) => {
       if (!snapshot) return;
-      const edit = buildGroupedAdoptEdit(plan, selectedKeys);
-      if (!edit) return;
+      const batch = buildGroupedAdoptOperations(plan, selectedKeys);
+      if (!batch.operations.length || batch.exceedsLimit) return;
       const resolved = regionsById.get(plan.regionId);
       const areaTitle = resolved ? t(resolved.region.titleKey) : plan.regionId;
-      const result = await runPlacementPatch([edit], {
+      const result = await runPlacementPatch(batch.operations, {
         scope: plan.scope,
         skipUndo: true,
         skipOptimistic: true,
@@ -494,10 +552,127 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     [regionsById, runPlacementPatch, snapshot],
   );
 
+  const handleOpenOverallAdoptPreview = useCallback(() => {
+    if (!publicWritable || overallAdoptionPlan.safeCount === 0) return;
+    navigation.setFloatBar(null);
+    navigation.setRegionPopover(null);
+    setOverallAdoptConflictNotice(null);
+    setOverallAdoptOpen(true);
+  }, [navigation, overallAdoptionPlan.safeCount, publicWritable]);
+
+  const handleCloseOverallAdoptPreview = useCallback(() => {
+    setOverallAdoptOpen(false);
+    setOverallAdoptConflictNotice(null);
+  }, []);
+
+  const handleDismissOverallAdopt = useCallback(() => {
+    if (!snapshot || !overallAdoptionPlan.recommendationDigest) return;
+    dismissRecommendationDigest(
+      snapshot.layout.owner,
+      effectiveScope,
+      overallAdoptionPlan.recommendationDigest,
+    );
+    setOverallAdoptOpen(false);
+    setOverallAdoptConflictNotice(null);
+    setPendingAdoptionRegionId(null);
+  }, [effectiveScope, overallAdoptionPlan.recommendationDigest, snapshot]);
+
+  const handleConfirmOverallAdopt = useCallback(
+    async (plan: OverallAdoptionPlan, selectedKeys: ReadonlySet<string>) => {
+      if (!snapshot) return;
+      const batch = buildOverallAdoptOperations(plan, selectedKeys);
+      if (!batch.operations.length || batch.exceedsLimit) return;
+      const selectedCount = plan.regions.reduce(
+        (sum, group) => sum + group.changes.filter((change) => selectedKeys.has(change.key)).length,
+        0,
+      );
+      setOverallAdoptConflictNotice(null);
+      const result = await runPlacementPatch(batch.operations, {
+        scope: plan.scope,
+        skipUndo: true,
+        skipOptimistic: true,
+        successToast: t("settings-ui-layout.overall_adopt_done", { count: selectedCount }),
+      });
+      if (result?.status === "saved") {
+        setOverallAdoptOpen(false);
+        setOverallAdoptConflictNotice(null);
+      } else if (result?.status === "conflict") {
+        setOverallAdoptConflictNotice(
+          t(
+            result.reason === "outcome_unknown"
+              ? "settings-ui-layout.save_failed_reverted"
+              : "settings-ui-layout.overall_adopt_conflict_refreshed",
+          ),
+        );
+      } else if (result?.status === "read_only") {
+        setOverallAdoptOpen(false);
+        setOverallAdoptConflictNotice(null);
+      }
+    },
+    [runPlacementPatch, snapshot],
+  );
+
   const protectedUndoAvailable =
     snapshot?.protected_undo && snapshot.protected_undo.revision === snapshot.layout.revision
       ? snapshot.protected_undo
       : undefined;
+
+  const compactFocusPlan = useMemo<PresetApplyPlan>(
+    () => planPresetApply(snapshot, effectiveScope, pendingPresetId ?? COMPACT_FOCUS_PRESET_ID),
+    [effectiveScope, pendingPresetId, snapshot],
+  );
+  const presetAvailable = compactFocusPlan.available && !layout.readOnlyReason;
+
+  useEffect(() => {
+    if (pendingPresetId && !presetAvailable) {
+      setPendingPresetId(null);
+      setPresetConflictNotice(null);
+    }
+  }, [pendingPresetId, presetAvailable]);
+
+  const handleOpenPresetPreview = useCallback(() => {
+    if (!presetAvailable) return;
+    navigation.setFloatBar(null);
+    navigation.setRegionPopover(null);
+    setPresetConflictNotice(null);
+    setPendingPresetId(COMPACT_FOCUS_PRESET_ID);
+  }, [navigation, presetAvailable]);
+
+  const handleClosePresetPreview = useCallback(() => {
+    setPendingPresetId(null);
+    setPresetConflictNotice(null);
+  }, []);
+
+  const handleConfirmPresetApply = useCallback(
+    async (plan: PresetApplyPlan) => {
+      if (!snapshot || !plan.available || !plan.operations.length) return;
+      setPresetConflictNotice(null);
+      const result = await runPlacementPatch(plan.operations, {
+        scope: plan.scope,
+        presetId: plan.presetId,
+        skipUndo: true,
+        skipOptimistic: true,
+        successToast: t("settings-ui-layout.preset_compact_focus_done"),
+      });
+      if (result?.status === "saved") {
+        setPendingPresetId(null);
+        setPresetConflictNotice(null);
+      } else if (result?.status === "conflict") {
+        // Keep the dialog open so the user reviews the refreshed diff from the reread snapshot before confirming again.
+        setPresetConflictNotice(
+          t(
+            result.reason === "outcome_unknown"
+              ? "settings-ui-layout.save_failed_reverted"
+              : "settings-ui-layout.preset_conflict_refreshed",
+          ),
+        );
+      } else if (result?.status === "read_only") {
+        setPendingPresetId(null);
+        setPresetConflictNotice(null);
+      }
+    },
+    [runPlacementPatch, snapshot],
+  );
 
   const handleRequestCopyToScope = useCallback(
     (targetScope: UIPlacementScope) => {
@@ -654,11 +829,31 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
     },
     adoption: {
       plansByRegion: adoptionPlansByRegion,
-      activePlan: activeAdoptionPlan,
+      activePlan: publicWritable && activeAdoptionPlan && activeAdoptionPlan.safeCount > 0 ? activeAdoptionPlan : null,
       activeResolved: activeAdoptionResolved,
       expand: handleOpenAdoptPreview,
       closePreview: handleCloseAdoptPreview,
       confirmAdoption: handleConfirmGroupedAdopt,
+    },
+    overallAdoption: {
+      plan: overallAdoptionPlan,
+      dismissed: overallAdoptionDismissed,
+      canShowBanner: canShowOverallAdoptionBanner,
+      open: overallAdoptOpen && publicWritable && overallAdoptionPlan.safeCount > 0,
+      conflictNotice: overallAdoptConflictNotice,
+      expand: handleOpenOverallAdoptPreview,
+      closePreview: handleCloseOverallAdoptPreview,
+      dismiss: handleDismissOverallAdopt,
+      confirm: handleConfirmOverallAdopt,
+    },
+    preset: {
+      available: presetAvailable,
+      open: pendingPresetId !== null && presetAvailable,
+      plan: compactFocusPlan,
+      conflictNotice: presetConflictNotice,
+      expand: handleOpenPresetPreview,
+      closePreview: handleClosePresetPreview,
+      confirm: handleConfirmPresetApply,
     },
     history: {
       historyEntries: persistence.historyEntries,
@@ -676,7 +871,7 @@ export function useWorkbenchController(props: InterfaceLayoutPageProps = {}) {
       confirmCopy: handleConfirmCopyToScope,
     },
     edits: {
-      handleVisibilityChange, handleEntryDestinationChange, handleEntryVariantChange, handleResetEntry,
+      handleVisibilityChange, handleToggleBackgroundActivity, handleEntryDestinationChange, handleEntryVariantChange, handleResetEntry,
       handleReorder, handleMoveItem, handleCanvasComposerDrop, handleComposerStepOrder, handleComposerSwitchSlot,
       handleLimitChange, handleVariantChange, handleIndentChange, handleResetIndent,
       handleOverviewVisibilityChange, handleOverviewReorder, handleOverviewMoveItem, handleResetRegion, handleCopyToScope,

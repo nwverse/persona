@@ -250,6 +250,12 @@ the active tone made translucent with `color-mix`, never a fixed tint: a tinted 
 opacity its canvas keeps however far translucency goes, so a colorful backdrop cannot muddy it. Cards, fields and
 bubbles stay on opaque surfaces.
 
+Web's **Reply highlighting** is an independent Appearance preference, not a theme color. Auto follows the active
+light/dark palette and uses Codex-derived heading, bold, inline-code, link, list-marker and quote roles. The
+`--reply-highlight-*` tokens live in `web/src/styles.css` and meet the small-text contrast floor on built-in tones. Its
+before/after sample shows the same Markdown with Off and Auto. File links, code blocks, cards, user bubbles, metadata,
+work details and terminal output keep their own styles; extension content themes take precedence.
+
 Text selection keeps 4.5:1 selected-text contrast on every ground. The global `::selection` uses `--accent-tint` with the inherited ink, which is correct on the page's light surfaces; an always-dark inverted surface (`--tooltip-bg` toasts and tips, or a `.selection-inverted` media label/badge/error text) instead uses `--selection-inverted-bg/fg`, the `--accent-ink`/`--page` pair. Translucent black scrims such as `bg-black/20`/`bg-black/25`/`bg-black/55` wrap light `bg-surface` panels and are **not** inverted — there is no substring wildcard over every `bg-black` class — so a new persistent dark overlay carrying selectable light text must add `.selection-inverted` on its own text-bearing root. `web/src/ui/selection-contrast.test.ts` parses each file's JSX tree and flags a text node whose effective colour is light (`text-white`, `text-white/<alpha>` such as `text-white/70`, `text-tooltip-fg`, near-white arbitrary values, including one inherited from a dark container) on a dark ground, unless covered by `.selection-inverted`/`.bg-tooltip-bg` or inside a standalone `.dark` scope; classes split across `cx()` parameters/arrays are aggregated. It cannot read class names built from string constants/variables/concatenation, dynamic class maps, or cross-component inheritance (a child component rendered inside a dark parent in another file) — those still require the explicit class by convention, and `selection-scrim.test.ts` pins the real Dialog/Palette/Mermaid scrim sources.
 
 ### 2.2 Typography
@@ -438,7 +444,7 @@ Reduce Motion:
 - Web draws about 200 icons from its icon library (`web/src/ui/icon-library`): Hugeicons' free set, converted at build time into one path per icon, stroked 2 at every size with round caps and joins; `web/src/ui/icons.tsx` keeps the earlier names. Android uses Phosphor. There is no shared glyph map.
 - The web sidebar's page icons are the neutral ink: `--ink-3`, the open page's `--ink` on its fill, never a page's own color. **Colored** sidebar icons are an opt-in (Settings › Appearance › Sidebar icons, #10822) that gives each page a named color; Monochrome stays the default, pixel-identical. The map and its contrast: "Sidebar icon colors" below.
 - Each built-in entry of the web sidebar has a glyph of its own, so a monochrome sidebar and the folded rail tell them apart (#16282): the main chat `home` (iOS `house`, Android `House`), Overview `grid` (a dashboard of cards, the glyph of its Arrange button), Scheduled tasks `clock` (iOS `alarm`, Android `Clock`), History `activity` (an activity log of the Agents' sessions that are not running, by day, #10240; Recent keeps `history`), and the pages' own in the "Sidebar icon colors" table below. A built-in entry should also avoid the extension icon vocabulary: an extension's `nav_page` may name any icon a row can (`docs/extensions/extensions.md`, "Row icon / avatar / thumbnail"), so a built-in glyph one of those names draws can always meet an extension page with the same one. Overview and History are outside it. Known overlaps, left as they are for now: the main chat `home`, Scheduled tasks `clock` (both kept to match iOS and Android), Health `heart`, Messages `chat`, Starred `star` and Settings `gear`. `web/src/views/SidebarDistinctIcons.test.tsx` renders the sidebar and fails when two built-in entries draw the same glyph, or when Overview or History draws one an extension icon name draws.
-- `pullDown` (#10422, an alias of `expand`'s chevron) follows an action's words that open a menu of how far the action goes (a pull-down, as UIKit draws one): the Inbox group titles' **Mark All Seen ⌄** / **Clear All ⌄** (`docs/assistant/inbox.md` "Group titles"). A value that opens a menu of choices keeps `choices`; the web draws its `chevron`.
+- `pullDown` (#10422, an alias of `expand`'s chevron) follows an action's words that open a menu of how far the action goes (a pull-down, as UIKit draws one): the Inbox group titles' **Mark All Seen ⌄** / **Clear All ⌄** (`docs/assistant/inbox.md` "Group titles"), whose choices on iOS come up in the page's dialog instead, since a list title must not hold a `Menu` (#36577). A value that opens a menu of choices keeps `choices`; the web draws its `chevron`.
 - `someday` (#10465, `moon.stars.fill`, drawn as written in every style, being a menu's and a swipe's `Label`; Android's Phosphor `couch`, since `moon-stars` is `quietHours`') is Someday on a to-do, the owner's own "not now": the To-dos row's swipe and menu (iOS, hubs with `todo_view`, from #10465's switch-on). Not `time`, the clock that marks Waiting. Its swipe is `Theme.somedayTint` (the system indigo), beside Done's `positive`; Remove from Someday, its opposite, is `undo`.
 - `sideSessions` (#7944) is a session's side sessions on every platform: SF Symbol `rectangle.stack` on Apple, its Phosphor match on Android, Lucide's gallery-vertical-end on the web.
 - Catalog package logos (#4780) replace only the generic extension glyph inside its existing leading tile in the market list, market detail, installed list and installed detail. A shared logo component keeps the tile's geometry and fallback glyph. Loaded artwork has a fixed light neutral backing (`--extension-logo-backing` on web, `PersonaPalette.catalogLogoBackground` on Android) so transparent dark marks remain legible in either appearance. Missing, invalid, loading and failed artwork retain the earlier role-tinted generic mark; a changed URL can retry. The image fits without cropping and is decorative beside the package name. Bundled catalog artwork (#5461) is a square PNG inside the versioned extension package; the hub verifies/reads it and returns an authenticated relative `icon_url`. Web uses its selected hub connection to fetch bytes and displays a local Blob URL; Android uses its authenticated hub image loader. Missing, stale or unavailable bundled files keep the same fallback. Legacy absolute HTTPS sources still load anonymously without hub or market credentials. Publisher limits and authenticated image routes are in `docs/extensions/extensions.md` ("Bundled catalog artwork"). Downloads, when supplied, use secondary text (`--extension-meta-size` on web, scaled by the existing text-size transform) and the same GHCR package total across versions on every surface, never an install/user count; unknown counts add no line. This adds package identity to an existing component, not a new style or theme. Other marks, actions and primary screens stay unchanged.
@@ -493,6 +499,8 @@ identity and recovery. See [Static theme Design Tokens](../extensions/extensions
 For every component: use the design-system one, not a lookalike. Counts are approximate uses at the snapshot. "Platforms" lists web and Android equivalents.
 
 ### 3.1 Composer
+
+People composing a message in Assistant or Agents on the web can check subscription limits beside the model picker. The ring shows the lowest remaining percentage across the selected account’s applicable windows. The ring and individual windows use the Resources colors, including the protection reserve and the user’s alert level. Hover over the ring or click it to see accounts and reset times. Hide the ring when the selection has no unambiguous reading.
 
 The web model panel's current Codex row keeps the session's recorded thinking effort, independently of whether it can
 change the model. When only effort can change, tapping the row opens its existing setup flyout instead of presenting
@@ -608,7 +616,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
 - Permission mode names on every client (#10363) come from `spec/fixtures/permission-modes/names.json`: Default
   permissions, Auto accept edits, Plan mode, Auto-review and Full access in en, zh-Hans and ja. Pickers, settings,
   planned tasks, answered-plan labels and confirmations use those names; approval-action phrases, launcher-default
-  choices and unset/default-behavior labels stay distinct. The fixture README names each client's drift check.
+  choices and unset/default-behavior labels stay distinct. A planned task set to the default mode reads "Ask per
+  request", the permission settings' name (#35900, #36434); only its unset fallback says Default permissions. The
+  fixture README names each client's drift check.
 - Web under the box (#5324): the source and folder line at the left (12 px `ink-3`, a folder mark, truncating, full
   values on hover; an ⓘ menu at phone width), the context meter at the right.
 - Web `/` palette (#5325, `web/src/views/chat/SlashPalette.tsx`; cindy's slash command palette, followed at the owner's
@@ -1222,6 +1232,15 @@ on upgrade; existing shared structured-question components and explicit decision
 - **A switch that mirrors another device** (#4741, the Recordings page's Today, `RecordingDayTodaySection`): the All-Day Recording switch is a `SettingsSwitchRow` whose value is the Apple Watch's reported state (on while it records or is paused, `RecordingDayWatchState.isOn`; off when it is off or stopped by itself, from low battery or storage, a failed write, an audio reset or the app ending, though a stopped day still continues with a tap on the watch and its line says "Stopped — tap Continue on your Apple Watch"), never the tap alone. Flipping it sends the watch a command. Until the watch's state answers it, for at most 2 minutes, the switch holds the asked value and its line says the command is on its way ("Tap Start on your Apple Watch to begin", "Stopping on your Apple Watch…"); after that the switch shows the watch's state again and the line says "Your Apple Watch hasn't answered. Open Persona on it." for 10 more minutes (`RecordingDayStatus.line`, `RecordingDaySwitch`). The line under the title always says where the action happens ("Paused — tap Continue on your Apple Watch"). Turning it on before the user agreed opens the consent sheet (3.6) instead, and the start goes once they agree. Why: the phone can't open the watch's microphone; a switch that flipped on the tap would claim a recording that hasn't started.
 - **Recap pages reuse the minutes' layout** (#4741, a recorded day's page, `RecordingDayView`): a compact header, then the recap drawn as a meeting's minutes are (`RecordingMinutesSections`, `docs/apple/recording.md` "Minutes"), then one last section: a **Transcript** link to the day's transcript on its own page (`RecordingDayTranscriptView`, by the hour), with the actions under it (**Erase Last 10 Minutes** on today's day while it is open, **Delete Recording**). A meeting's page instead shows its transcript inline, in a section of its own above its actions. The recap: summary with Copy and Share; the timeline as sections named for the time of day (Morning, Afternoon, Evening) with a meeting entry marked by `Theme.Icon.meetingMark` and its name; points and suggested to-dos as the minutes' items (a mark, the words, `RecordingMinutes.byline`, a time chip: `Chip` `.tint(Theme.accent)`, compact, with a 44 pt hit area, opening the transcript at that line and lighting it for 2 s). Before it exists the section says what it waits for, "Writing the recap…" with a spinner, or the failure with Retry, as minutes do. Suggested to-dos are read-only here, with a footer saying they are confirmed on the web.
 - Web rows: 32 px desktop, 44 px touch. Android rows: min 56 dp.
+- **Renaming a web sidebar row in place** (#36309): a double-click with a mouse or trackpad on the title of a Persona
+  chat's or an Agent's row turns the title into the web chat top bar's in-place field, with the whole title selected.
+  It takes the existing inline-name look (`rounded-control`, `bg-inset`, `shadow-hairline`, `text-meta`), is as wide
+  as the title's room, and is 24 px high, drawn over the row's padding so the 32 px row keeps its height. Enter or
+  leaving the field saves, as in the top bar (and Finder or Figma); Esc leaves without saving. An empty or unchanged
+  title saves nothing, and a failed save puts the old title back with the error. The first click of the double-click
+  opens the row as a single click does, so a single click never waits to see whether a second follows; the second
+  opens nothing. Only rows whose menu offers Rename and that show the title the rename writes; touch screens and the
+  keyboard keep the menu's **Rename…**.
 - **Directions and pinned chats** (#31269): people can keep a chat handy without asking it to supervise work.
   After Main, show **Directions**, then **Pinned** in the manager's pin order, before tag groups, Waiting for you
   and Recent where present. Omit empty Directions and Pinned sections. Show a chat once per navigation list;
@@ -1830,7 +1849,8 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
   visit). Tabs the user opens and closes (the side panel's side questions, #25791) pass `onClose`: a 20 px × in
   `--ink-3` after each tab's words, outside the tab so the row stays one keyboard stop; Delete closes the focused tab
   and the tab the page chooses next takes the focus. The chosen tab's bar runs under its ×, and its words (a title)
-  are cut at 12 rem, the whole title on hover.
+  are cut at 12 rem, the whole title on hover. A control that adds a tab (the right-hand workspace's +, #35847) is
+  `after`: right after the last tab, outside the tab list and its own keyboard stop, kept in view while the tabs scroll.
   A tab bar is only for panels of one page. Choosing a value (a view such as List / Board, a filter, a mode) is
   `Segmented`, a radio group; going to another page is a link marked `aria-current`. No page writes its own
   `role="tablist"`: `web/src/ui/Tabs.guard.test.ts` refuses one, and its list of places still to move only shrinks (three
@@ -2252,6 +2272,9 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   (2026-11-17, updated #16792). A group of the user's own rules (Settings › Models › Connections › Model groups,
   `docs/web/web.md` "The user's own groups") is drawn exactly as a series: the same header, its name as typed, its own
   fold; a rule naming a built-in series adds to that series' block rather than drawing a second header.
+- Web context inspector (#38437): the meter opens a compact overview. Selecting a category or expanding the overview
+  opens a searchable tree and reader over the chat pane. Rules, skills, tools and injections start open. Messages and
+  tool outputs start collapsed. Narrow panes show one column at a time. Back or Escape returns to the same chat.
 - Usage placement (#5056): the Agent's context meter is a separate, right-aligned row below the composer card, not part of
   the header or the model-pill container. The composer, Session Insights and enabled sidebar details use the same
   context share and progress bar. When only the current context size is available, the composer and Session Insights
@@ -3799,8 +3822,8 @@ and criteria follow the instructions. Both layouts read and write the same to-do
 ### Web To-dos and Tasks progress and Later
 
 For people following delegated work, the detail shows the recent progress entries and folds older entries under
-**Show more**. The section takes no space when the task has no entries. The chat's **All tasks** uses the To-dos list,
-scoped to that conversation, and the main chat opens the full list. The list header retains its Needs you shortcut.
+**Show more**. The section takes no space when the task has no entries. The chat's **All tasks** opens
+that conversation's Tasks page, with Needs you as one of its filters (#32798), and the main chat opens the full list.
 
 **Later** puts the current request aside for two hours. Use the shared toast with an eight-second Undo action and a
 quiet line in the detail with the local return time and **Show now**. The labels distinguish a timed owner action,

@@ -4,24 +4,14 @@ import (
 	"context"
 	"io"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy/profile"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/profile"
 )
 
 // Login/status rendering for managed profiles. The token inspection, OAuth URL
-// validation and line-filtering writer live in agentexec/agy/profile; the node
+// validation and line-filtering writer live in node/agentexec/agy/profile; the node
 // root supplies the platform CLI finder through the leaf's injected port.
 
 const agyProfileToken = profile.TokenFile
-
-type agyProfileStatus = profile.Status
-
-type agyLoginOutput = profile.LoginOutput
-
-var agyLoginURL = profile.LoginURLPattern
-
-func writeAgyProfileStatus(home, id string, asJSON bool, out io.Writer, profiles []agyProfile) error {
-	return profile.WriteStatusFor(home, id, asJSON, out, profiles)
-}
 
 func readAgyProfileSignIn(home, id string) (string, bool, error) {
 	return profile.ReadSignIn(home, id)
@@ -35,5 +25,3 @@ func agyProfileBinding(identity string, signedIn bool) string {
 func LoginAgyProfile(ctx context.Context, home, id string, noBrowser bool, in io.Reader, out io.Writer) error {
 	return profile.LoginWith(ctx, home, id, noBrowser, in, out, findAgyExecutable)
 }
-
-func agyOAuthAuthorizationURL(raw string) string { return profile.OAuthURL(raw) }

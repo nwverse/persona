@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -157,6 +156,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		var a struct {
 			Kind        string `json:"kind"`
 			ID          string `json:"id"`
+			Path        string `json:"path"` // not in the schema: a kb_search path the model sent (#36517)
 			Section     string `json:"section"`
 			From        string `json:"from"`
 			To          string `json:"to"`
@@ -165,7 +165,16 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			MaxBytes    int    `json:"max_bytes"`
 			Offset      int    `json:"offset"`
 		}
-		_ = json.Unmarshal(args, &a)
+		const params = "kind*, id*, section, from, to, recent_chars, limit, max_bytes, offset"
+		if err := knowledge.DecodeParams(name, args, &a); err != nil {
+			return "", fmt.Errorf("%w\nparams: %s", err, params)
+		}
+		if a.Kind, a.ID, a.Section, err = kbGetRef(a.Kind, a.ID, a.Path, a.Section); err != nil {
+			return "", fmt.Errorf("%w\nparams: %s", err, params)
+		}
+		if a.ID == "" {
+			return "", fmt.Errorf("kb_get requires id\nparams: %s", params)
+		}
 		outward := c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx)
 		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, outward, knowledge.DocSensitive)
 		keyPeople, selfPeople := relationGetPeople(ctx, e, a.Kind, a.ID, outward, allowEntity)
@@ -440,7 +449,7 @@ func (c *Component) recordingLines(ctx context.Context, e *kb.Engine, items []kb
 		if !ok {
 			continue
 		}
-		extra := r.StartedAt.In(loc).Format("2006-01-02 15:04") + " " + strconv.Itoa(int(r.Duration/60)) + "min " + r.Device
+		extra := r.ListTime(loc) + " " + r.Device
 		switch r.MinutesState {
 		case kb.MinutesReady:
 			extra += " minutes"

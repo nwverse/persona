@@ -13,7 +13,7 @@ func FeatureVerifyDrawer() Feature {
 }
 
 // FeatureTodoDetailLayout is todo_detail_layout: A to-do's details with properties on top and an expandable Agent
-// list.
+// list, withdrawn unused.
 func FeatureTodoDetailLayout() Feature {
 	return Feature{feature: "todo_detail_layout"}
 }
@@ -157,6 +157,11 @@ func FeatureSessionInsights() Feature {
 	return Feature{feature: "session_insights"}
 }
 
+// FeatureStagedNewAgent is staged_new_agent: Full-page staged New Agent composer at /agents/new.
+func FeatureStagedNewAgent() Feature {
+	return Feature{feature: "staged_new_agent"}
+}
+
 // FeatureHealthWorkspace is health_workspace: Keep Health conversations beside the dashboard.
 func FeatureHealthWorkspace() Feature {
 	return Feature{feature: "health_workspace"}
@@ -229,7 +234,7 @@ func RegistryAll() Registry {
 	var r Registry
 	r = r.With(NewEntry(FeatureSidebarKeepPlace(), StageBeta()))
 	r = r.With(NewEntry(FeatureVerifyDrawer(), StageBeta()))
-	r = r.With(NewEntry(FeatureTodoDetailLayout(), StageBeta()))
+	r = r.With(NewEntry(FeatureTodoDetailLayout(), StageRemoved(ToggleOff())))
 	r = r.With(NewEntry(FeatureReviewReport(), StageBeta()))
 	r = r.With(NewEntry(FeatureCodeProjects(), StageBeta()))
 	r = r.With(NewEntry(FeatureFocusedDirections(), StageBeta()))
@@ -250,13 +255,14 @@ func RegistryAll() Registry {
 	r = r.With(NewEntry(FeatureSidebarDerivedNav(), StageBeta()))
 	r = r.With(NewEntry(FeatureIntelligentUIV1(), StageBeta()))
 	r = r.With(NewEntry(FeatureVisualAnswersLane2B(), StageDev()))
-	r = r.With(NewEntry(FeatureTerminalWebGL(), StageStable()))
+	r = r.With(NewEntry(FeatureTerminalWebGL(), StageRemoved(ToggleOn())))
 	r = r.With(NewEntry(FeatureTerminalLocalOutput(), StageBeta()))
 	r = r.With(NewEntry(FeatureGraphNarrow(), StageBeta()))
 	r = r.With(NewEntry(FeatureKBTopicTree(), StageBeta()))
 	r = r.With(NewEntry(FeatureSideWorkspace(), StageBeta()))
 	r = r.With(NewEntry(FeatureSelectionMenu(), StageBeta()))
 	r = r.With(NewEntry(FeatureSessionInsights(), StageBeta()))
+	r = r.With(NewEntry(FeatureStagedNewAgent(), StageBeta()))
 	r = r.With(NewEntry(FeatureHealthWorkspace(), StageBeta()))
 	r = r.With(NewEntry(FeatureHealthDashboard(), StageBeta()).
 		Needing(FeatureHealthWorkspace()).NeedingModule(ModuleHealth()))

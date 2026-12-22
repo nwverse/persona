@@ -2,6 +2,7 @@
 // Core Task list: The flat list contract for single-task execution and supervision (#19908). Each row is addressable by its manager and task ID.
 
 import type { ConversationID } from "./IDsWire";
+import type { TaskExternalRun } from "./TaskExternalRunWire";
 import type { CoreTaskWait } from "./TaskWaitWire";
 
 /** Called with a closed enum's name and the raw value each time a parse function with x-unknown
@@ -109,6 +110,82 @@ export interface CoreTaskIdle {
 }
 
 /**
+ * Why a working task is working (#38669). starting: its Agent is being started; running: an Agent, or Persona itself,
+ * works on it now; background: its Agent waits on its own background work; reviewing: its Agent reported the work
+ * done and the supervisor is checking it.
+ */
+export type CoreTaskWorkingReason = "starting" | "running" | "background" | "reviewing";
+export const CORE_TASK_WORKING_REASONS: readonly CoreTaskWorkingReason[] = ["starting", "running", "background", "reviewing"];
+
+/** A CoreTaskWorkingReason this app does not know, kept as it came. */
+export interface UnknownCoreTaskWorkingReason {
+  unknown: string;
+}
+
+/** A raw CoreTaskWorkingReason: one this app knows, or UnknownCoreTaskWorkingReason with the raw value. */
+export function parseCoreTaskWorkingReason(raw: string): CoreTaskWorkingReason | UnknownCoreTaskWorkingReason {
+  const known = CORE_TASK_WORKING_REASONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const hook = TaskCoreWireDefects.unknownEnum;
+  if (hook !== null) {
+    hook("CoreTaskWorkingReason", raw);
+  }
+  const unknown: UnknownCoreTaskWorkingReason = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Why a working task is working, worked out by the manager from the same view as the phase.
+ */
+export interface CoreTaskWorking {
+  reason: CoreTaskWorkingReason;
+  /**
+   * Since when: when the Agent began starting or went to the background, or when its report came in for review.
+   * Absent while it runs (what it last did is its session's own activity) and when nothing says.
+   */
+  since?: string;
+}
+
+/**
+ * What a needs_you task asks of the owner (#38669), the kinds of the To-dos view's asks (todo-view.schema.json
+ * OwnerAskKind). The task's own asks: decision, verify (check the result), retry (a start that failed), signin,
+ * steps_proposed, duplicate. Its Agent's asks: question, plan (approve its plan), tool (approve a tool), secret,
+ * form. A kind the manager does not know leaves needs out.
+ */
+export type CoreTaskNeedsKind = "decision" | "verify" | "retry" | "signin" | "steps_proposed" | "duplicate" | "question" | "plan" | "tool" | "secret" | "form";
+export const CORE_TASK_NEEDS_KINDS: readonly CoreTaskNeedsKind[] = ["decision", "verify", "retry", "signin", "steps_proposed", "duplicate", "question", "plan", "tool", "secret", "form"];
+
+/** A CoreTaskNeedsKind this app does not know, kept as it came. */
+export interface UnknownCoreTaskNeedsKind {
+  unknown: string;
+}
+
+/** A raw CoreTaskNeedsKind: one this app knows, or UnknownCoreTaskNeedsKind with the raw value. */
+export function parseCoreTaskNeedsKind(raw: string): CoreTaskNeedsKind | UnknownCoreTaskNeedsKind {
+  const known = CORE_TASK_NEEDS_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const hook = TaskCoreWireDefects.unknownEnum;
+  if (hook !== null) {
+    hook("CoreTaskNeedsKind", raw);
+  }
+  const unknown: UnknownCoreTaskNeedsKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * What a needs_you task asks of the owner: its most urgent ask, the first the To-dos view lists.
+ */
+export interface CoreTaskNeeds {
+  kind: CoreTaskNeedsKind;
+  /** When the ask began. Absent when nothing stored says. */
+  since?: string;
+}
+
+/**
  * The task's priority level. The todos.priority column stores only the empty string (the normal default), high or low
  * (constraint todos_priority_known); the write parser also accepts the explicit alias normal and folds it to the
  * empty string. The projection maps the empty stored value to the zero value so the field is omitted, and maps a
@@ -150,6 +227,16 @@ export interface TaskSummary {
    * client then shows the phase alone.
    */
   idle?: CoreTaskIdle;
+  /**
+   * Why the task is working, on a working task. Absent on other phases and from older managers: a client then shows
+   * the phase alone.
+   */
+  working?: CoreTaskWorking;
+  /**
+   * What the task asks of the owner, on a needs_you task whose ask is known. Absent on other phases and from older
+   * managers: a client then shows the phase alone.
+   */
+  needs?: CoreTaskNeeds;
   /** The collaboration-role pipeline projection while that Labs switch is on; absent while it is off. */
   role_pipeline?: RolePipelineSummary;
   /** When the task was created. Absent when the stored row does not carry a creation time. */
@@ -182,6 +269,12 @@ export interface TaskSummary {
    * through.
    */
   priority?: CoreTaskPriority;
+  /**
+   * Authoritative superseded state for an uncancelled failed-start row, including a cold row with both done_at and
+   * start_error. Present only when start_error is present; absent from older managers, whose clients must retain the
+   * legacy detail fallback.
+   */
+  failed_start_superseded?: boolean;
 }
 
 /**
@@ -198,6 +291,52 @@ export interface TaskList {
   counts: TaskListCounts;
   /** Omitted on the last page. */
   next_cursor?: TaskPageCursor;
+}
+
+/**
+ * The committed scalar row returned by a Core Task write (POST/PATCH/seen/Inbox commit/external-run), the `task`
+ * member of TaskWriteReply. It is the narrow Core receipt: the rich legacy `/todos` write delta carries additional
+ * personal fields and count deltas. The lifecycle clocks use omitzero, so an absent clock is the zero/cleared state;
+ * the v2 scalars (cancelled_at, due_at, project, priority) are additive and omitted by older managers.
+ */
+export interface TaskWritten {
+  id: TaskID;
+  manager: TaskManagerID;
+  title: TaskTitle;
+  /** The committed note body; always present, possibly empty. */
+  notes: string;
+  created_at: string;
+  updated_at: string;
+  /**
+   * When the task was completed; omitted while open. This omitzero clock is authoritative: an absent value means
+   * cleared.
+   */
+  done_at?: string;
+  /** When the task was last reopened; omitted when never reopened or the zero state. */
+  reopened_at?: string;
+  /** When the owner last looked; omitted while unseen. */
+  seen_at?: string;
+  /**
+   * When the task was cancelled, normalized with the same boundary rule as TaskSummary: a legacy cancellation whose
+   * own marker was never stored borrows the closed row's done_at. Omitted while open.
+   */
+  cancelled_at?: string;
+  /**
+   * The task's due moment; omitted when no due time is set. This is the moment scalar, not the personal due_date day
+   * field.
+   */
+  due_at?: string;
+  /** The slug of the project the task belongs to; omitted when it belongs to no project. */
+  project?: string;
+  /**
+   * The closed Core Task priority; omitted for the empty normal default. A newer value decodes to the explicit
+   * unknown case instead of a forged known priority.
+   */
+  priority?: CoreTaskPriority;
+  /** Whether the task is muted from supervision and digest nudges; always present. */
+  quiet: boolean;
+  /** The bound external run, when one exists. */
+  external_run?: TaskExternalRun;
 }
 
 /**
@@ -222,6 +361,35 @@ export function parseRolePipelineState(raw: string): RolePipelineState | Unknown
     hook("RolePipelineState", raw);
   }
   const unknown: UnknownRolePipelineState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The server's unified pipeline projection: the stored state fused with the task's waiting/closed state and the bound
+ * stage session's live state. receipt_missing means the stage session stopped normally without delivering its
+ * structured receipt; interrupted, usage_limit and failed are abnormal stops; task_waiting means the task is waiting
+ * outside the pipeline; closed means the task or an operator settled the pipeline out of its active states; blocked
+ * means the stored pipeline needs user input or failed internally while no real user decision card is open.
+ */
+export type RolePipelineEffectiveState = "ready" | "running" | "rework" | "pending_review" | "completed" | "needs_user" | "cancelled" | "receipt_missing" | "interrupted" | "usage_limit" | "failed" | "task_waiting" | "closed" | "blocked";
+export const ROLE_PIPELINE_EFFECTIVE_STATES: readonly RolePipelineEffectiveState[] = ["ready", "running", "rework", "pending_review", "completed", "needs_user", "cancelled", "receipt_missing", "interrupted", "usage_limit", "failed", "task_waiting", "closed", "blocked"];
+
+/** A RolePipelineEffectiveState this app does not know, kept as it came. */
+export interface UnknownRolePipelineEffectiveState {
+  unknown: string;
+}
+
+/** A raw RolePipelineEffectiveState: one this app knows, or UnknownRolePipelineEffectiveState with the raw value. */
+export function parseRolePipelineEffectiveState(raw: string): RolePipelineEffectiveState | UnknownRolePipelineEffectiveState {
+  const known = ROLE_PIPELINE_EFFECTIVE_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const hook = TaskCoreWireDefects.unknownEnum;
+  if (hook !== null) {
+    hook("RolePipelineEffectiveState", raw);
+  }
+  const unknown: UnknownRolePipelineEffectiveState = { unknown: raw };
   return unknown;
 }
 
@@ -324,6 +492,13 @@ export interface RolePipelineSummaryStage {
 
 export interface RolePipelineSummary {
   state: RolePipelineState;
+  /** The authoritative server-side effective pipeline state. Older managers omit it; clients fall back to state. */
+  effective_state?: RolePipelineEffectiveState;
+  /**
+   * The stored pipeline document revision this summary projects. Older managers omit it; clients fall back to
+   * matching the bounded fields.
+   */
+  revision?: number;
   current: number;
   total: number;
   rework_rounds: number;

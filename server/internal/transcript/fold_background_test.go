@@ -3,6 +3,7 @@ package transcript
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -57,7 +58,8 @@ func patrolRound(base int, n int) []proto.Item {
 }
 
 // TestFoldBackgroundCompresses29PatrolRounds: the headline #35466 scenario — 29 heterogeneous patrol rounds between
-// two real human exchanges collapse to one scope=background placeholder with Rounds=29 and category counts.
+// two real human exchanges each collapse to their own scope=background placeholder with Rounds=1 and exact anchors,
+// so a standalone timeline card or section marker between any two rounds can keep its position (#37330).
 func TestFoldBackgroundCompresses29PatrolRounds(t *testing.T) {
 	items := []proto.Item{bgUser(1, "hello owner", nil), bgAssistantText(2, "hi there")}
 	seq := 10
@@ -79,31 +81,69 @@ func TestFoldBackgroundCompresses29PatrolRounds(t *testing.T) {
 			realUsers++
 		}
 	}
-	if len(folds) != 1 {
-		t.Fatalf("want exactly 1 background fold, got %d: %+v", len(folds), got)
+	if len(folds) != 29 {
+		t.Fatalf("want one fold per patrol round (29), got %d", len(folds))
 	}
-	f := folds[0].Fold
-	if f == nil || f.Scope != proto.FoldScopeBackground {
-		t.Fatalf("fold scope = %+v", f)
-	}
-	if f.Rounds != 29 {
-		t.Fatalf("Rounds = %d, want 29", f.Rounds)
-	}
-	if len(f.Categories) != 1 || f.Categories[0].Kind != proto.FoldCategoryPatrol || f.Categories[0].Count != 29 {
-		t.Fatalf("Categories = %+v", f.Categories)
+	for i, fold := range folds {
+		base := 10 + 4*i
+		f := fold.Fold
+		if f == nil || f.Scope != proto.FoldScopeBackground {
+			t.Fatalf("fold %d scope = %+v", i, f)
+		}
+		if f.Rounds != 1 || f.Items != 4 {
+			t.Fatalf("fold %d counts = rounds %d items %d, want 1/4", i, f.Rounds, f.Items)
+		}
+		if fold.ID != "fold:u"+itoaSeq(base) || fold.Seq != base || !fold.TS.Equal(time.Unix(1700000000+int64(base), 0)) {
+			t.Fatalf("fold %d start anchor = %q seq %d ts %v", i, fold.ID, fold.Seq, fold.TS)
+		}
+		if f.ThroughSeq != base+3 || f.ThroughID != "r"+itoaSeq(base+3) || !f.Until.Equal(time.Unix(1700000000+int64(base+3), 0)) {
+			t.Fatalf("fold %d end anchor = seq %d id %q until %v, want %d/r%s", i, f.ThroughSeq, f.ThroughID, f.Until, base+3, itoaSeq(base+3))
+		}
+		if len(f.Categories) != 1 || f.Categories[0].Kind != proto.FoldCategoryPatrol || f.Categories[0].Count != 1 {
+			t.Fatalf("fold %d categories = %+v", i, f.Categories)
+		}
+		if i > 0 && folds[i-1].Fold.ThroughSeq >= fold.Seq {
+			t.Fatalf("fold anchors are not strictly ordered at %d: previous through %d, next seq %d", i, folds[i-1].Fold.ThroughSeq, fold.Seq)
+		}
 	}
 	if realUsers != 2 {
 		t.Fatalf("both real user prompts must survive, got %d", realUsers)
 	}
-	if f.ThroughSeq <= folds[0].Seq {
-		t.Fatalf("fold must span the rounds: seq=%d through=%d", folds[0].Seq, f.ThroughSeq)
-	}
-	// The fold's range opens the complete detail via from_seq..through_seq (raw items untouched by folding).
-	if f.ThroughID == "" {
-		t.Fatal("ThroughID must be set for range expansion")
-	}
 	if len(items) < 100 {
 		t.Fatalf("fixture should hold >100 raw items, got %d", len(items))
+	}
+}
+
+func TestFoldBackgroundIncompleteAnchorsKeepOnlyThatRoundRaw(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(round []proto.Item)
+	}{
+		{"missing start timestamp", func(round []proto.Item) { round[0].TS = time.Time{} }},
+		{"zero start sequence", func(round []proto.Item) { round[0].Seq = 0 }},
+		{"negative start sequence", func(round []proto.Item) { round[0].Seq = -1 }},
+		{"end before start", func(round []proto.Item) { round[len(round)-1].Seq = round[0].Seq - 1 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := patrolRound(10, 0)
+			tc.mutate(invalid)
+			valid := patrolRound(20, 1)
+			items := append(append([]proto.Item(nil), invalid...), valid...)
+			got := FoldBackground(items, BackgroundFoldOptions{})
+			if len(got) != len(invalid)+1 {
+				t.Fatalf("want %d raw items plus one fold, got %d: %+v", len(invalid)+1, len(got), got)
+			}
+			for i := range invalid {
+				if got[i].ID != invalid[i].ID || got[i].Seq != invalid[i].Seq || !got[i].TS.Equal(invalid[i].TS) || got[i].Kind == proto.KindFold {
+					t.Fatalf("invalid round item %d was not preserved: got %+v want %+v", i, got[i], invalid[i])
+				}
+			}
+			fold := got[len(invalid)]
+			if fold.Kind != proto.KindFold || fold.Seq != 20 || fold.Fold == nil || fold.Fold.ThroughSeq != 23 || fold.Fold.Rounds != 1 {
+				t.Fatalf("neighbouring valid round must still fold independently: %+v", fold)
+			}
+		})
 	}
 }
 
@@ -139,25 +179,27 @@ func TestFoldBackgroundHeterogeneousCategories(t *testing.T) {
 	items = append(items, toolTail(42, "patrol-1")...)
 	items = append(items, bgUser(50, "q2", nil), bgAssistantText(51, "a2"))
 	got := FoldBackground(items, BackgroundFoldOptions{})
-	if len(got) != 5 { // q1,a1 + fold + q2,a2
-		t.Fatalf("want 5 items (2 exchanges + 1 fold), got %d: %+v", len(got), got)
+	if len(got) != 8 { // q1,a1 + four one-round folds + q2,a2
+		t.Fatalf("want 8 items (2 exchanges + 4 folds), got %d: %+v", len(got), got)
 	}
-	fold := got[2]
-	if fold.Kind != proto.KindFold || fold.Fold.Rounds != 4 {
-		t.Fatalf("middle must be one 4-round fold: %+v", fold)
+	want := []struct {
+		seq, through int
+		category     proto.FoldBackgroundCategory
+	}{
+		{10, 13, proto.FoldCategorySupervision},
+		{20, 23, proto.FoldCategoryConversation},
+		{30, 33, proto.FoldCategoryScheduledTask},
+		{40, 43, proto.FoldCategoryPatrol},
 	}
-	want := map[proto.FoldBackgroundCategory]int{
-		proto.FoldCategorySupervision:   1,
-		proto.FoldCategoryConversation:  1,
-		proto.FoldCategoryScheduledTask: 1,
-		proto.FoldCategoryPatrol:        1,
-	}
-	if len(fold.Fold.Categories) != 4 {
-		t.Fatalf("categories %+v", fold.Fold.Categories)
-	}
-	for _, c := range fold.Fold.Categories {
-		if want[c.Kind] != c.Count {
-			t.Fatalf("category %s count=%d want %d (all=%+v)", c.Kind, c.Count, want[c.Kind], fold.Fold.Categories)
+	for i, w := range want {
+		fold := got[2+i]
+		if fold.Kind != proto.KindFold || fold.Seq != w.seq || fold.Fold == nil {
+			t.Fatalf("fold %d = %+v", i, fold)
+		}
+		f := fold.Fold
+		if f.Rounds != 1 || f.ThroughSeq != w.through || len(f.Categories) != 1 ||
+			f.Categories[0].Kind != w.category || f.Categories[0].Count != 1 {
+			t.Fatalf("fold %d anchors/categories = seq %d through %d rounds %d categories %+v", i, fold.Seq, f.ThroughSeq, f.Rounds, f.Categories)
 		}
 	}
 }
@@ -277,7 +319,7 @@ func TestFoldBackgroundSettledApprovalFolds(t *testing.T) {
 	}
 }
 
-func TestFoldBackgroundMergesAdjacentFoldableRunsButKeepsRealTurns(t *testing.T) {
+func TestFoldBackgroundKeepsIndependentAnchorsForAdjacentRuns(t *testing.T) {
 	// Background rounds end on a paired tool call/result so the earlier one-line paragraph is intermediate; a bare
 	// non-narration final answer is a protected owner-visible reply (#35466 review #4).
 	items := []proto.Item{
@@ -291,15 +333,28 @@ func TestFoldBackgroundMergesAdjacentFoldableRunsButKeepsRealTurns(t *testing.T)
 		bgAssistantText(41, "z"), bgCall(42, "p3c", "Bash", `{"command":"c"}`), bgResult(43, "p3c", "ok"),
 	}
 	got := FoldBackground(items, BackgroundFoldOptions{})
-	// real1, answer, fold(p1,p2), real2, answer2, fold(p3)
-	if len(got) != 6 {
-		t.Fatalf("want 6 items, got %d: %+v", len(got), got)
+	// real1, answer, fold(p1), fold(p2), real2, answer2, fold(p3)
+	if len(got) != 7 {
+		t.Fatalf("want 7 items, got %d: %+v", len(got), got)
 	}
-	if got[2].Kind != proto.KindFold || got[2].Fold.Rounds != 2 {
-		t.Fatalf("first background run = %+v", got[2])
+	for _, tc := range []struct {
+		index        int
+		seq, through int
+	}{
+		{2, 10, 13},
+		{3, 20, 23},
+		{6, 40, 43},
+	} {
+		it := got[tc.index]
+		if it.Kind != proto.KindFold || it.Fold == nil || it.Fold.Rounds != 1 || it.Seq != tc.seq || it.Fold.ThroughSeq != tc.through {
+			t.Fatalf("index %d = %+v, want one-round fold seq %d through %d", tc.index, it, tc.seq, tc.through)
+		}
 	}
-	if got[5].Kind != proto.KindFold || got[5].Fold.Rounds != 1 {
-		t.Fatalf("trailing background run = %+v", got[5])
+	// A standalone card or fresh-section marker has no transcript row of its own. Its logical boundary can sit in the
+	// open interval after A's through_seq and before B's start; the two anchors keep it between them.
+	const markerAfterSeq = 13
+	if got[2].Fold.ThroughSeq > markerAfterSeq || markerAfterSeq >= got[3].Seq {
+		t.Fatalf("marker after seq %d is not between A(%d..%d) and B(seq %d)", markerAfterSeq, got[2].Seq, got[2].Fold.ThroughSeq, got[3].Seq)
 	}
 }
 
@@ -343,7 +398,7 @@ func TestBackgroundTurnPage29PatrolsOneRequest(t *testing.T) {
 		seq += 4
 	}
 	items = append(items, bgUser(seq, "q2", nil), bgAssistantText(seq+1, "a2"))
-	// turns=2 must bring back both real exchanges plus exactly one summary placeholder.
+	// turns=2 must bring back both real exchanges plus one independent placeholder per patrol round.
 	page, seen, capped := BackgroundTurnPage(items, 2, 10000, BackgroundFoldOptions{})
 	if capped {
 		t.Fatal("scan should not cap within 10000 raw items")
@@ -351,17 +406,18 @@ func TestBackgroundTurnPage29PatrolsOneRequest(t *testing.T) {
 	if seen != 2 {
 		t.Fatalf("seen prompts=%d want 2", seen)
 	}
-	var folds, users int
+	var folds, users, rounds int
 	for _, it := range page {
 		if it.Kind == proto.KindFold && it.Fold != nil && it.Fold.Scope == proto.FoldScopeBackground {
 			folds++
+			rounds += it.Fold.Rounds
 		}
 		if IsPagePrompt(it) {
 			users++
 		}
 	}
-	if folds != 1 || users != 2 {
-		t.Fatalf("page folds=%d users=%d, items=%d", folds, users, len(page))
+	if folds != 29 || rounds != 29 || users != 2 {
+		t.Fatalf("page folds=%d rounds=%d users=%d, items=%d", folds, rounds, users, len(page))
 	}
 }
 
@@ -829,6 +885,164 @@ func TestFoldBackgroundIncompleteTaskReviewFailsClosed(t *testing.T) {
 			`{"verdict":"parked"}`, `{"background":true}`)
 		if got := FoldBackground(items, BackgroundFoldOptions{}); countBackgroundFolds(got) != 1 {
 			t.Fatalf("complete internal parked review should fold: %+v", got)
+		}
+	})
+}
+
+// TestFoldBackgroundPlanAUnifiedBoundary pins the product decision for #36137 as #38608 narrowed it: a non-user round
+// without an active owner-action requirement is background activity, a routine autonomous task_review closeout and a
+// settled / auto-dispatched task_plan included, unless it ends with a formal reply. A genuinely open Start card, an
+// explicit owner decision/confirm or a blocking error keeps a round visible too.
+func TestFoldBackgroundPlanAUnifiedBoundary(t *testing.T) {
+	// acceptanceCloseout mirrors the production autonomous review: verdict accepted, no user_check, a plain Chinese
+	// receipt and a Chinese closing paragraph. The missing background flag alone never keeps it visible.
+	prose := false
+	closing := func(round []proto.Item) []proto.Item {
+		if !prose {
+			return round[:len(round)-1]
+		}
+		return round
+	}
+	acceptanceCloseout := func(base int) []proto.Item {
+		return []proto.Item{
+			bgUser(base, "supervise the finished task", &proto.MessageSource{Kind: proto.SourceSupervision}),
+			bgCall(base+1, "review-close-"+itoaSeq(base), "task_review", `{"verdict":"accepted","summary":"all checks pass"}`),
+			bgResult(base+2, "review-close-"+itoaSeq(base), "验收通过，任务已自主关单。"),
+			bgAssistantText(base+3, "已完成验收并关闭任务，无需你操作。"),
+		}
+	}
+
+	// dispatchedPlanSummary mirrors the settled dispatch strip: the plan was auto-started and all tasks completed, so
+	// its receipt names a plan that is no longer in the active Start set, followed by the "Dispatched N — N completed"
+	// summary prose.
+	dispatchedPlanSummary := func(base int) []proto.Item {
+		return []proto.Item{
+			bgUser(base, "dispatch the plan", &proto.MessageSource{Kind: proto.SourceSupervision}),
+			bgCall(base+1, "plan-dispatch-"+itoaSeq(base), "task_plan", `{"plan_id":"plan-done-1"}`),
+			bgResult(base+2, "plan-dispatch-"+itoaSeq(base), `{"plan_id":"plan-done-1","state":"completed","dispatched":3}`),
+			bgAssistantText(base+3, "Dispatched 3 tasks — 3 completed."),
+		}
+	}
+
+	patrol := func(base int) []proto.Item { return patrolRound(base, base/10) }
+	followup := func(base int) []proto.Item {
+		return []proto.Item{
+			bgUser(base, "scheduled follow-up", &proto.MessageSource{Kind: proto.SourceFollowup, Title: "daily follow-up"}),
+			bgAssistantText(base+1, "follow-up report ready"),
+			bgCall(base+2, "fu-"+itoaSeq(base), "Bash", `{"command":"date"}`),
+			bgResult(base+3, "fu-"+itoaSeq(base), "ok"),
+		}
+	}
+	relay := func(base int) []proto.Item {
+		return []proto.Item{
+			bgUser(base, "relay result", &proto.MessageSource{Kind: proto.SourceConversation}),
+			bgAssistantText(base+1, "the other conversation finished its research"),
+		}
+	}
+
+	build := func() []proto.Item {
+		items := []proto.Item{bgUser(1, "real question", nil), bgAssistantText(2, "real answer")}
+		seq := 10
+		for _, round := range [][]proto.Item{patrol(seq), closing(acceptanceCloseout(seq + 10)), closing(dispatchedPlanSummary(seq + 20)), followup(seq + 30), closing(relay(seq + 40))} {
+			items = append(items, round...)
+			seq += 50
+		}
+		return append(items, bgUser(seq+1, "next real question", nil), bgAssistantText(seq+2, "next answer"))
+	}
+
+	t.Run("all settled non-user rounds keep one ordered anchor each", func(t *testing.T) {
+		got := FoldBackground(build(), BackgroundFoldOptions{})
+		if n := countBackgroundFolds(got); n != 5 {
+			t.Fatalf("want five independent background folds, got %d: %+v", n, got)
+		}
+		for i := 0; i < 5; i++ {
+			fold := got[2+i]
+			if fold.Kind != proto.KindFold || fold.Fold == nil || fold.Fold.Rounds != 1 {
+				t.Fatalf("slot %d must be a one-round fold, got %+v", 2+i, fold)
+			}
+			if i > 0 && got[1+i].Fold.ThroughSeq >= fold.Seq {
+				t.Fatalf("fold %d crosses the next anchor: previous through %d, seq %d", i, got[1+i].Fold.ThroughSeq, fold.Seq)
+			}
+		}
+		// Both real exchanges survive verbatim around the folds.
+		users := 0
+		for _, it := range got {
+			if IsPagePrompt(it) {
+				users++
+			}
+		}
+		if users != 2 {
+			t.Fatalf("both real user turns must survive, got %d", users)
+		}
+	})
+
+	t.Run("rounds that end with a formal reply stay visible", func(t *testing.T) {
+		prose = true
+		defer func() { prose = false }()
+		got := FoldBackground(build(), BackgroundFoldOptions{})
+		if n := countBackgroundFolds(got); n != 2 {
+			t.Fatalf("want only the patrol and follow-up without a final reply folded, got %d: %+v", n, got)
+		}
+		for _, want := range []string{"已完成验收并关闭任务，无需你操作。", "Dispatched 3 tasks — 3 completed.", "the other conversation finished its research"} {
+			if !slices.ContainsFunc(got, func(it proto.Item) bool { return it.Text == want }) {
+				t.Fatalf("formal reply %q was folded: %+v", want, got)
+			}
+		}
+	})
+
+	t.Run("an open Start card splits the run and stays raw", func(t *testing.T) {
+		// The dispatched summary's plan id is now active (the card is awaiting Start), so that round is a hard
+		// boundary: patrol and acceptance stay separate anchors, the plan round survives raw, then follow-up and relay
+		// keep their own anchors.
+		opts := BackgroundFoldOptions{}.WithActivePlanIDs([]string{"plan-done-1"})
+		got := FoldBackground(build(), opts)
+		if n := countBackgroundFolds(got); n != 4 {
+			t.Fatalf("want four folds around the open Start round, got %d: %+v", n, got)
+		}
+		openPlanRaw := false
+		for _, it := range got {
+			if it.Kind == proto.KindToolUse && foldToolBareName(it) == "task_plan" {
+				openPlanRaw = true
+			}
+		}
+		if !openPlanRaw {
+			t.Fatalf("the active task_plan call must survive raw: %+v", got)
+		}
+	})
+
+	t.Run("accepted with user_check stays visible even without an error", func(t *testing.T) {
+		items := []proto.Item{
+			bgUser(10, "supervise", &proto.MessageSource{Kind: proto.SourceSupervision}),
+			bgCall(11, "uc-1", "task_review", `{"verdict":"accepted","user_check":true}`),
+			bgResult(12, "uc-1", `{"background":true}`),
+			bgAssistantText(13, "Please confirm the acceptance."),
+		}
+		assertNoBackgroundFold(t, "accepted user_check", FoldBackground(items, BackgroundFoldOptions{}))
+	})
+
+	t.Run("needs_user review stays visible", func(t *testing.T) {
+		items := acceptanceCloseout(10)
+		// Rewrite the verdict to needs_user by rebuilding the call.
+		items[1] = bgCall(11, "review-close-10", "task_review", `{"verdict":"needs_user"}`)
+		assertNoBackgroundFold(t, "needs_user", FoldBackground(items, BackgroundFoldOptions{}))
+	})
+
+	t.Run("blocking terminal error still splits and protects", func(t *testing.T) {
+		// The terminal error is its own background round (opening + error notice), so it separates the two patrol runs
+		// instead of being absorbed into one contiguous fold.
+		errorRound := []proto.Item{
+			bgUser(30, "supervision tick", &proto.MessageSource{Kind: proto.SourceSupervision}),
+			{ID: "err", Seq: 31, Role: "assistant", Kind: proto.KindNotice, Text: APIErrorPrefix + " boom"},
+		}
+		items := []proto.Item{
+			bgUser(1, "q", nil), bgAssistantText(2, "a"),
+		}
+		items = append(items, patrol(10)...)
+		items = append(items, errorRound...)
+		items = append(items, patrol(40)...)
+		got := FoldBackground(items, BackgroundFoldOptions{})
+		if n := countBackgroundFolds(got); n != 2 {
+			t.Fatalf("terminal error must split patrol runs into two folds, got %d: %+v", n, got)
 		}
 	})
 }

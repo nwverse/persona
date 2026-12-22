@@ -9,17 +9,18 @@ import (
 	"strings"
 	"time"
 
-	termherdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/engineport"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/sessionexec"
-	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
 
 // Typing into someone's terminal is the riskiest thing Persona does. Before a message goes into a running agent's
@@ -161,7 +162,8 @@ type sendOpts struct {
 	CompactIfFull bool `json:"compact_if_full"`
 	// readBox: a screen that cannot be read refuses (unreadBoxRefusal) instead of passing for an empty box. After a
 	// command that may still sit in the box (ultracode.go), not knowing is not enough to type after it.
-	readBox bool
+	readBox       bool
+	lockedSession string // only a send holding this session's input lock may recover a takeback
 	// boxByCaller: the caller reads Claude's box itself right after this check, to refuse in words of its own (an
 	// effort or speed change: claudeBox). On a plain screen the box is then left to it, not probed here as well.
 	boxByCaller bool
@@ -255,7 +257,7 @@ func (n *Node) checkPaneFor(ctx context.Context, pane, kind string, opts sendOpt
 	}
 	n.refreshFinishedHerdrPane(pane)
 	if opts.readBox {
-		return unreadBoxRefusal()
+		return n.unreadScreen(pane, err)
 	}
 	return deliveryRefusal(host.Mark(err, host.ErrNotDelivered))
 }
@@ -281,7 +283,7 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 			return err
 		}
 		if err != nil && opts.readBox {
-			return unreadBoxRefusal()
+			return n.unreadScreen(pane, err)
 		}
 		if err == nil && opts.DismissNotice {
 			if text, err = n.closeNotices(ctx, pane, text, false); err != nil {
@@ -301,7 +303,7 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 		}
 		return nil
 	}
-	unread := false  // the last read failed: it says nothing of the box
+	var unread error // why the last read failed (nil: it did not): it says nothing of the box
 	cut := false     // … because herdr cut its every answer (herdr.ErrTruncated): it is there, the screen is not
 	colored := false // the last read had colors: only they tell Claude's grey suggestion from a draft
 	partial := false // the last read is the screen's bottom rows only (bottomRead): a dialog's head may be above them
@@ -323,15 +325,15 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 				return "", readErr
 			}
 		}
-		unread, cut = err != nil, errors.Is(err, herdr.ErrTruncated)
+		unread, cut = err, errors.Is(err, herdr.ErrTruncated)
 		return s, nil
 	}
 	shown, err := read()
 	if err != nil {
 		return err
 	}
-	if unread && (opts.readBox || cut) {
-		return unreadBoxRefusal()
+	if unread != nil && (opts.readBox || cut) {
+		return n.unreadScreen(pane, unread)
 	}
 	// Only a whole screen tells a notice from a dialog whose head is above the bottom rows: Enter there would answer it.
 	if opts.DismissNotice && !partial {
@@ -360,12 +362,18 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 	}
 	// The words of a message Claude took back, still in its box: emptied first, or they would be glued to this one
 	// (withdrawn.go). A draft edited at the computer is not those words, and is refused below as before.
-	if code == screen.InputDraft && colored && !partial && n.clearWithdrawnDraft(ctx, pane, shown) {
+	if code == screen.InputDraft && colored && !partial && n.clearWithdrawnDraft(ctx, opts.lockedSession, pane, shown) {
 		time.Sleep(150 * time.Millisecond)
 		if shown, err = read(); err != nil {
 			return err
 		}
 		code, in = screen.CheckClaude(shown)
+		if unread != nil || partial || !colored || code == "" && !in.Box {
+			return n.unreadScreen(pane, errors.New("cannot verify empty input after withdrawal"))
+		}
+		if code == "" {
+			n.logf("session %s: emptied Claude's input box of the words it took back, before a send", opts.lockedSession)
+		}
 	}
 	if code == screen.InputDraft && clearDraft != "" && in.Clearable == clearDraft {
 		if err := n.sendKeys(ctx, pane, screen.ClearKeys...); err != nil {
@@ -377,8 +385,8 @@ func (n *Node) checkPaneReady(ctx context.Context, pane, kind string, opts sendO
 		}
 		code, in = screen.CheckClaude(shown)
 	}
-	if unread && (opts.readBox || cut) {
-		return unreadBoxRefusal()
+	if unread != nil && (opts.readBox || cut) {
+		return n.unreadScreen(pane, unread)
 	}
 	switch code {
 	case screen.DialogOpen:
@@ -420,14 +428,14 @@ func (n *Node) plainBoxRefusal(ctx context.Context, pane, shown, clearDraft stri
 	// own message and call it a draft (as herdr's check does).
 	for wait := time.Now().Add(2 * time.Second); n.ourInput(pane, text) && time.Now().Before(wait); {
 		if !sleepCtx(ctx, 100*time.Millisecond) {
-			return unreadBoxRefusal()
+			return n.unreadScreen(pane, ctx.Err())
 		}
 		s, err := n.readPane(ctx, pane, "visible", 60)
 		if errors.Is(err, errTerminalFinished) {
 			return err
 		}
 		if err != nil {
-			return unreadBoxRefusal()
+			return n.unreadScreen(pane, err)
 		}
 		if text, _ = tuiPromptText(s); promptTextEmpty(text) {
 			return nil
@@ -477,6 +485,14 @@ const (
 // box: nothing typed. The hub words it by its reason (apierr's notDeliveredKeys, #17057).
 func unreadBoxRefusal() error {
 	return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_screen_unreadable"), map[string]any{"reason": "screen_unreadable"})
+}
+
+// unreadScreen is unreadBoxRefusal for a read of pane that failed with err: the error to the node's log with the pane
+// and its host, its class (never its words, which may carry paths) to the refusal's read_error (#36072).
+func (n *Node) unreadScreen(pane string, err error) error {
+	class := nodekit.ReadErrorClass(err, herdr.ErrTruncated, errTerminalFinished)
+	n.logf("send to %s refused: screen unreadable (%s host, %s): %v", pane, host.ParsePane(pane).Kind, class, err)
+	return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered_screen_unreadable"), map[string]any{"reason": "screen_unreadable", "read_error": class})
 }
 
 // shellOnlyRefusal refuses a send into a pane whose agent exited, its terminal back at the shell: nothing typed. The

@@ -9,9 +9,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/hooks"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/localext"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodecmd/localrpc"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -40,7 +41,12 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			_, _ = r.ReadByte()
 			cancel()
 		}()
-		_ = json.NewEncoder(c).Encode(n.readonlyReportRPC(ctx, req))
+		pid, pidErr := peerPID(c)
+		if pidErr != nil || !peerSameUser(c) {
+			_ = json.NewEncoder(c).Encode(readonlyreport.FailureResult(req.Kind, readonlyreport.PeerRefusalMessage))
+			return
+		}
+		_ = json.NewEncoder(c).Encode(n.readonlyReportSocketRPC(ctx, req, pid))
 		return
 	}
 	if req.Kind == agyProfileDrainKind {
@@ -179,7 +185,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			resp = n.handleNotify(ctx, req)
-		case "direction.create", "direction.progress", "conversation.quiet_send": // personad create-direction / write-progress / quiet-send
+		case "direction.create", "direction.progress", "conversation.quiet_send", "conversation.daemon_alert": // personad create-direction / write-progress / quiet-send / daemon-alert
 			if !n.localOwner(ctx, c) {
 				resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
 				break
@@ -204,12 +210,12 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			resp = n.handleDecision(ctx, req) // personad decision: non-blocking, never spooled
-		case nodeclient.KBPutDocKind: // personad kb put-doc (kb_cli.go): owner write forwarded to the manager's knowledge module
+		case assistantwire.MethodKBSearch, assistantwire.MethodKBList, assistantwire.MethodKBGet, nodeclient.KBPutDocKind: // personad kb read commands and put-doc
 			if !n.localOwner(ctx, c) {
-				resp = kbPutDocSockReply{OK: false, Code: "unavailable", Error: asideScriptRefusal}
+				resp = kbCLISockReply{OK: false, Code: "unavailable", Error: asideScriptRefusal}
 				break
 			}
-			resp = n.handleKBPutDocCLI(ctx, req)
+			resp = n.handleKBCLI(ctx, req)
 		case "launcher.env": // personad launch <name>
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
 				p, ok := n.localGuestLauncherBootstrap(ctx, c, req.Name)
@@ -271,7 +277,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = assistantwire.MCPLocalToolsReply{MCPToolsReply: assistantwire.MCPToolsReply{Tools: []proto.Tool{}}, HideWorkSearch: true}
 				break
 			}
-			if req.MCPScope == nodeclient.MCPScopeAgyAgent && !n.authorizeAgyAgentMCP(c, peerLine, req, isDesktop) {
+			if req.MCPScope == nodeclient.MCPScopeAgyAgent && !n.authorizeAgyAgentMCP(ctx, c, peerLine, req, isDesktop) {
 				resp = assistantwire.MCPLocalToolsReply{MCPToolsReply: assistantwire.MCPToolsReply{Tools: []proto.Tool{}}, HideWorkSearch: true}
 				break
 			}
@@ -368,7 +374,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				}
 				res.ToolVisibility = nil // decision metadata stays between the manager and node
 				resp = assistantwire.MCPLocalToolsReply{
-					MCPToolsReply: res, Session: wireids.SessionID(session), HideWorkSearch: !visibility.Allows(assistantwire.MCPWorkSearchTool),
+					MCPToolsReply: res, Session: wireids.SessionID(session), HideWorkSearch: !visibility.Allows(assistantwire.MCPWorkSearchTool), Space: assistant && !guest && assistantSpace(callerCwd) != spaceMain,
 				}
 			}
 		case nodeclient.ReportSubmit:
@@ -405,7 +411,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				desktopAuth = n.authorizeDesktopCaller(ctx, peerLine, req, req.SessionID, "mcp")
 			}
 			if req.MCPScope == nodeclient.MCPScopeAgyAgent {
-				if !n.authorizeAgyAgentMCP(c, peerLine, req, desktopAuth.isDesktop) {
+				if !n.authorizeAgyAgentMCP(ctx, c, peerLine, req, desktopAuth.isDesktop) {
 					resp = proto.TextResult("Persona Agent tools are only available in Persona-started Antigravity CLI sessions.", true)
 					break
 				}
@@ -547,7 +553,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				}
 			}
 			tvOwner := n.captureToolViewOwner(viewSession)
-			if err := n.peer.Call(ctx, "mcp.call", params, &res); err != nil {
+			if err := n.resident.HandoverHold().CallAfterConnHold(ctx, &n.mgrEpoch, func() error { return n.peer.Call(ctx, "mcp.call", params, &res) }); err != nil {
 				res = proto.TextResult("Persona hub error: "+err.Error(), true)
 			}
 			if res.IsError && res.ErrorKind == toolschema.Outdated {

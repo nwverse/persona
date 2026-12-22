@@ -10,8 +10,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
-	larkgate "github.com/nwverse/persona/server/internal/larkgate"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	larkgate "github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
 // spaceMain is PERSONA_SPACE outside any space: the assistant's main conversations and the ones beside them.
@@ -128,7 +129,7 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 			for _, s := range g.Secret {
 				held[s] = true
 			}
-			for _, m := range gateAuthRef.FindAllStringSubmatch(g.Auth.Value, -1) {
+			for _, m := range nodekit.GateAuthRef.FindAllStringSubmatch(g.Auth.Value, -1) {
 				held[m[1]] = true
 			}
 			if g.Relay && g.SocketEnv != "" {
@@ -219,7 +220,7 @@ func (n *Node) assistantLarkEnvWithLease(cwd, session string, sessionScoped bool
 func removeLarkCLIWrapper(path string) { larkgate.RemoveLegacyLarkCLIWrapper(path) }
 
 // gateWrapperMark / legacyWrapperMark are defined with the shared wrapper rules
-// in larkgate_usage.go (W10-1d2) and re-exported from internal/larkgate.
+// in larkgate_usage.go (W10-1d2) and re-exported from internal/node/larkgate.
 
 var envName = lazyre.New(`^[A-Z_][A-Z0-9_]*$`)
 

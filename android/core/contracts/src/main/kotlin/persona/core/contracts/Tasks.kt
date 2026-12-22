@@ -1,6 +1,8 @@
 package persona.core.contracts
 
 import persona.core.contracts.generated.PendingCard
+import persona.core.contracts.generated.PlanPermissionReview
+import persona.core.contracts.generated.TaskPermissionPreview
 import persona.core.contracts.generated.TodoCardLink
 import java.time.Instant
 import java.time.LocalDate
@@ -17,6 +19,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
+import persona.core.contracts.generated.CollaborationRoleSlug
+import persona.core.contracts.generated.RolePipelineStageKind
+import persona.core.contracts.generated.RolePipelineSummary
 import persona.core.contracts.generated.TodoDecisionOption
 import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoBoardProjection
@@ -33,35 +38,9 @@ import persona.core.contracts.generated.TodoWait
 /** Hub hello capability announcing plan permission preview and partial start. */
 const val TASK_PLAN_PERMISSION_PREVIEW_FEATURE = "permissions.task-plan-preview"
 
-/** Server-resolved execution permission preview for one planned task before any worktree or session is created. */
-@Serializable
-data class TaskPermissionPreview(
-    val requested: String = "",
-    val effective: String = "",
-    val source: String = "",
-    val reason: String? = null,
-    val revision: String = "",
-    @SerialName("allowed_modes") val allowedModes: List<String> = emptyList(),
-    val machine: String = "",
-    @SerialName("role_id") val roleHandle: String? = null,
-    @SerialName("role") val roleLabel: String? = null,
-    val workspace: String = "",
-    val launcher: String = "",
-    val host: String? = null,
-    val agent: String = "",
-    val model: String? = null,
-) {
-    /** True when the hub reports a concrete revision and no blocking reason for this task. */
-    val isReady: Boolean get() = revision.isNotBlank() && reason.isNullOrBlank() && effective.isNotBlank()
-}
-
-/** Per-task permission previews returned by `POST /api/v1/task-plans/{id}/permission-preview`. */
-@Serializable
-data class PlanPermissionReview(
-    val permissions: List<TaskPermissionPreview> = emptyList(),
-    @SerialName("ready_count") val readyCount: Int = 0,
-    @SerialName("blocked_count") val blockedCount: Int = 0,
-)
+/** True when the hub reports a concrete revision and no blocking reason for this task. */
+val TaskPermissionPreview.isReady: Boolean
+    get() = revision.isNotBlank() && reason.isNullOrBlank() && effective.isNotBlank()
 
 @KeepGeneratedSerializer
 @Serializable(with = PlanTaskSerializer::class)
@@ -110,8 +89,8 @@ data class PlanTask(
 
 @Serializable
 data class PlanRolePipelineStage(
-    val kind: String? = null,
-    val role: String? = null,
+    val kind: RolePipelineStageKind? = null,
+    val role: CollaborationRoleSlug? = null,
 )
 
 @Serializable
@@ -406,6 +385,11 @@ data class Todo(
     /** Server-classified item kind (`"task"` or `"personal"` on GET /api/v1/todos, #26743); null on older hubs. */
     @SerialName("item_type") val itemType: String? = null,
     val prerequisites: List<TaskPrerequisite>? = null,
+    /** Compact role-orchestration pipeline summary (`role_pipeline`); null when absent or on older hubs. */
+    @SerialName("role_pipeline") val rolePipeline: RolePipelineSummary? = null,
+    /** Owning direction conversation (`direction_id`) and effective direction (`effective_direction_id`); null when unset. */
+    @SerialName("direction_id") val directionId: String? = null,
+    @SerialName("effective_direction_id") val effectiveDirectionId: String? = null,
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */

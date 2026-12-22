@@ -85,8 +85,8 @@ function strictQuietReceipt(res: Item): boolean {
 }
 
 const isPlainObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === "object" && !Array.isArray(v));
-const isClippedObj = (v: unknown): boolean => isPlainObj(v) && "zz_persona_clipped" in v;
-const isIncompleteTool = (it: Item) => it.stored?.complete === false || Boolean(it.full_size);
+export const isClippedObj = (v: unknown): boolean => isPlainObj(v) && "zz_persona_clipped" in v;
+export const isIncompleteTool = (it: Item) => it.stored?.complete === false || Boolean(it.full_size);
 const isDispatcherName = (name?: string) => name === "persona_call" || name === "persona_tool_call";
 export const isOwnerInjected = (inj: ReturnType<typeof injectedOf>): boolean =>
   inj?.level === "user" || inj?.state === "limit_continue" || inj?.state === "limit_fallback" || inj?.state === "wake";
@@ -323,6 +323,11 @@ function roundSignal(items: readonly Item[], results?: ReadonlyMap<string, Item>
       if (!result?.is_error) settled = true;
       continue;
     }
+    if (!strictDetach && name === "task_review" && isIncompleteTool(it)) return "owner";
+    // A task_review without a complete paired receipt is still live or has an unknowable verdict. The server treats
+    // every unpaired tool_use as a hard fold boundary (fold_background.go pairedToolUseIDs), so fail closed in both
+    // fold modes. This runs before the error-result skip so a truncated error receipt fails visible too (#36137).
+    if (name === "task_review" && (!result || isIncompleteTool(result))) return "owner";
     if (!strictDetach && result?.is_error) continue;
     if (name === "task_plan") {
       if (!result) return "owner";
@@ -338,15 +343,80 @@ function roundSignal(items: readonly Item[], results?: ReadonlyMap<string, Item>
     if (name === "supervision_finish") {
       if (input?.visibility === "user" || !result?.is_error && receiptOf(result ?? it)?.visibility === "user") return "owner";
     } else if (name === "task_review") {
-      if (strictDetach && (!input || isClippedObj(input) || taskReviewEscalatedToOwner(result))) return "owner";
-      if (input?.verdict === "needs_user") return "owner";
-      if (input?.verdict === "accepted" && (input?.user_check === true || (strictDetach ? !strictInternalReview(result) : receiptOf(result ?? it)?.background !== true))) return "owner";
-      if (strictDetach && (input?.verdict === "parked" || input?.verdict === "rework") && (!result || result.is_error || isIncompleteTool(result))) return "owner";
+      if (!input || isClippedObj(input)) return "owner";
+      if (input.verdict === "needs_user") return "owner";
+      if (input.verdict === "accepted") {
+        if (input.user_check === true) return "owner";
+        if (strictDetach && !strictInternalReview(result)) return "owner";
+      } else if (input.verdict === "parked" || input.verdict === "rework") {
+        if (taskReviewEscalatedToOwner(result)) return "owner";
+        if (strictDetach && result?.is_error) return "owner";
+      } else if (strictDetach && taskReviewEscalatedToOwner(result)) {
+        return "owner";
+      }
     } else if (name === "ask_escalate" && (strictDetach ? !strictInternalEscalate(result) : receiptOf(result ?? it)?.background !== true)) {
       return "owner";
     }
   }
   return settled ? "settled" : false;
+}
+
+/** Finished assistant prose for the owner: no progress narration, heartbeat, runtime placeholder or cut-off error. */
+function isFormalReplyText(it: Item): boolean {
+  if (it.role !== "assistant" || it.kind !== "text" || it.narration || it.codex_heartbeat_quiet || it.is_error || it.model_refusal) return false;
+  const text = it.text?.trim() ?? "";
+  if (!text || !it.full_size && /^(?:no response requested|[([]?no content[)\]]?)[.。!！ ]*$/i.test(text)) return false; // i18n-ignore: runtime placeholders
+  return !isCutOffReply(text);
+}
+
+/** The index of the round's closing formal reply, or -1 (server/internal/transcript/formal_reply.go lastFormalReply).
+ *  Later work displaces text written before it; the calls that only close a round do not. */
+export function lastFormalReply(items: readonly Item[]): number {
+  let reply = -1;
+  items.forEach((it, i) => {
+    if (isFormalReplyText(it)) reply = i;
+    else if (it.kind === "fold") reply = -1;
+    else if (it.kind === "tool_use") {
+      const { bareName } = readPersonaToolCall(it);
+      if (bareName !== "supervision_finish" && bareName !== "schedule_run_quiet") reply = -1;
+    }
+  });
+  return reply;
+}
+
+/** The index of the last call whose receipt recorded a silent finish, or -1: a no-op or downgraded receipt recorded none. */
+function silentFinishRecorded(items: readonly Item[], results?: ReadonlyMap<string, Item>): number {
+  return items.findLastIndex((it) => {
+    if (it.kind !== "tool_use" || readPersonaToolCall(it).bareName !== "supervision_finish") return false;
+    const res = pairedResult(it, results);
+    const receipt = res && !res.is_error ? receiptOf(res) : undefined;
+    return receipt?.visibility === "silent" && receipt.noop !== true && receipt.downgraded !== true;
+  });
+}
+
+/** Whether a round ends with a formal reply and did not explicitly close quietly: such a round stays on the main
+ *  timeline, whoever started it (#38608). */
+export function hasVisibleFormalReply(items: readonly Item[], results?: ReadonlyMap<string, Item>, ambiguous?: ReadonlySet<string>): boolean {
+  return lastFormalReply(items) >= 0 && silentFinishRecorded(items, results) < 0 && !quietScheduledRun(items, results, true, ambiguous);
+}
+
+/** Whether an automated input's round `next` continues the owner's turn `turn` (formal_reply.go continuesOwnerTurn):
+ *  the turn has called tools and has neither a closing record nor its final answer, so the answer in `next` is the
+ *  owner's. A round that closes quietly (a silent finish, or schedule_run_quiet) and writes nothing after it is a round
+ *  of its own. */
+export function continuesOwnerTurn(turn: readonly Item[], next: readonly Item[], results?: ReadonlyMap<string, Item>, ambiguous?: ReadonlySet<string>): boolean {
+  if (!turn.some((it) => it.kind === "tool_use") || lastFormalReply(turn) >= 0) return false;
+  const ids = new Set(turn.map((it) => it.id));
+  const closes = (it: Item) => {
+    if ((it.kind as string) !== "turn_duration") return false;
+    const input = (it as { turn_duration?: { user_item_id?: string } }).turn_duration?.user_item_id;
+    return !input || ids.has(input); // an earlier input can close after this one arrived
+  };
+  if (turn.some((it) => it.kind === "recap" || it.kind === "fold" || it.compact || terminalNotice(it, true) || closes(it))) return false;
+  const quiet = quietScheduledRun(next, results, true, ambiguous)
+    ? next.findLastIndex((it) => it.kind === "tool_use" && readPersonaToolCall(it).bareName === "schedule_run_quiet") : -1;
+  const closed = Math.max(silentFinishRecorded(next, results), quiet);
+  return closed < 0 || lastFormalReply(next) > closed;
 }
 
 export interface BackgroundRound {
@@ -486,15 +556,20 @@ export function backgroundFoldCategory(round: BackgroundRound, opts?: { leaderFo
   if (!items.length || ownerVisibleBackgroundRound(round, opts?.strictDetach)) return undefined;
   const sig = roundSignal(items, results, active, opts?.strictDetach, ambiguous);
   if (sig === "owner") return undefined;
+  // Detaching (#24004) is the owner's own choice to read routine conclusions in Background activity.
   if (opts?.strictDetach) return strictDetachCategory(round);
+  if (hasVisibleFormalReply(items, results, ambiguous)) return undefined;
   const input = items.find((it) => it.role === "user" && it.kind === "text"), injected = input ? injectedOf(input) : null;
   let cat: BackgroundFoldCategory | undefined;
   if (source?.kind === "supervision" || !source && injected?.state === "supervise") cat = "supervision";
   else if (source?.kind === "conversation") cat = "conversation";
-  else if (source?.kind === "patrol" || source?.kind === "followup") {
+  else if (source?.kind === "patrol") {
+    if (injected?.state !== "limit_continue" && injected?.state !== "limit_fallback" && injected?.state !== "wake") {
+      cat = "patrol";
+    }
+  } else if (source?.kind === "followup") {
     if (injected?.state !== "limit_continue" && injected?.state !== "limit_fallback" && injected?.state !== "wake"
-      && !(opts?.leaderFocused && source.kind === "followup" && !source.title?.trim())
-      && (opts?.leaderFocused || source.push === "asked" || quietScheduledRun(items, results))) {
+      && (Boolean(source.title?.trim()) || (Boolean(injected) && !opts?.leaderFocused))) {
       cat = "patrol";
     }
   } else if (source?.kind === "scheduled_task") cat = "scheduled_task";

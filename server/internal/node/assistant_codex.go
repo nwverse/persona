@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
@@ -51,6 +52,7 @@ type codexConn struct {
 	asks                map[string]context.CancelFunc // server request id → the phone question waiting for it
 	turnID              string                        // the turn running, "" when idle
 	endedTurnID         string                        // the turn that already completed; its late started is not a new turn
+	checklist           codexChecklist
 	boundaryHookHash    string
 	boundaryApprovals   map[string]codexBoundaryApproval
 	files               map[string][]string // fileChange item id → paths, for the approval card
@@ -63,6 +65,7 @@ type codexConn struct {
 	serviceTierRevision uint64
 	models              map[string]codexModelEfforts
 	loop                codexCompactionLoop // the running turn's compactions that made no room (#10278)
+	startup             mcpcatalog.CodexStartup
 }
 
 type codexReply struct {

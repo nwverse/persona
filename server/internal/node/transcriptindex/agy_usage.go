@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy/agyinput"
-	"github.com/nwverse/persona/server/internal/agentexec/agy/promptnotice"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/promptnotice"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -304,14 +304,17 @@ func BuildAgyHistoryToken(base, branch, native, rewrite, wakeRev string) string 
 	return tok
 }
 
-// MergeAgyModelWindows normalizes and merges positive model context windows into dst.
-func MergeAgyModelWindows(dst, src map[string]int) {
+// MergeAgyModelWindows normalizes and merges positive model context windows into dst, reporting whether any value changed.
+func MergeAgyModelWindows(dst, src map[string]int) bool {
+	changed := false
 	for id, w := range src {
 		key := strings.ToLower(strings.TrimSpace(id))
-		if key != "" && w > 0 {
+		if key != "" && w > 0 && dst[key] != w {
 			dst[key] = w
+			changed = true
 		}
 	}
+	return changed
 }
 
 // AgyFallbackModels collects distinct fallback model names from session row and state.

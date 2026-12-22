@@ -195,11 +195,16 @@ RATCHETS = (
             ["server/internal/archguard/testdata/assistant_root.txt"],
             ["go", "test", "-count=1", "-run", "^TestAssistantRootOnlyShrinks$", "./internal/archguard/"], cwd="server",
             env={"ASSISTANT_ROOT_UPDATE": "1"}, needs=("go",), parse=assistant_root_counts, partial=True),
-    *(Ratchet(f"{pkg}-root", f"source and test files and lines of the {pkg} root package",
+    *(Ratchet(f"{pkg}-root", f"source and test files and lines, plus helper-only testkit lines, of the {pkg} root package",
               [f"server/internal/archguard/testdata/{pkg}_root.txt"],
               ["go", "test", "-count=1", "-run", f"^TestRootPackageSizeOnlyShrinks$/^{pkg}$", "./internal/archguard/"],
               cwd="server", env={"ROOT_SIZE_UPDATE": "1"}, needs=("go",), parse=key_counts, partial=True)
       for pkg in ("hub", "node")),
+    Ratchet("assistant-hub-globals", "Hub struct fields, assistant/hub mutable package globals and assistant "
+            "helper-only testkit lines",
+            ["server/internal/archguard/testdata/assistant_hub_globals.txt"],
+            ["go", "test", "-count=1", "-run", "^TestAssistantHubGlobalsOnlyShrinks$", "./internal/archguard/"],
+            cwd="server", env={"ASSISTANT_HUB_GLOBALS_UPDATE": "1"}, needs=("go",), parse=key_counts, partial=True),
     Ratchet("assistant-host-width", "methods each assistant component's Host interface declares, and the platform's "
             "own interfaces", ["server/internal/archguard/testdata/assistant_host_width.txt"],
             ["go", "test", "-count=1", "-run", "^TestAssistantHostWidthOnlyShrinks$", "./internal/archguard/"],

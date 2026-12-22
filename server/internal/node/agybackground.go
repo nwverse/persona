@@ -5,14 +5,14 @@ import (
 	"os"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Antigravity background-task reconciliation. The pure step→task state machine
 // (reconcile, restart/inventory/status/subagent rules, timer parsing, log-path
-// validation) lives in agentexec/agy. This file keeps the Node-coupled companion
+// validation) lives in node/agentexec/agy. This file keeps the Node-coupled companion
 // row decoding, runtime registry read and transcript-log projection, plus thin
 // aliases so the root call sites and white-box tests keep their names.
 
@@ -24,18 +24,11 @@ const (
 // agyBackgroundTasks is the reconciled background state owned by the leaf.
 type agyBackgroundTasks = agy.BackgroundTasks
 
-func agyBackground(steps []agyStep, conversation, dir string, brain *os.Root) agyBackgroundTasks {
-	return agy.Background(steps, conversation, dir, brain)
-}
-
 func agyBackgroundAt(steps []agyStep, conversation, dir string, brain *os.Root, now time.Time) agyBackgroundTasks {
 	return agy.BackgroundAt(steps, conversation, dir, brain, now)
 }
 
 func agyStopped(status string) bool { return agy.BackgroundStopped(status) }
-
-func agyTaskEndIn(content string) []string     { return agy.TaskEndIn(content) }
-func agyTaskMessageIn(content string) []string { return agy.TaskMessageIn(content) }
 
 // agyRowExtras is what the Antigravity companion says on its rows beyond what the apps see.
 type agyRowExtras struct {
@@ -51,49 +44,11 @@ type agyRowExtras struct {
 
 // agyRowExtrasFrom reads the companion-specific fields of a runtime.sessions push.
 func agyRowExtrasFrom(params json.RawMessage) agyRowExtras {
-	var push struct {
-		Sessions []struct {
-			ID        string                 `json:"session_id"`
-			Tasks     []proto.BackgroundTask `json:"agy_pane_background"`
-			Native    bool                   `json:"agy_native"`
-			ACPActive *bool                  `json:"agy_acp_active"`
-			ACPPID    int                    `json:"agy_acp_pid"`
-		} `json:"sessions"`
-	}
-	if json.Unmarshal(params, &push) != nil {
-		return agyRowExtras{}
-	}
-	var x agyRowExtras
-	for _, row := range push.Sessions {
-		if !runtimeIDRe.MatchString(row.ID) {
-			continue
-		}
-		if len(row.Tasks) > 0 {
-			if x.background == nil {
-				x.background = make(map[string][]proto.BackgroundTask)
-			}
-			x.background[row.ID] = runtimeBackground(row.Tasks, maxRuntimeBackground, true)
-		}
-		if row.ACPPID > 0 {
-			if x.acpPIDs == nil {
-				x.acpPIDs = make(map[string]int)
-			}
-			x.acpPIDs[row.ID] = row.ACPPID
-		}
-		if row.ACPActive != nil {
-			if x.acpActive == nil {
-				x.acpActive = make(map[string]bool)
-			}
-			x.acpActive[row.ID] = *row.ACPActive
-		}
-		if row.Native {
-			if x.native == nil {
-				x.native = make(map[string]bool)
-			}
-			x.native[row.ID] = true
-		}
-	}
-	return x
+	var rows agyRowExtras
+	rows.background, rows.native, rows.acpActive, rows.acpPIDs = agysubagent.DecodeCompanionRows(params, runtimeIDRe.MatchString, func(tasks []proto.BackgroundTask) []proto.BackgroundTask {
+		return runtimeBackground(tasks, maxRuntimeBackground, true)
+	})
+	return rows
 }
 
 // agyPaneRuntimeRow reads the companion row and its pane inventory from the same list update.
@@ -127,11 +82,6 @@ func (n *Node) agyRuntimeTaskLogs(s *proto.Session, conversation string, pass *c
 	agysubagent.AttachBackgroundMetadata(s, meta.background.Running(), meta.background.Ended())
 	n.setAgyBackgroundWait(s, conversation, meta.background, time.Now())
 }
-
-var (
-	agyTaskEnd     = agy.TaskEndRe
-	agyTaskMessage = agy.TaskMessageRe
-)
 
 const agyTimerExpiryGrace = agy.TimerExpiryGrace
 

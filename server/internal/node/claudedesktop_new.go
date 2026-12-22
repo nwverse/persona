@@ -11,14 +11,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 // Claude Desktop new-session orchestration (docs/integrations/claude-integration.md
 // "New sessions in the desktop app", #5480) is sunk behind desktop.DesktopNewPort
-// in agentexec/claude/desktop/startflow.go. This file keeps the launcher/terminal
+// in node/agentexec/claude/desktop/startflow.go. This file keeps the launcher/terminal
 // routing, the test-overridable knobs and the thin node adapter. The four-step
 // protocol (CLI seed -> mode stamp -> app import -> first message) is documented
 // with the orchestrator there.
@@ -153,24 +153,6 @@ func (n *Node) resumeDesktopSession(ctx context.Context, p runtimeStartParams) (
 	return n.desktopNewFlow().ResumeSession(ctx, newDesktopRequest(p))
 }
 
-// The verified resume protocol imports a transcript by id; it has no verified native environment selector.
-// Refuse explicit environment selections before any seed, import, or send instead of silently changing projects.
-func claudeDesktopProjectSelectionError(projectID string) error {
-	code, message := desktop.DesktopNewProjectSelectionIssue(projectID)
-	if code == "" {
-		return nil
-	}
-	return refusal(code, message, nil)
-}
-
-func (n *Node) checkClaudeDesktopProject(projectID, cwd string) error {
-	code, message, bad := desktop.DesktopNewCheckProject(projectID, cwd, n.home, realPath)
-	if !bad {
-		return nil
-	}
-	return refusal(code, message, nil)
-}
-
 // awaitDesktopImport waits for the app's index to list session id.
 func (n *Node) awaitDesktopImport(ctx context.Context, id string) bool {
 	return n.desktopNewFlow().AwaitImport(ctx, id)
@@ -186,7 +168,7 @@ func (n *Node) desktopPlanReady(id string) bool {
 func desktopStartMode(mode string) string { return desktop.StartMode(mode) }
 
 // stampDesktopMode writes mode as the permissionMode of the user lines of the transcript at path that name none. The
-// byte transform lives in agentexec/claude/desktop; the node supplies its atomic writer.
+// byte transform lives in node/agentexec/claude/desktop; the node supplies its atomic writer.
 func stampDesktopMode(path, mode string) error {
 	return desktop.StampMode(path, mode, writeFileAtomic)
 }

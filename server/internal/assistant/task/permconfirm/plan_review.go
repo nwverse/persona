@@ -59,6 +59,7 @@ func BuildPlanReview[T any](
 		reservedIDs[i] = reservedIDOf(task)
 		reuseIDs[i] = reuseIDOf(task)
 		if isSkipped(task) || (started && !isDeferred(task)) || skip[i] {
+			out.review.Permissions[i] = assistantwire.TaskPermissionPreview{AllowedModes: []string{}}
 			continue
 		}
 		preview, stage, err := reviewOne(i, task)
@@ -71,9 +72,17 @@ func BuildPlanReview[T any](
 			}
 			out.initialStages[i] = *stage
 		}
+		if preview.AllowedModes == nil {
+			preview.AllowedModes = []string{}
+		}
 		out.review.Permissions[i] = preview
 	}
 	out.review.ReadyCount, out.review.BlockedCount = BlockDependents(out.review.Permissions, afters, partOfs, reservedIDs, reuseIDs)
+	for i := range out.review.Permissions { // the server says why a row is unverified and which the owner may confirm
+		p := &out.review.Permissions[i]
+		p.UnverifiedCause = unverifiedCause(*p)
+		p.OwnerConfirmable = OwnerConfirmable(*p)
+	}
 	return out, nil
 }
 

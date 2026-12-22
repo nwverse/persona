@@ -7,9 +7,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
-	"github.com/nwverse/persona/server/internal/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -18,7 +18,7 @@ import (
 
 // Outside/bg Claude sessions (background daemons, the desktop app, and cli
 // claudes in terminals no engine owns) are classified, projected and delivered
-// by agentexec/claude.BgFlow behind the BgHost port. The placement rationale
+// by node/agentexec/claude.BgFlow behind the BgHost port. The placement rationale
 // lives with that type. This file keeps the exact node signatures white-box
 // tests and callers depend on, the bgw9bPort adapter, and the rpc/map effects.
 
@@ -35,7 +35,7 @@ var claudeBgStatus = map[string]string{
 }
 
 // parkedClaudeSessions are the sessions only parked claudes have open, each with the background job it went to. The
-// selection state machine lives in agentexec/claude (ParkedSessions); this adapts the node process registry and keeps
+// selection state machine lives in node/agentexec/claude (ParkedSessions); this adapts the node process registry and keeps
 // the node parkedJob shape the placement code reads.
 func parkedClaudeSessions(procs []claudeProc) map[string]parkedJob {
 	in := make([]claude.ParkedProcess, 0, len(procs))
@@ -168,7 +168,10 @@ func (a bgw9bPort) ReadSettingsMode(f, cwd, home string) (string, string, error)
 }
 
 func (a bgw9bPort) LiveClaudes() []claude.BgProc {
-	ps := a.n.liveClaudes()
+	return bgw9bProcs(a.n.liveClaudesIn(a.pass))
+}
+
+func bgw9bProcs(ps []claudeProc) []claude.BgProc {
 	out := make([]claude.BgProc, len(ps))
 	for i, c := range ps {
 		out[i] = bgw9bToProc(c)
@@ -459,15 +462,7 @@ func (n *Node) claudeInPane(c claudeProc) bool {
 
 // claudeSessions lists live claudes outside Persona's panes that are not in seen.
 func (n *Node) claudeSessions(procs []claudeProc, seen map[string]bool, livePanes map[string]bool) []proto.Session {
-	return n.claudeSessionsIn(procs, seen, livePanes, nil)
-}
-
-func (n *Node) claudeSessionsIn(procs []claudeProc, seen map[string]bool, livePanes map[string]bool, pass *codexListPass) []proto.Session {
-	bg := make([]claude.BgProc, len(procs))
-	for i, c := range procs {
-		bg[i] = bgw9bToProc(c)
-	}
-	return claude.NewBgFlow(bgw9bPort{n: n, pass: pass}).SessionsIn(bg, seen, livePanes, outsidePaneGrace, paneClaudeForget)
+	return claude.NewBgFlow(bgw9bPort{n: n}).SessionsIn(bgw9bProcs(procs), nil, seen, livePanes, outsidePaneGrace, paneClaudeForget)
 }
 
 // outsideCapabilities: read always; send when its peer inbox is usable.

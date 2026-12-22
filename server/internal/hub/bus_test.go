@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -245,6 +244,8 @@ func TestBusHello(t *testing.T) {
 		}}
 	// Push grading is on unless the owner switched it off (#22529): the hello carries the switch and effective rules.
 	want.Hello.QuietPush, want.Hello.PushGradingCards, want.Hello.PushGrading = h.pushGradingForHello(t.Context(), assistantwire.AssistantID)
+	// The hub's public_url as it runs now, for the managers' task and conversation links (#36118).
+	want.Hello.PublicURL = strings.TrimRight(strings.TrimSpace(h.cfg.PublicURL), "/")
 	requireThat(t, want.Hello.QuietPush && want.Hello.PushGradingCards != nil, "a hub that never saved the switch should say push grading is on: %+v", want.Hello)
 	requireThat(t, jsonEqual(reply, want), "hello answer %+v, want %+v", reply, want)
 	roster := h.busRoster()
@@ -563,28 +564,11 @@ func receiveWithin[T any](t *testing.T, ch <-chan T, limit time.Duration, what s
 }
 
 func wantDialError(t *testing.T, ctx context.Context, address, token string, want error) {
-	t.Helper()
-	conn, err := bus.Dial(ctx, address, token, nil)
-	if conn != nil {
-		defer conn.CloseNow()
-	}
-	requireThat(t, errors.Is(err, want), "bus dial: %v, want %v", err, want)
+	upgradetest.WantDialError(t, ctx, address, token, want)
 }
 
 func testRPCPair(t *testing.T, onHub, onRemote rpc.Handler, remoteEvent rpc.EventHandler) (*rpc.Peer, *rpc.Peer) {
-	t.Helper()
-	near, far := net.Pipe()
-	hub, remote := rpc.New("h", near), rpc.New("r", far)
-	hub.OnRequest, remote.OnRequest, remote.OnEvent = onHub, onRemote, remoteEvent
-	var workers sync.WaitGroup
-	workers.Go(func() { _ = hub.Serve(t.Context(), near) })
-	workers.Go(func() { _ = remote.Serve(t.Context(), far) })
-	t.Cleanup(func() {
-		near.Close()
-		far.Close()
-		workers.Wait()
-	})
-	return hub, remote
+	return upgradetest.TestRPCPair(t, onHub, onRemote, remoteEvent)
 }
 
 // resultError discards a return value when a test checks only the operation's failure.

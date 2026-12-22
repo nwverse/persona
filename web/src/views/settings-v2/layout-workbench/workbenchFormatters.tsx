@@ -1,6 +1,7 @@
 // Pure display formatters and thumbnail micro-component for the Interface Layout workbench (#28869 Phase 10-5).
 import { formatLocale, t } from "../../../i18n";
 import type { UIPlacementVisibility } from "../../../lib/ui-placements-wire";
+import { MESSAGE_BACKGROUND_ACTIVITY } from "../../chat/message-process-blocks-placements";
 import type {
   WorkbenchItemDef,
   WorkbenchManagementLink,
@@ -16,6 +17,31 @@ export const SAVED_PROMPTS_MANAGEMENT_LINK: WorkbenchManagementLink = {
   route: { category: "skills", anchor: "saved-prompts" },
   assistantScoped: true,
 };
+
+const NAV_PAGE_DESC_KEYS: Readonly<Record<string, string>> = {
+  home: "settings-ui-layout.nav_page_desc_home",
+  inbox: "settings-ui-layout.nav_page_desc_inbox",
+  messages: "settings-ui-layout.nav_page_desc_messages",
+  starred: "settings-ui-layout.nav_page_desc_starred",
+  "workspace-board": "settings-ui-layout.nav_page_desc_workspace_board",
+  todos: "settings-ui-layout.nav_page_desc_todos",
+  tasks: "settings-ui-layout.nav_page_desc_tasks",
+  "personal-todos": "settings-ui-layout.nav_page_desc_personal_todos",
+  routines: "settings-ui-layout.nav_page_desc_routines",
+  kb: "settings-ui-layout.nav_page_desc_kb",
+  machines: "settings-ui-layout.nav_page_desc_machines",
+  "review-center": "settings-ui-layout.nav_page_desc_review_center",
+  published: "settings-ui-layout.nav_page_desc_published",
+  settings: "settings-ui-layout.nav_page_desc_settings",
+  health: "settings-ui-layout.nav_page_desc_health",
+  meetings: "settings-ui-layout.nav_page_desc_meetings",
+  mail: "settings-ui-layout.nav_page_desc_mail",
+  "weekly-review": "settings-ui-layout.nav_page_desc_weekly_review",
+};
+
+export function navPageDescriptionFor(pageKey: string): string {
+  return t(NAV_PAGE_DESC_KEYS[pageKey] ?? "settings-ui-layout.nav_page_desc_extension");
+}
 
 export function historyReasonLabel(reason: LayoutSnapshotReason): string {
   switch (reason) {
@@ -93,12 +119,20 @@ export function formatHistorySummary(entry: LayoutHistoryEntry): string {
 }
 
 export function visibilityModesFor(region: WorkbenchRegionDef, item?: WorkbenchItemDef): readonly UIPlacementVisibility[] {
+  if (item?.id === MESSAGE_BACKGROUND_ACTIVITY) return ["hidden", "pinned"];
   if (item?.menuOnly) return ["more", "hidden"];
   if (region.containerKind === "ordered_with_more") return ["pinned", "more", "hidden"];
   return ["pinned", "hidden"];
 }
 
-export function visibilityLabelFor(region: WorkbenchRegionDef, mode: UIPlacementVisibility): string {
+export function visibilityLabelFor(region: WorkbenchRegionDef, mode: UIPlacementVisibility, itemId?: string): string {
+  if (itemId === MESSAGE_BACKGROUND_ACTIVITY) {
+    return t(
+      mode === "pinned"
+        ? "settings-ui-layout.vis_background_pinned"
+        : "settings-ui-layout.vis_background_hidden",
+    );
+  }
   if (region.id === "core/navigation.mobile-tab-bar") {
     return t(mode === "pinned" ? "settings-ui-layout.vis_tab_pinned" : "settings-ui-layout.vis_tab_hidden");
   }

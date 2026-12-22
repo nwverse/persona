@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -17,7 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
+	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
 
 type launchAttemptedKey struct{}
@@ -27,7 +30,7 @@ var startAutoRetryBackoff = []time.Duration{15 * time.Second, 45 * time.Second, 
 const startAutoRetryReasonsKept = 5
 
 func autoRetryableStart(err error) bool {
-	if err == nil {
+	if err == nil || workflowbudget.IsPaused(err) || stoploss.IsBlocked(err) {
 		return false
 	}
 	wsCode, wsReason := "", ""
@@ -189,7 +192,10 @@ func (s *Service) reconcileKeyedOutcome(ctx context.Context, t *PlanTask, fallba
 		},
 		func(session string) (string, string, error) {
 			if sess, ok := s.session(ctx, t.startAttempt.Machine, session); ok {
-				t.startedAgent = sess.Agent
+				if err := s.checkStartedPermission(ctx, t, t.startAttempt.Machine, sess, true); err != nil {
+					return t.startAttempt.Machine, session, err
+				}
+				t.startedAgent, t.NativePermission = sess.Agent, sess.PermissionMode
 			}
 			if adoptPlacement {
 				return s.adoptReconciled(ctx, t, t.startAttempt.Machine, session)
@@ -232,7 +238,7 @@ func (s *Service) autoRetryStart(ctx context.Context, t *PlanTask, retry bool, m
 				func(m, session string) (string, string, error) { return s.adoptReconciled(rctx, t, m, session) })
 		},
 		func() (context.Context, context.CancelFunc) {
-			return context.WithTimeout(context.WithoutCancel(ctx), t.planStartTimeout())
+			return context.WithTimeout(managerhost.WithAgentStartTime(context.WithoutCancel(ctx), time.Now().UTC()), t.planStartTimeout())
 		},
 		func(rctx context.Context) (string, string, bool, error) {
 			prev := t.launchAttempted
@@ -327,7 +333,7 @@ func (s *Service) startAttemptSuperseded(ctx context.Context, planID string, i i
 		return false
 	}
 	if p, err := s.loadPlan(ctx, planID); err != nil {
-		return errors.Is(err, db.ErrTaskPlanNotFound) && t.startAttempt != nil
+		return errors.Is(err, errPlanNotFound) && t.startAttempt != nil
 	} else {
 		return i < 0 || i >= len(p.Tasks) || !sameStartSettlement(p.Tasks[i], t)
 	}

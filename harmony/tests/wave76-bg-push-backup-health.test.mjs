@@ -62,17 +62,20 @@ const moduleMap = new Map([
         if (s.liveStartErr) throw s.liveStartErr;
         s.liveStarted.push(structuredClone(view));
         s.liveViews.set(view.id, structuredClone(view));
+        return { resultCode: 0 };
       },
       async updateLiveView(view) {
         if (s.liveUpdateHook) await s.liveUpdateHook(view);
         if (s.liveUpdateErr) throw s.liveUpdateErr;
         s.liveUpdated.push(structuredClone(view));
         s.liveViews.set(view.id, structuredClone(view));
+        return { resultCode: 0 };
       },
       async stopLiveView(view) {
         if (s.liveStopErr) throw s.liveStopErr;
         s.liveStopped.push(structuredClone(view));
         s.liveViews.delete(view.id);
+        return { resultCode: 0 };
       }
     };
   `],
@@ -98,9 +101,11 @@ const moduleMap = new Map([
     const s = globalThis.__w76;
     export class WorkSchedulerExtensionAbility {}
     export const workScheduler = {
-      NetworkType: { NETWORK_TYPE_ANY: 0 },
+      NetworkType: { NETWORK_TYPE_ANY: 0, NETWORK_TYPE_WIFI: 2 },
+      ChargingType: { CHARGING_PLUGGED_ANY: 0 },
       BatteryStatus: { BATTERY_STATUS_LOW: 0, BATTERY_STATUS_OKAY: 1, BATTERY_STATUS_LOW_OR_OKAY: 2 },
       StorageRequest: { STORAGE_LEVEL_LOW: 0, STORAGE_LEVEL_OKAY: 1, STORAGE_LEVEL_LOW_OR_OKAY: 2 },
+      async obtainAllWorks() { return s.workStarted; },
       startWork(info) { s.workStarted.push(structuredClone(info)); },
       stopWork(info, cancel) { s.workStopped.push({ info: structuredClone(info), cancel }); },
       stopAndClearWorks() { s.workStopped.push({ clearAll: true }); }
@@ -202,8 +207,14 @@ const moduleMap = new Map([
       async getPreferences(_ctx, name) {
         const m = getMap(name);
         return {
+          getSync(k, def) { return m.has(k) ? m.get(k) : def; },
           async get(k, def) { return m.has(k) ? m.get(k) : def; },
+          putSync(k, v) { m.set(k, v); },
           async put(k, v) { m.set(k, v); },
+          getAllSync() {
+            if (s.prefGetAllErrStores.has(name)) throw new Error('pref_read_err');
+            return Object.fromEntries(m.entries());
+          },
           async getAll() {
             if (s.prefGetAllErrStores.has(name)) throw new Error('pref_read_err');
             return Object.fromEntries(m.entries());
@@ -361,6 +372,7 @@ const {
 } = await import('../entry/src/main/ets/core/FleetLiveState.ts');
 const { NativeLiveView } = await import('../entry/src/main/ets/platform/NativeLiveView.ets');
 const {
+  WIDGET_FORM_LIMIT,
   WIDGET_MAX_UPCOMING_MEETINGS,
   WIDGET_STORE_CARDS_KEY,
   WIDGET_STORE_FORM_DIMS_KEY,
@@ -858,6 +870,39 @@ test('WidgetCards suppresses secrets, reserves nearest future meeting, and rolls
 // ---------------------------------------------------------------------------
 // 2. WorkScheduler 2.0
 // ---------------------------------------------------------------------------
+test('WorkScheduler bounds form metadata on delivery and permanent-error pruning', async () => {
+  resetW76();
+  const ctx = { applicationInfo: { name: 'com.example.persona.harmony' } };
+  const dims = { gone: '2*2', 'bad key': '4*4', invalid: 'bogus' };
+  const names = { gone: 'QuickRecordWidget', 'bad key': 'QuickRecordWidget', invalid: 'bogus' };
+  for (let i = 0; i < WIDGET_FORM_LIMIT; i++) {
+    dims[`form${i}`] = '4*4';
+    names[`form${i}`] = 'QuickRecordWidget';
+  }
+  const overflow = `form${WIDGET_FORM_LIMIT - 1}`;
+  await widgetSharedStore.putMany(ctx, {
+    [WIDGET_STORE_CARDS_KEY]: serializeWidgetCardsSnapshot(buildWidgetCardsSnapshot({ profileId: 'hub' })),
+    [WIDGET_STORE_FORM_IDS_KEY]: JSON.stringify(['gone', overflow]),
+    [WIDGET_STORE_FORM_DIMS_KEY]: JSON.stringify(dims),
+    [WIDGET_STORE_FORM_NAMES_KEY]: JSON.stringify(names)
+  });
+  w76.formErrorsById.set('gone', { code: 16501001 });
+  const ability = new PersonaWorkSchedulerAbility();
+  ability.context = ctx;
+  assert.equal(await ability.runBackgroundMaintenance(), 1);
+  assert.equal(w76.formUpdates[0].data.dimension, '2*4');
+  assert.equal(w76.formUpdates[0].data.recordingElapsedMs, undefined);
+  const wal = w76.walTables.get(WIDGET_SHARED_DB_NAME);
+  for (const key of [WIDGET_STORE_FORM_DIMS_KEY, WIDGET_STORE_FORM_NAMES_KEY]) {
+    const record = JSON.parse(wal.get(key));
+    assert.ok(Object.keys(record).length <= WIDGET_FORM_LIMIT);
+    for (const id of ['gone', 'bad key', overflow]) assert.equal(record[id], undefined);
+    assert.ok(record.form0);
+  }
+  assert.equal(JSON.parse(wal.get(WIDGET_STORE_FORM_DIMS_KEY)).invalid, undefined);
+  assert.equal(JSON.parse(wal.get(WIDGET_STORE_FORM_NAMES_KEY)).invalid, 'PersonaWidgetCard');
+});
+
 test('WorkScheduler 2.0 enforces truncated scan safety, occurrence rollover, cancel-safe adaptive scheduling & real stop/restart race', async () => {
   resetW76();
   const ctx = { applicationInfo: { name: 'com.example.persona.harmony' } };
@@ -1351,6 +1396,26 @@ test('PushKit 2.0 enforces shared query/fragment rules, oversized drop, owner-sc
     rejectADispatch(new Error('stale_cleared_dispatch'));
     await advanceBy(3_000);
     assert.equal(coord.hasPendingFor(hubA), false, 'stale rejection must not charge replacement entry after clearOwner');
+
+    // Wave 76 P3-R5-01: Same-owner foreground reset during a SUCCEEDING in-flight refresh causes 0 redundant refreshes
+    await advanceBy(3_000);
+    let resolveNoDup;
+    let noDupCount = 0;
+    host.runRefresh = async () => {
+      noDupCount++;
+      await new Promise((r) => { resolveNoDup = r; });
+      return true;
+    };
+    curOwner = hubA;
+    coord.enqueue('meetings', host, hubA);
+    await advanceBy(0);
+    assert.equal(noDupCount, 1);
+    coord.flush(host, true);
+    resolveNoDup();
+    await advanceBy(10_000);
+    assert.equal(noDupCount, 1, 'succeeding in-flight refresh must consume entry with 0 redundant refresh');
+    assert.equal(coord.hasPendingFor(hubA), false);
+    host.runRefresh = origRunRefresh;
   });
 });
 
@@ -1453,7 +1518,7 @@ test('BackupMigrationPolicy & EntryBackupAbility verify config, real versionCode
   assert.equal(w76.prefStores.get('persona_dictation')?.get('lastLocale'), '中文-简体');
   assert.equal(w76.prefStores.has('persona_health_kit_sync'), false);
 
-  // Oversized manifest reports manifest_too_large; partial flush reports partial_restore
+  // Oversized manifest reports manifest_too_large; persistent flush failure prevents durable rollback
   w76.fsFiles.set(manifestPath, 'x'.repeat(BACKUP_MANIFEST_MAX_BYTES + 10));
   assert.equal(JSON.parse(await backupAbility.onRestoreEx({ code: 150 }, ''))[0].errorInfo, 'manifest_too_large');
   w76.fsFiles.set(manifestPath, JSON.stringify({
@@ -1461,7 +1526,7 @@ test('BackupMigrationPolicy & EntryBackupAbility verify config, real versionCode
     stores: { persona_phone_text_size: { choice: 'large' }, persona_inbox: { grouping: 'time' } }
   }));
   w76.prefFlushErrStores.add('persona_inbox');
-  assert.equal(JSON.parse(await backupAbility.onRestoreEx({ code: 150 }, ''))[0].errorInfo, 'partial_restore');
+  assert.equal(JSON.parse(await backupAbility.onRestoreEx({ code: 150 }, ''))[0].errorInfo, 'restore_rollback_failed');
   await backupAbility.onRelease(1);
 });
 
@@ -1565,6 +1630,28 @@ test('HealthKitBridge & NativeHealthSync enforce deletion fence, cold-restart sk
   assert.equal(warmSnap.asOfMs, 300_000, 'warm-cache skew repair must NOT regress newer concurrent ordinary save');
   assert.equal(warmSnap.rows['1970-01-01'].steps, 9000, 'newer concurrent ordinary metrics must survive');
 
+  // Wave 76 P3-R5-02: Same-timestamp concurrent ordinary save (asOfMs unchanged at 200_000) MUST still block skew repair via scopeWriteRev
+  w76.healthDailySamples = [{ startTime: 100_000, fields: { step: 1000 } }];
+  await nativeHealthSync.saveSummarySnapshot(backing, { asOfMs: 200_000, windowDays: 90, metrics: ['steps'], rows: { '1970-01-01': { steps: 5000 } } }, 'hub-same-ts-rev');
+  let sameTsEntered;
+  const sameTsEnteredP = new Promise((r) => { sameTsEntered = r; });
+  let releaseSameTs;
+  const releaseSameTsP = new Promise((r) => { releaseSameTs = r; });
+  w76.healthReadHook = async () => {
+    w76.healthReadHook = null;
+    sameTsEntered();
+    await releaseSameTsP;
+    return [{ startTime: 100_000, fields: { step: 1000 } }];
+  };
+  const sameTsRefreshP = nativeHealthSync.refreshLockedSnapshotIfStale({}, backing, 100_000, 'hub-same-ts-rev');
+  await sameTsEnteredP;
+  await nativeHealthSync.saveSummarySnapshot(backing, { asOfMs: 200_000, windowDays: 90, metrics: ['steps'], rows: { '1970-01-01': { steps: 9000 } } }, 'hub-same-ts-rev');
+  releaseSameTs();
+  await sameTsRefreshP;
+  const sameTsSnap = await nativeHealthSync.loadSummarySnapshot(backing, 'hub-same-ts-rev');
+  assert.equal(sameTsSnap.asOfMs, 200_000, 'same-timestamp revision mismatch must block skew repair');
+  assert.equal(sameTsSnap.rows['1970-01-01'].steps, 9000, 'same-timestamp ordinary update must survive');
+
   // Legitimate warm-cache clock-skew repair (no concurrent save) still repairs
   w76.healthDailySamples = [{ startTime: 1_790_000_000_000, fields: { step: 2222, calorie: 100_000 } }];
   await nativeHealthSync.saveSummarySnapshot(backing, { asOfMs: 2_000_000_000_000, windowDays: 90, metrics: ['steps'], rows: {} }, 'hub-warm-ok');
@@ -1653,4 +1740,108 @@ test('HealthKitBridge & NativeHealthSync enforce deletion fence, cold-restart sk
   await nativeHealthSync.clearScopeData(backing, 'hub-w');
   assert.deepEqual(await nativeHealthSync.loadWatchedTypes(backing, 'hub-w'), []);
   assert.equal(await nativeHealthSync.loadWatchedSampleSnapshot(backing, 'hr', 'hub-w'), undefined);
+});
+
+test('PushInvalidationCoordinator fences dispose/clearOwner races and containsSensitivePushSecret decodes around literal percent signs', async () => {
+  // 1. Literal '%' in notification text must not abort percent-decoding of secrets in the same string
+  assert.equal(
+    containsSensitivePushSecret('Upload 95% complete: https://hub.example/dl?token%3Dsecret_tok_987654321'),
+    true,
+    'percent-encoded query token after literal percent must still be detected'
+  );
+  assert.equal(
+    sanitizePushDisplayText('100% done: %42%65%61%72%65%72%20supersecret12345', 'Safe Body', 120),
+    'Safe Body',
+    'percent-encoded Bearer token after literal percent must be redacted'
+  );
+  assert.equal(
+    containsSensitivePushSecret('Progress 95% complete: ?token%253Ddouble_encoded_secret_9876'),
+    true,
+    'double-encoded token after literal percent must still be detected'
+  );
+
+  // 2. dispose() before queued microtask runs must suppress host.runRefresh()
+  await withFakeTimers(100_000, async ({ getNow, advanceBy }) => {
+    const ownerA = { profile: 'hub-a', manager: 'mgr-a' };
+    let active = true;
+    const calls = [];
+    const coord = new PushInvalidationCoordinator(3_000);
+    const host = {
+      isActive: () => active,
+      isReady: () => true,
+      currentOwner: () => ownerA,
+      nowMs: () => getNow(),
+      scheduleTimer: (cb, d) => globalThis.setTimeout(cb, d),
+      cancelTimer: (h) => globalThis.clearTimeout(h),
+      runRefresh: async (scope, owner) => {
+        calls.push({ scope, owner });
+        return true;
+      }
+    };
+    coord.enqueue('meetings', host, ownerA);
+    active = false;
+    coord.dispose(host);
+    await advanceBy(0);
+    assert.equal(calls.length, 0, 'dispose() before microtask must not dispatch runRefresh');
+
+    // 3. clearOwner() before queued microtask runs must suppress runRefresh even if currentOwner() has not switched yet
+    active = true;
+    await advanceBy(3_000);
+    coord.enqueue('inbox', host, ownerA);
+    coord.clearOwner('hub-a');
+    await advanceBy(0);
+    assert.equal(calls.length, 0, 'clearOwner() before microtask must not dispatch runRefresh for forgotten hub');
+  });
+
+  // 4. Stale pre-dispose in-flight settlement must not clobber single-flight lock or trigger concurrent runRefresh
+  await withFakeTimers(200_000, async ({ getNow, advanceBy }) => {
+    const ownerA = { profile: 'hub-a', manager: 'mgr-a' };
+    const coord = new PushInvalidationCoordinator(3_000);
+    const resolvers = [];
+    let activeCount = 0;
+    let maxConcurrent = 0;
+    const host = {
+      isActive: () => true,
+      isReady: () => true,
+      currentOwner: () => ownerA,
+      nowMs: () => getNow(),
+      scheduleTimer: (cb, d) => globalThis.setTimeout(cb, d),
+      cancelTimer: (h) => globalThis.clearTimeout(h),
+      runRefresh: async () => {
+        activeCount++;
+        if (activeCount > maxConcurrent) maxConcurrent = activeCount;
+        await new Promise((resolve) => { resolvers.push(resolve); });
+        activeCount--;
+        return true;
+      }
+    };
+    // Run 1 starts and blocks in-flight
+    coord.enqueue('meetings', host, ownerA);
+    await advanceBy(0);
+    assert.equal(resolvers.length, 1);
+
+    // dispose() tears down epoch 0, then coordinator is reused after throttle window
+    coord.dispose(host);
+    await advanceBy(3_000);
+    coord.enqueue('inbox', host, ownerA);
+    await advanceBy(0);
+    assert.equal(resolvers.length, 2, 'new post-dispose refresh should start');
+
+    // Settle stale pre-dispose run 1 while run 2 is still in-flight
+    resolvers[0]();
+    await advanceBy(3_000);
+    // Enqueue another invalidation while run 2 is STILL in-flight -> must NOT start a concurrent run 3
+    coord.enqueue('todos', host, ownerA);
+    await advanceBy(0);
+    assert.equal(resolvers.length, 2, 'stale pre-dispose resolution must not release run 2 inFlight lock');
+    assert.equal(maxConcurrent, 2); // run 1 (orphaned pre-dispose) + run 2; no run 3 concurrently with run 2
+
+    // Finish run 2 -> now queued 'todos' drains cleanly as run 3
+    resolvers[1]();
+    await advanceBy(3_000);
+    assert.equal(resolvers.length, 3, 'queued invalidation should drain after run 2 completes');
+    resolvers[2]();
+    await advanceBy(0);
+    assert.equal(coord.hasPendingFor(ownerA), false);
+  });
 });

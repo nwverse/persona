@@ -263,7 +263,7 @@ they are not listed. No relational table or connector acknowledgement protocol i
   Mail in a thread that already has an open item stays that item's, as before. The mail listing carries no
   `Delivered-To` / `X-Forwarded-To`, so forwarded mail is still not counted as direct (its rule tier is noise).
 - Mail that leaves that page (archived or deleted in the mail client, or pushed off by newer mail) follows the same rules (#5993,
-  `inbox_mail_off_page.go`): after a round applies a folder's page, its open, unread mail items with no mail on that page are
+  `inbox_mail.go` (off-page handling): after a round applies a folder's page, its open, unread mail items with no mail on that page are
   settled. One whose newest mail is past the 7 days is handled like a mail past the window on the page; for the others the manager asks
   the hub once a round which of their mails are still in the mailbox, read or not (`inbox.mail_flags`, one read-only IMAP `UID FETCH
   (FLAGS)`, at most 200 UIDs per account, the longest unasked first). Every mail read or gone means read elsewhere ("Lifecycle"); one still
@@ -324,7 +324,7 @@ Handled by the Lark plugin (formerly hub `inbox_docs.go`). Mentions / comments t
   Below, show the first mentioning row and its status (tap for a menu; selection writes directly into the document), plus "+N rows." Open `InboxDocDetailView`:
   Open base (in-App document reader), one card per row (fields + a menu per status column), and reply destination.
 - Tests: row detection, status columns, fingerprints, reply targets, AI-change validation, plus a live change-and-restore test on your own demo document. Since #1571 these live with Lark Inbox in the Lark plugin (formerly hub `inbox_docs_test.go`, TestDocsLive).
-  This repository retains `inbox_agent_test.go` / `inbox_golden_test.go` for block types (`assistant/inbox_blocks.go`) and UI `InboxDocTests` (`MOCK_DOCS=1`). Never test on someone else's sheet.
+  This repository retains `inbox_agent_test.go` / `inbox_golden_test.go` for block types (`assistant/inbox_connectors.go`) and UI `InboxDocTests` (`MOCK_DOCS=1`). Never test on someone else's sheet.
 
 ### Lark via lark-cli: watched document comments (#2691)
 
@@ -814,8 +814,7 @@ Each item can be filed under a **folder path**: a `/`-separated string such as `
 ## Events and handling chain (phase 1, 2026-11-05)
 
 Requirements are in the team's design description "Inbox evolution, phase 1." Existing items are **events**: arrival, triage, manager handling, result, user confirmation, and execution all happen on one item,
-with a chronological **handling chain**. Additive only: IDs, sources, existing fields / APIs unchanged; only a new Working state. Code: `assistant/inbox_events.go` (chain, sections, relationships),
-`inbox_handling.go` (handling chats and suggestion shape). All fields optional; old hubs send none (Apps keep sectioning by `tier`), and old Apps ignore them.
+with a chronological **handling chain**. Additive only: IDs, sources, existing fields / APIs unchanged; only a new Working state. Code: `assistant/inbox_events.go` (chain, sections, relationships, handling chats and suggestion shape). All fields optional; old hubs send none (Apps keep sectioning by `tier`), and old Apps ignore them.
 
 **Added item fields** (included in lists, details, and all item-returning APIs):
 
@@ -1048,7 +1047,7 @@ conversation the item was handed to ("Item actions", Hand to AI), rejecting othe
 - A recap-only call with neither `kind` nor `follow` creates no suggestion. When the matter was already waiting on the other side or its Agent is still working, ending the turn with only that update returns `handling.state` to `waiting` or `agent`, respectively.
 - `title` names the matter (one line, clipped to 40 characters) and `summary` says where it stands and who is waited on for what (one line, clipped to 80); either may accompany a suggestion or a recap-only call. A non-blank accepted value sets `title_by=assistant`; blank values leave the item unchanged. Only chat events (a grouped event or a built-in chat) accept `title`, and only when they have no mail, document or company-feed block; a grouped event may still carry its connector block. Connector threads (including PRs / issues and iMessage), mail, documents and company-feed posts keep their own title: the tool ignores `title`, says why, and still writes `summary`.
 - A semantically new submission increments `suggestion.version` and invalidates the old suggestion; an equivalent waiting reply reuses it ("Reply-suggestion recovery" above). Producing a suggestion sets `handling.state = done`. Chain records "Manager suggests a reply / an Agent / advice awaiting your decision" (`handling`, linked to the handling chat); conclusions record `concluded`.
-- A mail reply suggestion keeps its exact reply target internally. Opening mail marks it seen, and a later collection can reduce a thread to an older unread UID. Confirmation checks the bound target under the collection lock and returns `409 mail_reply_target_changed` if the target changed (#5471). The same check refuses a pre-upgrade mail suggestion whose target is unknown. An FYI conclusion remains open when its mail is read elsewhere. The item becomes `read` and only **Got it** files it.
+- A mail reply suggestion keeps its exact reply target internally. Marking a mail seen (explicitly, in another mail client, or via an older Persona client) lets a later collection reduce a thread to an older unread UID. Confirmation checks the bound target under the collection lock and returns `409 mail_reply_target_changed` if the target changed (#5471). The same check refuses a pre-upgrade mail suggestion whose target is unknown. An FYI conclusion remains open when its mail is read elsewhere. The item becomes `read` and only **Got it** files it.
 - A non-mail reply suggestion is bound to the source position and reply destination it answered. The listed suggestion has optional `target_stale: true` when that binding no longer matches the item. It still carries the original text and version for review. The binding itself stays private. Confirmation rechecks it at send time (#19564).
 - Old `inbox_draft` (reply only) remains supported, equivalent to `kind: reply`, for chats started before the tool list changed.
 - `item` (an item id) is needed from a conversation the item was handed to (`assistant/inbox_handoff.go`); from the item's own handling chat it changes nothing. A tool error refuses an unknown item,
@@ -1499,6 +1498,11 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
 - **Undo**: the rows leave at once and the toast's Undo reopens what moved; a failure puts them back ("Mark All as Done").
 - **Look**: the section's own words and a small chevron (iOS `Theme.Icon.pullDown`, the web's `chevron`) at the right of the
   group's title, its target 44 pt tall on iOS; the words stay whole and a long group title gives way.
+- **iOS asks in a dialog (#36577)**: the title holds a plain button, and its two choices come up in the page's dialog, the
+  same kind as Clean up all's confirmation (the action's words as its title, the two choices, Cancel; under the title "You
+  can undo it afterward.", with a filter or a search on what the list shows now first). On an iPhone a list title holding a
+  `Menu` is drawn as floating over the top scroll edge's film, and after its batch the film stayed over the page
+  (docs/lessons/ios.md). The web and Android keep their pull-downs.
 - **Android (#10425)**: every text size uses `JTextButton` and an anchored `JMenu` with `PersonaIcons.expand`. Above 1×,
   `JMenu(multilineActions = true)` keeps the full choice and its scope subtitle readable instead of ellipsizing them.
   Both choices use the existing versioned `markAll` bulk-Done path and `bulkScope`; the FYI section header's separate
@@ -1525,6 +1529,12 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   a connector's row shows its thread's picture (`connector.avatar_url`; iOS `ChatAvatar`, Android `JAvatar` through `rememberLarkAvatar` at the avatar's actual dp size times display density; #10923, #10932, `docs/protocol/protocol.md` ("Avatars (#10923)")), the initial while it loads, without one or when it fails. Android keeps the item's manager on deferred reads and cache keys, and does not request a loaded picture again on scroll-back;
   with summary, second line ✦ summary, third small "sender: content" (secondary gray, not tertiary); before triage, just "sender: content." Count badge (normally gray fill, primary-color fill for mentions).
   Separator starts at text column (16 + 40 + 12). Lark avatar palette avoids red / orange that imply Needs you. Full left swipe = done. More contains Clean up all (see "Clean up all" above).
+  A list that empties (Clear All, the last row done) or that a batch files rows from (a group title's choice, a section's own
+  button, Merge / Add to To-Dos / Mark as Done on a selection, Clean up all; #36577) is swapped for a new one, unanimated: on an
+  iPhone the top scroll edge's film from a title stuck before the batch stayed over the page, rows or not, and the film belongs
+  to the list (docs/lessons/ios.md). The cleared rows leave without sliding out. The new list opens at its top, or, after a
+  group's batch from a scrolled list, with the next group's title at the top (at its top when there is none: the section's
+  last group, or one group left, which shows no titles). Undo only brings rows back and keeps the list.
 - **Waiting Agents also appear under Needs you**: pending questions, plans, permissions, terminal prompts, including assistant `ask_user`, excluding muted Agents, sort first
   (`InboxAgentRow`: rounded square like Machines session rows, request-type icon on light red fill; Agent title, question second line,
   red "Claude is asking / Plan needs approval" + machine third line. No type chip after the title, which gets full width). Tap opens the Agent chat (assistant in Chats tab). Combined only in the App,
@@ -1570,7 +1580,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
 
 - **What an item offers is the manager's** (#19151): every listed item carries `can_reply` and `can_draft`, its suggestion
   `actions`, and the item's page `handoff` (presets and eligible destinations). The rules are `server/internal/assistant/inboxoffer` (a
-  domain core) with its adapter `inboxofferadapt`, called from `assistant/inbox_offers.go`; the wire shapes are
+  domain core) with its adapter `inboxofferadapt`, called from `assistant/inbox.go` (item offers and reply routes) and `assistant/inbox_handoff.go` (handoff offers); the wire shapes are
   `schema/wire/inbox-offers.schema.json` and the shared cases `spec/fixtures/inbox-offers`. Fields are in
   `docs/protocol/protocol.md` ("Item offers"). A suggestion's actions end with `later` (#24104), which puts the card
   aside where a conversation shows it, on that device only, except on a reply whose target conversation changed.
@@ -1712,7 +1722,7 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   nobody there follows the other side's answer) and an Agent started (as that conversation's own task; the chain's `agent` entry links it). A confirmed conclusion files the item as
   usual; a processing conversation still on the item is told it is over.
   **The write-back in the chat** (#5932): a reply or a conclusion handed in that way is also a card in that conversation (feed kind `inbox_suggestion`,
-  `assistant/inbox_handoff_card.go`; `docs/protocol/protocol.md` "Tasks and the chat feed"), under the turn that wrote it: the item's title and source, its
+  `assistant/inbox_handoff.go`; `docs/protocol/protocol.md` "Tasks and the chat feed"), under the turn that wrote it: the item's title and source, its
   recap folded to three lines, the reply (editable) or the conclusion, and Send / Got It with Later. The card is a snapshot of that suggestion version; the
   apps read the item for the rest, so the item stays the one home of the request and Needs you counts it once: while the item's suggestion is still that
   version from that conversation the card confirms it (`POST /api/v1/inbox/{id}/suggestion`, the same path as the item's card); otherwise it says how it

@@ -22,7 +22,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
   ["general", { category: "hub" }, ["hubs"]],
   ["general", { category: "safety" }, ["outward-confirmation"]],
   ["appearance", { category: "appearance" }, [
-    "appearance", "theme", "surface-style", "theme-color", "extension-theme", "typography", "text-size", "chat-width", "chat-composer-width", "tray-height", "font",
+    "appearance", "theme", "surface-style", "theme-color", "reply-highlight", "extension-theme", "typography", "text-size", "chat-width", "chat-composer-width", "tray-height", "font",
     "icons-nav", "agent-icon-backdrop", "agent-engine-badge", "sidebar-icons", "directions-max-visible", "directions-order", "sidebar-time-sort", "phone-nav", "turn-loading",
     "turn-loading-icon", "turn-loading-surface", "assistant-token-speed", "conversation-topics-bar", "nav-rail-side",
   ]],
@@ -73,19 +73,20 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "shortcuts-all", "shortcuts-terminal", ...[...SHORTCUTS, ...LOCAL_SHORTCUTS].map((shortcut) => `shortcut-${shortcut.id}`),
   ]],
   ["labs", { category: "labs" }, [
-    "labs", "health-workspace-lab", "todo-detail-layout-lab", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
+    "labs", "health-workspace-lab", "verify-drawer-lab", "review-report-lab", "readable-work-rows-lab", "session-insights-lab",
     "meeting-auto-join-lab",
     "online-meetings-lab",
     "health-dashboard-lab",
+    "staged-new-agent-lab",
     "task-detail-tabs-lab",
     "collaboration-workspace-lab",
     "configuration-assistant-main-context-menu-main_context_menu",
     "configuration-assistant-timeline-highlights-timeline_highlights",
     "configuration-assistant-agents-highlights-agents_highlights",
+    "staged-new-agent-lab",
     "configuration-sidebar-keep-place-keep_place",
     "configuration-kb-topic-tree-topic_tree",
     "configuration-assistant-health-strength-atlas-health_strength_atlas",
-    "configuration-terminal-renderer",
     "configuration-terminal-local-output-local_output",
     "configuration-sidebar-derived-nav-derived_nav",
     "health-main-chat-lab",
@@ -150,12 +151,17 @@ describe("Settings v2 search destinations", () => {
       "ui-customization": "appearance", "safe-ui-escape": "appearance", "scroll-mode": "appearance", "sidebar-visibility": "appearance",
       "interface-layout": "interface-layout",
       // MemoryPage, RepositoriesPage, SkillsPage, AutomationPage (Admission subpage)
-      knows: "memory", repositories: "repositories", "main-tool-surface": "skills", "tools-mcp": "skills", "cli-skills": "skills", "saved-prompts": "skills", admission: "automation",
+      knows: "memory", repositories: "repositories", "main-tool-surface": "skills", "tools-mcp": "skills", "cli-skills": "skills", "saved-prompts": "skills", admission: "automation", "admission-per-machine": "automation",
     };
     expect(new Set(V2_EXTRA_SEARCH.map(({ anchor }) => anchor))).toEqual(new Set(Object.keys(extraOwners)));
     for (const { anchor, labelKey } of V2_EXTRA_SEARCH) {
       expect(searchV2Settings(t(labelKey)).items).toContainEqual(
         expect.objectContaining({ anchor, category: extraOwners[anchor], title: t(labelKey) }),
+      );
+    }
+    for (const query of ["compact focus", "preset", "简洁聚焦", "预设"]) {
+      expect(searchV2Settings(query).items).toContainEqual(
+        expect.objectContaining({ category: "interface-layout", anchor: "interface-layout" }),
       );
     }
   });

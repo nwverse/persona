@@ -5,11 +5,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/usageledger"
-	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usageledger"
 )
 
-// Project-directory resolution moved to agentexec/usageledger. The root keeps
+// Project-directory resolution moved to node/agentexec/usageledger. The root keeps
 // the *Node key/session wrappers and the connection-scoped handle; the pure
 // remote/config/temp rules are leaf functions aliased below.
 
@@ -38,22 +37,12 @@ func usageTempDir(path string) bool    { return usageledger.TempDir(path) }
 func homeRelative(path, home string) string {
 	return usageledger.HomeRelative(path, home)
 }
-func usageRemote(remote string) (host, path, key string, ok bool) {
-	return usageledger.Remote(remote)
-}
 func usageHost(h string) bool            { return usageledger.HostName(h) }
 func usageSegment(s string) bool         { return usageledger.Segment(s) }
 func gitConfigOf(worktree string) string { return usageledger.GitConfigOf(worktree) }
-func configRemote(config string) (name, rawURL string, read bool) {
-	return usageledger.ConfigRemote(config)
-}
 func rootCommit(ctx context.Context, worktree string) string {
 	return usageledger.RootCommit(ctx, worktree)
 }
-func resolveUsageDir(ctx context.Context, home, dir string) (proto.UsageDir, bool) {
-	return usageledger.ResolveDir(ctx, home, dir)
-}
-func firstCwd(b []byte) string { return usageledger.FirstCwd(b) }
 
 // headCwd reads the first cwd of a transcript head through the bound zst port.
 func headCwd(path string) string {

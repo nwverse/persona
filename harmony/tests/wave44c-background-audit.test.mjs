@@ -4,6 +4,7 @@ import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import * as background from '../entry/src/main/ets/core/BackgroundActivity.ts';
 import * as feed from '../entry/src/main/ets/core/FeedTailProtocol.ts';
+import { formatCount } from '../entry/src/main/ets/core/LocalePluralize.ts';
 import { isMeaningfulTime } from '../entry/src/main/ets/core/TimeRule.ts';
 import { phoneWhenText } from '../entry/src/main/ets/core/PhoneDate.ts';
 import { waitForRequest } from './support/test-resources.mjs';
@@ -38,7 +39,7 @@ function auditPage(model, row) {
       return () => buttonProxy;
     },
   });
-  const bindings = { ...background, ...feed, conversationFeedPath: feed.buildConversationFeedPath, Wire, ResourceRow, reconcileBoundRows,
+  const bindings = { ...background, ...feed, formatCount, conversationFeedPath: feed.buildConversationFeedPath, Wire, ResourceRow, reconcileBoundRows,
     isMeaningfulTime, phoneWhenText, nativeEnvironment: { reduceMotion: true }, Haptics: { tap() {} },
     Motion: { layout() {}, run(_context, _motion, update) { update(); } }, tr: key => strings.get(key) ?? key,
     Tokens: new Proxy({}, { get: () => () => 0 }), Colors: {}, HorizontalAlign: {}, TextAlign: {}, FontWeight: {},
@@ -79,7 +80,17 @@ function client(read, managers = [roster({ id: manager, feed_tail: true })], tra
     generation: 2, scope: () => 'group/work', target: r => JSON.stringify([r.kind, r.machine, r.id]),
     mainActivityRow: () => row, connectionGeneration() { return this.generation; },
     owns(generation, scope) { return generation === this.generation && scope === this.scope(); },
-    collaborationRolesEnabledFor: () => false, repo: () => repo,
+    collaborationRolesEnabledFor: () => false,
+    mainBackgroundToNotificationsFor: () => false,
+    activePendingSignalsFor: () => ({}),
+    pendingSignalsRev: 0,
+    currentPlanAuthoritySeq: () => 0,
+    refreshTodosSnapshot: async () => repo.todos(),
+    recordFeedPlans: () => {},
+    unseenMainBackgroundCount: () => 0,
+    backgroundSeenRev: 0,
+    markBackgroundActivitySeen: async () => false,
+    repo: () => repo,
     readActivityTranscript(_row, publish) {
       readers.push(publish);
       return { open: async () => publish(transcript, false, true), close() {}, older: async () => {} };
@@ -265,6 +276,19 @@ test('Phase 4C: the audit sheet projects heterogeneous rounds into one unified s
   assert.match(page.unifiedSummaryLabel(), /3 background activities/);
   assert.equal(strings.get('bg_cat_patrol'), 'Patrol check');
   assert.equal(strings.get('bg_unified_summary'), '{count} background activities');
+});
+
+test('background summaries hide invalid totals and pluralize only positive finite counts', () => {
+  const page = auditPage({}, {});
+  assert.equal(page.unifiedSummaryLabel(), strings.get('activity_record'));
+  for (const total of [NaN, Infinity, -Infinity, -1, 0]) {
+    page.unifiedSummary = { total };
+    assert.equal(page.unifiedSummaryLabel(), strings.get('activity_record'), String(total));
+  }
+  page.unifiedSummary = { total: 1 };
+  assert.equal(page.unifiedSummaryLabel(), '1 background activity');
+  page.unifiedSummary = { total: 2 };
+  assert.equal(page.unifiedSummaryLabel(), '2 background activities');
 });
 
 test('Phase 4C: a server background fold clicks through the session-cached lazy loader', async () => {

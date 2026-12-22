@@ -829,7 +829,8 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         )
         val sidebarPages = topPages.map { it.item }
         val publishedPagesEnabled = LocalArtifactsAvailability.current?.state?.collectAsStateWithLifecycle()?.value?.enabled == true
-        val organizerPages = shellTasksRouting(currentAssistant, hubFeatures, session).let { r -> shellSidebarOrganizerPages(sidebarPages, todosSupported, !merged || session.demo == null, session.knowledge != null && (KnowledgeRoute::class in modulePlaces), session.demo == null, tasksSplit = true, showPersonalTodos = r.personalTodosAvailable, showHomeTerminal = homeTerminalEnabled, showPublishedPages = publishedPagesEnabled) }
+        val healthModuleOn = persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, hubFeatures, connected = connection == ConnectionState.Online)
+        val organizerPages = shellTasksRouting(currentAssistant, hubFeatures, session).let { r -> shellSidebarOrganizerPages(sidebarPages, todosSupported, !merged || session.demo == null, session.knowledge != null && (KnowledgeRoute::class in modulePlaces), session.demo == null && healthModuleOn, tasksSplit = true, showPersonalTodos = r.personalTodosAvailable, showHomeTerminal = homeTerminalEnabled, showPublishedPages = publishedPagesEnabled) }
         // Zero size is not compact: the first frame can be unmeasured, and a place route then stays pending.
         SideEffect { window.noteSize(windowWidth.value, windowHeight.value) }
         // Once, from the restored visible stack. A saved flag would skip this after process death, because
@@ -937,7 +938,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
         val mergedListNavigator = object : Navigator by navigator {
             override fun navigate(key: NavKey) {
                 when (key) {
-                    MachinesRoute, is TodoDetailRoute, is CoreTaskDetailRoute, is PersonalTodoDetailRoute -> sidebarDestination(key)
+                    MachinesRoute, is TodoDetailRoute, is TaskReportRoute, is CoreTaskDetailRoute, is PersonalTodoDetailRoute -> sidebarDestination(key)
                     else -> if (isMergedAgentPick(key)) pickSidebarAgent(key) else {
                         dismissSidebar()
                         navigator.navigate(key)
@@ -973,6 +974,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                     val sidebarManagement = chatWiring?.takeIf { it.scope.path == session.identity }?.assistantManagement
                     AssistantSidebarContent(assistant, session.assistant, sidebar.active, sidebarOperations, session.demo != null,
                         pendingRequests = pending.filter { counts.owned(it) && counts.directoryVisible(it) },
+                        hubConnected = connection == ConnectionState.Online,
                         onOpen = { key ->
                             dismissSidebar()
                             val route = ChatRoute(key.machineId, key.sessionId, ConversationKind.Assistant)
@@ -1301,6 +1303,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             }
             settingsDetailEntries(navigator, services, askSubscriptions, composeExtensions, conversationPage)
             entry<persona.core.navigation.HubFileRoute> { HubFileHandoffPage(it, session, navigator, uriHandler) }
+            entry<persona.core.navigation.TaskReportRoute> { TaskReportPage(it, session.tasks, navigator) }
             registerModuleEntries(pageModules, session, navigator, shell, appContext, uriHandler)
             tools?.run { register(navigator) }
         }

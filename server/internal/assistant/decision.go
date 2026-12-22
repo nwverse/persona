@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
@@ -35,14 +36,14 @@ import (
 
 // Why only the owner can decide (task_review why_owner).
 const (
-	whyIrreversible  = "irreversible"
-	whyVisible       = "visible_to_others"
-	whyPriority      = "priority"
-	whyAcceptance    = "acceptance"
-	whyOnlyOwnerKnow = "only_owner_knows"
+	whyIrreversible  = cardburst.WhyIrreversible
+	whyVisible       = cardburst.WhyVisible
+	whyPriority      = cardburst.WhyPriority
+	whyAcceptance    = cardburst.WhyAcceptance
+	whyOnlyOwnerKnow = cardburst.WhyOnlyOwnerKnow
 )
 
-var whyOwners = []string{whyIrreversible, whyVisible, whyPriority, whyAcceptance, whyOnlyOwnerKnow}
+var whyOwners = cardburst.WhyOwners
 
 // The fixed answers every decision takes besides its options: the owner cannot answer it as asked.
 const (
@@ -125,16 +126,7 @@ type decisionSpec struct {
 	VisualEvidence                                                       *visualEvidence
 }
 
-// decisionPushLevel is the push level of a decision the owner is asked, by why it is theirs. Choosing what comes
-// first (priority) is the owner's call but no emergency: P1, in Needs you without ringing through low-distraction
-// mode. A step that cannot be undone, one others will see, a delivery to accept or what only the owner knows stays
-// P0 (decision rights).
-func decisionPushLevel(why string) string {
-	if why == whyPriority {
-		return assistantwire.LevelP1
-	}
-	return assistantwire.LevelP0
-}
+func decisionPushLevel(why string) string { return cardburst.DecisionPushLevel(why) }
 
 // neverDefault: the decision is never taken by default (it cannot be undone, or other people will see it).
 func neverDefault(why string) bool { return why == whyIrreversible || why == whyVisible }
@@ -335,8 +327,11 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
 	if a.VisualEvidence.HasAny() {
 		visual = formatVisualEvidencePlain(l, a.VisualEvidence)
 	}
-	nd := (neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
+	nd := (findingDropCard(a.Reason, a.Options) || neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero()
 	return permconfirm.DecisionLines(l, backgroundText(l, loc, a), a.Options, a.CostOfWaiting, nd, func(i int) string {
+		if o := a.Options[i]; len(o.DropsFindings) > 0 {
+			return findingDropNotice(l, i, o)
+		}
 		if fu := optionFollowUpMessage(a, i); fu != nil {
 			return formatCompositeFollowUpPlainLine(l, fu)
 		}
@@ -370,8 +365,20 @@ var errFindingDropOwnerRequired = i18n.ErrEnglish("assistant-reports.finding_dro
 // settleFindingDrop answers a current finding card under its action lock. Verify the entry point before touching
 // the dismissal, the ledger or the card. Keep and other answers are also reserved for a verified owner.
 func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptAsk, choice, leadsTo string) (acceptResult, error) {
-	if !ownerFindingDropRequested(ctx) {
+	if !ownerFindingDropRequested(ctx) || a.ByDefault {
 		return acceptResult{}, errFindingDropOwnerRequired
+	}
+	var drops []string
+	structured := hasFindingDropOption(a.Options)
+	if structured {
+		if err := validateFindingDropOptions(t, a.Options, a.AskedAt); err != nil {
+			return acceptResult{}, err
+		}
+		index := slices.IndexFunc(a.Options, func(o DecisionOption) bool { return o.Label == choice })
+		if index < 0 {
+			return acceptResult{}, errDecisionOption
+		}
+		drops = a.Options[index].DropsFindings
 	}
 	completeDismissal, err := s.prepareDismissalForAnswer(ctx, t)
 	if err != nil {
@@ -389,7 +396,8 @@ func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptAsk, c
 		Choice:   decisionText(choice), Reason: clip(oneLine(leadsTo), 600),
 		Source: db.DecisionManual, CreatedAt: at,
 	}
-	if row.Choice == "Drop" {
+	if len(drops) > 0 || !structured && row.Choice == "Drop" {
+		row.DropsFindings = slices.Clone(drops)
 		row.SourceMessage = findingOwnerDecisionPrefix + row.ID
 		row.Reason = cmp.Or(row.Reason, "The owner chose Drop for this investigation finding.")
 	}
@@ -408,7 +416,13 @@ func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptAsk, c
 	s.deadlineAnswered(ctx, id, a.AskedAt)
 	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded)
 	completeDismissal()
-	finding, _ := findingDropID(a.Reason)
+	finding, _ := taskapp.FindingDropNames(a.Reason)
+	if structured {
+		if len(drops) == 0 {
+			drops = findingDropScope(a.Options)
+		}
+		finding = strings.Join(drops, ", ")
+	}
 	l := s.botLang(ctx)
 	s.signal(superviseSignal{
 		Todo: id, Kind: sigIdle, Key: "finding-drop|" + a.AskedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
@@ -514,7 +528,7 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	if i >= 0 && terminalResumeLabel(label, t.Agents) {
 		return acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
 	}
-	if _, findingDrop := findingDropID(a.Reason); findingDrop {
+	if findingDropCard(a.Reason, a.Options) {
 		if i < 0 {
 			return acceptResult{}, errDecisionOption
 		}
@@ -703,7 +717,10 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 	if a.manualTerminalAnswer(text, t.Agents) {
 		return FeedItem{}, acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
 	}
-	if _, findingDrop := findingDropID(a.Reason); findingDrop {
+	if hasFindingDropOption(a.Options) {
+		return FeedItem{}, acceptResult{}, errFindingDropOwnerRequired
+	}
+	if findingDropCard(a.Reason, a.Options) {
 		choice := decisionText(text)
 		leadsTo := ""
 		if option := slices.IndexFunc(a.Options, func(option DecisionOption) bool { return option.Label == choice }); option >= 0 {
@@ -819,7 +836,7 @@ func (s *Service) ownerCannotAnswer(ctx context.Context, id, asked, response str
 		result, err := s.answerOutside(ctx, id, asked, outsideAnswer{Response: response}, false)
 		return result.taken, err
 	}
-	if _, findingDrop := findingDropID(a.Reason); findingDrop && !ownerFindingDropRequested(ctx) {
+	if findingDropCard(a.Reason, a.Options) && !ownerFindingDropRequested(ctx) {
 		return false, errFindingDropOwnerRequired
 	}
 	t, _ := s.todoNow(id)

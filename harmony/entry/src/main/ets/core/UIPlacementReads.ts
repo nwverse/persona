@@ -1,12 +1,21 @@
-import { decodePlacementLayout, decodePlacementRead, placementOwner, publicPlacementAccess,
+import { decodePlacementLayout, decodePlacementProtectedUndo, decodePlacementRead, placementOwner, publicPlacementAccess,
   samePlacementOwner } from './UIPlacementsLegacyCompat';
 import type { UIPlacementAccess, UIPlacementRead } from './UIPlacementsLegacyCompat';
-import type { UIPlacementConfirmation, UIPlacementOp, UIPlacementPatch } from '../models/UIPlacementsWire';
+import { buildOverallAdoptionPatch, COMPACT_FOCUS_PRESET_ID, planOverallLayoutAdoption, planPresetApply,
+  presetApplyPatch, protectedUndoPatch } from './UIPlacementProjection';
+import type { OverallAdoptionIdentity, UIPlacementFormFactor, UIPlacementRegion } from './UIPlacementProjection';
+import type { UIPlacementConfirmation, UIPlacementLayout, UIPlacementOp, UIPlacementPatch, UIPlacementPresetID, UIPlacementRecommendation } from '../models/UIPlacementsWire';
 
 type FetchPlacement = (view: string) => Promise<Record<string, Object> | undefined>;
 type PatchPlacement = (patch: UIPlacementPatch, view: string) => Promise<Record<string, Object> | undefined>;
 type PlacementWriteOutcome = 'ready' | 'conflict' | 'failed';
+// 'blocked' is a precondition failure (no live writable read or stale revision); 'unavailable' covers
+// legacy/offline Hubs and 503/404/405/501 replies. Both stay fail-closed without replaying the batch.
+type PlacementSubmitOutcome = PlacementWriteOutcome | 'blocked' | 'unavailable';
 export type UIPlacementEditorStatus = PlacementWriteOutcome | 'legacy' | 'offline' | 'loading' | 'unavailable' | 'saving';
+export type UIPlacementPresetOutcome = 'applied' | 'noop' | 'conflict' | 'unavailable' | 'failed';
+export type UIPlacementOverallOutcome = 'applied' | 'noop' | 'invalid' | 'conflict' | 'unavailable' | 'failed';
+export type UIPlacementUndoOutcome = 'undone' | 'noop' | 'conflict' | 'unavailable' | 'failed';
 
 interface PlacementFailure {
   status?: number;
@@ -110,30 +119,100 @@ export class UIPlacementReads {
 
   async patch(request: UIPlacementPatch): Promise<boolean> {
     const connection = this.active;
+    const outcome = await this.submit(request);
+    return outcome === 'ready' && this.active === connection && connection?.current !== undefined;
+  }
+
+  // Apply a server-advertised preset (default compact_focus) as one atomic, preset-tagged batch. The
+  // plan is derived from the current canonical read; an already-matching layout is a no-op and never
+  // sends an empty PATCH. Conflicts fail closed, reread once and never replay the batch.
+  async applyPreset(formFactor: UIPlacementFormFactor,
+    presetId: UIPlacementPresetID = COMPACT_FOCUS_PRESET_ID): Promise<UIPlacementPresetOutcome> {
+    const connection = this.active;
+    const read = connection?.current;
+    if (!connection?.available || !connection.write || !read || connection.reading || connection.writing) {
+      return 'unavailable';
+    }
+    const plan = planPresetApply(read, formFactor, presetId);
+    if (!plan.available) return 'unavailable';
+    const request = presetApplyPatch(read, plan);
+    if (!request) return 'noop';
+    return this.mapSubmitOutcome(await this.submit(request), 'applied');
+  }
+
+  // Apply selected overall recommendation leaves across regions in one atomic, non-preset batch. The plan is
+  // re-derived from the current canonical read under the same submit lock; conflicts reread once and never replay.
+  async applyRecommendationAdoption(formFactor: UIPlacementFormFactor, selectedKeys: string[],
+    managedRegions?: readonly UIPlacementRegion[], expected?: OverallAdoptionIdentity): Promise<UIPlacementOverallOutcome> {
+    const connection = this.active;
+    const read = connection?.current;
+    if (!connection?.available || !connection.write || !read || connection.reading || connection.writing) {
+      return 'unavailable';
+    }
+    if (selectedKeys.length === 0) return 'noop';
+    const plan = planOverallLayoutAdoption(read, formFactor, managedRegions);
+    if (!plan.available) return 'unavailable';
+    if (expected && (expected.revision !== plan.revision ||
+      expected.recommendationDigest !== plan.recommendationDigest)) {
+      // The preview is stale even if the latest GET already arrived. Reread once and require a new explicit choice.
+      await this.refresh(connection, 'conflict');
+      return 'conflict';
+    }
+    if (plan.noop) return 'noop';
+    const request = buildOverallAdoptionPatch(plan, new Set<string>(selectedKeys));
+    if (!request) return 'invalid';
+    return this.mapSubmitOutcome(await this.submit(request), 'applied');
+  }
+
+  // Single-step protected undo. The request carries only undo_grouped_adoption with the marker revision
+  // and never a preset_id; a missing or stale marker is a no-op rather than a fabricated write.
+  async undoProtected(): Promise<UIPlacementUndoOutcome> {
+    const connection = this.active;
+    const read = connection?.current;
+    if (!connection?.available || !connection.write || !read || connection.reading || connection.writing) {
+      return 'unavailable';
+    }
+    const request = protectedUndoPatch(read);
+    if (!request) return 'noop';
+    return this.mapSubmitOutcome(await this.submit(request), 'undone');
+  }
+
+  private mapSubmitOutcome<TReady extends string>(outcome: PlacementSubmitOutcome,
+    ready: TReady): TReady | 'conflict' | 'unavailable' | 'failed' {
+    if (outcome === 'ready') return ready;
+    if (outcome === 'conflict') return 'conflict';
+    if (outcome === 'unavailable' || outcome === 'blocked') return 'unavailable';
+    return 'failed';
+  }
+
+  private async submit(request: UIPlacementPatch): Promise<PlacementSubmitOutcome> {
+    const connection = this.active;
     const read = connection?.current;
     if (!connection?.available || !connection.write || !read || connection.reading || connection.writing ||
       !samePlacementOwner(read.layout.owner, request.owner) ||
-      read.layout.revision !== request.revision || (!connection.view && request.operations.some(requiresPresentation))) return false;
+      read.layout.revision !== request.revision || (!connection.view && request.operations.some(requiresPresentation))) {
+      return 'blocked';
+    }
 
     connection.writing = true;
     this.publishStatus('saving');
     let outcome: PlacementWriteOutcome = 'ready';
     try {
       const receipt = await connection.write(request, connection.view ?? '');
-      if (this.active !== connection || !connection.available) return false;
+      if (this.active !== connection || !connection.available) return 'blocked';
       const layout = decodePlacementLayout(receipt, connection.owner);
       if (layout && layout.revision !== request.revision) {
-        this.accept(connection, { layout, recommendation: read.recommendation });
+        this.acceptReceipt(connection, receipt, layout, read.recommendation);
       } else {
         outcome = 'failed';
       }
     } catch (error) {
-      if (this.active !== connection || !connection.available) return false;
+      if (this.active !== connection || !connection.available) return 'blocked';
       const failure = error as PlacementFailure | undefined;
       if (failure?.status === 503 || failure?.status === 404 || failure?.status === 405 || failure?.status === 501) {
         connection.current = undefined;
         this.publishStatus(failure.status === 503 ? 'unavailable' : 'legacy');
-        return false;
+        return 'unavailable';
       }
       outcome = failure?.status === 409 || conflictCodes.includes(failure?.code ?? '') ? 'conflict' : 'failed';
     } finally {
@@ -142,7 +221,18 @@ export class UIPlacementReads {
     // Keep reads and writes ordered. A failed or unconfirmed write is reconciled by GET without replaying it.
     if (outcome !== 'ready' || connection.invalidated) await this.refresh(connection, outcome);
     else this.publishStatus('ready');
-    return outcome === 'ready' && this.active === connection && connection.current !== undefined;
+    return outcome;
+  }
+
+  private acceptReceipt(connection: PlacementConnection, receipt: Record<string, Object> | undefined,
+    layout: UIPlacementLayout, recommendation: UIPlacementRecommendation): void {
+    const next: UIPlacementRead = { layout, recommendation };
+    // A receipt replaces the undo marker: decode the new marker bound to the new revision, or clear the
+    // previous one when the receipt carries none (for example after the undo consumes it).
+    const protectedUndo = decodePlacementProtectedUndo(
+      receipt?.['protected_undo'] as Object | undefined, layout.revision);
+    if (protectedUndo) next.protectedUndo = protectedUndo;
+    this.accept(connection, next);
   }
 
   private accept(connection: PlacementConnection, value: UIPlacementRead): void {

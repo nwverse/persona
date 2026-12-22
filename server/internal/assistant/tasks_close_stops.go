@@ -44,6 +44,7 @@ func (s *Service) loadTaskCloseStops(ctx context.Context) error {
 }
 
 func (s *Service) archivedStopAfterTaskDone(a doneTaskAgent) bool {
+	defer s.agentArchives.snapshot.Read()()
 	archives := s.agentArchives.snapshot.Load()
 	return archives != nil && (*archives)[runtimeListID(a.machine, a.session)].ClosedAt.After(a.doneAt)
 }
@@ -53,14 +54,8 @@ func (s *Service) saveTaskCloseStops(ctx context.Context) {
 	if !b.Dirty() {
 		return
 	}
-	if st := s.store(); st != nil {
-		// Finish recording a confirmed stop even if this manager is shutting down.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), agentArchiveTimeout)
-		defer cancel()
-		if err := st.PutSetting(ctx, taskCloseStopsKey, b.Completions()); err != nil {
-			s.logf("completed task agents: save stop evidence: %v", err)
-			return // retry on the next pass
-		}
+	if s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, agentArchiveTimeout, s.store(), taskCloseStopsKey, b.Completions()), s.logf, "completed task agents: save stop evidence: %v") != nil {
+		return // retry on the next pass
 	}
 	b.ClearDirty()
 }

@@ -18,7 +18,7 @@ import (
 // Install installs a previewed package, digest being the one the user was shown. It is on at once, so CanEnable is
 // asked first (a refusal keeps the preview).
 func (r *Registry) Install(ctx context.Context, previewID, digest, actor string) (*Extension, error) {
-	p, err := r.applyPlan(ctx, "", previewID, digest, nil, actor, false)
+	p, err := r.applyPlan(ctx, "", previewID, digest, nil, actor, false, false)
 	if errors.Is(err, errPlanDigest) {
 		r.Discard(previewID)
 	} // legacy single-package consent consumes the refused preview
@@ -34,7 +34,7 @@ func (r *Registry) dropStaging(pv *Preview) {
 // Upgrade installs a previewed newer version of id. The digest is needed when it asks for more than was granted. A
 // plugin that is on stays on, so CanEnable is asked about the new version first (a refusal keeps the preview).
 func (r *Registry) Upgrade(ctx context.Context, id, previewID, digest, actor string) (*Extension, error) {
-	p, err := r.applyPlan(ctx, id, previewID, digest, nil, actor, false)
+	p, err := r.applyPlan(ctx, id, previewID, digest, nil, actor, false, false)
 	if errors.Is(err, errPlanDigest) {
 		r.Discard(previewID)
 	}
@@ -90,6 +90,9 @@ func (r *Registry) RollbackTargetFor(p *Extension) (version string, builtin bool
 	if prev == "" || prev == p.Record.Version || p.Record.Remote != nil {
 		return "", false, false
 	}
+	if p.Record.PreviousPackageDigest == "" && previousPackageOfficial(p.Record) {
+		return "", false, false // verifyPreviousPackage refuses this missing fingerprint
+	}
 	return prev, false, true
 }
 
@@ -102,6 +105,45 @@ func (r *Registry) yieldedSnapshot(id string) *Extension {
 
 // ErrNoRollback means there is no earlier package or built-in to restore.
 var ErrNoRollback = i18n.Err("extension-identity.no_rollback")
+
+// officialMarketID is the market id production records for the official market.
+func officialMarketID() string {
+	spec, err := ParseMarket(Official.Spec)
+	if err != nil {
+		return ""
+	}
+	return MarketID(spec)
+}
+
+// previousPackageOfficial reports whether the version a rollback would restore came from the official market.
+// A missing fingerprint for one of these rows fails closed instead of trusting an unverified directory.
+func previousPackageOfficial(row Record) bool {
+	if id := FromMarket(row.PreviousOrigin); id != "" && id == officialMarketID() {
+		return true
+	}
+	return row.PreviousMarketKey != "" && (row.PreviousMarketKey == Official.SigningKey ||
+		slices.Contains(Official.PreviousSigningKeys, row.PreviousMarketKey))
+}
+
+// verifyPreviousPackage binds the directory a rollback would restore to the fingerprint captured by the upgrade.
+// Legacy non-official rows predate fingerprint storage and remain rollbackable with a logged diagnostic.
+func (r *Registry) verifyPreviousPackage(id, version, dir string, web webBundleSnapshots, row Record) error {
+	fingerprint, err := packageFingerprint(dir, web)
+	if err != nil {
+		return fmt.Errorf("verify previous package %s %s: %w", id, version, err)
+	}
+	switch {
+	case row.PreviousPackageDigest != "":
+		if fingerprint != row.PreviousPackageDigest {
+			return i18n.Err("extension-identity.rollback_digest_mismatch", i18n.Args{"version": version})
+		}
+	case previousPackageOfficial(row):
+		return i18n.Err("extension-identity.rollback_digest_missing", i18n.Args{"version": version})
+	default:
+		r.logf("extensions: %s %s: previous package has no saved fingerprint; allowing a legacy non-official rollback without full-directory verification", id, version)
+	}
+	return nil
+}
 
 // Rollback goes back to the version installed before the last upgrade.
 func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, error) {
@@ -131,7 +173,8 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 	if prev == "" || prev == old.Record.Version || old.Record.Remote != nil {
 		return nil, ErrNoRollback
 	}
-	data, err := os.ReadFile(ManifestPath(r.installedDir(old.Record.StorageKey(), prev)))
+	previousDir := r.installedDir(old.Record.StorageKey(), prev)
+	data, err := os.ReadFile(ManifestPath(previousDir))
 	if err != nil {
 		return nil, fmt.Errorf("上一个版本 %s 的包不在了", prev)
 	}
@@ -146,8 +189,11 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 	if m.ID != previousID || m.Version != prev {
 		return nil, ErrIdentity
 	}
-	sealed, err := verifyWebPackage(ctx, m, r.installedDir(old.Record.StorageKey(), prev), r.platform)
+	sealed, err := verifyWebPackage(ctx, m, previousDir, r.platform)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.verifyPreviousPackage(previousID, prev, previousDir, sealed, old.Record); err != nil {
 		return nil, err
 	}
 	var p *Extension
@@ -183,6 +229,7 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 			return err
 		}
 		row := snapshotExtension(cur).Record
+		row.pinBaseline(cur.Record)
 		row.Config, err = rollbackFixedSlots(cur.Full, m, row.Config)
 		if err != nil {
 			return err
@@ -194,13 +241,15 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 		}
 		row.Aliases = slices.DeleteFunc(row.Aliases, func(alias string) bool { return alias == row.ID })
 		row.Version, row.PreviousVersion, row.UpdatedAt = prev, "", r.now()
-		row.PackageDigest = ""
+		// Restore the old package's own verified fingerprint and provenance; the current version's must not
+		// travel back with it. An empty previous fingerprint is the legacy-row case.
+		row.PackageDigest = row.PreviousPackageDigest
 		// The old version's own provenance, never the current one's: a verified key goes back only with a snapshot.
 		row.MarketKey = ""
 		if row.PreviousOrigin != "" {
 			row.Origin, row.MarketKey = row.PreviousOrigin, row.PreviousMarketKey
 		}
-		row.PreviousOrigin, row.PreviousMarketKey = "", ""
+		row.PreviousOrigin, row.PreviousMarketKey, row.PreviousPackageDigest = "", "", ""
 		if row.BuiltinPredecessor {
 			if !row.VerifiedBuiltinPredecessor() {
 				return ErrIdentity

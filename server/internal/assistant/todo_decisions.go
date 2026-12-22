@@ -107,7 +107,8 @@ func (s *Service) todoDecisionRoutes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
-		if _, findingDrop := findingDropID(row.Question); findingDrop && ownerFindingDropRequest(r) &&
+		// This legacy manual route has no trusted card options. Never accept a scope from the request.
+		if findingDropCard(row.Question, nil) && ownerFindingDropRequest(r) &&
 			row.Source == db.DecisionManual && row.SourceMachine == "" && row.Choice == "Drop" {
 			// A model can relay an answer and write a manual decision, but this
 			// provenance is minted only for a direct owner-app decision.
@@ -309,6 +310,8 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 		s.signal(superviseSignal{Todo: todoID, Kind: sigOwnerWords, Key: ownerwait.CardAnswerWakeKey(ix.ID),
 			Detail: "The owner answered the task's ask_user card."})
 	}
+	var last time.Time
+	defer func() { s.observeRecoveryCard(ctx, ix, status, r, last) }()
 	todo, ok := askround.DecisionTodo(ix, r, status)
 	if !ok {
 		return
@@ -318,15 +321,14 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 	if st == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if err := s.ensureTodosLoaded(ctx); err != nil {
+	if err := s.ensureTodosLoaded(writeCtx); err != nil {
 		s.logf("decisions: card %s: todos not loaded: %v", ix.ID, err)
 		return
 	}
 	at := decisionNow()
-	insertCtx := s.cardThreadCtx(ctx, todoID, ix)
-	wrote, last := false, at
+	insertCtx := s.cardThreadCtx(writeCtx, todoID, ix)
 	for i, a := range proto.QuestionAnswers(ix, r) {
 		q, c := decisionText(a.Question), decisionText(a.Answer)
 		if q == "" || c == "" {
@@ -348,11 +350,11 @@ func (s *Service) recordCardTodoDecisions(ctx context.Context, ix proto.Interact
 			return
 		}
 		if ok {
-			wrote, last = true, at
+			last = at
 		}
 	}
-	if wrote {
-		s.decisionsChanged(ctx, todoID, last)
+	if !last.IsZero() {
+		s.decisionsChanged(writeCtx, todoID, last)
 	}
 }
 
@@ -566,4 +568,17 @@ func (s *Service) withTodoDecisionsForAgent(ctx context.Context, todoID, agent, 
 		return agentprompt.WithContext(agent, text, c)
 	}
 	return text
+}
+
+// Permission and plan cards carry a session instead of a question binding.
+// A newer assignment must never inherit an older card.
+func (s *Service) observeRecoveryCard(ctx context.Context, ix proto.Interaction, status string, r proto.Resolution, last time.Time) {
+	if ix.TodoID == "" && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan || ix.Kind == proto.IxElicitation) {
+		if t, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID); ok {
+			if at := taskRepositoryAgentLinkedAt(t, ix.MachineID, ix.SessionID); !at.IsZero() && !at.After(ix.CreatedAt) {
+				ix.TodoID = wireids.TodoID(t.ID)
+			}
+		}
+	}
+	s.autopull.ObserveCardAfter(ix, status, r, last)
 }

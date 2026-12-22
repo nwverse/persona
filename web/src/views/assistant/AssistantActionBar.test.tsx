@@ -188,8 +188,14 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(card()?.textContent).toContain(t("assistant-tasks.result_retryable"));
     expect(trays()).toContain(t("assistant-tasks.result_retryable"));
     expect(hasButton(card(), t("assistant-tasks.retry"))).toBe(true);
-    await act(async () => { putTodo({ ...todo, result_report: { id: retry.id, state: "unconfirmed" } }); });
+    const reason = "The reviewing chat needs a different model.";
+    await act(async () => { putTodo({ ...todo, result_report: { ...retry, reason } }); });
+    expect(card()?.textContent).toContain(reason);
+    expect(trays()).toContain(reason);
+    expect(hasButton(card(), t("assistant-tasks.retry"))).toBe(true);
+    await act(async () => { putTodo({ ...todo, result_report: { id: retry.id, state: "unconfirmed", reason } }); });
     expect(card()?.textContent).toContain(t("assistant-tasks.result_unconfirmed"));
+    expect(trays()).not.toContain(reason);
     expect(hasButton(card(), t("assistant-tasks.retry"))).toBe(false);
   });
 
@@ -973,6 +979,11 @@ describe("Assistant Needs you / In progress trays", () => {
     const reads: string[] = [];
     const answer = vi.mocked(fetch).getMockImplementation()!;
     vi.mocked(fetch).mockImplementation(async (url, init) => {
+      // W2-S5b: the cold row read tries /tasks/{id} first ({ task } envelope).
+      if (String(url).includes("/tasks/f-long")) {
+        reads.push(String(url));
+        return new Response(JSON.stringify({ task: long }), { headers: { "Content-Type": "application/json" } });
+      }
       if (!String(url).includes("/todos/f-long")) return answer(url, init);
       reads.push(String(url));
       return new Response(JSON.stringify({ todo: long }), { headers: { "Content-Type": "application/json" } });
@@ -1670,6 +1681,18 @@ describe("Assistant Needs you / In progress trays", () => {
     act(() => entry("running").click());
     expect(entry("running").getAttribute("aria-expanded")).toBe("false");
     expect(host.querySelector("section")).toBeNull();
+  });
+
+  it("takes the dock's All capsule in an ordinary conversation to that conversation's tasks, as the tray's All tasks (#32798)", async () => {
+    const dockHost = document.createElement("div");
+    document.body.append(dockHost);
+    const dockRoot = createRoot(dockHost);
+    act(() => dockRoot.render(<TaskDock conversation={conversation} />));
+    await act(async () => dockHost.querySelector<HTMLButtonElement>('[data-testid="task-dock-board"]')!.click());
+    expect(location.pathname).toBe("/todos");
+    expect(new URLSearchParams(location.search).get("conversation")).toBe(conversation);
+    act(() => dockRoot.unmount());
+    dockHost.remove();
   });
 
   it("keeps an empty Needs you quiet (grey) but still opens it", () => {

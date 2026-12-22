@@ -10,19 +10,19 @@ import (
 	"sync"
 	"time"
 
-	agytext "github.com/nwverse/persona/server/internal/agentexec/agy/agyfulltext"
-	"github.com/nwverse/persona/server/internal/agentexec/agy/agyinput"
-	"github.com/nwverse/persona/server/internal/agentexec/agy/filelinks"
-	"github.com/nwverse/persona/server/internal/agentexec/agy/promptnotice"
-	agytranscript "github.com/nwverse/persona/server/internal/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/localpath"
+	agytext "github.com/nwverse/persona/server/internal/node/agentexec/agy/agyfulltext"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/filelinks"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/promptnotice"
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Antigravity transcript reading. The incremental export/append engine,
-// checkpoint codec and file-identity rules live in agentexec/agy/transcript
+// checkpoint codec and file-identity rules live in node/agentexec/agy/transcript
 // (export.go); this file keeps the Node-owned striped read lock, snapshot LRU,
 // revision cache and the screen-error/language projection orchestration, plus
 // the same names the root call sites and white-box tests use.
@@ -30,9 +30,6 @@ import (
 const (
 	agySnapshotsKept        = agytranscript.SnapshotsKept
 	agySnapshotBudget       = agytranscript.SnapshotBudget
-	agyAppendAnchor         = agytranscript.AppendAnchor
-	agyPartialLineLimit     = agytranscript.PartialLineLimit
-	agyExportSettle         = agytranscript.ExportSettle
 	agyAppendVerifyInterval = agytranscript.AppendVerifyInterval
 )
 
@@ -40,18 +37,14 @@ var errAgyExportChanged = agytranscript.ErrExportChanged
 
 // The AGY transcript read model lives in the execution-domain package. These
 // aliases keep the node kernel and its tests on the same names while the
-// substantive parse/project/summarize logic is owned by agentexec/agy/transcript.
+// substantive parse/project/summarize logic is owned by node/agentexec/agy/transcript.
 type (
 	agyStep            = agytranscript.AgyStep
 	agyToolCall        = agytranscript.AgyToolCall
-	agyStepUsage       = agytranscript.AgyStepUsage
-	agyStepTurnError   = agytranscript.AgyStepTurnError
 	agyStepMemo        = agytranscript.AgyStepMemo
 	agyTranscriptUsage = agytranscript.AgyTranscriptUsage
 	agyHistory         = agytranscript.AgyHistory
 	agyRevision        = agytranscript.AgyRevision
-	agyFold            = agytranscript.AgyFold
-	agyCheckpoint      = agytranscript.AgyCheckpoint
 	agyTurnEvidence    = agytranscript.AgyTurnEvidence
 	agyMedia           = agytranscript.AgyMedia
 	agyPreview         = agytranscript.AgyPreview
@@ -344,47 +337,20 @@ func mapAgySteps(steps []agyStep, fallback time.Time, receipts map[string]bool) 
 	return agytranscript.MapHistory(steps, fallback, receipts)
 }
 
-func agyFilterRetriedInputs(steps []agyStep, retries *agyinput.Retries) []agyStep {
-	return agytranscript.FilterRetriedInputs(steps, retries)
-}
-
 func agyPrepareInputs(steps []agyStep, steered *agyinput.Steered, retrySets ...*agyinput.Retries) []agyStep {
 	return agytranscript.PrepareInputs(steps, steered, retrySets...)
 }
 
-func agyExportedWork(step agyStep) bool  { return agytranscript.ExportedWork(step) }
-func agyExplicitInput(step agyStep) bool { return agytranscript.ExplicitInput(step) }
-func agyStepIndex(step agyStep) int      { return agytranscript.StepIndex(step) }
-
-func isAgyInterruptedStep(step agyStep) bool { return agytranscript.InterruptedErrorStep(step) }
-func isAgyCancelledErrorStep(step agyStep) bool {
-	return agytranscript.CancelledErrorStep(step)
-}
-
 func isAgyCompactCommand(text string) bool { return agytext.IsCompactCommand(text) }
-func agyWorkspaceCwd(raw string) string    { return agytext.WorkspaceCwd(raw) }
-func agySystemMessageMeta(raw string) (string, string) {
-	return agytext.SystemMessageMeta(raw)
-}
-func agyUserText(text string) string     { return compat.CleanAgyUserText(text) }
-func agyToolOutput(text string) string   { return agytext.ToolOutput(text) }
-func agyAssistantText(raw string) string { return agytext.AssistantText(raw) }
+func agyUserText(text string) string       { return compat.CleanAgyUserText(text) }
+func agyToolOutput(text string) string     { return agytext.ToolOutput(text) }
 func agyAttachedImagePaths(text string) map[string]bool {
 	return agytext.AttachedImagePaths(text)
 }
 func agyImagePath(ref string) string { return agytext.ImagePath(ref) }
 func trimAgySpace(s string) string   { return agytext.TrimJSSpace(s) }
 
-func containsFileScheme(s string) bool         { return filelinks.ContainsFileScheme(s) }
-func agyLocalFileURLToPath(dest string) string { return filelinks.LocalFileURLToPath(dest) }
-
-func agyTool(name string, raw []byte) (string, []byte) {
-	return agyinput.ToolInput(name, raw, false)
-}
-
-func agyToolInput(name string, raw []byte, truncated bool) (string, []byte) {
-	return agyinput.ToolInput(name, raw, truncated)
-}
+func containsFileScheme(s string) bool { return filelinks.ContainsFileScheme(s) }
 
 func nextAgyPreviews(previous map[string]agyPreview, rows []proto.Session) map[string]agyPreview {
 	return agytranscript.NextPreviews(previous, rows)

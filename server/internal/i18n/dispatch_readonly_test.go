@@ -17,6 +17,17 @@ func TestReadonlyGateGuidance(t *testing.T) {
 	}
 }
 
+func TestUnprovenCommandGuidanceCannotBeOverriddenByUserPrompt(t *testing.T) {
+	for _, lang := range []Lang{"en", "zh-Hans", "ja"} {
+		msg := T(lang, "node-dispatch-readonly.deny_command_unproven", Args{"subject": "mycorp-cli"})
+		for _, marker := range []string{"AskUserQuestion", "report_to_supervisor"} {
+			if !strings.Contains(msg, marker) {
+				t.Errorf("%s: deny_command_unproven missing %q: %s", lang, marker, msg)
+			}
+		}
+	}
+}
+
 func TestCDChainGuidanceRendersInAllLanguages(t *testing.T) {
 	for _, lang := range []Lang{"en", "zh-Hans", "ja"} {
 		msg := T(lang, "node-dispatch-readonly.deny_cd_chain", Args{"subject": "cd"})
@@ -34,6 +45,7 @@ func TestReadonlyDenialAvoidsUnmountedToolNames(t *testing.T) {
 		"write_denied", "deny_plan_mode", "deny_tool_not_readonly", "unavailable",
 		"deny_shell_syntax", "deny_cd_chain", "deny_command_unproven",
 		"deny_protected_path", "deny_gate_not_readonly",
+		"retry_stopped", "supervisor_alert", "powershell_denied",
 	}
 	for _, lang := range []Lang{"en", "zh-Hans", "ja"} {
 		for _, k := range keys {

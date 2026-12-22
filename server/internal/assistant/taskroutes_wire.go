@@ -14,6 +14,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/stoploss"
 )
 
 // The Core Task write routes' side of the root package (internal/assistant/task/routes): the component and its Host,
@@ -108,6 +110,29 @@ func (s *Service) writeTaskReply(w http.ResponseWriter, t Todo) {
 	apierr.WriteJSON(w, assistantwire.TaskWriteReply{Task: s.taskWritten(t)})
 }
 
+// restoreTask is the Core task twin of the legacy inactive restore. Personal checklist rows use their module route.
+func (s *Service) restoreTask(w http.ResponseWriter, r *http.Request) {
+	if !s.markAllowed(w, r) {
+		return
+	}
+	id := r.PathValue("id")
+	current, ok := s.todoNow(id)
+	if !ok || !taskapp.ClassifyTodo(todoRowOf(current), false, workspaceHasTaskWork(current, false)).HasTask() {
+		writeTaskNotFound(w)
+		return
+	}
+	t, err := s.restoreTodo(r.Context(), id)
+	if errors.Is(err, db.ErrTodoNotFound) {
+		writeTaskNotFound(w)
+		return
+	}
+	if err != nil {
+		apierr.Write(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.writeTaskReply(w, t)
+}
+
 // CommitInboxTask uses the same request topology lock and book publication as other task creation.
 func (s *Service) CommitInboxTask(ctx context.Context, row db.TodoRow, commit func(context.Context, db.TodoRow) error) (assistantwire.TaskWritten, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -156,6 +181,9 @@ func (s *Service) taskLinkRoutes() {
 	c := taskRoutesOf(s)
 	taskapp.NewLinks(s).Register(c.HandleTask, c.OwnerTaskID, c.WriteLinkError)
 	taskapp.RegisterInbox(c.HandleTask, fullRole, s)
+	taskapp.RegisterStopLoss(s.handle, fullRole, func() *stoploss.Controller { return stopLossCtrl(s) }, s.observeStoreWriteErr, func(ctx context.Context, d proto.StopLossDirective, snap proto.StopLossSnapshot) (int, int) {
+		return applyStopLossChange(s, ctx, d, snap)
+	})
 }
 
 func (s *Service) RepositoryTaskLinks(ctx context.Context, id string) ([]assistantwire.TaskLinkRecord, error) {

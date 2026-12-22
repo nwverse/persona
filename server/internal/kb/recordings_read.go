@@ -86,19 +86,27 @@ func pastRetention(start, now time.Time, days int) bool {
 }
 
 func (s *Store) Recording(id string) (*Recording, bool) {
-	var r Recording
-	raw, err := s.recordingRead(id, "meta.json")
-	if err != nil || raw == nil || json.Unmarshal(raw, &r) != nil {
+	if s.recordingReadWait != nil {
+		s.recordingReadWait()
+	}
+	s.recFilesMu.RLock()
+	raw, err := s.recordingReadLocked(id, "meta.json")
+	if err != nil || raw == nil {
+		s.recFilesMu.RUnlock()
 		return nil, false
 	}
+	var r Recording
+	if json.Unmarshal(raw, &r) != nil {
+		s.recFilesMu.RUnlock()
+		return nil, false
+	}
+	m, merr := s.readMeetingViewLocked(id)
+	s.recFilesMu.RUnlock()
 	if r.Kind == RecordingDay && r.Chars > 0 && r.TextRev == 0 {
 		r.TextRev = 1 // a day recording's text stored without its count: what no recap or note read yet
 	}
 	r.Persisted = true
-	s.recFilesMu.RLock()
-	m, err := s.readMeeting(id)
-	s.recFilesMu.RUnlock()
-	if err != nil {
+	if merr != nil {
 		// Unreadable: as a room meeting whose role is off (it feeds nothing, takes no question), and private.
 		m = &Meeting{Room: &MeetingRoom{State: RoomNone}}
 	}
@@ -163,6 +171,9 @@ func (s *Store) recordingName(r *Recording) string {
 			return "全天录音 " + r.Day // Engine.recordingName has it in the owner's language
 		}
 	}
+	if date := r.DateOnly(); date != "" {
+		return date
+	}
 	return "录音 " + r.StartedAt.In(s.Zone()).Format("2006-01-02 15:04")
 }
 
@@ -186,6 +197,9 @@ func nonNilSegments(s []RecordingSegment) []RecordingSegment {
 func (s *Store) renderTranscript(r *Recording, segs []RecordingSegment) string {
 	zone := s.RecordingZone(r)
 	at := func(sec float64) string {
+		if r.DateOnly() != "" {
+			return ""
+		}
 		return r.StartedAt.Add(time.Duration(sec * float64(time.Second))).In(zone).Format("15:04:05")
 	}
 	type line struct {
@@ -209,7 +223,7 @@ func (s *Store) renderTranscript(r *Recording, segs []RecordingSegment) string {
 	if t := cmp.Or(r.Title, r.AITitle); t != "" {
 		b.WriteString(t + " · ")
 	}
-	fmt.Fprintf(&b, "%s · %s\n\n", r.StartedAt.In(zone).Format("2006-01-02 15:04"), zone)
+	fmt.Fprintf(&b, "%s · %s\n\n", r.StartLabel(zone), zone)
 	for _, l := range lines {
 		b.WriteString(strings.TrimRight(l.text, " "))
 		b.WriteByte('\n')

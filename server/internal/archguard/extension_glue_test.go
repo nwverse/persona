@@ -73,7 +73,7 @@ func scanExtensionGlue(t *testing.T, pkg string, files map[string][]byte) extens
 }
 
 var standardExtensionAPI = []string{
-	"field DisableBuiltinHandoff", "field EnabledByDefault", "field Locales", "field Manifest",
+	"field AutoHandoff", "field DisableBuiltinHandoff", "field EnabledByDefault", "field Locales", "field Manifest",
 	"field Module", "field Run", "field Subcommand", "field Summary",
 	"func RegisterStandard", "func StandardExtensions", "struct StandardExtension",
 }
@@ -302,7 +302,7 @@ type StandardExtension struct {
 	Module, Subcommand, Summary, Extra, private string
 	Manifest []byte
 	Locales map[string][]byte
-	EnabledByDefault, DisableBuiltinHandoff bool
+	EnabledByDefault, DisableBuiltinHandoff, AutoHandoff bool
 	*ExtraHooks
 }
 func RegisterStandard(StandardExtension) {}
@@ -484,11 +484,15 @@ func contractRows(t *testing.T, lines []string) []string {
 	return rows
 }
 
-func frozenContracts(t *testing.T, name string) []string {
+func frozenContracts(t *testing.T, name string, permittedAdditions ...[]string) []string {
 	t.Helper()
 	allowed := contractRows(t, readList(t, name))
 	if base, ok := testdataAtBase(t, domainMergeBase(t), name); ok {
-		if added := missing(allowed, contractRows(t, listLines(base))); len(added) > 0 {
+		added := missing(allowed, contractRows(t, listLines(base)))
+		for _, permitted := range permittedAdditions {
+			added = missing(added, permitted)
+		}
+		if len(added) > 0 {
 			t.Error(guardDiagnostic(t.Name(), fmt.Sprintf("testdata/%s adds %q", name, added),
 				"Remove the new exemptions and keep business logic in the extension"))
 		}

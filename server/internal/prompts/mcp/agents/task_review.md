@@ -35,6 +35,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
     "owner_cancel_decision_id": {
       "type":"string"
     },
+    "owner_delivery_decision_id": {"type":"string"},
     "findings_review": {
       "type": "object",
       "required": ["version"],
@@ -111,7 +112,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
     "waiting_on": {
       "type": "string",
       "enum": ["someone_else", "external_event", "date"],
-      "description": "parked req. someone_else prefers wake_on. 14d max unless date+evidence.target=RFC3339 owner decision ID"
+      "description": "someone_else: prefer wake_on; 14d max unless date target=RFC3339 owner decision ID"
     },
     "until": {
       "type": "string"
@@ -148,6 +149,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
           "label": {"type": "string"},
           "leads_to": {"type": "string", "maxLength": 80},
           "grants_execute": {"type": "boolean"},
+          "drops_findings":{"type":"array","items":{"type":"string"}},
           "attests_delivery": {"type": "boolean"},
           "follow_up_message": {
             "type": "object",
@@ -183,10 +185,9 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
       "items": {"type": "string"}
     },
     "withdraw_needs_user": {
-      "type": "boolean",
-      "description": "silent"
+      "type": "boolean"
     },
-    "delivery_review_key": { "type":"string", "description":"changed delivery" },
+    "delivery_review_key": { "type":"string" },
     "user_check": {
       "type": "boolean"
     },
@@ -288,7 +289,7 @@ Review tasks. Replies: evidence.wake_on. Rules: persona-work references/task-rev
           }
         }
       },
-      "description": "owner=card ID/needs_user. ready=PR. Group wake_on needs from. reply=lark-cli IDs. watch: read-only check, match_regex=Go RE2, match={{template "shared/watch_match" .}}. max_wait_s/stall_after_s(same hash): 0=4h/90m,-1=off"
+      "description": "owner=card/needs_user. ready=PR; wake_on reply=lark IDs. watch: read-only check, match_regex=Go RE2, match={{template "shared/watch_match" .}}. max_wait_s/stall_after_s:0=4h/90m,-1=off"
     }
   }
 }

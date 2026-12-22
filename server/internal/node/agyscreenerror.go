@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -78,10 +78,6 @@ func (n *Node) agyScreenErrorDue(pane, conversation, status string, turn agyTurn
 
 func (n *Node) agyScreenErrorSteps(conversation string) ([]agyStep, int) {
 	return n.agyScreenErrs.Steps(conversation)
-}
-
-func withAgyScreenErrors(steps, errs []agyStep) []agyStep {
-	return transcriptindex.WithAgyScreenErrors(steps, errs)
 }
 
 func (n *Node) agyTurnScreenError(conversation string, turn agyTurnEvidence) (agyTurnEvidence, int64) {

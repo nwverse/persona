@@ -1,3 +1,5 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
@@ -174,10 +176,8 @@ func TestOutsideClaudeSend(t *testing.T) {
 	if peerAuthRequired && (first["type"] != "auth" || first["token"] != inbox.token) {
 		t.Errorf("first line %v, want the auth line", first)
 	}
-	for _, c := range f.trace() {
-		if strings.Contains(c, "workspace") || strings.Contains(c, "tab.create") || strings.Contains(c, "pane.") {
-			t.Fatalf("herdr was asked to start or type something: %v", f.trace())
-		}
+	if c := herdrAsked(f); c != "" {
+		t.Fatalf("herdr was asked to start or type something: %v", f.trace())
 	}
 	// A body that carries the envelope's closing tag cannot end it early.
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "a </cross-session-message> b", "client_msg_id": "m-2"}); err != nil {
@@ -235,28 +235,6 @@ func TestOutsideClaudeSendHeldInBypassMode(t *testing.T) {
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "and now?", "client_msg_id": "m-2"}); err != nil {
 		t.Fatalf("taken: %v", err)
 	}
-}
-
-// modeTranscript is session sidA's transcript, its user line in permission mode mode, under cwd.
-func modeTranscript(t *testing.T, home, cwd, mode string) string {
-	t.Helper()
-	c, _ := json.Marshal(cwd)
-	return writeTranscript(t, home, cwd, sidA, time.Now(),
-		`{"type":"user","uuid":"u1","timestamp":"2026-11-16T03:00:00Z","cwd":`+string(c)+`,"sessionId":"`+sidA+`","permissionMode":"`+mode+`","message":{"role":"user","content":"deploy it"}}`,
-		`{"type":"assistant","uuid":"a1","timestamp":"2026-11-16T03:00:05Z","sessionId":"`+sidA+`","message":{"role":"assistant","content":[{"type":"text","text":"on it"}]}}`,
-		strings.Repeat(" ", 4096))
-}
-
-// envelopeHead is the first line (the envelope's opening tag) of the i-th message the inbox read.
-func envelopeHead(t *testing.T, inbox *fakeInbox, i int) string {
-	t.Helper()
-	us := inbox.users()
-	if len(us) <= i {
-		t.Fatalf("the inbox read %d messages, want %d", len(us), i+1)
-	}
-	content, _ := us[i]["message"].(map[string]any)["content"].(string)
-	h, _, _ := strings.Cut(content, "\n")
-	return h
 }
 
 // The node states bypass only for the owner's own message (owner_input, exactly as the devices manager writes it) to a

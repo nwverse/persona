@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -33,6 +34,7 @@ type runtimeEndpoint interface {
 	ensureAgyDesktopMCPForRuntime()
 	releaseClaimedCodex()
 	cursorDefaultPermissionMode() string
+	cursorBridgeHost() cursor.AssistantBridgeHost
 	runtimeAsk(context.Context, *runtimeConn, json.RawMessage) (any, error)
 	runtimeTools(context.Context, *runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	callRuntimeTool(context.Context, *runtimeRegistry, *runtimeConn, runtimeToolCall) (any, error)
@@ -243,7 +245,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 			params["origin"] = origin
 		}
 	}
-	err := n.peer.Call(ctx, "mcp.call", params, &res)
+	err := n.resident.HandoverHold().CallAfterConnHold(ctx, &n.mgrEpoch, func() error { return n.peer.Call(ctx, "mcp.call", params, &res) })
 	if err == nil {
 		tvKey, serial, gen := "", 0, uint64(0)
 		if owned && reg.ownsAtGen(h, p.SessionID, mcpGen) {
@@ -287,6 +289,8 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 		}
 	}
 	n.observeAgySessions(h, list)
+	n.agyResumeObserve(h, list)
+	n.noteAgyProfileTurns(h, list)
 	for _, id := range moved {
 		n.transcriptMoved(h, id)
 	}
@@ -632,3 +636,15 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 }
 
 // pkgHash is the start of a package hash for the log; "none" for a runtime that has no package hash.
+
+func (n *Node) agyResumeObserve(h *runtimeConn, l []proto.Session) {
+	if h.agent() != agyAgent || h.isDaemon() {
+		return
+	}
+	owned := slices.DeleteFunc(slices.Clone(l), func(s proto.Session) bool { return n.runtimes.ownerOf(s.SessionID) != h })
+	n.agyResume.Observe(h.serial, owned, n.stopCause, func(id string) error {
+		p, _ := json.Marshal(map[string]any{"session_id": id})
+		_, e, _ := n.runtimeHandle(context.Background(), h, "session.queue.send_now", p)
+		return e
+	})
+}

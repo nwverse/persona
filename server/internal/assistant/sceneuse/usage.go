@@ -1,6 +1,7 @@
 package sceneuse
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -227,14 +228,19 @@ func FormatKBWriteDeny(space string, info InfoUse) error {
 		return FormatDenyError(SceneKBWrite, UsageDeny, info,
 			"the health space doesn't write the knowledge base: health information stays in its conversations and memory")
 	}
-	return fmt.Errorf("%s. Nothing was saved", FormatDenyError(SceneKBWrite, UsageDeny, info,
-		"this space doesn't write the knowledge base: blocked by policy"))
+	return fmt.Errorf("%s. %s", FormatDenyError(SceneKBWrite, UsageDeny, info,
+		"this space doesn't write the knowledge base: blocked by policy"), kbWriteDeniedNext)
 }
+
+// kbWriteDeniedNext follows a policy refusal of a knowledge-base write: what a retry gets, and the way forward (#36517).
+const kbWriteDeniedNext = "Nothing was saved, and retrying or rewording gets the same answer: this space's policy keeps it out of " +
+	"the knowledge base. Keep it in this conversation; only the owner can let this space write the knowledge base"
 
 // EvaluateKBWrite decides a knowledge-base write: plaintext credentials are always hard-denied with their matched
 // credential kinds disclosed; otherwise Usage(info, SceneKBWrite) decides whether the write is allowed (returning any
-// known sensitive categories to attach as metadata on the stored entry) or denied with an observable policy error.
-func EvaluateKBWrite(t Tables, info InfoUse, credentialKinds []string) ([]string, error) {
+// known sensitive categories to attach as metadata on the stored entry) or denied with an observable error.
+// tagErr affects only the explanation, never the decision.
+func EvaluateKBWrite(t Tables, info InfoUse, credentialKinds []string, tagErr error) ([]string, error) {
 	if len(credentialKinds) > 0 {
 		kinds := slices.Clone(credentialKinds)
 		slices.Sort(kinds)
@@ -243,8 +249,21 @@ func EvaluateKBWrite(t Tables, info InfoUse, credentialKinds []string) ([]string
 			strings.Join(kinds, ", ") + "; policy: credentials are never written to the knowledge base). Nothing was saved")
 	}
 	if rule := t.Usage(info, SceneKBWrite, nil); rule == UsageDeny {
-		return nil, fmt.Errorf("%s. Nothing was saved", FormatDenyError(SceneKBWrite, rule, info,
-			"this isn't written to the knowledge base: blocked by policy"))
+		// A rule that denies even known text takes precedence over a temporary tagging failure.
+		if tagErr != nil && !info.Known {
+			known := info
+			known.Known = true
+			if t.Usage(known, SceneKBWrite, nil) != UsageDeny {
+				reason := "the category tagging model failed"
+				if errors.Is(tagErr, context.DeadlineExceeded) {
+					reason = "category tagging timed out"
+				}
+				return nil, fmt.Errorf("%s. Nothing was saved. You can retry later.", FormatDenyError(SceneKBWrite, rule, info,
+					"this isn't written to the knowledge base: "+reason))
+			}
+		}
+		return nil, fmt.Errorf("%s. %s", FormatDenyError(SceneKBWrite, rule, info,
+			"this isn't written to the knowledge base: blocked by policy"), kbWriteDeniedNext)
 	}
 	if len(info.Categories) == 0 {
 		return nil, nil

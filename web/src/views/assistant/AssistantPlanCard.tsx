@@ -47,8 +47,9 @@ import { UltracodeChip } from "../chat/Ultracode";
 import { formatList, t } from "../../i18n";
 import { lazyPage } from "../../lib/lazy-page";
 import { TaskWorkspaceEditor, TaskWorkspaceLine } from "./TaskWorkspace";
-import { PlanPermissionNotice, PlanTaskPermissionNote, usePlanPermissionPreview } from "./PlanPermissionPreview";
+import { PlanPermissionNotice, PlanTaskPermissionNote, usePlanPermissionPreview, type OwnerConfirmation } from "./PlanPermissionPreview";
 import type { RolePipelinePlanSpec } from "../../lib/role-pipeline";
+import { parseRolePipelineStageKind, type RolePipelineStageKind } from "../../lib/task-core-wire";
 
 // The plan's brief and editor remain separate intent-loaded chunks inside this on-demand card implementation.
 const PlanBrief = lazy(() => import("./TaskBrief").then((m) => ({ default: m.PlanBrief })));
@@ -57,7 +58,14 @@ const SecondOpinionPanel = lazy(() => import("./SecondOpinionPanel"));
 
 const EMPTY_TODOS: Todo[] = [];
 
-const PIPELINE_KIND_KEYS = new Set(["investigate", "implement", "review", "design", "verify", "custom"]);
+const PIPELINE_KIND_LABEL_KEYS: Record<RolePipelineStageKind, "role-pipeline.kind_investigate" | "role-pipeline.kind_design" | "role-pipeline.kind_implement" | "role-pipeline.kind_verify" | "role-pipeline.kind_review" | "role-pipeline.kind_custom"> = {
+  investigate: "role-pipeline.kind_investigate",
+  design: "role-pipeline.kind_design",
+  implement: "role-pipeline.kind_implement",
+  verify: "role-pipeline.kind_verify",
+  review: "role-pipeline.kind_review",
+  custom: "role-pipeline.kind_custom",
+};
 
 /** Read-only one-line stage summary shown on a plan task when the assistant chose a role pipeline. */
 export function planPipelineSummary(spec?: RolePipelinePlanSpec): string {
@@ -65,8 +73,12 @@ export function planPipelineSummary(spec?: RolePipelinePlanSpec): string {
   if (spec.stages?.length) {
     return spec.stages
       .map((stage) => {
-        const kind = stage.kind?.trim().toLowerCase() ?? "";
-        if (kind && PIPELINE_KIND_KEYS.has(kind)) return t(`role-pipeline.kind_${kind}` as "role-pipeline.kind_investigate");
+        const rawKind = stage.kind?.trim().toLowerCase() ?? "";
+        if (rawKind) {
+          const parsed = parseRolePipelineStageKind(rawKind);
+          if (typeof parsed === "string") return t(PIPELINE_KIND_LABEL_KEYS[parsed]);
+          return stage.role?.trim() || parsed.unknown;
+        }
         return stage.role?.trim() || "";
       })
       .filter(Boolean)
@@ -213,6 +225,8 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
   const [legacyOverlap, setLegacyOverlap] = useState<{ planId: string; message: string; todoId: string; todoUrl: string }>({ planId: "", message: "", todoId: "", todoUrl: "" });
   const [runtimeConflicts, setRuntimeConflicts] = useState<{ planId: string; items: PlanTaskOverlap[] }>({ planId: "", items: [] });
   const [overrideStart, setOverrideStart] = useState<{ planId: string; map: Record<number, boolean> }>({ planId: "", map: {} });
+  // Rows the owner confirmed on their own (owner_confirmable): index → the preview revision confirmed; a new preview asks again.
+  const [ownerConfirmed, setOwnerConfirmed] = useState<{ planId: string; rows: Record<number, string> }>({ planId: "", rows: {} });
   const collaborationRolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const [permissionChanged, setPermissionChanged] = useState(false);
   const draftKey = JSON.stringify([plan.manager, plan.id, plan.state, plan.tasks.map((task) => !!task.permission_deferred)]);
@@ -319,7 +333,14 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
   const selectedEdits = startEdits();
   const selectedOptions = startOptions;
   const permissionSelection = pending && verifyPermissions && startCount > 0 ? JSON.stringify([selectedEdits, selectedOptions]) : null;
-  const { preview, error: previewError, retry: recheckPermissions } = usePlanPermissionPreview(plan, permissionSelection);
+  const { preview: checked, error: previewError, retry: recheckPermissions } = usePlanPermissionPreview(plan, permissionSelection);
+  const confirmedRows = verifyPermissions && checked && ownerConfirmed.planId === plan.id
+    ? [...activeIndicesSet].filter((i) => { const p = checked.permissions[i]; return Boolean(p?.owner_confirmable && p.revision && ownerConfirmed.rows[i] === p.revision); })
+    : [];
+  // the check's counts with the rows the owner confirmed counted as ready
+  const preview = checked && confirmedRows.length
+    ? { ...checked, ready_count: checked.ready_count + confirmedRows.length, blocked_count: checked.blocked_count - confirmedRows.length }
+    : checked;
   const readyIndices = verifyPermissions
     ? new Set([...activeIndicesSet].filter((i) => preview?.permissions[i]?.revision && !preview.permissions[i]?.reason))
     : activeIndicesSet;
@@ -347,19 +368,22 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
       }
     });
   };
-  const startWithConfirmedPermissions = (): Promise<unknown> | undefined => {
+  const startWithConfirmedPermissions = (also: number[] = []): Promise<unknown> | undefined => {
     if (!verifyPermissions) return startWith(selectedEdits, selectedOptions);
-    if (!preview || !preview.ready_count) return;
+    const confirm = [...new Set([...confirmedRows, ...also])], more = confirm.length - confirmedRows.length;
+    const ready = (preview?.ready_count ?? 0) + more, blocked = (preview?.blocked_count ?? 0) - more;
+    if (!preview || !ready) return;
     return run(async () => {
       try {
         const settled = await startPlan(plan, rememberStart, selectedEdits, grant, {
-          ...selectedOptions, permissions: preview.permissions, startReadyOnly: preview.blocked_count > 0,
+          ...selectedOptions, permissions: preview.permissions, startReadyOnly: blocked > 0, ...(confirm.length ? { confirmUnverified: confirm } : {}),
         });
         if (settled?.state === "dismissed" && settled.resolution === "covered") {
           toast(t("assistant-tasks.plan_auto_covered_toast"), "ok");
         }
         setDraft(undefined);
         setPermissionChanged(false);
+        setOwnerConfirmed({ planId: "", rows: {} });
         setRemember(false);
         setScheduleGrant(false);
       } catch (error) {
@@ -555,8 +579,15 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
                 ultra={blocked && planOffersUltracode(tTask) ? { on: ultracode[i], blocked: blocked[i], usesDefault: !ultracode[i] && tTask.ultracode === undefined } : undefined}
                 busy={busy}
                 onUltra={(on) => setUltraChoice((ch) => ({ ...ch, [i]: on }))}
+                ownerConfirm={pending && preview?.permissions[i]?.owner_confirmable ? {
+                  confirmed: confirmedRows.includes(i),
+                  disabled: busy,
+                  // the only row this start would take: the owner's confirmation starts it at once
+                  confirm: () => startCount === 1 ? startWithConfirmedPermissions([i]) : setOwnerConfirmed((c) => ({ planId: plan.id, rows: { ...(c.planId === plan.id ? c.rows : {}), [i]: preview.permissions[i]!.revision } })),
+                  cancel: () => setOwnerConfirmed((c) => { const rows = { ...c.rows }; delete rows[i]; return { ...c, rows }; }),
+                } : undefined}
               />
-              {!tTask.readonly && collaborationRolesOn && (() => {
+              {collaborationRolesOn && (() => {
                 const summary = planPipelineSummary(tTask.role_pipeline);
                 return summary ? (
                   <div data-plan-pipeline-summary className="mt-1 truncate text-submeta text-ink-3">{summary}</div>
@@ -780,7 +811,7 @@ function planDispatchReason(dispatch: PlanTask["dispatch"]): string {
   }
 }
 
-function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permission, numbered, numberClass, ultra, busy, onUltra }: { n: number; planId: string; taskIndex: number; conversation: string; open: boolean; task: PlanTask; permission?: TaskPermissionPreview; numbered: boolean; numberClass: string; ultra?: { on: boolean; blocked: string; usesDefault: boolean }; busy?: boolean; onUltra: (on: boolean) => void }) {
+function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permission, numbered, numberClass, ultra, busy, onUltra, ownerConfirm }: { n: number; planId: string; taskIndex: number; conversation: string; open: boolean; task: PlanTask; permission?: TaskPermissionPreview; numbered: boolean; numberClass: string; ultra?: { on: boolean; blocked: string; usesDefault: boolean }; busy?: boolean; onUltra: (on: boolean) => void; ownerConfirm?: OwnerConfirmation }) {
   const machines = useStore((s) => s.machines);
   const autoMode = isAutoMachineValue(task.machine);
   const recommendActive = open && autoMode;
@@ -871,7 +902,7 @@ function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permissio
         </span>
         {ultra && <UltracodeChip on={ultra.on} blocked={ultra.blocked} usesDefault={ultra.usesDefault} disabled={busy} onChange={onUltra} />}
       </div>
-      {permission && <PlanTaskPermissionNote permission={permission} machine={machine} />}
+      {permission && <PlanTaskPermissionNote permission={permission} machine={machine} ownerConfirm={ownerConfirm} />}
       {placementNote && (
         <div
           data-testid="plan-task-placement"

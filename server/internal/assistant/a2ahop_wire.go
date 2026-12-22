@@ -97,9 +97,7 @@ const (
 
 const (
 	a2aComputerOfflineWaitingReason  = relaypriority.ComputerOfflineWaitingReason
-	a2aNonAssistantOfflineReason     = relaypriority.NonAssistantOfflineReason
 	a2aAssistantStoppedWaitingReason = relaypriority.AssistantStoppedWaitingReason
-	a2aSessionStoppedWaitingReason   = relaypriority.SessionStoppedWaitingReason
 	a2aOwnerTurnWaitingReason        = relaypriority.OwnerTurnWaitingReason
 	a2aWakingWaitingReason           = relaypriority.WakingWaitingReason
 	a2aWakeCoalescedWaitingReason    = relaypriority.WakeCoalescedWaitingReason
@@ -119,7 +117,7 @@ const (
 
 // toHopConv projects a root relay message into the engine's neutral shape.
 // Raw retains the original value so queue/deliver/restore calls preserve the
-// unexported laterID and exact identity.
+// non-persisted LaterID and exact identity.
 func toHopConv(m relayMsg) a2ahop.Conv {
 	// A nil concrete pointer must stay a nil interface: assigning it straight
 	// into an `any` projection field boxes a non-nil interface carrying a nil
@@ -186,7 +184,7 @@ func toHopConv(m relayMsg) a2ahop.Conv {
 		LookByTold:           m.LookByTold,
 		Priority:             m.Priority,
 		QueueAlerted:         m.QueueAlerted,
-		FoldCount:            m.FoldCount,
+		FoldCount:            m.FoldCount, ContentTaint: m.ContentTaint,
 	}
 }
 
@@ -254,7 +252,7 @@ func fromHopConv(c a2ahop.Conv) relayMsg {
 		LookByTold:           c.LookByTold,
 		Priority:             c.Priority,
 		QueueAlerted:         c.QueueAlerted,
-		FoldCount:            c.FoldCount,
+		FoldCount:            c.FoldCount, ContentTaint: c.ContentTaint,
 	}
 }
 
@@ -462,6 +460,10 @@ func (d *a2aHopDeps) UndoCardShownInTurn(to, id string, at, prevSince, prevInTur
 	return d.s.undoCardShownInTurn(to, id, at, prevSince, prevInTurn)
 }
 
+func (d *a2aHopDeps) RelayCanExpandEvent(ctx context.Context, machine, session string) bool {
+	return d.s.relayCanExpandEvent(ctx, machine, session)
+}
+
 func (d *a2aHopDeps) BudgetSystemEvent(ctx context.Context, machine, session string, event a2ahop.SystemEventView) (string, error) {
 	return d.s.budgetSystemEvent(ctx, machine, session, systemEvent{
 		budget:       event.Budget,
@@ -527,6 +529,32 @@ func (d *a2aHopDeps) CallerCapabilityCeiling(ctx context.Context, machine, sessi
 
 func (d *a2aHopDeps) CheckDispatchCapacity(ctx context.Context, from a2ahop.Ref, now time.Time, surface string) error {
 	return d.s.checkDispatchCapacity(ctx, from, now, surface)
+}
+func (d *a2aHopDeps) AdmitA2ALaunchBudget(ctx context.Context, from a2ahop.Ref, taskID string) error {
+	return budgetRuntime(d.s).ReserveDispatch(ctx, from.Machine, from.Session, taskID)
+}
+func (d *a2aHopDeps) AdmitA2AStopLoss(ctx context.Context, from, to a2ahop.Ref, launcher, model string) error {
+	var callerTodo string
+	if from.Session != "" {
+		if t, ok := d.s.taskOf(ctx, from.Machine, from.Session); ok {
+			callerTodo = t.ID
+		}
+	}
+	if err := checkStopLossStart(d.s, ctx, callerTodo, to.Machine, launcher, model); err != nil {
+		return err
+	}
+	if to.Session != "" {
+		if t, ok := d.s.taskOf(ctx, to.Machine, to.Session); ok && t.ID != "" && t.ID != callerTodo {
+			return checkStopLossStart(d.s, ctx, t.ID, to.Machine, launcher, model)
+		}
+	}
+	return nil
+}
+func (d *a2aHopDeps) PropagateA2ATaint(ctx context.Context, from a2ahop.Ref, extra *proto.ContentTaint, text string, sessionScoped bool) *proto.ContentTaint {
+	return d.s.autonomyEngine().PropagateTaint(ctx, d.s.canonical(from.Machine), from.Session, extra, text, nil, "", sessionScoped, time.Now())
+}
+func (d *a2aHopDeps) RecordSessionContentTaint(machine, session string, ct *proto.ContentTaint) {
+	d.s.autonomyEngine().SetSessionContentTaint(d.s.canonical(machine), session, ct, time.Now())
 }
 
 func (d *a2aHopDeps) DispatchAdmitLock()   { d.s.dispatch.admit.Lock() }
@@ -740,15 +768,6 @@ func (s *Service) holdConversationInTurn(ctx context.Context, machine, to string
 	s.a2aHop.HoldConversationInTurn(ctx, machine, to, toHopConv(msg))
 }
 
-// deliverInTurn delivers a batch of root relay messages the engine claimed.
-func (s *Service) deliverInTurn(ctx context.Context, id string, msgs []relayMsg) {
-	convs := make([]a2ahop.Conv, len(msgs))
-	for i, m := range msgs {
-		convs[i] = toHopConv(m)
-	}
-	s.a2aHop.DeliverInTurn(ctx, id, convs)
-}
-
 // readyInTurn reports whether a queued conversation relay is eligible to be
 // claimed now. It remains a root method because root relay callers and tests
 // name it on the local relayMsg type.
@@ -789,8 +808,6 @@ func a2aEventIndex(t *a2aTask, seq int) int { return a2ahop.EventIndex(t, seq) }
 func a2aResumeAllowed(sess proto.Session, allowSubagent bool) bool {
 	return a2ahop.ResumeAllowed(sess, allowSubagent)
 }
-
-func a2aPermissionRank(mode string) (int, bool) { return a2ahop.PermissionRank(mode) }
 
 func a2aCheckRetry(t *a2aTask, err error, to a2aRef, contextID, text string, wake bool, launch *a2aLaunch, sendOpts ...a2aSendOpts) (*a2aTask, error) {
 	return a2ahop.CheckRetry(t, err, to, contextID, text, wake, launch, sendOpts...)

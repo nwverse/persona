@@ -241,9 +241,9 @@ type Session struct {
 	// AgentLabel is what the apps call the agent when they do not know it themselves: a runtime's own name ("DSH").
 	// Empty for the agents the apps know (Claude Code, Codex, a compatible CLI).
 	AgentLabel string `json:"agent_label,omitempty"`
-	// AgentSurface is the client the agent runs in: "desktop" (Claude's or Codex's desktop app) or "cli" (its command
-	// line); empty when its record does not say (an SDK, an older version, a runtime). The apps badge the agent's mark
-	// with </> for "cli" (#6390).
+	// AgentSurface is the client the agent runs in: "desktop" (Claude's or Codex's desktop app), "cli" (its command
+	// line), or "t3code" (T3 Code's Codex/Claude runner); empty when its record does not say (an SDK, an older version,
+	// a runtime). The apps badge the agent's mark with </> for "cli" (#6390); unknown values fall back safely to Other.
 	AgentSurface string `json:"agent_surface,omitempty"`
 	Launcher     string `json:"launcher,omitempty"`
 	Model        string `json:"model,omitempty"`
@@ -672,6 +672,10 @@ const (
 	// CodeStartLineRejected: the new tab's shell did not take the typed start line, twice (a startup prompt ate its first
 	// characters, #2570). Nothing ran; the tab is closed.
 	CodeStartLineRejected = "start_line_rejected"
+	// CodeDirectoryMissing: the selected folder is gone or is no longer a directory. Nothing was started.
+	CodeDirectoryMissing = "directory_missing"
+	// CodeDirectoryUnavailable: the node cannot access the folder. Its absence is not established.
+	CodeDirectoryUnavailable = "directory_unavailable"
 	// CodeDirectoryUntypable: the start's directory has a control character in its name, which a shell's line editor
 	// would act on when an engine types the directory (Orca's `cd`, node/hostorca_launch.go). Nothing ran; a refusal of
 	// the request, not the launcher's fault.
@@ -702,6 +706,11 @@ const (
 	// prompt (for example receipt preload timed out or Google was unreachable, #31628, #31745, #32252). Nothing ran.
 	// Data may carry reason (for example "google_unreachable" or "receipt_unavailable").
 	CodeAgyMCPUnavailable = "agy_mcp_unavailable"
+	// CodeAgyChannelRequired: an Antigravity conversation made on an account or sign-in this computer no longer uses
+	// (native Antigravity switched between OAuth and an API key, #36259) refused the message. Nothing ran, and every
+	// later message is refused the same way. Data says delivered "none", retryable false and a reason
+	// ("sign_in_changed" or "channel_missing") (#36759).
+	CodeAgyChannelRequired = "channel_required"
 	// CodeWorkspaceStartInFlight: another exclusive task start is already running for the same workspace directory
 	// on this computer (#21106). Nothing ran.
 	CodeWorkspaceStartInFlight = "workspace_start_in_flight"

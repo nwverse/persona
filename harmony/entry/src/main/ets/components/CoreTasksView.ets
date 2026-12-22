@@ -68,6 +68,8 @@ import {
   resolveProgressNoNewKey,
   resolveTasksCapability,
   safePullRequestBlockerUrl,
+  taskOptionEffect,
+  taskStructuredQuestion,
   shouldContinueCoreTaskPaging,
   supportsCoreTasksSearch,
   TASKS_KERNEL_GATE_KINDS
@@ -184,7 +186,17 @@ export struct CoreTasksView {
     return rec;
   }
 
+  private closeDetailSheet(): void {
+    if (this.detailSheetOpen) {
+      this.detailSheetDismissing = true;
+      this.detailSheetOpen = false;
+    }
+    this.pendingDetailReopen = false;
+  }
+
   private openTaskLink(address: string, manager: string): void {
+    if (!address.trim()) return;
+    this.closeDetailSheet();
     if (this.onScopedLink) {
       this.onScopedLink(address, manager);
       return;
@@ -228,11 +240,14 @@ export struct CoreTasksView {
   @Local private selectedTaskId: string = '';
   @Local private selectedTaskManager: string = '';
   @Local private detail: TasksKernelDetailResponse | undefined = undefined;
+  @Local private detailVersion: number = 0;
   @Local private rolePipeline: RolePipelineDocument | undefined = undefined;
   @Local private detailLoading: boolean = false;
   @Local private detailError: string = '';
   @Local private detailNotFound: boolean = false;
   @Local private detailSheetOpen: boolean = false;
+  private detailSheetDismissing: boolean = false;
+  private pendingDetailReopen: boolean = false;
   @Local private actionBusy: boolean = false;
 
   @Local private composerOpen: boolean = false;
@@ -548,6 +563,8 @@ export struct CoreTasksView {
     this.detailError = '';
     this.detailNotFound = false;
     this.detailSheetOpen = false;
+    this.detailSheetDismissing = false;
+    this.pendingDetailReopen = false;
     this.composerOpen = false;
     this.creating = false;
     this.handOffSheetOpen = false;
@@ -687,10 +704,14 @@ export struct CoreTasksView {
     return this.loading && this.loadedHubQuery !== '';
   }
 
-  private visibleTasks(): TasksKernelItemSummary[] {
+  @Computed get displayedTasks(): TasksKernelItemSummary[] {
     const words = this.activeSearchWords();
     const localQuery = this.loadedHubQuery && this.loadedHubQuery === words && !this.searchRefused ? '' : words;
     return filterCoreTaskSummaries(this.tasks, this.filter, localQuery);
+  }
+
+  private visibleTasks(): TasksKernelItemSummary[] {
+    return this.displayedTasks;
   }
 
   private canLoadMore(): boolean {
@@ -845,7 +866,12 @@ export struct CoreTasksView {
     this.selectedTaskId = cleanId;
     this.selectedTaskManager = (manager || '').trim() || this.activeManagerId();
     if (!this.directDetailOnly && !this.showSplitDetail) {
-      this.detailSheetOpen = true;
+      if (this.detailSheetDismissing) {
+        this.pendingDetailReopen = true;
+      } else {
+        this.pendingDetailReopen = false;
+        this.detailSheetOpen = true;
+      }
     }
     await this.loadTaskDetail(cleanId, this.selectedTaskManager);
   }
@@ -1038,6 +1064,7 @@ export struct CoreTasksView {
       const parsed = parseCoreTaskDetailResponse(raw);
       if (parsed) {
         this.detail = parsed;
+        this.detailVersion += 1;
         if (parsed.task.title) {
           this.onTitle(parsed.task.title);
         }
@@ -1244,7 +1271,7 @@ export struct CoreTasksView {
       this.detail = undefined;
       this.selectedTaskId = '';
       this.selectedTaskManager = '';
-      this.detailSheetOpen = false;
+      this.closeDetailSheet();
       if (!this.directDetailOnly) {
         await this.loadList(true);
       }
@@ -1441,37 +1468,37 @@ export struct CoreTasksView {
     return actions[actions.length - 1]?.id === 'core/tasks.delete' ? actions.slice(-1) : [];
   }
 
-  @Builder taskRow(task: TasksKernelItemSummary) {
-    Row() {
+  @Builder taskRow(row: RepeatItem<TasksKernelItemSummary>) {
+    Row({ space: Tokens.spaceS }) {
       Button({ type: ButtonType.Normal }) {
         Column({ space: Tokens.spaceXs }) {
           Row({ space: Tokens.spaceS }) {
-            Text(task.title || task.id)
+            Text(row.item.title || row.item.id)
               .fontSize(Tokens.typeSize('cardTitle', this.isCompact))
               .minFontScale(Tokens.typeMinScale('cardTitle'))
               .maxFontScale(Tokens.typeMaxScale('cardTitle'))
               .fontWeight(FontWeight.Medium)
-              .fontColor(isTerminalCoreTaskPhase(task.phase) ? Colors.secondary : Colors.ink)
-              .decoration({ type: isTerminalCoreTaskPhase(task.phase) ? TextDecorationType.LineThrough : TextDecorationType.None })
+              .fontColor(isTerminalCoreTaskPhase(row.item.phase) ? Colors.secondary : Colors.ink)
+              .decoration({ type: isTerminalCoreTaskPhase(row.item.phase) ? TextDecorationType.LineThrough : TextDecorationType.None })
               .maxLines(2)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
               .textAlign(TextAlign.Start)
             PersonaStatusPill({
-              tone: coreTaskPhaseTone(task.phase),
-              label: tr(formatCoreTaskStatusLabelKey(task))
+              tone: coreTaskPhaseTone(row.item.phase),
+              label: tr(formatCoreTaskStatusLabelKey(row.item))
             })
           }
           .width('100%')
           .alignItems(VerticalAlign.Top)
 
-          if (task.wait) {
+          if (row.item.wait) {
             Row({ space: Tokens.spaceXs }) {
               SymbolGlyph($r('sys.symbol.clock'))
                 .fontSize('13vp')
                 .fontColor([Colors.secondary])
                 .accessibilityLevel('no')
-              Text(formatCoreTaskWaitSummary(task.wait, (key: string) => tr(key)))
+              Text(formatCoreTaskWaitSummary(row.item.wait, (key: string) => tr(key)))
                 .fontSize(Tokens.typeSize('caption', this.isCompact))
                 .minFontScale(Tokens.typeMinScale('caption'))
                 .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1481,10 +1508,10 @@ export struct CoreTasksView {
                 .layoutWeight(1)
             }
             .width('100%')
-          } else if (hasDistinctIdleReason(task.phase, task.idle) || (task.phase === 'idle' && formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale()))) {
+          } else if (hasDistinctIdleReason(row.item.phase, row.item.idle) || (row.item.phase === 'idle' && formatTaskIdleSince(row.item.idle, formatWhen, Date.now(), this.activeLocale()))) {
             Row({ space: Tokens.spaceXs }) {
-              if (coreTaskIdleCueKey(task)) {
-                Text(tr(coreTaskIdleCueKey(task) || ''))
+              if (coreTaskIdleCueKey(row.item)) {
+                Text(tr(coreTaskIdleCueKey(row.item) || ''))
                   .fontSize(Tokens.typeSize('caption', this.isCompact))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1492,8 +1519,8 @@ export struct CoreTasksView {
                   .maxLines(1)
                   .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
-              if (formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale())) {
-                Text(tr('core_tasks_idle_since').replace('{when}', formatTaskIdleSince(task.idle, formatWhen, Date.now(), this.activeLocale())))
+              if (formatTaskIdleSince(row.item.idle, formatWhen, Date.now(), this.activeLocale())) {
+                Text(tr('core_tasks_idle_since').replace('{when}', formatTaskIdleSince(row.item.idle, formatWhen, Date.now(), this.activeLocale())))
                   .fontSize(Tokens.typeSize('caption', this.isCompact))
                   .minFontScale(Tokens.typeMinScale('caption'))
                   .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1513,14 +1540,14 @@ export struct CoreTasksView {
       .constraintSize({ minHeight: Tokens.controlBar })
       .padding(0)
       .backgroundColor(
-        this.selectedTaskId === task.id && this.selectedTaskManager === task.manager
+        this.selectedTaskId === row.item.id && this.selectedTaskManager === row.item.manager
           ? Colors.selection
           : Colors.surface
       )
       .borderRadius(PhoneStyle.cardRadius)
       .border({
         width: PhoneStyle.surfaceEdgeWidth(0.5),
-        color: this.selectedTaskId === task.id && this.selectedTaskManager === task.manager
+        color: this.selectedTaskId === row.item.id && this.selectedTaskManager === row.item.manager
           ? Colors.link
           : PhoneStyle.cardBorder(this.env.dark),
         radius: PhoneStyle.cardRadius
@@ -1528,12 +1555,12 @@ export struct CoreTasksView {
       .shadow(PhoneStyle.cardElevation(this.env.dark))
       .layoutWeight(1)
       .onClick(() => {
-        if (this.boardPlacement.visibility.get('core/tasks.open-detail') === 'pinned') void this.openTask(task);
+        if (this.boardPlacement.visibility.get('core/tasks.open-detail') === 'pinned') void this.openTask(row.item);
       })
-      .id('core_tasks.row.' + task.id)
+      .id('core_tasks.row.' + row.item.id)
       if (this.boardPlacement.visibility.get('core/tasks.open-detail') === 'more') {
         SecondaryMore({
-          items: [secondaryAction('core/tasks.open-detail', tr('conversation_layout_open_task'), true, this.taskActionTarget(task.id, task.manager))],
+          items: [secondaryAction('core/tasks.open-detail', tr('conversation_layout_open_task'), true, this.taskActionTarget(row.item.id, row.item.manager))],
           run: (item: SecondaryAction) => {
             const target = this.tasks.find((value: TasksKernelItemSummary) => this.taskActionTarget(value.id, value.manager) === item.identity);
             if (target && this.boardPlacement.visibility.get(item.id) === 'more') void this.openTask(target);
@@ -1686,14 +1713,20 @@ export struct CoreTasksView {
               .width('100%')
             }
           } else {
-            ForEach(this.visibleTasks(), (task: TasksKernelItemSummary) => {
-              ListItem() {
-                this.taskRow(task)
-              }
-            }, (task: TasksKernelItemSummary) => task.manager + '|' + task.id + '|' + task.phase + '|' + task.updated_at + '|' +
-              (task.wait ? task.wait.kind + '|' + task.wait.reason + '|' +
-                (task.wait.blocked_by ? task.wait.blocked_by.map((p: TasksKernelWaitPrerequisite) => p.id + ':' + p.title).join(',') : '') : '') + '|' +
-              (task.idle ? task.idle.reason + '|' + (task.idle.since || '') : ''))
+            Repeat<TasksKernelItemSummary>(this.displayedTasks)
+              .each((row: RepeatItem<TasksKernelItemSummary>) => {
+                ListItem() {
+                  this.taskRow(row)
+                }
+              })
+              .key((task: TasksKernelItemSummary): string => task.manager + '|' + task.id + '|' + task.phase + '|' + task.updated_at + '|' +
+                (task.wait ? task.wait.kind + '|' + task.wait.reason + '|' +
+                  (task.wait.blocked_by ? task.wait.blocked_by.map((p: TasksKernelWaitPrerequisite) => p.id + ':' + p.title).join(',') : '') : '') + '|' +
+                (task.idle ? task.idle.reason + '|' + (task.idle.since || '') : ''))
+              .virtualScroll({
+                totalCount: this.displayedTasks.length,
+                reusable: true
+              })
 
             if (this.isLoadedOnlySearch()) {
               ListItem() {
@@ -1732,7 +1765,8 @@ export struct CoreTasksView {
             }
           }
         }
-        .cachedCount(5)
+        .contentEndOffset(Tokens.spaceXl)
+        .cachedCount(this.model.listCachedCount('core_tasks', this.env.activePaneCount))
         .width('100%')
         .height('100%')
       }
@@ -1965,7 +1999,7 @@ export struct CoreTasksView {
                 .width('100%')
             }
 
-            Text(d.task.ask.question || d.task.ask.verdict || d.task.ask.summary)
+            Text(taskStructuredQuestion(d.task.ask))
               .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
               .minFontScale(Tokens.typeMinScale('bodyUi'))
               .maxFontScale(Tokens.typeMaxScale('bodyUi'))
@@ -1996,8 +2030,18 @@ export struct CoreTasksView {
                           .fontColor(Colors.ink)
                           .width('100%')
                           .textAlign(TextAlign.Start)
-                        if (opt.leads_to && !this.execChoice(opt)) {
-                          Text(opt.leads_to)
+                        if (opt.drops_findings && opt.drops_findings.length > 0) {
+                          Text(tr('core_tasks_findings_to_drop') + '\n' + opt.drops_findings.join('\n'))
+                            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                            .minFontScale(Tokens.typeMinScale('secondary'))
+                            .maxFontScale(Tokens.typeMaxScale('secondary'))
+                            .wordBreak(WordBreak.BREAK_ALL)
+                            .fontColor(Colors.ink)
+                            .width('100%')
+                            .textAlign(TextAlign.Start)
+                        }
+                        if (taskOptionEffect(opt) && !this.execChoice(opt)) {
+                          Text(taskOptionEffect(opt))
                             .fontSize(Tokens.typeSize('caption', this.isCompact))
                             .minFontScale(Tokens.typeMinScale('caption'))
                             .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -2098,7 +2142,7 @@ export struct CoreTasksView {
                       }.width('100%').padding(Tokens.spaceS).backgroundColor(Colors.surface).borderRadius(Tokens.radiusControl)
                     }
                   }.width('100%')
-                }, (opt: TasksKernelAskOption) => opt.label + '|' + opt.leads_to)
+                }, (opt: TasksKernelAskOption) => opt.label + '|' + opt.leads_to + '|' + (opt.drops_findings || []).join(','))
               }
               .width('100%')
             }
@@ -2368,6 +2412,7 @@ export struct CoreTasksView {
     }
     .width('100%')
     .layoutWeight(1)
+    .id('core_tasks.detail.scroll')
   }
 
   @Builder detailPane() {
@@ -2390,7 +2435,9 @@ export struct CoreTasksView {
           }
         })
       } else if (this.detail) {
-        this.detailBody(this.detail)
+        ForEach([this.detail], (current: TasksKernelDetailResponse) => {
+          this.detailBody(current)
+        }, (current: TasksKernelDetailResponse) => current.task.id + '|' + String(this.detailVersion))
       } else {
         PersonaEmptyState({
           symbol: $r('sys.symbol.list_checkmark'),
@@ -2411,7 +2458,7 @@ export struct CoreTasksView {
         title: this.detail?.task.title || tr('core_tasks_tab_label'),
         closeIdentity: 'core_tasks.detail.close',
         showDivider: true,
-        onClose: () => { this.detailSheetOpen = false; }
+        onClose: () => { this.closeDetailSheet(); }
       })
       Column() {
         this.detailPane()
@@ -3274,7 +3321,20 @@ export struct CoreTasksView {
           dragBar: true,
           showClose: false,
           backgroundColor: Colors.sheetBackground,
-          onDisappear: () => { this.detailSheetOpen = false; }
+          onWillDismiss: (dismissSheetAction: DismissSheetAction) => {
+            this.detailSheetDismissing = true;
+            this.pendingDetailReopen = false;
+            dismissSheetAction.dismiss();
+          },
+          onDisappear: () => {
+            this.detailSheetDismissing = false;
+            if (this.pendingDetailReopen) {
+              this.pendingDetailReopen = false;
+              this.detailSheetOpen = true;
+            } else {
+              this.detailSheetOpen = false;
+            }
+          }
         })
 
       Column().width(0).height(0)

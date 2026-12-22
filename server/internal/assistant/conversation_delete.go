@@ -293,12 +293,11 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 		}
 	}
 	// Writes still out on a node for it come back first, with no lock held (conversation_inflight.go).
-	s.conversationsOut.drain(ctx, id, conversationDeleteDrain)
+	s.conversationGuard.drain(ctx, id, conversationDeleteDrain)
 	// Main replacement and sending cannot race the eligibility check and commit.
 	s.main.mu.Lock()
 	defer s.main.mu.Unlock()
-	s.conversationWrites.Lock()
-	defer s.conversationWrites.Unlock()
+	defer s.conversationGuard.HoldExclusive()()
 	if !validSessionID(id) || machine == "" {
 		return &rpc.Error{Code: "bad_request", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.invalid")}
 	}
@@ -316,7 +315,7 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 		}
 		return s.finishDeletedConversation(ctx, machine, id)
 	}
-	if s.conversationsOut.busy(id) { // a write is still out on a node for it
+	if s.conversationGuard.busy(id) { // a write is still out on a node for it
 		return &rpc.Error{Code: "conversation_busy", Message: i18n.T(s.lang(ctx), "assistant-conversation_delete.busy")}
 	}
 	cfg := s.settings(ctx)
@@ -374,7 +373,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	if err := s.supervisors(ctx).EndSpaceConversation(ctx, id, "deleted"); err != nil {
 		return err
 	}
-	if pins := slices.Clone(s.settings(ctx).PinnedConversations); convpins.DropPin(&pins, id) { // no pin: profile and cache stay as they are
+	if pins, placed := slices.Clone(s.settings(ctx).PinnedConversations), slices.Clone(s.settings(ctx).AgentConversations); convpins.DropPin(&pins, id) || convpins.DropPlacement(&placed, id) { // no pin/placement: profile and cache stay as they are
 		if _, err := s.editPin(ctx, convpins.Cleanup(id)); errors.Is(err, settings.ErrProfileConflict) {
 			return &rpc.Error{Code: "cleanup_conflict", Message: i18n.T(s.lang(ctx), "extension-status.settings_moved")}
 		} else if err != nil {

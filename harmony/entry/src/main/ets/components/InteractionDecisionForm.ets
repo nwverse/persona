@@ -98,6 +98,7 @@ import { Colors } from '../design/Colors';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
 import { ButtonStyles } from '../design/Controls';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 
@@ -1572,7 +1573,7 @@ export struct InteractionDecisionForm {
       reviewerLauncher: interactionReviewerLauncher(this.request),
       reviewerModel: interactionReviewerModel(this.request),
       kindLabel: this.sessionReviewKindLabel(kind),
-      findingsText: count !== undefined ? tr('session_review_findings').replace('{count}', String(count)) : '',
+      findingsText: count !== undefined ? formatCount(tr, 'session_review_findings_one', 'session_review_findings', count) : '',
       blockingText: blocking !== undefined && blocking > 0 ? tr('session_review_blocking').replace('{count}', String(blocking)) : '',
       question,
       header,
@@ -1952,6 +1953,7 @@ export struct InteractionDecisionForm {
           request: this.request,
           readOnly: this.readOnly,
           interactive: this.canRespond(),
+          maxBodyHeight: this.docked && this.heightLimit > 0 ? Math.max(96, Math.min(180, this.dockBodyLimit() - 180)) : 0,
           errorText: this.taskQueue ? this.taskQueue.error : this.model.error,
           onApprove: () => this.submitFromCard('allow'),
           onApproveAlways: () => this.submitFromCard('allow_always'),
@@ -2145,7 +2147,8 @@ export struct InteractionDecisionForm {
           .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.headerEnvironment.dark), radius: Tokens.radiusCard - 2 })
       } else if (this.headerPrompt() &&
         !(this.isSessionReviewCard() && !this.readOnly && this.request.status !== 'resolved') &&
-        !(this.heldMessageData() && !this.readOnly && this.request.status !== 'resolved')) {
+        !(this.heldMessageData() && !this.readOnly && this.request.status !== 'resolved') &&
+        !(this.isSecretCard() && !this.readOnly && this.request.status !== 'resolved')) {
         Text(this.isOutwardApproval() ? this.renderOutwardPlain(this.headerPrompt()) : this.headerPrompt())
           .fontSize(Tokens.typeSize('cardTitle', this.headerEnvironment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('cardTitle'))

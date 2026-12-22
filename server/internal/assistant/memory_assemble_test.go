@@ -21,13 +21,8 @@ type memEntrySource struct {
 	listed  int
 }
 
-func entryIDList(entries []proto.AssistantEntry) []string {
-	ids := make([]string, len(entries))
-	for i, entry := range entries {
-		ids[i] = string(entry.ID)
-	}
-	return ids
-}
+func entryIDList(entries []proto.AssistantEntry) []string { return memoryapp.EntryIDs(entries) }
+
 func (m *memEntrySource) NewestAssistantEntries(_ context.Context, p proto.AssistantEntriesParams, personal bool) (proto.AssistantEntriesResult, error) {
 	m.listed++
 	var match []proto.AssistantEntry
@@ -128,7 +123,7 @@ func TestMemoryEntryTrackIsItsConversations(t *testing.T) {
 	for _, tagging := range []bool{true, false} {
 		s.noInfoTag = !tagging
 		info := s.memoryEntryUses(ctx, entries)
-		f := s.assembleForConversation(ctx, "qa-main", assembleRecall)
+		f := s.assembleForConversation(ctx, "qa-main", memoryapp.RoleRecall)
 		if got := strings.Join(entryIDList(assembleEntries(entries, f, info).Entries), ","); got != "" {
 			t.Errorf("tagging %v: recall in main = %s", tagging, got)
 		}

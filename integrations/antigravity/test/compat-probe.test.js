@@ -180,6 +180,66 @@ describe('native conversation service', () => {
     assert.deepEqual(calls.map((c) => [c.method, c.params.cascadeId]), NATIVE_METHODS.map((method) => [method, PROBE_CASCADE]))
   })
 
+  it('passes when trajectory methods answer permission_denied for the probe id', async (t) => {
+    const { port, calls } = await service(t, (req, res) => res.writeHead(403).end(JSON.stringify({
+      code: 'permission_denied',
+      message: 'Your location is not eligible for this service at this time. Detected location: ZZ.',
+    })))
+    const { acp } = client(t, line(port))
+    assert.deepEqual(await probeNative(acp, { waitMs: 0 }), { surface: 'native', state: 'ok', detail: '' })
+    assert.deepEqual(calls.map((c) => [c.method, c.params.cascadeId]), NATIVE_METHODS.map((method) => [method, PROBE_CASCADE]))
+  })
+
+  it('passes when agy cannot look up the synthetic probe id on its remote agent proxy', async (t) => {
+    const errorId = '01234567-89ab-cdef-0123-456789abcdef'
+    const messages = [
+      `looking up conversation ${PROBE_CASCADE} on the remote agent proxy: Get "https://example.com/remote:getConversation?conversationId=${PROBE_CASCADE}&pageSize=200&trajectoryVerbosity=CLIENT_TRAJECTORY_VERBOSITY_PROD_UI": Forbidden (error ID: ${errorId})`,
+      `looking up conversation ${PROBE_CASCADE}: Get "https://example.com/remote:getConversation?pageSize=200&conversationId=${PROBE_CASCADE}&trajectoryVerbosity=CLIENT_TRAJECTORY_VERBOSITY_PROD_UI": Forbidden (error ID: ${errorId})`,
+    ]
+    for (const message of messages) {
+      const { port, calls } = await service(t, (req, res) => res.writeHead(503).end(JSON.stringify({ code: 'unavailable', message })))
+      const { acp } = client(t, line(port))
+      assert.deepEqual(await probeNative(acp, { waitMs: 0 }), { surface: 'native', state: 'ok', detail: '' })
+      assert.deepEqual(calls.map((c) => [c.method, c.params.cascadeId]), NATIVE_METHODS.map((method) => [method, PROBE_CASCADE]))
+    }
+  })
+
+  it('keeps unrelated unavailable errors unreachable', async (t) => {
+    const otherId = '11111111-1111-1111-1111-111111111111'
+    const messages = [
+      'service unavailable',
+      `looking up conversation ${PROBE_CASCADE} in local storage: Forbidden`,
+      `looking up conversation ${otherId} on the remote agent proxy: Get "https://example.com/remote:getConversation?conversationId=${otherId}&full=true": Forbidden`,
+    ]
+    for (const message of messages) {
+      const { port } = await service(t, (req, res) => res.writeHead(503).end(JSON.stringify({ code: 'unavailable', message })))
+      const { acp } = client(t, line(port))
+      assert.deepEqual(await probeNative(acp, { waitMs: 0 }), { surface: 'native', state: 'unreachable', detail: `GetCascadeTrajectory: ${message}` })
+    }
+  })
+
+  it('keeps remote lookup text with another error code unreachable', async (t) => {
+    const message = `looking up conversation ${PROBE_CASCADE} on the remote agent proxy: Get "https://example.com/remote:getConversation?conversationId=${PROBE_CASCADE}&pageSize=200&trajectoryVerbosity=CLIENT_TRAJECTORY_VERBOSITY_PROD_UI": Forbidden (error ID: 01234567-89ab-cdef-0123-456789abcdef)`
+    const { port } = await service(t, (req, res) => res.writeHead(500).end(JSON.stringify({ code: 'internal', message })))
+    const { acp } = client(t, line(port))
+    assert.deepEqual(await probeNative(acp, { waitMs: 0 }), { surface: 'native', state: 'unreachable', detail: `GetCascadeTrajectory: ${message}` })
+  })
+
+  it('keeps missing CSRF authentication failures blocking', async (t) => {
+    const message = 'missing CSRF token'
+    const { port } = await service(t, (req, res) => res.writeHead(401).end(JSON.stringify({ code: 'unauthenticated', message })))
+    const { acp } = client(t, line(port))
+    assert.deepEqual(await probeNative(acp, { waitMs: 0 }), { surface: 'native', state: 'unreachable', detail: `GetCascadeTrajectory: ${message}` })
+  })
+
+  it('leaves native deadline error codes unverified', async (t) => {
+    for (const code of ['ETIMEDOUT', 'deadline_exceeded']) {
+      const { acp } = client(t, line(54321))
+      acp.nativeRequest = async () => { throw Object.assign(new Error('native request deadline'), { code }) }
+      assert.equal((await probeNative(acp, { waitMs: 0 })).state, 'unverified')
+    }
+  })
+
   it('names a method agy no longer serves (a plain 404) and fails native requests with the same reason', async (t) => {
     const { port } = await service(t, (req, res) => res.writeHead(404, { 'Content-Type': 'text/plain' }).end('404 page not found\n'))
     const { acp } = client(t, line(port))
@@ -248,6 +308,17 @@ describe('native conversation service', () => {
     assert.equal((await probeNative(acp, { waitMs: 20, pollMs: 5 })).state, 'unverified')
   })
 
+  it('reports native timeout errors as unverified instead of unreachable', async (t) => {
+    const { acp } = client(t, line(54321))
+    acp.nativeRequest = async () => { throw new Error('Antigravity conversation operation timed out') }
+    const result = await probeNative(acp, { waitMs: 0 })
+    assert.equal(result.state, 'unverified')
+    assert.match(result.detail, /^GetCascadeTrajectory: .*timed out/i)
+    const verdict = compatVerdict(VERIFIED_AGY, [result])
+    assert.equal(verdict.ok, true)
+    assert.doesNotMatch(verdict.line, /is not compatible/)
+  })
+
   it('reports an announced port nothing answers on as unreachable', async (t) => {
     const { port } = await service(t, notFound)
     const closed = createServer()
@@ -272,9 +343,11 @@ describe('verdict', () => {
   })
 
   it('notes a version newer than the last smoke-tested one without failing it', () => {
+    assert.equal(VERIFIED_AGY, '1.5.18')
     const verdict = compatVerdict('1.6.0', [ok('native')])
     assert.equal(verdict.ok, true)
     assert.match(verdict.line, new RegExp(`newer than ${VERIFIED_AGY.replaceAll('.', '\\.')}`))
+    assert.doesNotMatch(compatVerdict(VERIFIED_AGY, [ok('native')]).line, /newer/)
     assert.doesNotMatch(compatVerdict('1.5.17', [ok('native')]).line, /newer/)
   })
 

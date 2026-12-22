@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy/agyinput"
-	"github.com/nwverse/persona/server/internal/agentexec/agy/promptnotice"
-	agytranscript "github.com/nwverse/persona/server/internal/agentexec/agy/transcript"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/promptnotice"
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/agyswarm"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
@@ -22,8 +22,6 @@ import (
 // Antigravity (agy) transcript token accounting and model context window resolution (#12540).
 // Native agy transcripts emit model, input_tokens (exclusive of cache_read_tokens), output_tokens,
 // and cache_read_tokens on PLANNER_RESPONSE steps, and compact context on CHECKPOINT steps.
-
-const agyMinCatalogWindow = 1024
 
 // agyMetaCacheMax bounds agyMetas. Every list rebuild (once a second) looks up the metadata of every Antigravity row:
 // the Desktop companion lists up to 256 conversations and the CLI companion up to 80, from two data directories,
@@ -82,15 +80,14 @@ func firstPositiveInt(vals ...int) int { return transcriptindex.FirstPositiveInt
 // extractAgyUsage forwards the pure token/usage summary to the execution domain.
 func extractAgyUsage(steps []agyStep) agyTranscriptUsage { return agytranscript.ExtractUsage(steps) }
 
-func parseAgyModelWindow(raw string) int { return transcriptindex.ParseAgyModelWindow(raw) }
-
-func recordAgyModelWindows(windows map[string]int) {
+func recordAgyModelWindows(windows map[string]int) bool {
 	if len(windows) == 0 {
-		return
+		return false
 	}
 	agyModelWindowCache.Lock()
-	transcriptindex.MergeAgyModelWindows(agyModelWindowCache.byID, windows)
+	changed := transcriptindex.MergeAgyModelWindows(agyModelWindowCache.byID, windows)
 	agyModelWindowCache.Unlock()
+	return changed
 }
 
 func lookupAgyModelWindow(model string) int {

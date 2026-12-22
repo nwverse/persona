@@ -68,6 +68,8 @@ func (h *Manager) Run(ctx context.Context) error {
 	}
 	defer close(h.stopped)
 	h.ctx = ctx
+	h.refreshLocalDRQuarantine(ctx)
+	h.roleMemberApplied.Store(h.isMember())
 	h.startMail()
 	h.initAgents()
 	h.startConnectorGate(ctx) // the connectors' registry, with the gate's rules: connector_gate and the user's own
@@ -79,9 +81,11 @@ func (h *Manager) Run(ctx context.Context) error {
 	go h.runLoop(ctx, h.noLockLoop)
 	go h.runLoop(ctx, h.extensionLeaseLoop)
 	h.extensions = newExtensionsWith(h.cfg.dir, h.cfg.extensionConfigs(h.logf), h.logf, h)
+	h.extensions.processCtx, h.extensions.stopProcesses = context.WithCancel(context.WithoutCancel(ctx))
 	h.extensions.stats.redact = h.redactOwnSecrets
 	h.startTokenRecord(ctx) // before any extension starts with a token (extension_scopes.go)
 	h.startConnectors(ctx)  // the extensions' connectors join here (attachExtensions)
+	h.startRecordingBridges()
 	h.startExtensions(ctx)
 	h.startSpacesMigration(ctx) // existing users only; an installed/disabled choice wins
 	h.startSubscriptions(ctx)   // after the connectors it pulls from
@@ -145,7 +149,16 @@ func (h *Manager) shutdown() {
 	h.pageDropExtension("")
 	h.extTerminalDropExtension("")
 	h.webBundleUses.cancel("")
+	if h.extensions != nil {
+		if h.extensions.stopProcesses != nil {
+			defer h.extensions.stopProcesses()
+		}
+		h.DrainExtensions(context.Background(), ExtensionDrainRequest{Reason: "manager_shutdown", TimeoutMS: int(shutdownDrainGrace.Milliseconds())})
+	}
 	h.stopExtensions()
+	h.closeSessionBridge()
+	h.closeAudioBridge()
+	h.closeTranscriptionBridge()
 	h.stopCollab() // the group turns in flight (collab_host.go)
 	if h.schedules != nil {
 		h.schedules.waitRuns() // join the schedule loop and all dispatched runs through their fenced finishes
@@ -259,6 +272,8 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 		}
 	}
 	api.HandleFunc("GET /api/v1/machines/{mid}/desktop", withMachine(h.getDesktop)) // a Linux desktop's VNC (desktop.go)
+	api.HandleFunc("GET /api/v1/machines/{mid}/desktop/helper", withMachine(h.getDesktopHelper))
+	api.HandleFunc("POST /api/v1/machines/{mid}/desktop/helper", withMachine(h.postDesktopHelper))
 	api.HandleFunc("GET /api/v1/machines/{mid}/computer", withMachine(h.getComputer))
 	api.HandleFunc("PUT /api/v1/machines/{mid}/computer", withMachine(h.putComputer))
 	api.HandleFunc("POST /api/v1/machines/{mid}/computer/{action}", withMachine(h.postComputerJob))
@@ -274,6 +289,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/machines/{mid}/browser/cookies", withMachine(h.browserCookies))
 	api.HandleFunc("POST /api/v1/machines/{mid}/browser/cookies", withMachine(h.browserCookies))
 	api.HandleFunc("DELETE /api/v1/machines/{mid}/browser/cookies", withMachine(h.browserCookies))
+	api.HandleFunc("POST /api/v1/machines/{mid}/browser/cookies/sync", withMachine(h.syncBrowserCookies))
 	api.HandleFunc("GET /api/v1/machines/{mid}/iphone", withMachine(h.getIPhone))
 	api.HandleFunc("PUT /api/v1/machines/{mid}/iphone", withMachine(h.putIPhone))
 	api.HandleFunc("POST /api/v1/machines/{mid}/iphone/{action}", withMachine(h.postIPhoneJob))
@@ -334,6 +350,9 @@ func (h *Manager) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w = &localeWriter{ResponseWriter: w, lang: h.requestLang(r)}
 	w.Header().Set("Cache-Control", "no-store")
 	if socket {
+		if h.serveMigratableExtensionSocket(w, r) {
+			return
+		}
 		h.assistantSocket(w, r)
 		return
 	}
@@ -372,19 +391,15 @@ func (h *Manager) BusySessions() int64 {
 	return n
 }
 
-// socketRoutes matches assistantwire.SocketRoutes, as the manager's own mux does.
-var socketRoutes = sync.OnceValue(func() *http.ServeMux {
-	mux := http.NewServeMux()
-	for _, pattern := range assistantwire.SocketRoutes {
-		mux.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
-	}
-	return mux
-})
-
-// isAssistantSocket says whether r is one of assistantwire.SocketRoutes.
+// isAssistantSocket says whether r is one of assistantwire.SocketRoutes. Matching the escaped path keeps an encoded
+// slash inside its segment, as it is for the Hub's route selection.
 func isAssistantSocket(r *http.Request) bool {
-	_, pattern := socketRoutes().Handler(r)
-	return pattern != ""
+	path := r.URL.EscapedPath()
+	if extwire.MatchRoutePatterns(assistantwire.SocketRoutes, r.Method, path) {
+		return true
+	}
+	// ServeMux lets GET patterns answer HEAD; preserve that for the socket table.
+	return r.Method == http.MethodHead && extwire.MatchRoutePatterns(assistantwire.SocketRoutes, http.MethodGet, path)
 }
 
 // localeWriter lets apierr translate errors after the hub has relayed the request to this process.
@@ -499,7 +514,6 @@ func (h *Manager) Hello(res json.RawMessage) {
 	if json.Unmarshal(res, &hl) != nil {
 		return
 	}
-	was := h.isMember()
 	var before []string
 	if old := h.hello.Load(); old != nil {
 		before = old.Assistant.Machines
@@ -510,7 +524,12 @@ func (h *Manager) Hello(res json.RawMessage) {
 		go h.runLoop(h.extensions.runtimeContext(nil), h.syncAgentSkillsEverywhere)
 	}
 	h.isMemberNow.Store(hl.Assistant.Standby)
-	if was != hl.Assistant.Standby && h.startedNow() && h.extensions != nil {
+	wasDR := h.drQuarantinedNow.Swap(hl.Assistant.DRQuarantine)
+	if !hl.Assistant.DRQuarantine && (wasDR || h.drLocalQuarantined.Load()) {
+		h.refreshLocalDRQuarantine(context.Background())
+	}
+	nowMember := h.isMember()
+	if h.roleMemberApplied.Swap(nowMember) != nowMember && h.startedNow() && h.extensions != nil {
 		go h.runLoop(h.extensions.runtimeContext(nil), h.extensions.roleChanged) // a member's center runs what runs once (mesh_group.go)
 		go func() {
 			defer h.containPanic()
@@ -915,7 +934,7 @@ func (h *Manager) report() extwire.Report {
 				continue
 			}
 			for _, a := range p.Manifest.APIs() {
-				r.APIs = append(r.APIs, extwire.APIPrefix{Prefix: a.Prefix, Receipts: a.Receipts, Events: a.Events})
+				r.APIs = append(r.APIs, extwire.APIPrefix{Prefix: a.Prefix, Routes: a.Routes, Receipts: a.Receipts, Events: a.Events})
 			}
 		}
 		slices.Sort(r.PushGradingExtensions)
@@ -930,7 +949,12 @@ func (h *Manager) report() extwire.Report {
 		}
 		if b := h.browserOf(m); b != nil {
 			x.Browser, _ = json.Marshal(b)
-			x.ScreenPort = x.ScreenPort || b.Enabled
+			m.mu.Lock()
+			isDarwin := m.info.OS == "darwin"
+			m.mu.Unlock()
+			if isDarwin && b.Backend != CDPBrowserBackend {
+				x.ScreenPort = x.ScreenPort || b.Enabled
+			}
 		}
 		if p := h.iphoneOf(m); p != nil {
 			x.IPhone, _ = json.Marshal(p)

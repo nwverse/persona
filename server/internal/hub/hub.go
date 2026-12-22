@@ -10,6 +10,8 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -351,7 +354,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 
 	h := &Hub{
 		deployCtx: ctx,
-		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slotLogger(slot),
+		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slot.Logger(),
 		byID: map[string]*Machine{}, clients: map[*client]struct{}{}, calls: map[string]chan proto.ToolResult{},
 		slot: slot,
 	}
@@ -385,11 +388,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		}
 	}
 	// Reserve a tiny control-plane bulkhead for auth token lookups so primary-pool traffic spikes never fail auth with 503.
-	const hubControlConns = 2
 	database, err := db.Open(
 		ctx, cfg.DatabaseURL, db.HubSet,
 		db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())),
-		db.WithRolePool(db.PoolControl, hubControlConns),
+		db.WithHubPoolLimitsFromEnv(),
 		db.WithLogf(h.logf),
 	)
 	if err != nil {
@@ -405,6 +407,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		}
 	}()
 	h.store = database
+	h.loadDRStartup(ctx) // fail-closed DR quarantine & instance ID before writers, phone queue, pushes, mesh, or assistant start
+	if err := h.loadMachineRevocations(ctx); err != nil {
+		return fmt.Errorf("load machine revocations: %w", err)
+	}
 	if err := h.validateDevicesOwner(ctx); err != nil {
 		return err
 	}
@@ -444,6 +450,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
 	h.push.web.quiesce = &h.quiesce
 	h.push.web.revoked = h.isDeviceRevoked
+	h.push.web.drQuarantined = h.drQuarantined
 	h.push.traffic = h.recordTraffic
 	h.push.desktopOnline = h.desktopOnline
 	h.push.desktopOpen = h.desktopOpen
@@ -454,6 +461,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
 	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)
 	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
+	h.push.drQuarantined = h.drQuarantined
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
 	h.loadArtifactPause(ctx)
@@ -473,6 +481,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	startResidentHandoverWatch(ctx, h.version, h.build.Number, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
+	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // before serveHTTP listens: clients' first requests wait for it
 	// The assistant, its own process on the bus (assistant_process.go); it carries the machines, so the hub's stop
 	// waits for it as it waited for the node connections.
 	h.nodeWorkers.Add(1)
@@ -675,6 +684,7 @@ func dropReplacedPhoneToolsLocked(registrations map[string]db.PhoneToolRegistrat
 // first for every conversation and agent (app.call phone, fleet_link.go).
 func (h *Hub) phoneToolList() []proto.Tool {
 	hints := h.phoneDeviceHints()
+	healthOff := h.healthModuleDisabled()
 	h.mu.Lock()
 	ids := make([]string, 0, len(h.phoneTools))
 	for id := range h.phoneTools {
@@ -687,7 +697,7 @@ func (h *Hub) phoneToolList() []proto.Tool {
 		reg := h.phoneTools[id]
 		isIPad := h.isRegIPadLocked(reg, hints)
 		for _, tool := range reg.Tools {
-			if isIPad && isPhoneHealthTool(tool.Name) {
+			if (isIPad || healthOff) && isPhoneHealthTool(tool.Name) {
 				continue
 			}
 			if i, ok := byName[tool.Name]; ok {
@@ -752,6 +762,9 @@ func phoneToolAutonomousEligible(name string, args json.RawMessage) bool {
 }
 
 func (h *Hub) callPhoneWithWaitAutonomous(ctx context.Context, name string, args json.RawMessage, report func(proto.MCPWaitKind), autonomous bool) proto.ToolResult {
+	if isPhoneHealthTool(name) && h.healthModuleDisabled() {
+		return proto.TextResult("Health plugin is disabled; enable Health in Settings › Integrations to use phone health tools.", true)
+	}
 	if result, handled := h.phoneWriteTool(ctx, name, args); handled {
 		return result
 	}
@@ -1079,4 +1092,91 @@ func (h *Hub) toolResult(id string, r proto.ToolResult) {
 		default:
 		}
 	}
+}
+
+// residentHandover is one look at the managed resident: still the previous
+// executable, and whether this call sent the idle-restart signal.
+type residentHandover struct {
+	behind   bool
+	signaled bool
+	next     time.Time
+}
+
+// SyncLocalNode requests an idle handover from the managed resident node of
+// this state root, after the Hub has started serving the verified build.
+func SyncLocalNode(ctx context.Context, version string, build int64) error {
+	return syncLocalNode(ctx, identity.HomeDir(), systemServices(), &update.Manifest{Version: version, Build: build})
+}
+
+// residentHandoverWatchAllowed is false for a test binary. runHub is called
+// from tests, and the watcher would otherwise signal the operator's resident node.
+func residentHandoverWatchAllowed() bool {
+	base := filepath.Base(os.Args[0])
+	return !strings.HasSuffix(base, ".test") && !strings.HasSuffix(base, ".test.exe")
+}
+
+// startResidentHandoverWatch repeats an idle restart while the managed resident
+// is still the previous executable. sync-local-node itself stays one signal.
+func startResidentHandoverWatch(ctx context.Context, version string, build int64, logf func(string, ...any)) {
+	if version == "" || build <= 0 || !residentHandoverWatchAllowed() {
+		return
+	}
+	startResidentHandoverWatchLoop(ctx, version, build, logf)
+}
+
+func residentProgram(binDir, path string) (string, string) {
+	if path == "" || resolvedPath(filepath.Dir(path)) != binDir {
+		return "", ""
+	}
+	switch name := filepath.Base(path); name {
+	case "personad", "persona-node":
+		// Only the fixed compatibility alias may be a symlink.
+		target := filepath.Join(binDir, name)
+		if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() {
+			program := update.ProgramOf(target)
+			if program == name || program == "personad" && update.IsDeviceFile(target) {
+				return target, program
+			}
+		}
+	case compat.DaemonBinary:
+		target := resolvedPath(path)
+		if target == filepath.Join(binDir, "personad") || target == filepath.Join(binDir, compat.DaemonBinary) {
+			if info, err := os.Lstat(target); err == nil && info.Mode().IsRegular() && update.ProgramOf(target) == "personad" {
+				return target, "personad"
+			}
+		}
+	}
+	return "", ""
+}
+
+// Only a package whose own checks match the confirmed build can replace a
+// local split node. The install never changes a service's program or wrapper.
+func prepareResidentTarget(ctx context.Context, path, program string, want *update.Manifest) error {
+	if err := verifyResident(ctx, path, program, want); err != nil {
+		if !update.IsDeviceFile(path) {
+			return err
+		}
+		dir := identity.NodeBinaryDir()
+		name := update.PackageName(program, runtime.GOOS+"-"+runtime.GOARCH)
+		pkg := update.PackagePath(dir, name)
+		if pkg == "" {
+			return err
+		}
+		version, readErr := os.ReadFile(pkg + ".version")
+		if readErr != nil || strings.TrimSpace(string(version)) != want.Version {
+			return err
+		}
+		if err := verifyResident(ctx, pkg, program, want); err != nil {
+			return err
+		}
+		return update.InstallPrepared(path, pkg)
+	}
+	return nil
+}
+
+func verifyResident(ctx context.Context, path, program string, want *update.Manifest) error {
+	if update.ProgramOf(path) != program {
+		return errors.New("replacement does not match the resident node's program")
+	}
+	return update.CheckBinary(ctx, path, want)
 }

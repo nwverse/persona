@@ -278,6 +278,15 @@ def model_switch_all():
             yield definition, f"model-switch-all/commands.json {definition}[{i}]", sample
 
 
+def plan_permissions():
+    """(definition, sample) of every plan permission review plan-permissions pins (#35900)."""
+    for where, c in domain_cases("plan-permissions"):
+        review = c["expected"]["review"]
+        yield "PlanPermissionReview", f"{where}.expected.review", review
+        for i, preview in enumerate(review["permissions"]):
+            yield "TaskPermissionPreview", f"{where}.expected.review.permissions[{i}]", preview
+
+
 def plan_starts():
     """(definition, sample) of every open-plan start presentation plan-start expects (#17853)."""
     for where, c in domain_cases("plan-start"):
@@ -418,6 +427,12 @@ def voice_lint_values():
         yield case["expected"]["definition"], f"{where}.expected.value", case["expected"]["value"]
 
 
+def assistant_timeline():
+    """Every source entry's placement eligibility and stable anchor (#37328)."""
+    for where, c in domain_cases("assistant-timeline"):
+        yield "TimelineEntryMeta", f"{where}.input.meta", c["input"]["meta"]
+
+
 def ui_placements():
     for c in cases("ui-placements/wire.json"):
         for side, members in (
@@ -429,9 +444,13 @@ def ui_placements():
     for case in cases("ui-placements/entry-presentation.json"):
         yield "UIPlacementRecommendation", f"{case['name']}.input.recommendation", case["input"]["recommendation"]
         yield "UIPlacementPatch", f"{case['name']}.input.patch", case["input"]["patch"]
+    for case in cases("ui-placements/timeline.json"):
+        for key, definition in (("layout", "UIPlacementLayout"), ("recommendation", "UIPlacementRecommendation"), ("patch", "UIPlacementPatch")):
+            yield definition, f"{case['name']}.input.{key}", case["input"][key]
 
 
 SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
+           "assistant-timeline.schema.json": assistant_timeline,
            "capabilities-catalog.schema.json": capabilities_catalogs,
            "card-actions.schema.json": card_actions,
            "card-links.schema.json": card_links,
@@ -445,7 +464,7 @@ SAMPLES = {"agent-engine-switch.schema.json": agent_engine_switch,
            "inbox-offers.schema.json": inbox_offers, "inbox-sources.schema.json": inbox_sources,
            "integrations-projection.schema.json": integrations_projections, "live-calls.schema.json": live_calls_values,
            "lark-meeting-join.schema.json": lark_meeting_join_values,
-           "machine-handoff.schema.json": machine_handoffs, "meetings.schema.json": meetings_values, "map-tiles.schema.json": map_tiles, "memory-dream.schema.json": memory_dream_statuses, "memory-dream-proposals.schema.json": memory_dream_proposals, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
+           "machine-handoff.schema.json": machine_handoffs, "meetings.schema.json": meetings_values, "map-tiles.schema.json": map_tiles, "memory-dream.schema.json": memory_dream_statuses, "memory-dream-proposals.schema.json": memory_dream_proposals, "plan-permissions.schema.json": plan_permissions, "plan-start.schema.json": plan_starts, "prompt-cache.schema.json": prompt_caches,
            "memory-quality.schema.json": memory_quality_values,
            "model-inheritance.schema.json": model_inheritance,
            "model-switch-all.schema.json": model_switch_all,
@@ -601,6 +620,10 @@ def scan_handwritten(schemas, read, tracked):
 
     copies, decoders = set(), set()
     for rel in tracked:
+        # Standalone marketplace extensions under top-level extensions/ are independent Go/TS modules
+        # that cannot import server/internal/* packages and maintain their own generated wire copies.
+        if rel.startswith("extensions/"):
+            continue
         _, dot, suffix = rel.rpartition(".")
         language = LANGUAGE_BY_SUFFIX.get(dot + suffix)
         if rel in generated or language not in declarations:
@@ -787,6 +810,7 @@ class WireSchema(unittest.TestCase):
         schemas = {"ids.schema.json": {"x-out": {"go": "server/internal/wireids/ids_gen.go"}, "$defs": {"InteractionID": {}}}}
         files = {
             "server/internal/archguard/testdata/domainrules/planted/internal/assistantwire/wire.go": "type InteractionID string\n",
+            "extensions/voice/internal/assistantwire/wire_gen.go": "type InteractionID string\n",
             "server/internal/assistantwire/wire.go": "type InteractionID string\n",
         }
         copies, _ = scan_handwritten(schemas, files.__getitem__, sorted(files))

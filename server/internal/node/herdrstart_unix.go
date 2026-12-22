@@ -6,11 +6,11 @@ import (
 	"context"
 	"sync"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 )
 
 // The systemd unit parsing/launch, detached process/log opening, flock and
-// account-shell resolution moved to agentexec/termhost/herdr/launcher_unix.go.
+// account-shell resolution moved to node/agentexec/termhost/herdr/launcher_unix.go.
 // These thin seams keep the node's historical names, the replaceable test ops
 // and the shell variables other node files resolve through.
 
@@ -27,13 +27,6 @@ func launchHerdrServerWith(ctx context.Context, bin, sock string, ops herdrLaunc
 }
 
 func lockHerdrDir(dir string) (func(), error) { return herdr.LockDir(dir) }
-
-// Historical test names for the moved log opener and systemd unit helper.
-var openHerdrLog = herdr.OpenLog
-var herdrUnitOf = herdr.UnitOf
-
-const herdrUnit = herdr.Unit
-const herdrServiceUnit = herdr.ServiceUnit
 
 // systemdUserManagerAvailable is also used by the agent-scope probe outside the
 // Herdr cluster, so the node keeps its name as a delegate.

@@ -27,7 +27,7 @@ func SettingRiskTier(key, action string, hasFields, payloadGuardOK bool) RiskTie
 	// Retention setters can reduce the window. A key alone cannot prove the
 	// previous data will be retained, so require the owner for every write.
 	case DeliveryGateKey, ParkWatchAutoApproveKey, OrchestrationPolicyKey,
-		CrossSpaceBorrowKey, DiscoveredOptInKey, AutoApproveReversibleSettingsKey,
+		CrossSpaceBorrowKey, DiscoveredOptInKey, LaunchersHiddenKey, AutoApproveReversibleSettingsKey,
 		"assistant.outbound_privacy", "assistant.outbound_identity", "assistant.outbound_compose_mode", "assistant.outbound_doc_brief_mode", "assistant.agent_communication",
 		"assistant.standing_authorizations", "assistant.modules", "assistant.recording_audio_days",
 		"assistant.recording_text_days", "assistant.minutes_days":
@@ -122,6 +122,7 @@ func fleetSetting(key string) bool {
 	case "assistant.machine_fallbacks",
 		"assistant.machine_fallback_minutes",
 		"assistant.idle_auto_compact",
+		"assistant.idle_auto_compact_main_leads_only",
 		"assistant.idle_auto_compact_minutes",
 		"assistant.idle_auto_compact_tokens",
 		"assistant.main_auto_compact_tokens",
@@ -163,6 +164,7 @@ func fleetSetting(key string) bool {
 		"assistant.sidebar_derived_nav",
 		"assistant.kb_topics",
 		"assistant.memory_dreaming",
+		"assistant.memory_dreaming_leaders",
 		"assistant.memory_extension_standing_bytes",
 		"assistant.auto_supervision_mode",
 		"assistant.auto_supervision_messages",

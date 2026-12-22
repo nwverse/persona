@@ -40,9 +40,22 @@ func limitFamilies(text string) []string {
 // limitFamiliesLeft are the families of a usage limit that an answer from model does not show over: a default
 // model's answer says nothing of another family's quota.
 func limitFamiliesLeft(families []string, model string) []string {
+	return limitFamiliesLeftFor(families, model, nil)
+}
+
+func limitFamiliesLeftFor(families []string, model string, aliases []string) []string {
 	words := strings.FieldsFunc(strings.ToLower(model), func(r rune) bool { return r < 'a' || r > 'z' })
 	return slices.DeleteFunc(slices.Clone(families), func(f string) bool {
-		return slices.Contains(words, f) || strings.HasPrefix(f, "model:") && strings.EqualFold(strings.TrimPrefix(f, "model:"), model)
+		if slices.Contains(words, f) {
+			return true
+		}
+		if id, ok := strings.CutPrefix(f, "model:"); ok {
+			if model != "" && strings.EqualFold(id, model) {
+				return true
+			}
+			return slices.ContainsFunc(aliases, func(a string) bool { return a != "" && strings.EqualFold(id, a) })
+		}
+		return false
 	})
 }
 
@@ -220,8 +233,12 @@ func (c *Component) persistRecheckFailure(ctx context.Context, machine, launcher
 func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, r HealthResult) LauncherHealth {
 	target := c.ResolveHealthTarget(ctx, machine, launcher)
 	var pruneOpt quotaRecoveryOpt
+	var agyAliases []string
 	if r.Ok {
 		pruneOpt = c.prepareQuotaPrune(ctx, machine, launcher, r.Model, target)
+		if r.Model != "" && (r.Agent == "agy" || target.runtime == "agy" || proto.IsAgyAccountLauncher(launcher)) {
+			agyAliases = c.agyModelCatalogAliases(ctx, machine, launcher, r.Model)
+		}
 	}
 	channel := cmp.Or(target.channel, launcher)
 	key := ChannelHealthKey(machine, channel)
@@ -302,8 +319,12 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	if !r.At.IsZero() && r.At.Before(now) {
 		at = r.At.UTC()
 	}
-	if agyModel != "" && scopeMatches && r.Source == HealthSourceSession && kind == ErrKindUsageLimit &&
-		!at.After(rec.ModelSucceededAt[stripNUL(agyModel)]) {
+	// A native agy turn under another account (#36260: the scopes differ only by the account folded in) is as old
+	// as it is: a model success since supersedes it, and a turn of an earlier account is not this one's, whatever
+	// scope it now carries (earlierAgyAccountTurn).
+	if agyModel != "" && rec != nil && r.Source == HealthSourceSession && kind == ErrKindUsageLimit &&
+		((scopeMatches || nativeAgyScope(launcher, rec.QuotaScope) && nativeAgyScope(launcher, r.Scope)) && !at.After(rec.ModelSucceededAt[stripNUL(agyModel)]) ||
+			rec.earlierAgyAccountTurn(r.Scope, at)) {
 		return keep(false)
 	}
 	if o := r.Observed; o != nil {
@@ -318,7 +339,8 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 			stale = rec == nil && !o.CheckedAt.IsZero() || rec != nil && (!rec.CheckedAt.Equal(o.CheckedAt) || rec.Rev != o.Rev)
 		}
 		if stale {
-			if !limited || kind != ErrKindUsageLimit {
+			// An answer from before an account switch (#36260) does not fold either: it is the previous account's.
+			if !limited || kind != ErrKindUsageLimit || rec.agyAccountMovedSince(*o) {
 				return keep(false)
 			}
 			changed := FoldLimit(rec, families, LimitResetOf(r, at))
@@ -345,8 +367,10 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		return out
 	}
 	if r.Ok && limited {
-		if have := rec.LimitFamilies(); len(limitFamiliesLeft(have, r.Model)) > 0 {
-			left, resets := limitFamiliesLeft(have, r.Model), rec.limitResets()
+		have := rec.LimitFamilies()
+		left := limitFamiliesLeftFor(have, r.Model, agyAliases)
+		if len(left) > 0 {
+			resets := rec.limitResets()
 			shrunk := len(left) < len(have)
 			if shrunk {
 				maps.DeleteFunc(resets, func(f string, _ time.Time) bool { return !slices.Contains(left, f) })
@@ -357,6 +381,11 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 				rec.CheckedAt, rec.Source = at, r.Source
 				rec.Model = r.Model
 				rec.recordModelCooldown(r, at)
+				for _, f := range have {
+					if strings.HasPrefix(f, "model:") && !slices.Contains(left, f) {
+						rec.recordModelSuccess(f, at)
+					}
+				}
 			}
 			recorded := agyModel != "" && rec.recordModelSuccess(agyModel, at)
 			pruned := r.Model != "" && pruneRecoveredQuotaLimitsLocked(b, LauncherHealth{
@@ -364,7 +393,16 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 				Channel: cmp.Or(target.channel, rec.Channel), ChannelKind: cmp.Or(target.channelKind, rec.ChannelKind),
 				State: HealthOK, Model: r.Model, QuotaScope: r.Scope, CheckedAt: at,
 			}, machine, now, false, pruneOpt)
-			return keep(shrunk || recorded || pruned)
+			didRecover := shrunk || recorded || pruned
+			out := keep(didRecover)
+			if didRecover {
+				successAt := at
+				if !r.At.IsZero() {
+					successAt = r.At.UTC()
+				}
+				c.purposeHealth.RecordObservedProviderSuccess(LauncherProvider(launcher), r.Model, successAt, c.hostLogf())
+			}
+			return out
 		}
 	}
 	if rec == nil {
@@ -393,8 +431,27 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 	if !scopeMatches {
 		rec.ModelSucceededAt = nil
 	}
+	if rec.AccountScope == "" {
+		// Until the computer lists one (forgetPreviousAgyAccountQuota): the account the record's evidence so far
+		// carried (a record stored before AccountScope), else this evidence's, which a turn also dates.
+		if known := old.agyAccount(); known != "" {
+			rec.AccountScope = known
+		} else if nativeAgyScope(launcher, r.Scope) {
+			rec.AccountScope = r.Scope
+			if r.Source == HealthSourceSession && !r.At.IsZero() {
+				rec.AccountSeenAt = at
+			}
+		}
+	}
 	if agyModel != "" && r.Ok {
 		rec.recordModelSuccess(agyModel, at)
+		if old.AgyQuota() {
+			for _, f := range old.LimitModels {
+				if id, ok := strings.CutPrefix(f, "model:"); ok && slices.ContainsFunc(agyAliases, func(a string) bool { return a != "" && strings.EqualFold(id, a) }) {
+					rec.recordModelSuccess(f, at)
+				}
+			}
+		}
 	}
 	if !transientHealthKind(kind) && len(rec.TransientMisses) > 0 {
 		if target.multiProto && target.protocol != "" {
@@ -523,6 +580,17 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		}
 		rec.Error = textfmt.Clip(textfmt.OneLine(cleanErr), 400)
 		rec.Kind = kind
+		if rec.Kind == ErrKindUpstream {
+			if old.Kind == ErrKindUpstream && old.Failing() {
+				if r.Model == "" || old.Model == "" || !proto.SameLauncherModel(old.Model, r.Model) {
+					rec.Model = ""
+				} else {
+					rec.Model = old.Model
+				}
+			} else {
+				rec.Model = r.Model
+			}
+		}
 		switch {
 		case rec.Kind == ErrKindNotInTerminal:
 			rec.State, rec.BlockedReason = HealthBlocked, terminalBlockedReason // no repair round (repairMachine takes failing ones)
@@ -569,6 +637,13 @@ func (c *Component) RecordHealth(ctx context.Context, machine, launcher string, 
 		b.wakeForRecovery()
 	}
 	b.Mu.Unlock()
+	if r.Ok && out.State == HealthOK {
+		successAt := at
+		if !r.At.IsZero() {
+			successAt = r.At.UTC()
+		}
+		c.purposeHealth.RecordObservedProviderSuccess(LauncherProvider(launcher), r.Model, successAt, c.hostLogf())
+	}
 	if healthChangeDue(before, old, out) {
 		c.healthChanged(ctx, out, before)
 	}
@@ -847,7 +922,7 @@ func (c *Component) LauncherLimitTurnSettled(ctx context.Context, machine, sid s
 			c.ObserveSessionTurn(ctx, machine, sess, "", assistantwire.TriageConfig{}, time.Now())
 			if sess.Model != "" && (sess.Agent == "agy" || proto.IsAgyAccountLauncher(sess.Launcher)) {
 				if h, found := c.LauncherHealth(ctx, machine, sess.Launcher); found && h.Kind == ErrKindUsageLimit {
-					if _, blocked := h.AgyModelQuota(sess.Model); blocked && sess.UpdatedAt.After(h.agyModelCooldown("model:"+strings.ToLower(sess.Model)).CheckedAt) {
+					if matchedKey, _, blocked := c.agyModelQuotaMatch(ctx, machine, sess.Launcher, sess.Model, h, false); blocked && sess.UpdatedAt.After(h.agyModelCooldown(matchedKey).CheckedAt) {
 						c.RecordHealth(ctx, machine, sess.Launcher, HealthResult{Ok: true, Agent: "agy", Model: sess.Model, Scope: cmp.Or(sess.QuotaScope(), h.QuotaScope), Source: HealthSourceSession, At: sess.UpdatedAt})
 					}
 				}
@@ -880,6 +955,9 @@ func (c *Component) RecordLauncherSessionLimit(ctx context.Context, machine stri
 	lim := c.host.LimitOfTurn(sess)
 	if lim.TurnErrorKind != proto.TurnErrorUsageLimit || lim.TurnError == "" {
 		return
+	}
+	if agy {
+		c.agyAccountTurnRead(ctx, machine, sess.Launcher, sess.QuotaScope(), lim.UpdatedAt)
 	}
 	now := time.Now()
 	obsModel := sessionObservedModel(&sess)
@@ -960,7 +1038,7 @@ var startRequestErr = lazyre.New(`^directory .* does not exist$|^invalid launche
 // not broken, and its check, which runs it on the command line, would pass and clear any record of it.
 var startRefusalCodes = []string{"bad_request", "codex_needs_prompt", "codex_resume", "codex_read_only", "orca_resume", "open_elsewhere", "runtime_session",
 	"native_archive_failed", "native_archive_busy", "native_archive_live",
-	proto.CodeResumeUnknown, "identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeNodeOutdated,
+	proto.CodeResumeUnknown, "identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeDirectoryMissing, proto.CodeDirectoryUnavailable, proto.CodeNodeOutdated,
 	proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeAgyCompanionOffline,
 	proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout,
 	proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive}

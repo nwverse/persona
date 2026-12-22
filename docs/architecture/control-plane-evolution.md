@@ -107,7 +107,9 @@ Candidates, with their current homes on the baseline:
   `server/internal/assistant/conversationtopics`.
 - **Dream and lab memory** in `server/internal/assistant/memorydream` and `server/internal/assistant/memorylab`,
   distinct from the knowledge-base core itself.
-- **Captures** in `server/internal/assistant/captures`.
+- **Captures** — the Core read plane in `server/internal/assistant/captures`; the write route and sort/file loop
+  reached L2 as the optional built-in module `server/internal/modules/captures` behind `server/internal/captureshost`
+  (tracking #35361).
 - The **`space*` business flows** (for example `server/internal/assistant/spaceorder`,
   `server/internal/assistant/spacework` and `server/internal/assistant/spacestore`), which are workflows on top of the
   core space and permission primitives.
@@ -153,9 +155,10 @@ Extraction is meant to reduce the root package's coupling, not to scatter it int
   it also edits the ceiling. The ceilings are the measured counts on `main` when the guards landed:
   `internal/assistant` 344 and `internal/hub` 31. Wave 10 re-based the `internal/node` guard from raw direct children
   (the W8-0 line of 49) to **canonical device domain groups**: the same group is recognized at its legacy top-level
-  root (`internal/agentexec`, `internal/sessionexec`, `internal/hooks`, `internal/execpolicy`, `internal/machineops`,
-  `internal/larkgate`) and at its new `internal/node/<group>` home, so the W10-1/W10-2 hybrid relocation counts once
-  (ceiling 55 at W10-1a0). A coarse
+  root and at its new `internal/node/<group>` home: `internal/node/hooks`, `internal/node/execpolicy`,
+  `internal/node/larkgate`, `internal/node/machineops` and `internal/node/sessionexec` have moved, while
+  `internal/agentexec` still uses its legacy root during the hybrid window, so the W10-1/W10-2 relocation
+  counts once (ceiling 55 at W10-1a0). A coarse
   domain package is allowed only when it folds at least as many fragmented children; a convergence that lowers the
   count is what lowers the ceiling.
 - **Boundaries follow cohesion and ownership, not a size cap.** Split a subpackage only when it forms a clear bounded

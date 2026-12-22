@@ -49,7 +49,7 @@ func (a *acceptAsk) deadlineText(l i18n.Lang, loc *time.Location, now time.Time,
 		}
 		return i18n.T(l, "assistant-reports.deadline_manual_resume_overdue", args)
 	}
-	return deadlineText(l, loc, a.Deadline, a.Reversible, now)
+	return deadlineText(l, loc, a.Deadline, a.Reversible && !findingDropCard(a.Reason, a.Options), now)
 }
 
 // defaultReason is the reason a decision taken by default at deadline records, in the owner's language.
@@ -139,7 +139,7 @@ func (s *Service) handleTaskDeadline(ctx context.Context, id string, asked, now 
 		b.mu.Unlock()
 		return
 	}
-	_, findingDrop := findingDropID(a.Reason)
+	findingDrop := findingDropCard(a.Reason, a.Options)
 	if !findingDrop && a.Reversible && a.Recommend != "" && !a.manualTerminalRecommendation(t.Agents) {
 		b.mu.Unlock()
 		result, err := s.acceptTryAsDismissalLocked(ctx, id, "", asked, true)
@@ -234,10 +234,6 @@ type askDeadline = askround.Deadline
 
 // askDeadlineArgs are ask_user's deadline arguments.
 type askDeadlineArgs = askround.DeadlineArgs
-
-// askRecommend and keepAskDecision live with the deadline arguments in askround.
-var askRecommend = askround.Recommend
-var keepAskDecision = askround.KeepDecision
 
 var askDeadlineOf = askround.DeadlineOf
 
@@ -451,7 +447,3 @@ func (s *Service) askExpiredResult(ctx context.Context, ix proto.Interaction, t 
 }
 
 var maxTime = askround.MaxTime
-
-// markRecommended notes on each question's recommended option that it is the recommendation and what its deadline
-// does, in the owner's language, so the card says it (the label, which is the answer, is untouched).
-var markRecommended = askround.MarkRecommended

@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
-	herdr "github.com/nwverse/persona/server/internal/agentexec/termhost/herdr"
 	classicherdr "github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -440,10 +440,16 @@ func (d resumeBuildDeps) UpdateClaudeStoredMode(id, storedMode string) {
 	if d.n.state == nil {
 		return
 	}
-	if st, ok := d.n.state.get(id); ok && st.Launcher != "" && (st.AppMode != storedMode || !st.AppModeExplicit) {
-		st.AppMode, st.AppModeExplicit = storedMode, true
-		d.n.state.put(id, st)
-	}
+	d.n.state.update(id, func(st *sessionState) bool {
+		if st.Launcher == "" {
+			return false
+		}
+		changed := preserveOrClearPlanThen(st, "", storedMode)
+		if st.AppMode != storedMode || !st.AppModeExplicit {
+			st.AppMode, st.AppModeExplicit, changed = storedMode, true, true
+		}
+		return changed
+	})
 }
 
 func (d resumeBuildDeps) PutAgyCompanion(convID string, st herdr.BackfillState, mode string) {

@@ -6,6 +6,9 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/jsonsubset"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -33,12 +37,31 @@ func TestSupportsConfirmedMode(t *testing.T) {
 		{"claude", "", "zshrc", true, "auto", false},
 		{"codex", "", "zshrc", false, proto.ModeBypass, true},
 		{"agy", proto.HostAgy, "zshrc", false, proto.ModeBypass, true},
+		// A resolved launch names the Antigravity companion "companion" (launchadapt), with its own launcher (source agy).
+		{"agy", "companion", "agy", false, proto.ModeBypass, true},
+		{"agy", "companion", "agy", false, proto.ModeDefault, true}, // the companion applies it (runtime.js)
+		{"agy", "companion", "agy", false, "auto", false},
+		{"agy", proto.EngineHerdr, "agy", false, proto.ModeBypass, false},
 	} {
 		launch := assistantwire.ResolvedLaunchWire{LegacyLauncher: tc.agent, Host: tc.host}
 		fit := models.StartAgent{Agent: tc.agent, Snapshot: tc.agent, Source: tc.source, AutoAccept: tc.autoAccept}
 		if got := permconfirm.SupportsConfirmedMode("", launch, fit, tc.mode); got != tc.want {
 			t.Fatalf("SupportsConfirmedMode(%+v) = %v, want %v", tc, got, tc.want)
 		}
+	}
+}
+
+// A plan task for the Antigravity companion with Full access can start: the preview offers bypass and reports no
+// reason, as for any launch the policy supports. The companion applies the mode it is passed (runtime.js), so the
+// owner may also pick Ask per request or Accept edits on the card, but not Auto.
+func TestEvaluateResolvedPermissionAntigravityCompanionFullAccess(t *testing.T) {
+	r := assistantwire.ResolvedLaunchWire{Runtime: "agy", Host: "companion", LegacyMode: proto.ModeBypass}
+	fit := models.StartAgent{Agent: "agy", Snapshot: "agy", Source: "agy"}
+	var p assistantwire.TaskPermissionPreview
+	permconfirm.EvaluateResolvedPermission(&p, "box", "", r, fit, false, false, false, proto.ModeBypass, "", "", "", "", "", nil,
+		func() string { return "" }, func() bool { return false })
+	if p.Reason != "" || p.Effective != proto.ModeBypass || !slices.Equal(p.AllowedModes, []string{proto.ModeDefault, "acceptEdits", proto.ModeBypass}) {
+		t.Fatalf("companion Full access preview = %+v, want effective %q among the companion's modes and no reason", p, proto.ModeBypass)
 	}
 }
 
@@ -73,7 +96,7 @@ func TestValidateTaskPermissionStart(t *testing.T) {
 	fit := models.StartAgent{Agent: "claude", Snapshot: "claude", Source: "zshrc"}
 	p := assistantwire.TaskPermissionPreview{Effective: proto.ModeBypass, AllowedModes: []string{proto.ModeBypass}, Workspace: "/code/app", Revision: "v1"}
 	permconfirm.FillTarget(&p, "box", "", r, fit)
-	if err := permconfirm.ValidateTaskPermissionStart(&p, false, proto.ModeBypass, "box", "", "/code/app", "", r, fit); err != nil {
+	if err := permconfirm.ValidateTaskPermissionStart(&p, false, proto.ModeBypass, "", "box", "", "/code/app", "", r, fit); err != nil {
 		t.Fatal(err)
 	}
 	for _, change := range []func(*assistantwire.ResolvedLaunchWire){
@@ -83,7 +106,7 @@ func TestValidateTaskPermissionStart(t *testing.T) {
 	} {
 		other := r
 		change(&other)
-		if err := permconfirm.ValidateTaskPermissionStart(&p, false, proto.ModeBypass, "box", "", "/code/app", "", other, fit); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+		if err := permconfirm.ValidateTaskPermissionStart(&p, false, proto.ModeBypass, "", "box", "", "/code/app", "", other, fit); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
 			t.Fatalf("drift accepted: %+v", other)
 		}
 	}
@@ -169,6 +192,14 @@ func TestContinuationHelpersAndRetrySave(t *testing.T) {
 	if got, ok := permconfirm.FindContinuationDecision(rows, "t1", "dec1", "box", "s1", "ask:decision:", linked, scopeAt); !ok || got.ID != "dec1" {
 		t.Fatalf("FindContinuationDecision = %+v, %v", got, ok)
 	}
+	ordinaryCard := rows[0]
+	ordinaryCard.GrantsExecute = false
+	if got, ok := permconfirm.FindContinuationDecisionCard([]db.TodoDecisionRow{ordinaryCard}, "t1", "dec1", linked, scopeAt); !ok || got.ID != "dec1" {
+		t.Fatalf("FindContinuationDecisionCard = %+v, %v", got, ok)
+	}
+	if _, ok := permconfirm.FindContinuationDecision([]db.TodoDecisionRow{ordinaryCard}, "t1", "dec1", "box", "s1", "ask:decision:", linked, scopeAt); ok {
+		t.Fatal("ordinary card answer gained execute authorization")
+	}
 	if !permconfirm.ContinuationPermissionAllowed("plan", proto.ModeDefault, true, false, false, "box", "box", true, rows[0]) {
 		t.Fatal("approved continuation refused")
 	}
@@ -182,6 +213,20 @@ func TestContinuationHelpersAndRetrySave(t *testing.T) {
 	})
 	if err != nil || !saved || attempts != 2 {
 		t.Fatalf("RetrySavePlan = %v %v %d", saved, err, attempts)
+	}
+}
+
+func TestResumedUnchanged(t *testing.T) {
+	encode := func(tasks []string) json.RawMessage { raw, _ := json.Marshal(tasks); return raw }
+	reviewed, excluded := []string{"started", "deferred"}, map[int]bool{0: true}
+	if !permconfirm.ResumedUnchanged([]string{"started and running", "deferred"}, reviewed, excluded, encode) {
+		t.Fatal("progress of an already started task refused the resume")
+	}
+	if permconfirm.ResumedUnchanged([]string{"started", "resumed elsewhere"}, reviewed, excluded, encode) {
+		t.Fatal("a resumed task that changed since the review was claimed")
+	}
+	if permconfirm.ResumedUnchanged([]string{"started"}, reviewed, excluded, encode) {
+		t.Fatal("a plan that lost a task since the review was claimed")
 	}
 }
 
@@ -220,5 +265,329 @@ func TestApplyPlanEditFieldsClearsRepoOnAuto(t *testing.T) {
 	}
 	if repo != "github.com/org/repo" {
 		t.Fatalf("pinned edit cleared repo: %q", repo)
+	}
+}
+
+func TestBuildPlanReviewSkippedRowEmitsEmptyAllowedModesAndMatchesSchema(t *testing.T) {
+	type task struct {
+		deferred bool
+		title    string
+	}
+	tasks := []task{
+		{deferred: false, title: "Already started"},
+		{deferred: true, title: "Deferred task"},
+	}
+	rev, err := permconfirm.BuildPlanReview(
+		tasks,
+		nil,
+		nil,
+		true,
+		func(task) bool { return false },
+		func(tk task) bool { return tk.deferred },
+		func(_ int, _ task) (assistantwire.TaskPermissionPreview, *assistantwire.RolePipelineStage, error) {
+			return assistantwire.TaskPermissionPreview{
+				Requested: proto.ModeDefault,
+				Effective: proto.ModeDefault,
+				Source:    "once",
+				Revision:  "rev-2",
+				Machine:   "box",
+				Workspace: "/code/app",
+				Launcher:  "claude",
+				Agent:     "claude",
+				// Nil AllowedModes must be normalized to [] to match schema.
+			}, nil, nil
+		},
+		func(task) []string { return nil },
+		func(task) string { return "" },
+		func(task) string { return "" },
+		func(task) string { return "" },
+		func(int, []int, []int) (map[int]bool, map[int]bool, error) {
+			return map[int]bool{}, map[int]bool{}, nil
+		},
+		func(err error) error { return err },
+	)
+	if err != nil {
+		t.Fatalf("BuildPlanReview: %v", err)
+	}
+	review := rev.Review()
+	if review.Permissions[0].AllowedModes == nil || len(review.Permissions[0].AllowedModes) != 0 {
+		t.Fatalf("skipped row AllowedModes = %#v, want non-nil empty slice", review.Permissions[0].AllowedModes)
+	}
+	if review.Permissions[1].AllowedModes == nil || len(review.Permissions[1].AllowedModes) != 0 {
+		t.Fatalf("reviewed row AllowedModes = %#v, want non-nil empty slice", review.Permissions[1].AllowedModes)
+	}
+
+	raw, err := json.Marshal(review)
+	if err != nil {
+		t.Fatalf("marshal review: %v", err)
+	}
+	if strings.Contains(string(raw), `"allowed_modes":null`) {
+		t.Fatalf("review JSON emitted null allowed_modes: %s", raw)
+	}
+
+	schemaPath := filepath.Join("..", "..", "..", "..", "..", "schema", "wire", "plan-permissions.schema.json")
+	schemaBytes, err := os.ReadFile(schemaPath)
+	if err != nil {
+		t.Fatalf("read schema %s: %v", schemaPath, err)
+	}
+	root, err := jsonsubset.Compile(schemaBytes)
+	if err != nil {
+		t.Fatalf("compile schema: %v", err)
+	}
+	v, err := jsonsubset.Decode(raw)
+	if err != nil {
+		t.Fatalf("decode review for schema check: %v", err)
+	}
+	schema, _ := root["$defs"].(map[string]any)["PlanPermissionReview"].(map[string]any)
+	if schema == nil {
+		t.Fatal("PlanPermissionReview definition missing from schema")
+	}
+	if problem := jsonsubset.ValidateAt(root, schema, v, "$", 0); problem != "" {
+		t.Fatalf("PlanPermissionReview schema validation failed for %s: %s", raw, problem)
+	}
+
+	// CheckConfirmedReview accepts both canonical empty slice and legacy nil slice.
+	if err := permconfirm.CheckConfirmedReview(review.Permissions, review.Permissions, review.ReadyCount, review.BlockedCount, false); err != nil {
+		t.Fatalf("canonical empty slice rejected: %v", err)
+	}
+	legacy := []assistantwire.TaskPermissionPreview{
+		{},
+		review.Permissions[1],
+	}
+	legacy[1].AllowedModes = nil
+	if err := permconfirm.CheckConfirmedReview(legacy, review.Permissions, review.ReadyCount, review.BlockedCount, false); err != nil {
+		t.Fatalf("legacy nil AllowedModes rejected: %v", err)
+	}
+}
+
+func TestReplacementOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name, origin, assigned, supervisor string
+		allow                              bool
+	}{
+		{"planner", "topic", "", "topic", true},
+		{"space lead", "topic", "", "lead", true},
+		{"chosen supervisor", "topic", "direction", "direction", true},
+		{"different supervisor", "topic", "", "another", false},
+		{"replaced explicit lead", "topic", "direction", "lead", false},
+		{"transferred origin", "another", "", "lead", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := permconfirm.ValidateReplacementOwner("topic", tc.origin, tc.assigned, tc.supervisor, func() string { return "lead" })
+			if tc.allow && err != nil || !tc.allow && !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+				t.Fatalf("ownership decision: %v", err)
+			}
+		})
+	}
+}
+
+func TestTaskPermissionPlanCeiling(t *testing.T) {
+	r := assistantwire.ResolvedLaunchWire{LegacyLauncher: "claude", LegacyMode: proto.ModePlan}
+	fit := models.StartAgent{Agent: "claude", Snapshot: "claude", Source: "zshrc"}
+	p := assistantwire.TaskPermissionPreview{Effective: proto.ModePlan, AllowedModes: []string{proto.ModePlan}, Workspace: "/code/app", Revision: "v1"}
+	permconfirm.FillTarget(&p, "box", "", r, fit)
+	for _, tc := range []struct{ approved, want string }{
+		{"plan", "workspace"}, {"workspace", "workspace"}, {"full", "full"}, {"", "readonly"}, {"readonly", "readonly"},
+	} {
+		for _, actual := range []string{"readonly", "workspace", "full"} {
+			r.Capability = actual
+			err := permconfirm.ValidateTaskPermissionStart(&p, false, proto.ModePlan, tc.approved, "box", "", "/code/app", "", r, fit)
+			if (err == nil) != (actual == tc.want) {
+				t.Errorf("approved %q, actual %q: %v", tc.approved, actual, err)
+			}
+		}
+	}
+}
+
+func TestWorkerPermissionAfterPlanApproval(t *testing.T) {
+	for _, tc := range []struct {
+		mode, capability, actual string
+		start, live              bool
+	}{
+		{proto.ModePlan, "full", proto.ModePlan, true, true},
+		{proto.ModePlan, "full", proto.ModeBypass, false, true},
+		{proto.ModePlan, "workspace", "acceptEdits", false, true},
+		{proto.ModePlan, "plan", proto.ModeDefault, false, true},
+		{proto.ModePlan, "workspace", proto.ModeBypass, false, false},
+		{proto.ModePlan, "full", "unknown", false, false},
+		{proto.ModeBypass, "full", "acceptEdits", false, false},
+		{proto.ModeBypass, "full", "", true, true},
+	} {
+		if permconfirm.MatchesWorkerMode(tc.mode, tc.capability, tc.actual, false) != tc.start ||
+			permconfirm.MatchesWorkerMode(tc.mode, tc.capability, tc.actual, true) != tc.live {
+			t.Errorf("unexpected mode check: %+v", tc)
+		}
+	}
+}
+
+func TestCheckLaunchParamsPinsWorkspaceAndMode(t *testing.T) {
+	const checkout, source = "/managed/checkout", "/repo"
+	target := &assistantwire.TaskPermissionPreview{Workspace: checkout, Effective: proto.ModeDefault}
+	params := map[string]any{"cwd": checkout, "permission_mode": proto.ModeDefault}
+	if err := permconfirm.CheckLaunchParams("", target, source, proto.ModeDefault, params); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ decision, cwd, mode string }{
+		{"decision", checkout, proto.ModeDefault}, // a decision also pins the original directory
+		{"", source, proto.ModeDefault},
+		{"", checkout + "/other", proto.ModeDefault},
+		{"", "", proto.ModeDefault},
+		{"", checkout, proto.ModeBypass},
+	} {
+		params["cwd"], params["permission_mode"] = tc.cwd, tc.mode
+		if err := permconfirm.CheckLaunchParams(tc.decision, target, source, proto.ModeDefault, params); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+			t.Fatalf("accepted drift %+v: %v", tc, err)
+		}
+	}
+}
+
+func TestConfirmedWorktreeBinding(t *testing.T) {
+	const source, preview, checkout = "/repo", "/predicted", "/managed/checkout"
+	p := &assistantwire.TaskPermissionPreview{Machine: "box", Workspace: preview, Revision: "card", Effective: proto.ModeDefault}
+	ws := &assistantwire.TaskWorkspace{Mode: assistantwire.WorkspaceModeNew, Branch: "topic"}
+	r := &assistantwire.TaskWorkspaceResolved{Machine: "box", Path: preview, Branch: "topic"}
+	read := func(dir string) proto.RepositoryIdentity {
+		return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: dir, Root: dir, CommonDir: "/repo/.git", CommonDirFingerprint: "1:2"}
+	}
+	w := permconfirm.ReviewWorktree(p, source, ws, r, "", read)
+	refused := func(err error) {
+		t.Helper()
+		if !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+			t.Fatalf("expected permission conflict, got %v", err)
+		}
+	}
+	// Neither a path-only saved card nor a fresh proof for another directory is usable.
+	var old permconfirm.Worktree
+	if err := json.Unmarshal([]byte(`{"source":"/repo","preview":"/predicted","branch":"topic"}`), &old); err != nil {
+		t.Fatal(err)
+	}
+	_, err := old.Target(p, "box", source, ws, r)
+	refused(err)
+	refused(w.CheckEngineSource(source, func(string) proto.RepositoryIdentity { return read("/linked") }))
+	refused(w.CheckEngineSource(source, func(string) proto.RepositoryIdentity { return proto.RepositoryIdentity{} }))
+	target, err := w.Target(p, "box", source, ws, r)
+	if err != nil || target != p {
+		t.Fatalf("review: %+v, %v", target, err)
+	}
+	_, err = w.Target(p, "box", "/other", ws, r)
+	refused(err)
+	r.Path, r.Created = checkout, true
+	_, err = w.Target(p, "box", checkout, ws, r)
+	refused(err)
+	_, err = w.Admit(r, "other")
+	refused(err)
+	_, err = w.Admit(r, "")
+	refused(err)
+	_, err = w.AdmitEngine(r, func(dir string) proto.RepositoryIdentity {
+		id := read(dir)
+		if dir == checkout {
+			id.CommonDirFingerprint = "another-clone"
+		}
+		return id
+	})
+	refused(err)
+	r.Branch = "unrelated"
+	_, err = w.AdmitEngine(r, read)
+	refused(err)
+	r.Branch = "topic"
+	bound, err := w.AdmitEngine(r, read)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err = bound.Target(p, "box", checkout, ws, r)
+	if err != nil || target.Workspace != checkout || p.Workspace != preview {
+		t.Fatalf("admission: %+v, %v", target, err)
+	}
+	_, err = bound.Target(p, "elsewhere", checkout, ws, r)
+	refused(err)
+	ws.Mode = assistantwire.WorkspaceModeExisting
+	_, err = bound.Target(p, "box", checkout, ws, r)
+	refused(err)
+	ws.Mode, r.Path = assistantwire.WorkspaceModeNew, "/substituted"
+	_, err = bound.Target(p, "box", r.Path, ws, r)
+	refused(err)
+	_, err = bound.AdmitEngine(r, read)
+	refused(err)
+}
+
+func TestConfirmedWorktreeSnapshot(t *testing.T) {
+	p := &assistantwire.TaskPermissionPreview{Machine: "box", Workspace: "/planned", Revision: "card"}
+	ws := &assistantwire.TaskWorkspace{Mode: assistantwire.WorkspaceModeNew}
+	r := &assistantwire.TaskWorkspaceResolved{Machine: "box", Path: p.Workspace}
+	w := permconfirm.ReviewWorktree(p, "/repo", ws, r, "repo-a", nil)
+	r.Created = true
+	if _, err := w.Admit(r, "repo-b"); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+		t.Fatalf("accepted changed source: %v", err)
+	}
+	if _, err := w.Admit(r, "repo-a"); err != nil {
+		t.Fatal(err)
+	}
+	r.Path = "/other"
+	if _, err := w.Admit(r, "repo-a"); !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+		t.Fatalf("accepted changed destination: %v", err)
+	}
+}
+
+func TestEngineReviewNeedsPhysicalRepository(t *testing.T) {
+	ws := &assistantwire.TaskWorkspace{Mode: assistantwire.WorkspaceModeNew}
+	r := &assistantwire.TaskWorkspaceResolved{Machine: "box", Path: "/planned", Branch: "topic"}
+	review := func(id string) assistantwire.TaskPermissionPreview {
+		p := assistantwire.TaskPermissionPreview{Machine: "box", Workspace: r.Path, Revision: "card"}
+		permconfirm.ReviewWorktree(&p, "/repo", ws, r, "", func(dir string) proto.RepositoryIdentity {
+			return proto.RepositoryIdentity{Version: 1, PathResolved: true, IsRepo: true, Cwd: dir, Root: dir, CommonDir: "/repo/.git", CommonDirFingerprintSupported: true, CommonDirFingerprint: id}
+		})
+		return p
+	}
+	if review("").Reason != "unverified" || review("a").Revision == review("b").Revision {
+		t.Fatal("card not bound to verified physical directory")
+	}
+}
+
+func TestEngineIdentityProofCannotBeDowngraded(t *testing.T) {
+	ws := &assistantwire.TaskWorkspace{Mode: assistantwire.WorkspaceModeNew}
+	for _, fingerprint := range []string{"", "physical-id"} {
+		r := &assistantwire.TaskWorkspaceResolved{Machine: "box", Path: "/planned", Branch: "topic"}
+		p := &assistantwire.TaskPermissionPreview{Machine: "box", Workspace: r.Path, Revision: "card"}
+		// Both generations of v1 nodes preceding the explicit capability.
+		read := func(dir string) proto.RepositoryIdentity {
+			return proto.RepositoryIdentity{Version: 1, IsRepo: true, PathResolved: true, Cwd: dir, Root: dir,
+				CommonDir: "/repo/.git", CommonDirFingerprint: fingerprint, Origin: "file:" + dir + "/local.git"}
+		}
+		w := permconfirm.ReviewWorktree(p, "/repo", ws, r, "", read)
+		if w == nil || p.Revision == "card" {
+			t.Fatalf("missing binding for fingerprint %q", fingerprint)
+		}
+		r.Path, r.Reused = "/linked", true
+		bound, err := w.AdmitEngine(r, read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, dir := range []string{"/repo", "/linked"} {
+			for name, change := range map[string]func(*proto.RepositoryIdentity){
+				"missing proof": func(id *proto.RepositoryIdentity) {
+					id.CommonDirFingerprintSupported, id.CommonDirFingerprint = true, ""
+				},
+				"other directory": func(id *proto.RepositoryIdentity) { id.CommonDir = "/other/.git" },
+				"unresolved":      func(id *proto.RepositoryIdentity) { id.PathResolved = false },
+				"changed proof": func(id *proto.RepositoryIdentity) {
+					if fingerprint == "" {
+						id.CommonDirFingerprint = "new-id"
+					} else {
+						id.CommonDirFingerprint = ""
+					}
+				},
+			} {
+				_, err := bound.AdmitEngine(r, func(path string) proto.RepositoryIdentity {
+					id := read(path)
+					if path == dir {
+						change(&id)
+					}
+					return id
+				})
+				if !errors.Is(err, permconfirm.ErrExecutionPermissionChanged) {
+					t.Fatalf("fingerprint %q, %s at %s: %v", fingerprint, name, dir, err)
+				}
+			}
+		}
 	}
 }

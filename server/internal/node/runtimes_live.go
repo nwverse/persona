@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -43,14 +43,6 @@ func (n *Node) runtimeLiveEvent(h *runtimeConn, params json.RawMessage) {
 
 func sanitizeRuntimeLive(in *proto.SessionLive, now time.Time) *proto.SessionLive {
 	return runtimereg.SanitizeLive(in, now)
-}
-
-func formatRuntimeLiveAt(raw string, now time.Time) string {
-	return runtimereg.FormatLiveAt(raw, now)
-}
-
-func clipLiveLine(s string, maxRunes int) string {
-	return runtimereg.ClipLiveLine(s, maxRunes)
 }
 
 // setLive records a runtime's live status for a watched working session and reports whether the hub should be notified.

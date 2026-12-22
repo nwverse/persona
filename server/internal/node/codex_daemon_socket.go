@@ -7,7 +7,7 @@ import (
 	"os/exec"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 )
 
 const codexDaemonRestartInterval = codexdaemon.RestartInterval
@@ -78,7 +78,7 @@ func (n *Node) healCodexDaemonSocket(ctx context.Context, home string) error {
 		if canonicalCodexHome(c.spec.Home, n.home) == home {
 			remotes = append(remotes, c)
 			delete(r.remotes, id)
-			delete(r.retries, id)
+			r.retryBook.Forget(id)
 		}
 	}
 	r.mu.Unlock()

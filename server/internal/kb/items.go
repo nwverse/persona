@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -278,6 +279,9 @@ func (e *Engine) bodylessItemsFiltered(ctx context.Context, kinds []string, excl
 	filter := bodylessFilter{observedSince: observedSince, hide: hide}
 	sel := e.selection()
 	var memo VisibilityMemo
+	// Only source filters need legacy chat attribution. Resolve each chat at most once per request.
+	needOwner := excludeSource != "" || (sel != nil && len(sel.Items) != 0)
+	owners := make(map[string]string)
 	var out []*Item
 	for _, k := range kinds {
 		switch k {
@@ -296,7 +300,14 @@ func (e *Engine) bodylessItemsFiltered(ctx context.Context, kinds []string, excl
 			if strings.TrimSpace(it.URL) == "" || itemHasBody(it) || it.BodyHash != "" {
 				continue
 			}
-			owner := e.itemSource(it)
+			owner := it.Source
+			if needOwner && owner == "" && it.Where != "" {
+				var known bool
+				if owner, known = owners[it.Where]; !known {
+					owner = e.itemSource(it)
+					owners[it.Where] = owner
+				}
+			}
 			if excludeSource != "" && owner == excludeSource {
 				continue
 			}
@@ -803,22 +814,23 @@ var clip = textfmt.Clip
 
 // Rank orders by importance, then relevance, then recency.
 func Rank(list []Entry) {
+	sort.SliceStable(list, func(i, j int) bool { return rankedBefore(&list[i], &list[j]) })
+}
+
+func rankedBefore(a, b *Entry) bool {
 	imp := func(s string) int {
 		if s == "" {
 			return 4
 		}
 		return int(s[1] - '0')
 	}
-	sort.SliceStable(list, func(i, j int) bool {
-		a, b := list[i], list[j]
-		if imp(a.Importance) != imp(b.Importance) {
-			return imp(a.Importance) < imp(b.Importance)
-		}
-		if a.Relevance != b.Relevance {
-			return a.Relevance > b.Relevance
-		}
-		return a.Updated.After(b.Updated)
-	})
+	if imp(a.Importance) != imp(b.Importance) {
+		return imp(a.Importance) < imp(b.Importance)
+	}
+	if a.Relevance != b.Relevance {
+		return a.Relevance > b.Relevance
+	}
+	return a.Updated.After(b.Updated)
 }
 
 // List returns the entities of a kind as ranked entries; tag filters to those carrying it. The meetings leave out the
@@ -888,19 +900,7 @@ func (e *Engine) listForToolContext(ctx context.Context, kind, tag string, inclu
 			}
 		}
 	case KindPerson:
-		people, err := e.Store.PeopleContext(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, p := range people {
-			if p.Status != "ignored" && has(p.Tags) {
-				en := Entry{Kind: kind, ID: p.ID, Name: p.Name, OneLine: p.Note, Importance: p.Importance,
-					Relevance: p.Relevance, Tags: p.Tags, Updated: p.LastSeen}
-				sens, cat := SensitivityOfTagging(p.Tagging)
-				applyEntrySensitivity(&en, sens, cat)
-				out = append(out, en)
-			}
-		}
+		return e.copyIndexedEntries(ctx, kind, has)
 	case KindDoc, KindMeeting, KindEvent:
 		items, err := e.Store.ItemsContext(ctx, kind)
 		if err != nil {
@@ -910,9 +910,10 @@ func (e *Engine) listForToolContext(ctx context.Context, kind, tag string, inclu
 		if kind == KindMeeting { // a meeting its app lists once per join is one entry, its recording's (#28748)
 			fold = e.meetingFold(items)
 		}
+		zone := e.Store.Zone()
 		for _, it := range items {
 			if has(it.Tags) && (it.Title != "" || includeUntitled) && (len(states) == 0 || slices.Contains(states, it.BodyState)) && !fold.folds(it.ID) {
-				out = append(out, itemEntry(kind, it))
+				out = append(out, itemEntryInZone(kind, it, zone))
 			}
 		}
 	case KindRecording:
@@ -944,12 +945,11 @@ func (e *Engine) listProjectEntriesContext(ctx context.Context, has func([]strin
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if provenance {
+		return e.copyIndexedEntries(ctx, KindProject, has)
+	}
 	e.Store.metaMu.Lock()
 	defer e.Store.metaMu.Unlock()
-	catalog := e.projectSourceLookup()
-	if !provenance {
-		catalog = nil
-	}
 	projects, err := e.Store.ProjectsContext(ctx)
 	if err != nil {
 		return nil, err
@@ -960,7 +960,7 @@ func (e *Engine) listProjectEntriesContext(ctx context.Context, has func([]strin
 			return nil, err
 		}
 		if has(project.Tags) && project.Live() {
-			out = append(out, e.projectEntry(project, catalog))
+			out = append(out, e.projectEntry(project, nil))
 		}
 	}
 	Rank(out)
@@ -996,6 +996,10 @@ func Tagged(entries []Entry, tag string) []Entry {
 // itemEntry is a document, meeting or event of kind as lists and links show it: Extra is its link, Source the connector
 // that supplied it (#8872).
 func itemEntry(kind string, it *Item) Entry {
+	return itemEntryInZone(kind, it, nil)
+}
+
+func itemEntryInZone(kind string, it *Item, zone *time.Location) Entry {
 	en := Entry{
 		Kind:                kind,
 		ID:                  it.ID,
@@ -1016,6 +1020,16 @@ func itemEntry(kind string, it *Item) Entry {
 		Sensitive:           it.Sensitive,
 		Extra:               it.URL,
 		Source:              it.Source,
+	}
+	if kind == KindEvent {
+		if !it.At.IsZero() {
+			en.StartAt = it.At
+		}
+		if end := it.EffectiveEndAt(zone); !end.IsZero() {
+			en.EndAt = end
+		}
+		en.URL = it.EffectiveURL()
+		en.Where = it.EffectiveWhere()
 	}
 	sens, cat := SensitivityOfItem(it)
 	applyEntrySensitivity(&en, sens, cat)
@@ -1042,8 +1056,35 @@ func recordingEntry(r *Recording) Entry {
 		Extra:          r.Device,
 		RecordingKind:  string(cmp.Or(r.Kind, RecordingNote)),
 	}
+	if date := r.DateOnly(); date != "" {
+		e.RecordingDate = date
+		e.Extra = strings.TrimSpace(date + " (time unknown) " + r.Device)
+	}
 	if r.ImportedMeeting != nil {
 		e.MeetingID = string(r.ImportedMeeting.ID)
+	}
+	if r.HasClock() {
+		e.StartAt = r.StartedAt
+		e.EndAt = recordingwire.RecordingEnd(r)
+	}
+	if r.Duration > 0 {
+		e.Duration = r.Duration
+	}
+	if r.MinutesState != "" {
+		e.MinutesState = kbwire.MinutesState(r.MinutesState)
+	}
+	if r.Meeting != nil {
+		e.MeetingRef = &kbwire.EntryRef{
+			Kind: kbwire.EntryRefKind(r.Meeting.Kind),
+			ID:   kbwire.EntryRefID(r.Meeting.ID),
+			Name: r.Meeting.Name,
+		}
+	} else if r.ImportedMeeting != nil {
+		e.MeetingRef = &kbwire.EntryRef{
+			Kind: kbwire.EntryRefKind(r.ImportedMeeting.Kind),
+			ID:   kbwire.EntryRefID(r.ImportedMeeting.ID),
+			Name: r.ImportedMeeting.Name,
+		}
 	}
 	sens, cat := SensitivityOfTagging(r.Tagging)
 	applyEntrySensitivity(&e, sens, cat)

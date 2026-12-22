@@ -232,6 +232,44 @@ func ChainSplit(managed []proto.ManagedLauncher, name, currentLauncher string) (
 	return suffix, earlier
 }
 
+// ChainSplitAll merges ChainSplit across every composite fallback provider in names.
+func ChainSplitAll(managed []proto.ManagedLauncher, names []string, currentLauncher string) (suffix, earlier []string) {
+	for _, name := range names {
+		if !slices.ContainsFunc(managed, func(l proto.ManagedLauncher) bool { return l.Name == name && l.Kind == proto.KindFallback }) {
+			continue
+		}
+		s, e := ChainSplit(managed, name, currentLauncher)
+		for _, ln := range s {
+			if !slices.Contains(suffix, ln) {
+				suffix = append(suffix, ln)
+			}
+		}
+		for _, ln := range e {
+			if !slices.Contains(earlier, ln) {
+				earlier = append(earlier, ln)
+			}
+		}
+	}
+	return suffix, earlier
+}
+
+// LimitFallbackOrder is the autonomous default of assistant.limit_fallbacks: the launchers available, in the order the
+// machine lists them, without current (the launcher that stopped), external adapters, blanks and repeats, at most limit.
+// A non-positive limit yields no entries because no candidate can satisfy len(out) >= limit from the start.
+func LimitFallbackOrder(available []proto.Launcher, current string, limit int) []string {
+	var out []string
+	seen := map[string]bool{strings.TrimSpace(current): true}
+	for _, l := range available {
+		name := strings.TrimSpace(l.Name)
+		if name == "" || seen[name] || proto.IsExternalLauncher(name) || len(out) >= limit {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
 // ExpandLimitSuffix expands configured limit-fallback names into concrete launcher names.
 // When an entry is a composite fallback provider containing currentLauncher, only targets strictly
 // after currentLauncher are emitted so limit handoff never bounces backwards to exhausted primaries.
@@ -272,6 +310,51 @@ func ExpandLimitSuffix(managed []proto.ManagedLauncher, currentLauncher string, 
 		add(name, false)
 	}
 	return out
+}
+
+// AllowsSameLauncherTarget reports whether configured authorizes a fallback to another model on
+// currentLauncher: either currentLauncher is explicitly listed as a concrete launcher, or a listed
+// composite fallback provider includes (currentLauncher, targetModel) strictly after
+// (currentLauncher, currentModel).
+func AllowsSameLauncherTarget(managed []proto.ManagedLauncher, currentLauncher, currentModel, targetModel string, configured []string) bool {
+	currentLauncher = strings.TrimPrefix(strings.TrimSpace(currentLauncher), "launcher.")
+	currentModel = strings.TrimSpace(currentModel)
+	targetModel = strings.TrimSpace(targetModel)
+	if currentLauncher == "" || targetModel == currentModel {
+		return false
+	}
+	byName := make(map[string]bool)
+	for _, p := range managed {
+		if p.Kind == proto.KindFallback {
+			byName[p.Name] = true
+		}
+	}
+	wantProvider := "launcher." + currentLauncher
+	for _, raw := range configured {
+		name := strings.TrimPrefix(strings.TrimSpace(raw), "launcher.")
+		if name == "" {
+			continue
+		}
+		if byName[name] {
+			chain := Expand(managed, name, "", "")
+			idx := slices.IndexFunc(chain, func(t proto.FallbackTarget) bool {
+				return t.Provider == wantProvider && t.Model == currentModel
+			})
+			if idx < 0 {
+				continue
+			}
+			for _, t := range chain[idx+1:] {
+				if t.Provider == wantProvider && t.Model == targetModel {
+					return true
+				}
+			}
+			continue
+		}
+		if name == currentLauncher {
+			return true
+		}
+	}
+	return false
 }
 
 // TransitiveDependents returns the set of provider IDs ("launcher.<name>") affected by editing

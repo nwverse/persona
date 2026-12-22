@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -540,17 +541,39 @@ func TodoFromItem(title, itemTitle, summary, preview, openURL string, titleMax i
 	return title, notes
 }
 
+// DetailHandoffs keeps the existing handoff detail fields but never exposes
+// the server's authorization marker. Do not mutate the stored receipts.
+func DetailHandoffs(hs []assistantwire.InboxHandoff) []assistantwire.InboxHandoff {
+	out := slices.Clone(hs)
+	for i := range out {
+		out[i].ReviewGeneration = 0
+	}
+	return out
+}
+
 // ListedHandoffs returns a listed copy of hand-offs with internal op/suggestion metadata cleared.
 func ListedHandoffs(hs []assistantwire.InboxHandoff) []assistantwire.InboxHandoff {
 	if len(hs) == 0 {
 		return nil
 	}
-	out := slices.Clone(hs)
+	out := DetailHandoffs(hs)
 	for i := range out {
 		out[i].Op = ""
 		out[i].PendingSuggestion, out[i].SourceOf = false, ""
 	}
 	return out
+}
+
+// CurrentHandoffs keeps old operations in the ledger for idempotency but
+// excludes them from suggestion authority and pending-target reuse. Legacy
+// receipts with no generation remain valid on items with no review.
+func CurrentHandoffs(hs []assistantwire.InboxHandoff, reviewed bool, generation uint64) []assistantwire.InboxHandoff {
+	if !reviewed || generation == 0 {
+		return hs
+	}
+	return slices.DeleteFunc(slices.Clone(hs), func(h assistantwire.InboxHandoff) bool {
+		return h.ReviewGeneration != generation
+	})
 }
 
 // HandoffTo returns the latest hand-off matching session sid, or nil.
@@ -1003,4 +1026,29 @@ func OwnerReplyInstruction[E any](
 		}
 	}
 	return strings.Join(parts, "\n")
+}
+
+// ProcessingPrompt freezes the item and source at the start of preparation.
+// Reuse and fallback render separate copies of the same snapshot.
+func ProcessingPrompt(turn string, snapshot prompts.InboxAgent, source *proto.MessageSource) func(kbc *prompts.KBContext, richCtx *prompts.InboxAgentRichContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, agents []prompts.InboxLinkedAgent, style ownerstyle.Guidance, suggested []prompts.InboxSuggestedTask, reused bool, prevTitle string) string {
+	return func(kbc *prompts.KBContext, richCtx *prompts.InboxAgentRichContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, agents []prompts.InboxLinkedAgent, style ownerstyle.Guidance, suggested []prompts.InboxSuggestedTask, reused bool, prevTitle string) string {
+		promptAgent := snapshot
+		if allowKBContext {
+			if len(style.Samples) > 0 {
+				promptAgent.OwnerStyleSamples = style.Samples
+				promptAgent.OwnerStyleTag = ownerstyle.NewTag(style.Samples, style.Profile)
+			}
+			if style.Profile != "" {
+				promptAgent.OwnerStyleProfile = style.Profile
+				promptAgent.OwnerStyleProfileTag = ownerstyle.NewProfileTag(promptAgent.OwnerStyleTag, style.Samples, style.Profile)
+			}
+			promptAgent.RichContext = richCtx
+		}
+		promptAgent.KB, promptAgent.ToneCard = kbc, style.Card
+		promptAgent.HandoffTargets = targets
+		promptAgent.LinkedAgents = agents
+		promptAgent.SuggestedTasks = suggested
+		promptAgent.ReusedFromChat, promptAgent.PreviousTitle = reused, prevTitle
+		return FormatProcessingPrompt(turn, prompts.RenderInboxAgent(promptAgent), source)
+	}
 }

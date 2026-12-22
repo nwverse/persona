@@ -144,12 +144,18 @@ func chooseMessagingDefaultSender(options []assistantwire.InboxOutboundOption, s
 	}
 	if source == "larkcli" {
 		for _, opt := range options {
+			if outboundvoice.IsBotInviteOption(opt) {
+				continue
+			}
 			if opt.Connector == "larkcli" && opt.OptionKey == ownerIdentity && string(opt.Identity) == ownerIdentity {
 				return opt.Key
 			}
 		}
 		if ownerIdentity == "bot" {
 			for _, opt := range options {
+				if outboundvoice.IsBotInviteOption(opt) {
+					continue
+				}
 				if opt.Identity == connectorwire.OutboundIdentityBot {
 					return opt.Key
 				}
@@ -159,7 +165,7 @@ func chooseMessagingDefaultSender(options []assistantwire.InboxOutboundOption, s
 	}
 	var sameConn []assistantwire.InboxOutboundOption
 	for _, opt := range options {
-		if opt.Connector == source {
+		if opt.Connector == source && !outboundvoice.IsBotInviteOption(opt) {
 			sameConn = append(sameConn, opt)
 		}
 	}
@@ -816,6 +822,10 @@ func messagingOutboundRequestKey(source, convID, clientID string) string {
 // validation, single-channel dispatch with zero fallback, and atomic
 // SentAsUser + sent_messages settlement for recall parity.
 func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request) {
+	if h.drQuarantined() {
+		writeErrCode(w, http.StatusServiceUnavailable, assistantwire.CodeDRQuarantined, errors.New("manager is in disaster-recovery quarantine safe mode"))
+		return
+	}
 	if refuseMessagingWrite(w, r) {
 		return
 	}
@@ -1071,6 +1081,7 @@ func (h *Manager) serveMessagingOutbound(w http.ResponseWriter, r *http.Request)
 	}
 	if chosen.Identity == connectorwire.OutboundIdentityUser &&
 		chosen.ChatScope != connectorwire.OutboundChatScopeBotDM &&
+		!outboundvoice.IsBotInviteOption(*chosen) &&
 		!strings.EqualFold(chosen.OptionKey, string(connectorwire.OutboundIdentityBot)) &&
 		!strings.HasPrefix(strings.ToLower(chosen.OptionKey), "bot:") {
 		sentRow.PipelineVersion = connectorwire.SentVoicePipelineVersion
