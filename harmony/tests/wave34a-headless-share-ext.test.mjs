@@ -14,6 +14,7 @@ const resRoot = resolve(mainRoot, 'resources');
 const runtime = {
   capabilities: new Set([
     'SystemCapability.Collaboration.SystemShare',
+    'SystemCapability.DistributedDataManager.RelationalStore.Core',
     'SystemCapability.AI.OCR.TextRecognition',
     'SystemCapability.AI.NaturalLanguage.TextProcessing'
   ]),
@@ -276,6 +277,7 @@ const { buildTodoPrefillFromEntities, extractFallbackEntities } = await import('
 function resetRuntime() {
   runtime.capabilities = new Set([
     'SystemCapability.Collaboration.SystemShare',
+    'SystemCapability.DistributedDataManager.RelationalStore.Core',
     'SystemCapability.AI.OCR.TextRecognition',
     'SystemCapability.AI.NaturalLanguage.TextProcessing'
   ]);
@@ -479,7 +481,7 @@ test('4. Cold WAL handoff envelope serialize/consume enforces strict idempotency
   const first = await consumePendingShareHandoff(ctx, 'tok-wal-100');
   assert.ok(first);
   assert.equal(first.token, 'tok-wal-100');
-  assert.equal(first.mode, 'todo');
+  assert.equal(first.mode, 'draft');
   assert.equal(first.autoSend, false);
   assert.equal(first.targetMachineId, 'm1');
   assert.equal(first.targetSessionId, 's1');
@@ -567,7 +569,7 @@ test('6. Manifest, main_pages, EntryAbility, ClientModel, Index, ShareSheetPage,
   assert.match(sheetSrc, /Tokens\.controlBar/, 'ShareSheetPage.ets must use Tokens.controlBar 44vp touch targets');
   assert.match(sheetSrc, /Flex\(\{\s*wrap:\s*FlexWrap\.Wrap/);
   assert.match(sheetSrc, /\.accessibilityText\(/);
-  assert.match(sheetSrc, /canDispatchConfirmedSend\(/);
+  assert.doesNotMatch(sheetSrc, /sendShareMessage|HeadlessHubService/);
   assert.match(sheetSrc, /terminateSelfWithResult|terminateSelf/);
 
   const entrySrc = readEts('entryability/EntryAbility.ets');
@@ -687,7 +689,7 @@ test('7. Review regressions: authority-@ / double-encoded traversal / host-file 
   const indexSrc = readEts('pages/Index.ets') + '\n' + readEts('pages/IndexRouteHelpers.ets');
   assert.match(indexSrc, /prepareShareHandoffTarget\(/);
   assert.match(indexSrc, /setPendingShareDraft\(/);
-  assert.match(indexSrc, /setPendingShareTodo\(/);
+  assert.doesNotMatch(readEts('pages/IndexRouteHelpers.ets').split('function runIndexApplyShareHandoff(')[1].split('\n}')[0], /setPendingShareTodo|createTodoFromText/);
   assert.match(indexSrc, /flushPendingShareTodo\(/);
 
   const entrySrc = readEts('entryability/EntryAbility.ets');
@@ -703,7 +705,7 @@ test('7. Review regressions: authority-@ / double-encoded traversal / host-file 
   assert.match(sheetSrc, /seq !== this\.preFillSeq/);
   assert.match(sheetSrc, /runPreFill\(false, true\)/);
   assert.match(sheetSrc, /this\.bridge = undefined;\s*this\.session = undefined;/);
-  assert.match(sheetSrc, /canDispatchConfirmedSend\(candidate, true\)/);
+  assert.match(sheetSrc, /if \(!staged\)/);
 });
 
 test('8. ShareExtensionFlow percent-encoded %25 filenames, canonical protected paths, HTTP URL host/port/backslash, and target ID dedupe', () => {

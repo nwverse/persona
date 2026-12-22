@@ -603,16 +603,19 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
   globalThis.__w75NoAddRecord = false;
   globalThis.__w75ThrowAddRecord = false;
   const prevCanIUse = globalThis.canIUse;
-  globalThis.canIUse = (cap) => cap === 'SystemCapability.Collaboration.HarmonyShare';
+  globalThis.canIUse = (cap) => cap === 'SystemCapability.Collaboration.HarmonyShare' ||
+    cap === 'SystemCapability.Collaboration.SystemShare';
   const shareHooks = registerHooks({
     resolve(specifier, context, next) {
       if (context.parentURL?.includes('/NativeHarmonyShare.ets')) {
+        if (specifier === './ShareFileAccess') return { url: 'share-file-stub:local', shortCircuit: true };
         if (specifier === '../core/HarmonySharePayload') return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
         return { url: 'w75-hs:' + specifier, shortCircuit: true };
       }
       return next(specifier, context);
     },
     load(url, context, next) {
+      if (url === 'share-file-stub:local') return { format: 'module', shortCircuit: true, source: 'export const validHandoffFiles = () => false;' };
       if (url === 'w75-hs:@kit.ShareKit') {
         return {
           format: 'module',

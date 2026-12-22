@@ -21,7 +21,7 @@ import { nativeVoipCall } from '../platform/NativeVoipCall';
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { tr, trError } from '../design/Strings';
-import { decodeContinuationState } from '../core/ContinuationState';
+import { CONTINUATION_STATE_VERSION, decodeContinuationState, restoreContinuationScroll } from '../core/ContinuationState';
 import { formatSharedDraftText } from '../core/XiaoYiRoutes';
 import type { ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
 import { formatSharedMediaUrisSummary } from '../core/ShareExtensionFlow';
@@ -321,43 +321,22 @@ export interface IndexContinuationHost {
 export function dispatchPendingContinuation(host: IndexContinuationHost): void {
   const model = host.model;
   if (!model.pendingContinuation || !model.ready) return;
+  restoreContinuationScroll();
   const state = decodeContinuationState(model.pendingContinuation);
-  if (!state) {
+  if (!state || state.version !== CONTINUATION_STATE_VERSION || (state.demoMode !== model.demo && (model.demo || !!model.profile.id))) {
     model.pendingContinuation = '';
     model.clearPendingContinuationDraft();
     return;
   }
-  const isDemo = model.demo;
-  const isMultiManager = Array.isArray(model.managers) && model.managers.length > 1;
-  if (state.demoMode) {
-    if (!isDemo && !!model.profile.id) {
-      model.pendingContinuation = '';
-      model.clearPendingContinuationDraft();
-      return;
-    }
-    if (!isDemo && !model.profile.id) model.useDemo();
-  } else {
-    const mismatchProfile = !state.profileScope || (!!model.profile.id && model.profile.id !== state.profileScope);
-    const mismatchManager = state.version >= 2
-      ? (!!model.profile.id && state.managerId !== model.profile.manager)
-      : ((!!state.managerId && !!model.profile.id && model.profile.manager !== state.managerId) ||
-        (!state.managerId && isMultiManager));
-    if (isDemo || mismatchProfile || mismatchManager) {
-      model.pendingContinuation = '';
-      model.clearPendingContinuationDraft();
-      return;
-    }
-  }
-  if (!model.profile.id || host.navigationRestoredScope !== model.scope()) return;
+  if (state.demoMode && !model.demo) model.useDemo();
   const currentScope = model.demo ? 'demo' : model.profile.id;
   const currentManager = model.demo ? '' : model.profile.manager;
-  if (!state.demoMode &&
-    (currentScope !== state.profileScope ||
-      (state.version >= 2 ? state.managerId !== currentManager : (!state.managerId && isMultiManager) || (!!state.managerId && state.managerId !== currentManager)))) {
+  if (model.profile.id && (state.demoMode !== model.demo || state.profileScope !== currentScope || state.managerId !== currentManager)) {
     model.pendingContinuation = '';
     model.clearPendingContinuationDraft();
     return;
   }
+  if (!model.profile.id || host.navigationRestoredScope !== model.scope()) return;
   model.pendingContinuation = '';
   host.closeOverlays();
   const sectionSpaces: readonly string[] = ['persona', 'agents', 'inbox', 'settings', 'projects', 'todo', 'knowledge', 'health', 'devices', 'schedules', 'recordings', 'applications', 'overview', 'resources'];
@@ -377,6 +356,7 @@ export function dispatchPendingContinuation(host: IndexContinuationHost): void {
     matchedTarget = pool.find((item: ResourceRow) => item.machine === state.machineId && (item.session || item.id) === state.sessionId);
   }
   if (matchedTarget) {
+    restoreContinuationScroll(state);
     const targetSid = matchedTarget.session || matchedTarget.id;
     const alreadySelected = model.selected.machine === matchedTarget.machine &&
       (model.selected.session || model.selected.id) === targetSid;
@@ -807,13 +787,14 @@ export async function runIndexApplyShareHandoff(
   host: IndexShareHandoffHost,
   handoff: ShareHandoffEnvelope
 ): Promise<void> {
-  if (!handoff || handoff.autoSend !== false) return;
+  if (!handoff || handoff.autoSend !== false || handoff.mode !== 'draft' || handoff.expiresAtMs <= Date.now()) return;
   if (handoff.targetManagerId && !handoff.targetProfileId) return;
   const initialOwner = host.currentModel();
   if (handoff.targetProfileId) {
     const switched = await initialOwner.prepareShareHandoffTarget(handoff.targetProfileId, handoff.targetManagerId).catch(() => false);
     if (!switched) return;
   }
+  if (handoff.expiresAtMs <= Date.now()) return;
   const targetOwner = host.currentModel();
   if (handoff.targetProfileId && (targetOwner.demo || targetOwner.profile.id !== handoff.targetProfileId)) return;
   if (handoff.targetManagerId && (targetOwner.demo || targetOwner.profile.manager !== handoff.targetManagerId)) return;
@@ -822,22 +803,6 @@ export async function runIndexApplyShareHandoff(
   const profileScope = targetOwner.demo ? 'demo' : targetOwner.profile.id;
   const currentManager = targetOwner.demo ? '' : targetOwner.profile.manager;
   host.closeDrawerOverlays();
-  if (handoff.mode === 'todo' && (handoff.todoTitle || handoff.draftText)) {
-    if (targetOwner.connected || targetOwner.demo) {
-      await targetOwner.createTodoFromText(
-        handoff.todoTitle || handoff.draftText,
-        handoff.title,
-        handoff.todoDueDate,
-        handoff.todoDueAt,
-        handoff.todoLocation,
-        tr('nlp_detected_location')
-      ).catch(() => {});
-    } else {
-      targetOwner.setPendingShareTodo(handoff, tr('nlp_detected_location'));
-    }
-    host.openSpace(targetOwner.todosPageVisible() ? 'todo' : 'persona');
-    return;
-  }
   const stagedText = handoff.draftText ||
     formatSharedDraftText(handoff.title, handoff.text, handoff.url) ||
     formatSharedMediaUrisSummary(handoff.mediaUris);

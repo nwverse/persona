@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { scopeKey } from '../core/Domain';
 import { decodeSessionSnapshot } from '../core/SessionSnapshot';
 import type {
+  ConsumedHandoffToken,
   ShareHandoffEnvelope,
   ShareTargetOption
 } from '../core/ShareExtensionFlow';
@@ -11,13 +12,22 @@ import {
   SHARE_HANDOFF_WAL_KEY,
   buildDefaultShareTargets,
   consumeShareHandoffFromStoreState,
+  parseConsumedHandoffTokens,
+  parseShareHandoffEnvelope,
+  serializeConsumedHandoffTokens,
   serializeShareHandoffEnvelope,
   shouldPurgeShareHandoffForHub
 } from '../core/ShareExtensionFlow';
 import { Wire } from '../models/Wire';
 import { LocalStore } from './LocalStore';
-import { widgetSharedStore } from './WidgetSharedStore';
+import { validHandoffFiles } from './ShareFileAccess';
+import { WIDGET_SHARED_DB_NAME, widgetSharedStore } from './WidgetSharedStore';
 import type { WidgetStoreMutation } from './WidgetSharedStore';
+
+function filesAvailable(context: common.Context, envelope: ShareHandoffEnvelope): boolean {
+  return !envelope.mediaUris.length || validHandoffFiles(envelope.mediaUris, context.applicationInfo.name,
+    [context.filesDir, context.cacheDir]);
+}
 
 /**
  * Persist a confirmed ShareExtension handoff envelope into the multi-process SQLite WAL store
@@ -30,20 +40,43 @@ export async function stageShareHandoff(
   if (!context || !envelope || !envelope.token) return false;
   try {
     const serialized = serializeShareHandoffEnvelope(envelope);
-    await widgetSharedStore.update<void>(
+    return await widgetSharedStore.update<boolean>(
       context,
-      [SHARE_HANDOFF_WAL_KEY],
-      (): WidgetStoreMutation<void> => {
+      [SHARE_HANDOFF_WAL_KEY, SHARE_HANDOFF_CONSUMED_KEY],
+      (current: Record<string, string>): WidgetStoreMutation<boolean> => {
+        const now = Date.now();
         const writes: Record<string, string> = {};
-        writes[SHARE_HANDOFF_WAL_KEY] = serialized;
-        return { writes: writes, result: undefined };
+        const raw = current[SHARE_HANDOFF_WAL_KEY] || '';
+        const pending = parseShareHandoffEnvelope(raw, now);
+        const consumed = parseConsumedHandoffTokens(current[SHARE_HANDOFF_CONSUMED_KEY], now);
+        const next = parseShareHandoffEnvelope(serialized, now);
+        writes[SHARE_HANDOFF_CONSUMED_KEY] = serializeConsumedHandoffTokens(consumed);
+        if (raw && !pending) writes[SHARE_HANDOFF_WAL_KEY] = '';
+        // Never replace another live review or revive a consumed token.
+        if (!next || pending || consumed.some((entry: ConsumedHandoffToken): boolean => entry.token === next.token) ||
+          !filesAvailable(context, next)) return { writes: writes, result: false };
+        writes[SHARE_HANDOFF_WAL_KEY] = serializeShareHandoffEnvelope(next);
+        return { writes: writes, result: true };
       },
-      SHARE_HANDOFF_PREFS_NAME
+      SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true
     );
-    return true;
   } catch (_) {
     return false;
   }
+}
+
+/** Withdraw only the failed launch. A concurrent consume or a later writer wins. */
+export async function cancelShareHandoff(context: common.Context, token: string): Promise<void> {
+  if (!token) return;
+  try {
+    await widgetSharedStore.update<void>(context, [SHARE_HANDOFF_WAL_KEY],
+      (current: Record<string, string>): WidgetStoreMutation<void> => {
+        const writes: Record<string, string> = {};
+        const pending = parseShareHandoffEnvelope(current[SHARE_HANDOFF_WAL_KEY]);
+        if (!pending || pending.token === token) writes[SHARE_HANDOFF_WAL_KEY] = '';
+        return { writes: writes, result: undefined };
+      }, SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true);
+  } catch (_) {}
 }
 
 /**
@@ -73,9 +106,10 @@ export async function consumePendingShareHandoff(
         if (decision.nextConsumedRaw !== (current[SHARE_HANDOFF_CONSUMED_KEY] || '')) {
           writes[SHARE_HANDOFF_CONSUMED_KEY] = decision.nextConsumedRaw;
         }
-        return { writes: writes, result: decision.envelope };
+        const result = decision.envelope && filesAvailable(context, decision.envelope) ? decision.envelope : undefined;
+        return { writes: writes, result: result };
       },
-      SHARE_HANDOFF_PREFS_NAME
+      SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true
     );
   } catch (_) {
     return undefined;
@@ -101,12 +135,11 @@ export async function purgeShareHandoffsForHub(
         if (shouldPurgeShareHandoffForHub(raw, hubId, clearUnscoped, Date.now())) {
           writes[SHARE_HANDOFF_WAL_KEY] = '';
         }
-        if (clearUnscoped && current[SHARE_HANDOFF_CONSUMED_KEY]) {
-          writes[SHARE_HANDOFF_CONSUMED_KEY] = '';
-        }
+        writes[SHARE_HANDOFF_CONSUMED_KEY] = serializeConsumedHandoffTokens(
+          parseConsumedHandoffTokens(current[SHARE_HANDOFF_CONSUMED_KEY], Date.now()));
         return { writes: writes, result: undefined };
       },
-      SHARE_HANDOFF_PREFS_NAME
+      SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true
     );
   } catch (_) {}
 }
@@ -118,6 +151,7 @@ export async function loadShareTargetsFromLocalStore(context: common.Context): P
   if (!context) return buildDefaultShareTargets();
   const local = new LocalStore('persona.db');
   try {
+    if (!canIUse('SystemCapability.DistributedDataManager.RelationalStore.Core')) return buildDefaultShareTargets();
     await local.open(context);
     const saved = Wire.parse(await local.get('profiles'));
     const profileRows = Wire.rows(saved, 'profiles');
