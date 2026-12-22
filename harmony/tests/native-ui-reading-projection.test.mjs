@@ -500,11 +500,12 @@ test('the dock fits long translated headings before a separate source button and
 
 test('the main plan budgets fixed siblings independently of its own rendered edge', () => {
   const read = file => readFileSync(new URL('../entry/src/main/ets/components/' + file, import.meta.url), 'utf8');
-  const conversation = read('Conversation.ets'), cards = read('AssistantCards.ets');
+  const conversation = read('../models/ConversationDecisionDockModel.ets');
+  const dockSource = read('AssistantApprovalCard.ets');
   const tokens = { compactStatusInset: 62, gap: 8, page: 16, fine: 4, footer: 4, touch: 44 };
   const harness = (name, file) => new Function('Tokens',
     'return ' + stripTypeScriptTypes('class Layout {' + method(name, file) + '}'))(tokens);
-  const Main = harness('mainDockSpace', conversation), Dock = harness('measuredMainPlanRoom', cards);
+  const Main = harness('mainDockSpace', conversation), Dock = harness('measuredMainPlanRoom', dockSource);
   const main = new Main(), dock = new Dock();
   const env = { isFullScreen: true, nativeHoverAvailable: false, keyboardHeightPx: 0, windowWidthPx: 1206,
     windowHeightPx: 2622, safeBottomPx: 2538, safeTopPx: 117 };
@@ -535,7 +536,7 @@ test('the main plan budgets fixed siblings independently of its own rendered edg
   const phone = room(403, 183, 98);
   // Wave 14: compact slab phones (<680vp) cap auto-expanded main Plan Card at 44% of dockRoom so transcript remains visible.
   assert.ok(Math.abs(phone - Math.round(dock.dockRoom * 0.44)) < 0.5 && phone < 433.72);
-  assert.doesNotMatch(method('measuredMainPlanRoom', cards), /cardBottom|measuredDockHeight/);
+  assert.doesNotMatch(method('measuredMainPlanRoom', dockSource), /cardBottom|measuredDockHeight/);
   assert.doesNotMatch(method('mainDockSpace', conversation), /controlsHeight|editorHeight/);
   main.model.decision = { kind: 'plan' };
   main.showContextMenu = false;
@@ -552,8 +553,8 @@ test('the main plan budgets fixed siblings independently of its own rendered edg
   main.model.selected.kind = 'session'; assert.equal(main.mainDockSpace(), -1); main.model.selected.kind = 'conversation';
   env.windowWidthPx = 2800; assert.equal(main.mainDockSpace(), -1);
   dock.shownDecisions = [{ kind: 'permission' }]; assert.equal(dock.measuredMainPlanRoom(), 0);
-  const limit = method('dockHeightLimit', cards);
-  assert.ok(limit.indexOf('this.dragHeight') < limit.indexOf('this.measuredMainPlanRoom()'));
+  const limit = method('dockHeightLimit', dockSource);
+  assert.match(limit, /this\.dragHeight[^]*?this\.measuredMainPlanRoom\(\)/);
   assert.match(limit, /share<0 \? this\.measuredMainPlanRoom\(\) \|\| fallback : shortest\+share/);
 });
 
@@ -573,9 +574,9 @@ function conversationLineClass() {
 }
 
 test('completed turns collapse independently; expanding preserves the reply, original order and child work keys', () => {
-  const chat=readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets',import.meta.url),'utf8');
+  const chat=readFileSync(new URL('../entry/src/main/ets/models/ConversationMessages.ets',import.meta.url),'utf8');
   const Line=conversationLineClass();
-  const methods=chat.slice(chat.indexOf('  private processLines('),chat.indexOf('  private toggleProcess('));
+  const methods=method('processLines',chat);
   const View=new Function('ConversationLine','return '+stripTypeScriptTypes('class View {'+methods+'}'))(Line);
   const view=new View();view.reading={};view.openProcesses=[];view.hiddenProcessAnchors=new Map();view.model={messages:[]};
   const items=[
@@ -604,9 +605,9 @@ test('completed turns collapse independently; expanding preserves the reply, ori
 });
 
 test('steers stay visible when collapsed, and expanding a single batch makes its calls available immediately', () => {
-  const chat=readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets',import.meta.url),'utf8');
+  const chat=readFileSync(new URL('../entry/src/main/ets/models/ConversationMessages.ets',import.meta.url),'utf8');
   const Line=conversationLineClass();
-  const methods=chat.slice(chat.indexOf('  private processLines('),chat.indexOf('  private toggleProcess('));
+  const methods=method('processLines',chat);
   const View=new Function('ConversationLine','return '+stripTypeScriptTypes('class View {'+methods+'}'))(Line);
   const view=new View();Object.assign(view,{reading:{},openProcesses:[],hiddenProcessAnchors:new Map(),model:{hasMoreMessages:false}});
   const messages=[{id:'q',itemId:'q',role:'user'},{id:'w',role:'work',work:{}},
@@ -621,7 +622,7 @@ test('steers stay visible when collapsed, and expanding a single batch makes its
 });
 
 test('large open disclosures reuse stable virtual batches and closing removes every continuation',()=>{
- const Controller=new Function('ConversationLine','inlineWorkLimit','workBatchSize','return '+stripTypeScriptTypes('class C {'+method('virtualWorkLines',readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets',import.meta.url),'utf8'))+'}'))(
+ const Controller=new Function('ConversationLine','inlineWorkLimit','workBatchSize','return '+stripTypeScriptTypes('class C {'+method('virtualWorkLines',readFileSync(new URL('../entry/src/main/ets/models/ConversationMessages.ets',import.meta.url),'utf8'))+'}'))(
    class Line{constructor(id,message){this.id=id;this.message=message;}},18,6);
  const view=new Controller();Object.assign(view,{expanded:['work'],closedSoloGroups:[],workBatches:new WeakMap()});
  const steps=Array.from({length:240},(_,i)=>({id:'c'+i,kind:'tool'})),message={id:'work',work:{inspectionSteps:steps}};
@@ -643,7 +644,7 @@ test('the native Claude message view keeps a tool-bound text update in progress 
 });
 
 test('a plan on its own has no completed-process toggle; mixed turns retain their plan and tools', () => {
-  const chat=readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets',import.meta.url),'utf8');
+  const chat=readFileSync(new URL('../entry/src/main/ets/models/ConversationMessages.ets',import.meta.url),'utf8');
   const Line=conversationLineClass();
   const Controller=new Function('ConversationLine','return '+stripTypeScriptTypes('class View {'+method('processLines',chat)+'}'))(Line);
   const view=new Controller();view.reading={};view.hiddenProcessAnchors=new Map();
@@ -689,7 +690,7 @@ test('known plans open as checklists and refill their rows immediately on a seco
 });
 
 test('next-step buttons send once and retain the accepted choice on the original card', async () => {
-  const chat = readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets',import.meta.url),'utf8');
+  const chat = readFileSync(new URL('../entry/src/main/ets/models/ConversationDecisionDockModel.ets', import.meta.url), 'utf8');
   const methods = ['selectedNextStep','nextStepCurrent','canSendNextStep','sendAnchor','useNextStep'].map(name => method(name,chat)).join('\n');
   const View = new Function('return '+stripTypeScriptTypes('class V {'+methods+'}'))();
   for (const outcome of ['accepted','failed','switch','updated','pending','readonly']) {
