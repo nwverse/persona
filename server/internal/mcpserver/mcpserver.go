@@ -984,8 +984,13 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 		// Exactly the two fixed meta-tools in the canonical order; no core prefix and
 		// no work-search ad, so the old alias namespace costs ~1 KB instead of a
 		// second full catalog. The fold snapshot covers every permitted tool.
-		return toolSnapshot{Tools: []map[string]any{foldMetaTool(foldSearchTool), foldMetaTool(foldCallTool)},
-			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup,
+		aliasTools := []map[string]any{foldMetaTool(foldSearchTool), foldMetaTool(foldCallTool)}
+		if res.CodeMode {
+			aliasTools = append(aliasTools, codeExecToolDef())
+			foldEntries = append(foldEntries, codeExecEntry())
+		}
+		return toolSnapshot{Tools: aliasTools,
+			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup, CodeMode: res.CodeMode,
 			Fold: newFoldState(foldEntries, map[string]bool{}, res.ReadHints...)}, nil
 	}
 	// The advertised prefix has the same order after a reconnect. Folding adds its meta-tools after the sorted core.
@@ -1010,8 +1015,12 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 		} else {
 			tools = append(tools, foldMetaTool(foldSearchTool), foldMetaTool(foldCallTool))
 		}
+		if res.CodeMode {
+			tools = append(tools, codeExecToolDef())
+			foldEntries = append(foldEntries, codeExecEntry())
+		}
 		return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, Fold: newFoldState(foldEntries, foldCore, res.ReadHints...)}, nil
+			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: res.CodeMode, Fold: newFoldState(foldEntries, foldCore, res.ReadHints...)}, nil
 	}
 	if len(work) > 0 {
 		cwd, err := os.Getwd()
@@ -1022,9 +1031,12 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			tools = append(tools, workSearchTool)
 		}
 	}
+	if res.CodeMode {
+		tools = append(tools, codeExecToolDef())
+	}
 	sortTools()
 	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage}, nil
+		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: res.CodeMode}, nil
 }
 
 // The assistant's processes start this server with PERSONA_ASSISTANT / PERSONA_SESSION_ID (node/assistant.go): it

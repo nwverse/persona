@@ -30,6 +30,8 @@ type toolSnapshot struct {
 	Promoted []string
 	// Space marks a Space conversation's list for the runtimes that check its tools (persona/space).
 	Space bool
+	// CodeMode is the manager's owner/non-guest/full-tool-set projection for assistant.code_mode.
+	CodeMode bool
 }
 
 func (s toolSnapshot) listResult() map[string]any {
