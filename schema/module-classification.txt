@@ -876,6 +876,7 @@ go server/internal/kb core
 go server/internal/kb/historyconsent core
 go server/internal/kb/historyconsent/historyconsentadapt core
 go server/internal/kb/kbdocadapt core
+go server/internal/kb/kbdocadapt/markdown core
 go server/internal/kb/kblexicon core
 go server/internal/kb/kbrel core
 go server/internal/kbcli core

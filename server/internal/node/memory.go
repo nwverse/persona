@@ -63,27 +63,26 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 	defer n.memoryMu.Unlock()
 	dir := n.memoryDir(a.Cwd)
 	if strings.HasPrefix(a.Op, "managed-") {
-		return localext.ManagedMemoryOp(dir, a)
+		return localext.ManagedMemoryOp(dir, a, nodeModules())
 	}
-	managed := n.memoryManagedDir(dir)
-	if managed {
-		switch a.Op {
-		case "write", "edit", "delete", "delete-card", "dream-write", "dream-apply", "dream-undo":
-			return nil, errors.New(localext.ManagedMemoryWriteRefusal)
-		}
+	purge := a.Op == "delete" && a.PurgeID != ""
+	if !purge {
+		dir = n.mergedMemoryDir(a.Cwd)
 	}
-	if a.Op == "delete" && a.PurgeID != "" {
+	unlock, err := localext.LockLegacyMemoryWrite(dir, a.Op)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if purge {
 		key := memoryKey(a.Cwd)
 		return localext.PurgeMemoryFile(a, append([]string{dir}, n.memoryCopies(key, dir)...), n.memoryMergeRoot(key), n.memoryDreamReceiptsDir(a.Cwd))
-	}
-	if !managed {
-		dir = n.mergedMemoryDir(a.Cwd)
 	}
 	switch a.Op {
 	case "merges":
 		return map[string]any{"runs": n.memoryMerges(a.Cwd, a.After), "dir": dir}, nil
 	case "list":
-		return localext.ListMemory(dir, a, managed)
+		return localext.ListMemory(dir, a, n.memoryManagedDir(dir))
 	case "dream-read", "dream-write", "dream-apply", "dream-undo":
 		if err := checkDreamMemoryDir(a.Cwd); err != nil {
 			return nil, err

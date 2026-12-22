@@ -1,4 +1,4 @@
-package localext
+package markdown
 
 import (
 	"context"
@@ -158,7 +158,7 @@ func TestMarkdownAdapterOfflinePendingDisableAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if after.Mode != kbdoc.MarkdownLegacy || after.Writer != kbdoc.MarkdownWriterLegacy || after.Revision != 0 {
+	if after.Mode != kbdoc.MarkdownLegacy || after.Writer != kbdoc.MarkdownWriterLegacy || after.Revision != rolled.Revision {
 		t.Fatalf("after rollback snapshot = %+v", after)
 	}
 }

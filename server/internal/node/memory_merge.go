@@ -289,6 +289,11 @@ func (n *Node) mergeMemoryCopies(cwd, dir string) (_ *memoryMergeRun, err error)
 	if len(copies) == 0 {
 		return nil, nil
 	}
+	unlock, err := localext.LockLegacyMemoryWrite(dir, "write")
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	seen := n.memorySeen(key)
 	type pending struct {
 		dir   string

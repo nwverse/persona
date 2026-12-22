@@ -81,7 +81,8 @@ func putDocNode(ctx context.Context, dial nodeclient.Dialer, doc json.RawMessage
 
 const kbUsage = `usage: personad kb <command>
   personad kb put-doc [options]  write one controlled knowledge-base document as the owner
-                                 (personad kb put-doc -h for the flags and exit codes)`
+                                 (personad kb put-doc -h for the flags and exit codes)
+  personad kb markdown -h       manage local Markdown memory collections`
 
 const putDocUsage = `usage: personad kb put-doc --id <id> --title <title> (--body <text> | --body-file <path> | --body-file -)
                          [--summary <text>] [--category <slug>] [--tags a,b] [--projects slug,...]
@@ -145,11 +146,13 @@ func (r runner) run(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return exitOK
 	case "put-doc":
 		return r.runPutDoc(ctx, args[1:], stdin, stdout, stderr)
+	case "markdown":
+		return runMarkdown(ctx, args[1:], stdin, stdout, stderr)
 	default:
 		if strings.HasPrefix(args[0], "-") {
 			fmt.Fprintf(stderr, "personad kb: unknown option %s\n%s\n", args[0], kbUsage)
 		} else {
-			fmt.Fprintf(stderr, "personad kb: unknown subcommand %q (only put-doc)\n%s\n", args[0], kbUsage)
+			fmt.Fprintf(stderr, "personad kb: unknown subcommand %q\n%s\n", args[0], kbUsage)
 		}
 		return exitUsage
 	}

@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -173,9 +174,11 @@ func (n *Node) assistantMemoryTool(_ context.Context, tool, session string, raw 
 		}
 		return proto.TextResult(string(data), false)
 	}
-	if n.memoryManagedDir(dir) {
-		return proto.TextResult("managed memory is read-only to runtimes; submit a revisioned memory commit", true)
+	unlock, err := localext.LockLegacyMemoryWrite(dir, "write")
+	if err != nil {
+		return proto.TextResult("Cannot write memory file: "+err.Error(), true)
 	}
+	defer unlock()
 
 	resolvedDir, target, _, err := resolveMemoryTarget(dir, args.Name, true)
 	if err != nil {

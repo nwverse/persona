@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/nwverse/persona/sdk/go/kbdoc"
+	"github.com/nwverse/persona/server/internal/kb/kbdocadapt/markdown"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 const ManagedMemoryWriteRefusal = "managed memory is read-only to runtimes; submit a revisioned memory commit"
@@ -15,38 +16,35 @@ func ManagedMemoryMode(dir string) bool {
 	if dir == "" {
 		return false
 	}
-	adapter := NewMarkdownAdapter(dir)
-	adapter.mu.Lock()
-	defer adapter.mu.Unlock()
-	state, err := adapter.loadState()
-	return err != nil || (state != nil && state.Mode != kbdoc.MarkdownLegacy)
+	return markdown.NewMarkdownAdapter(dir).Protected()
+}
+
+// LockLegacyMemoryWrite rechecks ownership after reserving the collection.
+func LockLegacyMemoryWrite(dir, operation string) (func(), error) {
+	switch operation {
+	case "write", "edit", "delete", "delete-card", "dream-write", "dream-apply", "dream-undo":
+		store := markdown.NewMarkdownAdapter(dir)
+		unlock, err := store.LockWrites()
+		if err != nil {
+			return nil, err
+		}
+		if store.Protected() {
+			unlock()
+			return nil, errors.New(ManagedMemoryWriteRefusal)
+		}
+		return unlock, nil
+	default:
+		return func() {}, nil
+	}
 }
 
 // ManagedMemoryOp is the node-free operation core for the managed memory RPC.
-func ManagedMemoryOp(dir string, a MemoryOp) (any, error) {
+func ManagedMemoryOp(dir string, a MemoryOp, enabled moduleswitch.Set) (any, error) {
 	if dir == "" {
 		return nil, errors.New("managed memory directory is unavailable")
 	}
-	adapter := NewMarkdownAdapter(dir)
-	ctx := context.Background()
-	switch a.Op {
-	case "managed-snapshot":
-		return adapter.Snapshot(ctx)
-	case "managed-import":
-		return adapter.Import(ctx, kbdoc.MarkdownImport{BaseRevision: a.ExpectedRevision, Writer: kbdoc.MarkdownWriter(a.Writer), Online: a.Online})
-	case "managed-commit":
-		return adapter.Commit(ctx, kbdoc.MarkdownCommit{
-			BaseRevision: a.ExpectedRevision,
-			Writer:       kbdoc.MarkdownWriter(a.Writer),
-			Files:        []kbdoc.MarkdownFile{{Name: a.Name, Content: []byte(a.Content)}},
-		})
-	case "managed-handoff":
-		return adapter.Handoff(ctx, kbdoc.MarkdownHandoff{BaseRevision: a.ExpectedRevision, From: kbdoc.MarkdownWriter(a.Writer), To: kbdoc.MarkdownWriter(a.TargetWriter)})
-	case "managed-disable":
-		return adapter.Disable(ctx, a.ExpectedRevision)
-	case "managed-rollback":
-		return adapter.Rollback(ctx, a.ExpectedRevision)
-	default:
-		return nil, errors.New("unknown managed memory op " + a.Op)
-	}
+	return markdown.NewMarkdownAdapter(dir).RunWithSwitch(context.Background(), enabled, markdown.Request{
+		Op: a.Op, ExpectedRevision: a.ExpectedRevision, Writer: a.Writer, TargetWriter: a.TargetWriter,
+		Online: a.Online, Name: a.Name, Content: a.Content, OperationID: a.OperationID,
+	})
 }

@@ -1821,6 +1821,28 @@ every client shows the same numbers:
   or merged anything (`kb.Store.SearchIndexUpdated`; "Search index" below). Absent while there is no index; an index
   that is up to date with files that have not changed keeps the time of its last change.
 
+## Command line: `personad kb markdown`
+
+On the machine that holds the files, use `personad kb markdown --project <slug>` to bind an existing published
+project. Use `--topic <slug>` for topic notes or `--node-memory-dir <absolute memory directory>` for node memory.
+When the manager uses a custom knowledge directory, add `--archive <directory>`.
+
+Supply one JSON operation on standard input. `managed-snapshot` returns the current revision and external edits.
+Use that revision as `expected_revision` in each write. `managed-import` with `online: false` records a pending
+import and keeps the legacy writer active. Set `online: true` to finish the import after checking the collection.
+`managed-commit` takes `name`, `content`, and `writer: "builtin_markdown"`. The optional `operation_id` makes a retry
+with the same revision and payload safe. The command uses the local filesystem and works without a hub or database.
+
+After import, the original paths are read-only projections. Knowledge search, published rules and older memory
+readers still use those paths. An external edit appears in the snapshot and blocks writes until the discrepancy is
+resolved. `managed-disable` stops the collection's writer and keeps the latest projection. `managed-handoff` with
+`writer: "none"` and `target_writer: "builtin_markdown"` resumes it. `managed-rollback` restores the pre-import
+files and returns writing to the legacy path. Recovery copies remain in the collection's hidden state directory.
+
+The `memory-markdown` module is present in a full build. A node whose hub switches the module off stops accepting
+managed writes over its node RPC. Builds with `persona_without_memory_markdown` or `persona_core_only` still read
+the original paths and snapshots, including collections created by a full build.
+
 ## Command line: `personad kb put-doc`
 
 Local scripts and scheduled automation on a computer write a controlled document as the owner with the official,

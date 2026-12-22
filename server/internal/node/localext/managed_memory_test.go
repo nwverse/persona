@@ -1,3 +1,5 @@
+//go:build !persona_without_memory_markdown && !persona_core_only
+
 package localext
 
 import (
@@ -8,6 +10,8 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	_ "github.com/nwverse/persona/server/internal/modules/all/node"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 func TestManagedMemoryOpImportsCommitsAndRollsBack(t *testing.T) {
@@ -47,8 +51,23 @@ func TestManagedMemoryOpOfflineStateIsPending(t *testing.T) {
 	}
 	snapshot := managedMemoryOpResult(t, root, MemoryOp{Op: "managed-snapshot"}).(kbdoc.MarkdownSnapshot)
 	pending := managedMemoryOpResult(t, root, MemoryOp{Op: "managed-import", ExpectedRevision: snapshot.Revision}).(kbdoc.MarkdownReceipt)
-	if pending.Mode != kbdoc.MarkdownPending || !pending.Pending {
+	if pending.Mode != kbdoc.MarkdownPending || !pending.Pending || ManagedMemoryMode(root) {
 		t.Fatalf("pending result = %+v", pending)
+	}
+	resume := MemoryOp{Op: "managed-import", ExpectedRevision: pending.Revision, Online: true}
+	unlock, err := LockLegacyMemoryWrite(root, "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ManagedMemoryOp(root, resume, moduleswitch.Set{})
+	unlock()
+	if kbdoc.ErrorCodeOf(err) != kbdoc.CodeConflict {
+		t.Fatalf("import while legacy writer holds the lock = %v", err)
+	}
+	managedMemoryOpResult(t, root, resume)
+	if release, err := LockLegacyMemoryWrite(root, "write"); err == nil {
+		release()
+		t.Fatal("legacy writer can still lock the managed collection")
 	}
 }
 
@@ -56,8 +75,11 @@ func TestManagedMemoryRecordProjectionRemainsReadOnly(t *testing.T) {
 	root := t.TempDir()
 	const name, contents = "tea.md", "Tea note\n"
 	path := filepath.Join(root, name)
-	writeMarkdownTestFile(t, path, contents, 0o600)
-	writeMarkdownTestFile(t, filepath.Join(root, memoryIndexName), "- [Tea](tea.md)\n", 0o600)
+	for filename, text := range map[string]string{path: contents, filepath.Join(root, memoryIndexName): "- [Tea](tea.md)\n"} {
+		if err := os.WriteFile(filename, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	readCard := func(wantDelete bool) *assistantwire.MemoryCard {
 		t.Helper()
 		result, err := ListMemory(root, MemoryOp{Cards: true, RecordProjection: true}, ManagedMemoryMode(root))
@@ -85,14 +107,14 @@ func TestManagedMemoryRecordProjectionRemainsReadOnly(t *testing.T) {
 	if out, err := PurgeMemoryFile(purge, []string{root}, filepath.Join(root, "merges"), filepath.Join(root, "receipts")); !errors.Is(err, assistantwire.ErrPurgeReadback) || out != nil {
 		t.Fatalf("purge receipt with retained recovery files = %v, %v", out, err)
 	}
-	if got := readMarkdownTestFile(t, path); got != contents {
-		t.Fatalf("purge changed the original path: %q", got)
+	if got, err := os.ReadFile(path); err != nil || string(got) != contents {
+		t.Fatalf("purge changed the original path: %q, %v", got, err)
 	}
 }
 
 func managedMemoryOpResult(t *testing.T, root string, op MemoryOp) any {
 	t.Helper()
-	result, err := ManagedMemoryOp(root, op)
+	result, err := ManagedMemoryOp(root, op, moduleswitch.Set{})
 	if err != nil {
 		t.Fatal(err)
 	}

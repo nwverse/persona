@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/kb/kbdocadapt/markdown"
 )
 
 // PurgeMemoryFile erases the live and recoverable copies in the scope the
@@ -18,10 +19,12 @@ func PurgeMemoryFile(a MemoryOp, dirs []string, mergeRoot, dreamReceiptsDir stri
 	}
 	// A rolled-back collection can retain managed recovery files.
 	for _, path := range dirs {
-		if _, err := os.Lstat(filepath.Join(path, markdownStateDir)); err == nil {
-			return nil, assistantwire.ErrPurgeReadback
-		} else if !os.IsNotExist(err) {
+		present, err := markdown.NewMarkdownAdapter(path).HasRecovery()
+		if err != nil {
 			return nil, err
+		}
+		if present {
+			return nil, assistantwire.ErrPurgeReadback
 		}
 	}
 	for _, path := range dirs {
