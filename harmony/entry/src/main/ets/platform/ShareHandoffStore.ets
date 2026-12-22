@@ -82,6 +82,22 @@ type Withdrawal = 'withdrawn' | 'delivered' | 'retry';
 export async function cancelShareHandoff(context: common.Context, token: string): Promise<Withdrawal> {
   if (!token) return 'retry';
   try {
+    // The draft and its receipt commit in persona.db before the separate WAL acknowledgement.
+    // Only withdraw the exact envelope inspected, with no lease live since the receipt read began.
+    const raw = await widgetSharedStore.get(context, SHARE_HANDOFF_WAL_KEY, SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME);
+    const checkedAt = Date.now();
+    const review = parseShareHandoffEnvelope(raw, checkedAt);
+    let accepted = false;
+    if (review && review.token === token && review.targetProfileId) {
+      const scope = scopeKey({ groupId: review.targetProfileId, managerId: review.targetManagerId });
+      const local = new LocalStore('persona.db');
+      try {
+        await local.open(context);
+        accepted = await local.get('share-receipt:' + scope) === token;
+      } finally {
+        await local.close();
+      }
+    }
     return await widgetSharedStore.update<Withdrawal>(context, HANDOFF_KEYS,
       (current: Record<string, string>): WidgetStoreMutation<Withdrawal> => {
         const writes: Record<string, string> = {};
@@ -90,11 +106,15 @@ export async function cancelShareHandoff(context: common.Context, token: string)
         if (consumed.some((entry: ConsumedHandoffToken): boolean => entry.token === token)) {
           return { writes: writes, result: 'delivered' };
         }
-        const pending = parseShareHandoffEnvelope(current[SHARE_HANDOFF_WAL_KEY], now);
-        if (pending && (pending.token !== token || leaseDeadline(current) > now)) return { writes: writes, result: 'retry' };
+        if (!review || review.token !== token || current[SHARE_HANDOFF_WAL_KEY] !== raw ||
+          (!accepted && leaseDeadline(current) > checkedAt)) return { writes: writes, result: 'retry' };
+        if (accepted) {
+          consumed.push({ token: token, consumedAtMs: now });
+          writes[SHARE_HANDOFF_CONSUMED_KEY] = serializeConsumedHandoffTokens(consumed);
+        }
         writes[SHARE_HANDOFF_WAL_KEY] = '';
         writes[CLAIM_KEY] = '';
-        return { writes: writes, result: 'withdrawn' };
+        return { writes: writes, result: accepted ? 'delivered' : 'withdrawn' };
       }, SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true);
   } catch (_) {
     return 'retry';
@@ -154,9 +174,11 @@ export async function claimPendingShareHandoff(
           if (current[SHARE_HANDOFF_CONSUMED_KEY]) writes[SHARE_HANDOFF_CONSUMED_KEY] = serializeConsumedHandoffTokens(consumed);
           return { writes: writes, result: undefined };
         }
-        // Pin a default Assistant target on the first claim, before a hub switch or crash can re-route it.
-        if (!envelope.targetProfileId && reader) {
-          if (!reader.profileId) return { writes: writes, result: undefined };
+        // An unpaired or Demo launch must not leave a default review for a later account.
+        if (!envelope.targetProfileId) {
+          writes[SHARE_HANDOFF_WAL_KEY] = '';
+          writes[CLAIM_KEY] = '';
+          if (!reader || !reader.profileId || reader.profileId === 'demo') return { writes: writes, result: undefined };
           envelope.targetProfileId = reader.profileId;
           envelope.targetManagerId = reader.managerId;
           const bound = serializeShareHandoffEnvelope(envelope);
@@ -167,10 +189,19 @@ export async function claimPendingShareHandoff(
         const lease = String(until) + ':' + util.generateRandomUUID();
         writes[CLAIM_KEY] = lease;
         const token = envelope.token;
+        const finish = async (accepted: boolean): Promise<boolean> => {
+          const finished = await finishClaim(context, token, lease, accepted);
+          // A slow chat load can outlive this reader's own lease. Use the same foreground
+          // timer as a competing reader, also recovering a failed WAL acknowledgement.
+          if (Date.now() < envelope.expiresAtMs && ((accepted && !finished) || (!accepted && Date.now() >= until))) {
+            reader?.retryAt(until);
+          }
+          return finished;
+        };
         const claim: ShareHandoffClaim = {
           envelope: envelope, until: until,
-          acknowledge: (): Promise<boolean> => finishClaim(context, token, lease, true),
-          release: (): Promise<boolean> => finishClaim(context, token, lease, false)
+          acknowledge: (): Promise<boolean> => finish(true),
+          release: (): Promise<boolean> => finish(false)
         };
         return { writes: writes, result: claim };
       }, SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true);

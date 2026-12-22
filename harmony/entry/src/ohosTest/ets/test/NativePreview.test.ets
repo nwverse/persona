@@ -57,7 +57,9 @@ export default function nativePreviewTests(): void {
         expect(payload.mediaUris.length).assertEqual(1);
         const envelope = buildShareHandoffEnvelope(createInitialShareExtensionState(payload), token);
         expect(await stageShareHandoff(context, envelope)).assertTrue();
-        const first = await claimPendingShareHandoff(context, token);
+        const first = await claimPendingShareHandoff(context, token, {
+          profileId: 'hub-a', managerId: 'mgr-a', retryAt: (_deadline: number): void => {}
+        });
         expect(first?.envelope.mediaUris[0]).assertEqual(uri);
         expect(first?.envelope.mode).assertEqual('draft');
         expect(first?.envelope.autoSend).assertEqual(false);

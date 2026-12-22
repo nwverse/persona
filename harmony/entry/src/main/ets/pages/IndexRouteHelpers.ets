@@ -805,7 +805,8 @@ export async function runIndexApplyShareHandoff(
     if (!stagedText) return;
     const result = await targetOwner.setPendingShareDraft(claim, stagedText);
     if (result === 'delivered') {
-      transferred = await claim.acknowledge();
+      transferred = true;
+      await claim.acknowledge();
       return;
     }
     if (result !== 'staged') return;

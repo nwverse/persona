@@ -678,8 +678,9 @@ test('7. Review regressions: authority-@ / double-encoded traversal / host-file 
   assert.match(clientSrc, /flushPendingShareTodo\(/);
   assert.match(clientSrc, /prepareShareHandoffTarget\(/);
   // Both an already open chat and a newly loaded selection persist before acknowledgement.
-  assert.match(clientSrc, /const shareClaim = this\.applyPendingShareDraft\(\);\s*if \(shareClaim\) \{\s*await this\.persistShareDraft\(shareClaim\)/);
-  assert.match(clientSrc, /await new ChatDraftStore\(this\.local\)\.saveShare\(.*\);\s*if \(await claim\.acknowledge\(\)\)/);
+  assert.match(clientSrc, /const shareSave = this\.applyPendingShareDraft\(\);\s*if \(shareSave\) \{\s*await shareSave;/);
+  const persist = clientSrc.match(/  private async persistShareDraft\([\s\S]*?\n  \}/)[0];
+  assert.match(persist, /await new ChatDraftStore\(this\.local\)\.saveShare\([\s\S]*this\.draft = draft.text;[\s\S]*await claim\.acknowledge\(\)/);
   // forgetProfile clears share handoff state
   const connectionSrc = readEts('models/ClientConnectionController.ets');
   const forgetProfile = connectionSrc.match(/  async forgetProfile\([\s\S]*?\n  \}/)[0];

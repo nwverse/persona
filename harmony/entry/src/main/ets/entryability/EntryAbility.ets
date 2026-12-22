@@ -644,8 +644,11 @@ export default class EntryAbility extends UIAbility {
     this.consumingShareHandoff = true;
     const expected = this.pendingShareHandoffToken;
     this.pendingShareHandoffToken = '';
+    const paired = !client.demo && !client.profile.debugMock && !!client.profile.id &&
+      client.profiles.some(profile => profile.id === client.profile.id) &&
+      client.workspaceStatus(client.profile) !== 'workspace_pair_again';
     claimPendingShareHandoff(this.context, expected, {
-      profileId: client.demo ? '' : client.profile.id,
+      profileId: paired ? client.profile.id : '',
       managerId: client.profile.manager,
       retryAt: (deadline: number): void => {
         if (this.destroyed || !this.visible) return;

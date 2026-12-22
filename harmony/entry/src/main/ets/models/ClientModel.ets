@@ -498,7 +498,7 @@ export class ClientModel {
   hasPendingShareDraft(): boolean {
     return !!this.pendingShareDraft && this.pendingShareDraft.claim.until > Date.now();
   }
-  private applyPendingShareDraft(): ShareHandoffClaim | undefined {
+  private applyPendingShareDraft(): Promise<void> | undefined {
     const pending = this.pendingShareDraft;
     if (!pending || this.draftLoading || !this.profile.id || !this.selected.id) return undefined;
     if (pending.claim.until <= Date.now()) {
@@ -518,29 +518,40 @@ export class ClientModel {
       return undefined;
     }
     this.pendingShareDraft = undefined;
-    this.draft = merged;
-    this.draftRevision = util.generateRandomUUID();
-    return pending.claim;
+    return this.persistShareDraft(pending.claim, merged);
   }
-  private async persistShareDraft(claim: ShareHandoffClaim): Promise<void> {
-    const scope = this.scope();
-    const draft = new ChatDraft();
-    draft.text = this.draft;
-    draft.context = this.sourceContext;
-    draft.revision = this.draftRevision;
+  private async persistShareDraft(claim: ShareHandoffClaim, merged: string): Promise<void> {
+    const scope = this.scope(), target = this.target(), selection = this.selectionGeneration;
+    const revision = this.draftRevision, pairing = this.pairingRevision();
+    // A reconnect may advance the selection counter while retaining the very same draft.
+    const current = (): boolean => this.scope() === scope && this.target() === target && this.pairingRevision() === pairing;
+    // Keep edits, sends and autosaves off the old revision during the local transaction.
+    this.draftLoading = true;
     try {
-      await new ChatDraftStore(this.local).saveShare(this.target(), draft, scope, claim.envelope.token, claim.until);
-      if (await claim.acknowledge()) return;
+      const draft = new ChatDraft();
+      draft.text = merged;
+      draft.context = this.sourceContext;
+      draft.revision = util.generateRandomUUID();
+      await new ChatDraftStore(this.local).saveShare(target, draft, scope, claim.envelope.token, claim.until);
+      if (current() && this.draftRevision === revision && (selection === this.selectionGeneration || !this.draftLoading)) {
+        this.draft = draft.text;
+        this.draftRevision = draft.revision;
+      }
     } catch (_) {
-      if (this.scope() === scope) this.error = 'cache_unavailable';
+      if (current() && claim.until > Date.now()) this.error = 'cache_unavailable';
+      await claim.release();
+      return;
+    } finally {
+      if (current() && selection === this.selectionGeneration) {
+        this.draftLoading = false;
+        this.messaging.flushDeferredWithdrawnRestore();
+      }
     }
-    await claim.release();
+    // A failed acknowledgement cannot undo the committed draft and receipt.
+    await claim.acknowledge();
   }
   consumePendingShareDraftNow(): boolean {
-    const claim = this.applyPendingShareDraft();
-    if (!claim) return false;
-    void this.persistShareDraft(claim);
-    return true;
+    return !!this.applyPendingShareDraft();
   }
   setPendingShareTodo(envelope: ShareHandoffEnvelope | undefined, locationPrefix: string = ''): void {
     if (!envelope || envelope.mode !== 'todo' || envelope.autoSend !== false) {
@@ -2727,9 +2738,9 @@ export class ClientModel {
     if (!this.owns(generation, scope) || selection !== this.selectionGeneration) return;
     this.messaging.flushDeferredWithdrawnRestore();
     if (admit && !admit()) return;
-    const shareClaim = this.applyPendingShareDraft();
-    if (shareClaim) {
-      await this.persistShareDraft(shareClaim);
+    const shareSave = this.applyPendingShareDraft();
+    if (shareSave) {
+      await shareSave;
       if (!this.owns(generation, scope) || selection !== this.selectionGeneration || (admit && !admit())) return;
     } else if (continuationApplied) {
       await this.persistDraft().catch((): void => {});

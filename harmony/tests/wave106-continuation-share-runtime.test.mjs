@@ -30,8 +30,9 @@ const runtime = {
     },
     async querySql(sql, args) {
       const row = db.prepare(sql).get(...args);
-      return { goToFirstRow: () => !!row, getString: () => row.v, close() {} };
-    }
+      return { goToFirstRow: () => !!row, getString: () => row.v ?? row.value, close() {} };
+    },
+    async close() {}
   },
   files: {
     OpenMode: { READ_ONLY: 0, NOFOLLOW: 1 },
@@ -56,11 +57,9 @@ const stubs = new Map([
   ['@kit.CoreFileKit', 'export const fileIo = globalThis.__wave106.files;'],
   ['@kit.ShareKit', 'export const harmonyShare = globalThis.__wave106.harmony; export const systemShare = globalThis.__wave106.system;'],
   ['../models/Wire', 'export const Wire = { record: value => value || {} };'],
-  ['../core/Domain', 'export const scopeKey = () => "";'],
   ['../core/SessionSnapshot', 'export const decodeSessionSnapshot = () => undefined;'],
   ['./Wire', 'export class ResourceRow {} export const Wire = {};'],
   ['../platform/SessionSnapshotWorker', 'export const packSessionSnapshot = () => undefined;'],
-  ['./LocalStore', 'export class LocalStore {}'],
   ['../core/WidgetCards', 'export const WIDGET_STORE_NAME = "test";']
 ]);
 globalThis.__wave106 = runtime;
@@ -77,6 +76,7 @@ const hooks = registerHooks({
     return next(url, context);
   }
 });
+const { LocalStore } = await import('../entry/src/main/ets/platform/LocalStore.ets');
 const store = await import('../entry/src/main/ets/platform/ShareHandoffStore.ets');
 const { ChatDraft, ChatDraftStore } = await import('../entry/src/main/ets/models/ChatDraftStore.ets');
 const native = await import('../entry/src/main/ets/platform/NativeHarmonyShare.ets');
@@ -85,6 +85,7 @@ const access = await import('../entry/src/main/ets/platform/ShareFileAccess.ets'
 hooks.deregister();
 after(() => { db.close(); Reflect.deleteProperty(globalThis, '__wave106'); Reflect.deleteProperty(globalThis, 'canIUse'); });
 const envelope = (key) => flow.buildShareHandoffEnvelope(flow.createInitialShareExtensionState(flow.normalizeShareExtensionPayload(mixed)), key);
+const reader = { profileId: 'hub-a', managerId: 'mgr-1', retryAt() {} };
 const wal = () => db.prepare('SELECT v FROM widget_kv WHERE k = ?').get(flow.SHARE_HANDOFF_WAL_KEY)?.v;
 
 
@@ -120,7 +121,12 @@ test('continuation tolerates bounded sender skew without relaxing expiry or TTL'
 
 test('HTTP path components are not local paths; adjacent private paths and URL credentials still redact', () => {
   const preview = draftPreview => decode(encode({ ...snapshot, draftPreview }), scope).draftPreview;
-  for (const line of ['Check https://example.com/users/alice', 'http://example.com/home/page']) assert.equal(preview(line), line);
+  for (const line of ['Check https://example.com/users/alice', 'http://example.com/home/page',
+    '[docs](https://example.com/users/alice)']) assert.equal(preview(line), line);
+  assert.equal(preview('[docs](https://example.com/help)[local](/Users/alice/private.txt)'), '');
+  for (const delimiter of [')', ']', '<', '>', '"', "'", ' ', '%29']) {
+    assert.equal(preview(`https://example.com/help${delimiter}/Users/alice/private.txt`), '');
+  }
   for (const line of ['/Users/alice/secret', 'Note：/Users/alice/secret', 'Read "/Users/alice/secret"', 'https://example.com/users/alice /data/storage/el2/base/file',
     'file:///Users/alice/secret', 'https://example.com/users/alice?token=example']) assert.equal(preview(line), '');
 });
@@ -299,7 +305,7 @@ test('SQLite serializes competing writers and consumers; failed commit leaves th
   assert.equal(JSON.parse(wal()).autoSend, false);
   assert.equal(JSON.parse(wal()).mode, 'draft');
   for (const key of ['other', ' ', 'first ']) assert.equal(await store.claimPendingShareHandoff(ctx, key), undefined);
-  const results = await Promise.all(Array.from({ length: 5 }, () => store.claimPendingShareHandoff(ctx, 'first')));
+  const results = await Promise.all(Array.from({ length: 5 }, () => store.claimPendingShareHandoff(ctx, 'first', reader)));
   assert.deepEqual(results.filter(Boolean).map(c => c.envelope.token), ['first']);
   const claim = results.find(Boolean);
   assert.equal(await store.cancelShareHandoff(ctx, 'first'), 'retry');
@@ -312,6 +318,16 @@ test('SQLite serializes competing writers and consumers; failed commit leaves th
   assert.equal(await store.cancelShareHandoff(ctx, 'first'), 'delivered');
   assert.equal(wal(), '');
   assert.equal(await store.stageShareHandoff(ctx, first), false);
+});
+
+test('an unbound review opened without a paired owner cannot cross into the next account', async () => {
+  for (const owner of [undefined, { ...reader, profileId: '' }, { ...reader, profileId: 'demo' }, { ...reader, profileId: ' ' }]) {
+    const review = envelope('unpaired');
+    assert.equal(await store.stageShareHandoff(ctx, review), true);
+    assert.equal(await store.claimPendingShareHandoff(ctx, review.token, owner), undefined);
+    assert.equal(wal(), '');
+    assert.equal(await store.claimPendingShareHandoff(ctx, '', reader), undefined);
+  }
 });
 
 test('an unscoped handoff keeps the original destination across a release and hub change', async () => {
@@ -328,7 +344,7 @@ test('an unscoped handoff keeps the original destination across a release and hu
 
 test('a crashed reader can be replaced; neither its release nor its acknowledgement can finish the new claim', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  const review = envelope('crash');
+  const review = { ...envelope('crash'), targetProfileId: 'hub-a' };
   assert.equal(await store.stageShareHandoff(ctx, review), true);
   const stale = await store.claimPendingShareHandoff(ctx, review.token);
   const retryAt = [];
@@ -353,12 +369,18 @@ function etsSection(file, start, end) {
   return source.slice(from, to).replace(/^export /gm, '');
 }
 
-test('failed target preparation and failed persistence both permit retry; only a durable save consumes the WAL', async () => {
+function shareRuntime() {
   const code = etsSection('models/ClientBootstrap', 'export class PendingContinuationDraft', 'export type WidgetTodoToggleResult') +
     'class Client { ' + etsSection('models/ClientModel', '  receiveShareHandoff(', '  setPendingShareTodo(') + ' }' +
     etsSection('pages/IndexRouteHelpers', 'export async function runIndexApplyShareHandoff');
   const { Client, apply } = new Function('ChatDraft', 'ChatDraftStore', 'utf8Bytes', 'util', stripTypeScriptTypes(code) +
     '\nreturn { Client, apply: runIndexApplyShareHandoff };')(ChatDraft, ChatDraftStore, Buffer.byteLength, { generateRandomUUID: () => crypto.randomUUID() });
+  return { Client, apply };
+}
+
+test('failed target preparation and failed persistence both permit retry; only a durable save consumes the WAL', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const { Client, apply } = shareRuntime();
   const saved = Promise.withResolvers();
   const records = new Map();
   const localStore = {
@@ -367,6 +389,7 @@ test('failed target preparation and failed persistence both permit retry; only a
   };
   const model = Object.assign(new Client(), {
     profile: { id: 'hub-a', manager: 'mgr-1' }, mainId: 'main', selected: { id: 'main', kind: 'conversation' },
+    messaging: { flushDeferredWithdrawnRestore() {} }, draftRevision: 'original', pairingRevision: () => 0,
     pendingShareHandoffRevision: 0, draft: 'Earlier', section: 0, scope: () => 'hub-a', connectionGeneration: () => 1,
     prepareShareHandoffTarget: async () => { throw new Error('temporarily offline'); },
     local: localStore, target: () => 'main'
@@ -379,6 +402,7 @@ test('failed target preparation and failed persistence both permit retry; only a
     assert.ok(claim);
     assert.equal(model.receiveShareHandoff(claim), true);
     await apply(host, model.consumePendingShareHandoff());
+    return claim;
   };
   await attempt();
   assert.equal(model.draft, 'Earlier');
@@ -387,30 +411,142 @@ test('failed target preparation and failed persistence both permit retry; only a
   await attempt();
   await new Promise(setImmediate);
   assert.equal(model.error, 'cache_unavailable');
+  assert.equal(model.draft, 'Earlier');
+  assert.equal(model.draftRevision, 'original');
+  assert.equal(model.draftLoading, false);
   assert.equal(JSON.parse(wal()).token, review.token);
   localStore.updateRecords = async (key, epoch, values, deletions, current) => {
     await saved.promise;
     assert.ok(current());
     for (const [k, v] of values) records.set(k, v);
   };
-  await attempt();
-  assert.equal(model.draft, 'Earlier\n\nReview me');
+  const saving = await attempt();
+  assert.equal(model.draft, 'Earlier');
+  assert.equal(model.draftRevision, 'original');
+  assert.equal(model.draftLoading, true);
   assert.equal(JSON.parse(wal()).token, review.token);
   assert.equal(await store.claimPendingShareHandoff(ctx, review.token), undefined);
   runtime.failKey = flow.SHARE_HANDOFF_CONSUMED_KEY;
   saved.resolve();
   await new Promise(setImmediate);
+  assert.equal(model.draft, 'Earlier\n\nReview me');
+  assert.equal(model.draftLoading, false);
   assert.equal(JSON.parse(records.get('draft:main')).text, model.draft);
+  assert.equal(JSON.parse(records.get('draft:main')).revision, model.draftRevision);
+  assert.equal(records.get('share-receipt:hub-a'), review.token);
   assert.equal(JSON.parse(wal()).token, review.token);
   // After a successful save and failed acknowledgement, a cleared composer must stay clear.
   runtime.failKey = '';
   model.draft = '';
   records.delete('draft:main');
+  assert.equal(await store.claimPendingShareHandoff(ctx, review.token), undefined);
+  t.mock.timers.tick(saving.until - Date.now());
+  runtime.failKey = flow.SHARE_HANDOFF_CONSUMED_KEY;
+  const replay = await attempt();
+  runtime.failKey = '';
+  assert.equal(await store.claimPendingShareHandoff(ctx, review.token), undefined);
+  t.mock.timers.tick(replay.until - Date.now());
   await attempt();
   assert.equal(model.draft, '');
   assert.equal(records.has('draft:main'), false);
   assert.equal(wal(), '');
   assert.equal(await store.stageShareHandoff(ctx, review), false);
+});
+
+test('a committed share follows a retained draft across reconnect but not a replacement chat, edit or pairing', async () => {
+  const { Client } = shareRuntime();
+  for (const change of ['reconnect', 'chat', 'edit', 'pairing', 'loading']) {
+    const saved = Promise.withResolvers();
+    const local = { revision: () => 0, accepts: () => true, updateRecords: () => saved.promise };
+    const model = Object.assign(new Client(), {
+      local, scope: () => 'owner', target: () => model.chat, pairingRevision: () => model.pairing,
+      selectionGeneration: 1, chat: 'main', pairing: 1, draft: 'Before', draftRevision: 'original'
+    });
+    const claim = { envelope: envelope('retained'), until: Date.now() + 60000, acknowledge: async () => true };
+    const saving = model.persistShareDraft(claim, 'Merged');
+    model.selectionGeneration++;
+    model.draftLoading = change === 'loading';
+    if (change === 'chat') model.chat = 'other';
+    if (change === 'edit') model.draftRevision = 'edited';
+    if (change === 'pairing') model.pairing++;
+    saved.resolve();
+    await saving;
+    assert.equal(model.draft, change === 'reconnect' ? 'Merged' : 'Before', change);
+    assert.equal(model.draftLoading, change === 'loading', change);
+  }
+});
+
+test('withdrawal reconciles a committed SQLite receipt even after failed acknowledgement and lease expiry', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const localStore = new LocalStore();
+  await localStore.open(ctx);
+  t.after(() => localStore.close());
+  const review = envelope('receipt');
+  assert.equal(await store.stageShareHandoff(ctx, review), true);
+  const claim = await store.claimPendingShareHandoff(ctx, review.token, reader);
+  const scope = JSON.stringify([reader.profileId, reader.managerId]);
+  const draft = Object.assign(new ChatDraft(), { text: 'Saved once', revision: 'accepted' });
+  await new ChatDraftStore(localStore).saveShare('main', draft, scope, review.token, claim.until);
+  runtime.failKey = flow.SHARE_HANDOFF_CONSUMED_KEY;
+  try {
+    assert.equal(await claim.acknowledge(), false);
+    assert.equal(await store.cancelShareHandoff(ctx, review.token), 'retry');
+    assert.equal(JSON.parse(wal()).token, review.token);
+  } finally { runtime.failKey = ''; }
+  t.mock.timers.tick(claim.until - Date.now() + 1);
+  assert.equal(await store.cancelShareHandoff(ctx, review.token), 'delivered');
+  assert.equal(wal(), '');
+  assert.equal(await store.cancelShareHandoff(ctx, review.token), 'delivered');
+  assert.equal(await store.stageShareHandoff(ctx, review), false);
+});
+
+test('a foreground reader reclaims its own expired lease after slow chat load, but not an expired review', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const { Client } = shareRuntime();
+  const client = Object.assign(new Client(), {
+    profile: { id: reader.profileId, manager: reader.managerId }, profiles: [{ id: reader.profileId }],
+    workspaceStatus: () => 'offline', ready: true, pendingShareHandoffRevision: 0,
+    local: { get: async () => '' }, scope: () => 'hub-a', draft: '', draftLoading: true,
+    mainId: 'main', selected: { id: 'main', kind: 'conversation' }
+  });
+  const source = 'class Ability { ' + etsSection('entryability/EntryAbility', '  private consumeShareHandoffOnResume(',
+    '  onWindowStageCreate(') + ' }';
+  const Ability = new Function('client', 'claimPendingShareHandoff', stripTypeScriptTypes(source) + '\nreturn Ability;')(
+    client, store.claimPendingShareHandoff);
+  const ability = Object.assign(new Ability(), { context: ctx, visible: true, shareLeaseTimer: -1 });
+  client.demo = true;
+  assert.equal(await store.stageShareHandoff(ctx, envelope('demo')), true);
+  ability.consumeShareHandoffOnResume();
+  await new Promise(setImmediate);
+  assert.equal(wal(), '');
+  client.demo = false;
+  for (const expired of [false, true]) {
+    const review = envelope(expired ? 'expired-load' : 'slow-load');
+    assert.equal(await store.stageShareHandoff(ctx, review), true);
+    ability.consumeShareHandoffOnResume();
+    await new Promise(setImmediate);
+    const first = client.consumePendingShareHandoff();
+    assert.equal(await client.setPendingShareDraft(first, 'Review'), 'staged');
+    assert.equal(client.consumePendingShareDraftNow(), false);
+    t.mock.timers.tick((expired ? review.expiresAtMs : first.until) - Date.now());
+    client.draftLoading = false;
+    assert.equal(client.consumePendingShareDraftNow(), false);
+    await new Promise(setImmediate);
+    t.mock.timers.tick(1);
+    await new Promise(setImmediate);
+    const next = client.consumePendingShareHandoff();
+    if (expired) {
+      assert.equal(next, undefined);
+      assert.equal(ability.shareLeaseTimer, -1);
+      await store.claimPendingShareHandoff(ctx, review.token, reader);
+    } else {
+      assert.equal(next.envelope.token, review.token);
+      assert.ok(next.until > first.until);
+      assert.equal(await next.acknowledge(), true);
+    }
+    assert.equal(wal(), '');
+    client.draftLoading = true;
+  }
 });
 
 test('failed launch withdrawal must be confirmed before the sheet can mint a new token', async () => {
@@ -450,7 +586,7 @@ test('failed launches release their own slot but cannot cancel a newer review', 
   assert.equal(wal(), '');
   assert.equal(await store.stageShareHandoff(ctx, envelope('retry')), true);
   await store.cancelShareHandoff(ctx, 'launch');
-  const retry = await store.claimPendingShareHandoff(ctx, 'retry');
+  const retry = await store.claimPendingShareHandoff(ctx, 'retry', reader);
   assert.equal(retry.envelope.token, 'retry');
   assert.equal(await retry.acknowledge(), true);
 });
@@ -483,7 +619,7 @@ test('sandbox checks cover intermediate and leaf symlinks, oversize, foreign roo
   assert.equal(await store.stageShareHandoff(ctx, { ...file, mediaUris: [local.replace('/files/', '/preferences/')] }), false);
   assert.equal(await store.stageShareHandoff(ctx, file), true);
   runtime.link = ctx.filesDir + '/review';
-  assert.equal(await store.claimPendingShareHandoff(ctx, file.token), undefined);
+  assert.equal(await store.claimPendingShareHandoff(ctx, file.token, reader), undefined);
   assert.equal(wal(), '');
   runtime.link = '';
 });
