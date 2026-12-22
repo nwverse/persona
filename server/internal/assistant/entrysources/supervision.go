@@ -47,14 +47,13 @@ func ReadSupervision(ctx context.Context, scope memoryapp.SupervisionScope, asse
 		slices.Reverse(entries)
 		return entries, err
 	}
-	port := NewRecallPortFromEntrySource(read, func(ctx context.Context, _ RecallRequest) (RecallSources, error) {
+	port := NewRecallPort(read, func(ctx context.Context, _ RecallRequest) (RecallSources, error) {
 		return ext(ctx)
-	}, currentGeneration, func(ctx context.Context, _ RecallRequest, sources RecallSources) (RecallSelection, error) {
-		entries := selectEntries(ctx, sources)
-		return NewRecallSelection(nil, nil, 0, entries, nil, memoryapp.EntryBytes(entries), nil), nil
+	}, currentGeneration, func(ctx context.Context, _ RecallRequest, sources RecallSources) RecallResult {
+		return NewRecallResult(selectEntries(ctx, sources), nil)
 	}, nil)
 	p := scope.LedgerParams()
-	result, err := Assemble(ctx, port, RecallSceneSupervision(), assembly, p, ledger != nil, nil)
+	result, err := Assemble(ctx, port, RecallSceneSupervision(), assembly, p, ledger != nil, nil, nil)
 	entries := result.Entries()
 	if err != nil || len(entries) == 0 {
 		return nil, err

@@ -22,7 +22,7 @@ func TestRecallSceneModeAndFailureClosed(t *testing.T) {
 			t.Fatalf("scene %q = %v, %v", tc.raw, got, failure)
 		}
 	}
-	if ParseRecallScene("future").IsOk() || ParseRecallMode("future") != RecallLegacy() || ParseRecallMode("shadow") != RecallShadow() || ParseRecallMode("on") != RecallUnified() {
+	if ParseRecallScene("future").IsOk() || RecallModeFromEnvironment(func(string) string { return "" }) != RecallLegacy() || ParseRecallMode("future") != RecallLegacy() || ParseRecallMode("shadow") != RecallShadow() || ParseRecallMode("on") != RecallUnified() {
 		t.Fatal("scene or mode failed closed")
 	}
 	if SceneFor(memoryapp.RoleInbox, "background", false) != RecallSceneInbox() ||
@@ -35,6 +35,13 @@ func TestRecallSceneModeAndFailureClosed(t *testing.T) {
 	assembly := memoryapp.NewAssembly(memoryapp.Scene{}, memoryapp.RoleRecall, "qa")
 	if _, failure := outcome.Unpack(NewRecallRequest(RecallScene{}, assembly, proto.AssistantEntriesParams{}, true)); failure == nil {
 		t.Fatal("zero scene was accepted")
+	}
+	port := NewRecallPort(nil, nil, nil, func(context.Context, RecallRequest, RecallSources) RecallResult {
+		t.Fatal("invalid scene reached the selector")
+		return RecallResult{}
+	}, nil)
+	if port.Recall(t.Context(), RecallRequest{}).IsOk() {
+		t.Fatal("port accepted a zero-valued request")
 	}
 }
 
@@ -51,21 +58,35 @@ func TestRecallPortCopiesSourcesAndComparesShadow(t *testing.T) {
 		t.Fatal(failure)
 	}
 	var logs []string
-	t.Setenv(EnvRecallPort, "shadow")
-	port := NewRecallPort(nil, nil, func(context.Context, RecallRequest, RecallSources) (RecallSelection, error) {
-		return NewRecallSelection([]proto.AssistantEntry{{ID: "legacy-a", Text: "alpha"}}, []string{"legacy-a"}, 5,
-			[]proto.AssistantEntry{{ID: "unified-a", Text: "beta"}}, nil, 7, nil), nil
+	legacy := NewRecallResult([]proto.AssistantEntry{{ID: "legacy-a", Text: "alpha"}}, []string{"legacy-a"})
+	port := NewRecallPort(nil, nil, nil, func(context.Context, RecallRequest, RecallSources) RecallResult {
+		return NewRecallResult([]proto.AssistantEntry{{ID: "unified-a", Text: "beta"}}, nil)
 	}, func(format string, args ...any) { logs = append(logs, format) })
-	result, failure := outcome.Unpack(port.Recall(t.Context(), request.WithSources(sources)))
+	request = request.WithSources(sources)
+	result, failure := outcome.Unpack(port.Recall(t.Context(), request.WithShadowResult(legacy)))
 	if failure != nil || !slices.Equal(memoryapp.EntryIDs(result.Entries()), []string{"legacy-a"}) ||
 		!slices.Equal(result.Trace().LegacyIDs(), []string{"legacy-a"}) || !slices.Equal(result.Trace().UnifiedIDs(), []string{"unified-a"}) ||
+		result.Trace().LegacyBytes() != 5 || result.Trace().UnifiedBytes() != 4 || !slices.Equal(result.SensitiveIDs(), []string{"legacy-a"}) ||
 		result.Trace().Mode() != RecallShadow() || result.Trace().Scene() != RecallSceneMain() || !result.Trace().Changed() || len(logs) != 1 {
 		t.Fatalf("shadow result = %+v, failure=%v, logs=%v", result, failure, logs)
 	}
-	t.Setenv(EnvRecallPort, "unified")
-	result, failure = outcome.Unpack(port.Recall(t.Context(), request.WithSources(sources)))
+	result, failure = outcome.Unpack(port.Recall(t.Context(), request))
 	if failure != nil || !slices.Equal(memoryapp.EntryIDs(result.Entries()), []string{"unified-a"}) || result.Trace().Mode() != RecallUnified() {
 		t.Fatalf("unified result = %+v, failure=%v", result, failure)
+	}
+}
+
+func TestRecallTraceComparesTextAndSensitivity(t *testing.T) {
+	legacyRows := []proto.AssistantEntry{{ID: "rule", Text: "first"}}
+	legacy := NewRecallResult(legacyRows, nil)
+	for _, candidate := range []RecallResult{
+		NewRecallResult([]proto.AssistantEntry{{ID: "rule", Text: "other"}}, nil),
+		NewRecallResult(legacyRows, []string{"rule"}),
+	} {
+		trace := newRecallTrace(RecallSceneMain(), &legacy, candidate, false)
+		if !trace.Changed() || trace.LegacyBytes() != trace.UnifiedBytes() || !slices.Equal(trace.LegacyIDs(), trace.UnifiedIDs()) {
+			t.Fatalf("shadow missed a difference with the same ids and size: %+v", trace)
+		}
 	}
 }
 
@@ -77,22 +98,22 @@ func TestRecallPortPreservesLegacyProviderErrorsAndRejectsMissingSelector(t *tes
 	if failure != nil {
 		t.Fatal(failure)
 	}
-	t.Setenv(EnvRecallPort, "")
 	port := NewRecallPort(
-		func(context.Context, RecallRequest) ([]proto.AssistantEntry, error) {
+		func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error) {
 			return []proto.AssistantEntry{{ID: "legacy-a"}}, ledgerErr
 		},
 		func(context.Context, RecallRequest) (RecallSources, error) {
 			return RecallSources{}, extErr
 		},
-		func(context.Context, RecallRequest, RecallSources) (RecallSelection, error) {
-			return NewRecallSelection([]proto.AssistantEntry{{ID: "legacy-a"}}, nil, 1, nil, nil, 0, nil), nil
+		nil,
+		func(_ context.Context, _ RecallRequest, sources RecallSources) RecallResult {
+			return NewRecallResult(sources.Ledger(), nil)
 		}, nil)
 	result, failure := outcome.Unpack(port.Recall(t.Context(), request))
-	if failure != nil || !errors.Is(result.ProviderError(), ledgerErr) || !errors.Is(result.ProviderError(), extErr) || !result.Trace().ProviderError() {
+	if failure != nil || !errors.Is(result.ProviderError(), ledgerErr) || !errors.Is(result.ProviderError(), extErr) || !result.Trace().ProviderError() || !slices.Equal(memoryapp.EntryIDs(result.Entries()), []string{"legacy-a"}) {
 		t.Fatalf("provider errors = %v, trace=%+v, failure=%v", result.ProviderError(), result.Trace(), failure)
 	}
-	if _, failure := outcome.Unpack(NewRecallPort(nil, nil, nil, nil).Recall(t.Context(), request)); failure == nil {
+	if _, failure := outcome.Unpack(NewRecallPort(nil, nil, nil, nil, nil).Recall(t.Context(), request)); failure == nil {
 		t.Fatal("missing selector was accepted")
 	}
 }
@@ -109,51 +130,50 @@ func TestRecallPortRejectsStaleExtensionBatches(t *testing.T) {
 		t.Fatal(failure)
 	}
 	const generation = 7
-	for _, mode := range []string{"legacy", "shadow", "unified"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(EnvRecallPort, mode)
-			for _, tc := range []struct {
-				name    string
-				current uint64
-				stamped bool
-				keep    bool
-			}{
-				{"current", generation, true, true},
-				{"stale", generation + 1, true, false},
-				{"legacy provider", generation + 1, false, true},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					snapshot := NewRecallSources(ledger, []memoryapp.Entry{extension}, true, 128, []string{"memory"})
-					if tc.stamped {
-						snapshot = snapshot.WithExtensionGeneration(generation)
+	for _, tc := range []struct {
+		name    string
+		current uint64
+		stamped bool
+		keep    bool
+	}{
+		{"current", generation, true, true},
+		{"stale", generation + 1, true, false},
+		{"legacy provider", generation + 1, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := NewRecallSources(ledger, []memoryapp.Entry{extension}, true, 128, []string{"memory"})
+			if tc.stamped {
+				snapshot = snapshot.WithExtensionGeneration(generation)
+			}
+			port := NewRecallPort(
+				func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error) {
+					return ledger, nil
+				},
+				func(context.Context, RecallRequest) (RecallSources, error) { return snapshot, nil },
+				func() uint64 { return tc.current },
+				func(_ context.Context, _ RecallRequest, sources RecallSources) RecallResult {
+					if !tc.keep && (sources.ExtensionTagged() || sources.ExtensionBytes() != 0 || len(sources.ExtensionNames()) != 0) {
+						t.Fatalf("stale batch metadata was retained: %+v", sources)
 					}
-					port := NewRecallPortFromEntrySource(
-						func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error) {
-							return ledger, nil
-						},
-						func(context.Context, RecallRequest) (RecallSources, error) { return snapshot, nil },
-						func() uint64 { return tc.current },
-						func(_ context.Context, _ RecallRequest, sources RecallSources) (RecallSelection, error) {
-							if !tc.keep && (sources.ExtensionTagged() || sources.ExtensionBytes() != 0 || len(sources.ExtensionNames()) != 0) {
-								t.Fatalf("stale batch metadata was retained: %+v", sources)
-							}
-							selected := sources.Ledger()
-							for _, entry := range sources.Extension() {
-								selected = append(selected, entry.Assistant("English"))
-							}
-							return NewRecallSelection(selected, nil, memoryapp.EntryBytes(selected), selected, nil, memoryapp.EntryBytes(selected), nil), nil
-						}, nil)
-					want := []string{"ledger"}
-					if tc.keep {
-						want = append(want, memoryapp.ExtensionEntryIDPrefix+"cached")
+					selected := sources.Ledger()
+					for _, entry := range sources.Extension() {
+						selected = append(selected, entry.Assistant("English"))
 					}
-					for _, req := range []RecallRequest{request, request.WithSources(snapshot)} {
-						result, failure := outcome.Unpack(port.Recall(t.Context(), req))
-						if got := memoryapp.EntryIDs(result.Entries()); failure != nil || !slices.Equal(got, want) {
-							t.Fatalf("recall entries = %v, failure = %v, want %v", got, failure, want)
-						}
-					}
-				})
+					return NewRecallResult(selected, nil)
+				}, nil)
+			want := []string{"ledger"}
+			if tc.keep {
+				want = append(want, memoryapp.ExtensionEntryIDPrefix+"cached")
+			}
+			for _, req := range []RecallRequest{request, request.WithSources(snapshot)} {
+				result, failure := outcome.Unpack(port.Recall(t.Context(), req))
+				if got := memoryapp.EntryIDs(result.Entries()); failure != nil || !slices.Equal(got, want) {
+					t.Fatalf("recall entries = %v, failure = %v, want %v", got, failure, want)
+				}
+				shadow, failure := outcome.Unpack(port.Recall(t.Context(), req.WithShadowResult(NewRecallResult(ledger, nil))))
+				if got := shadow.Trace().UnifiedIDs(); failure != nil || !slices.Equal(got, want) {
+					t.Fatalf("shadow candidates = %v, failure = %v, want %v", got, failure, want)
+				}
 			}
 		})
 	}
@@ -161,19 +181,19 @@ func TestRecallPortRejectsStaleExtensionBatches(t *testing.T) {
 
 func TestRecallPortUsesEverySceneWithoutChangingSourceSnapshots(t *testing.T) {
 	assembly := memoryapp.NewAssembly(memoryapp.Scene{}, memoryapp.RoleRecall, "qa")
-	for _, scene := range []RecallScene{RecallSceneMain(), RecallSceneLeader(), RecallSceneTask(), RecallSceneWorker(), RecallSceneInbox()} {
+	for _, scene := range []RecallScene{RecallSceneMain(), RecallSceneLeader(), RecallSceneTask(), RecallSceneWorker(), RecallSceneInbox(), RecallSceneSupervision()} {
 		request, failure := outcome.Unpack(NewRecallRequest(scene, assembly, proto.AssistantEntriesParams{}, true))
 		if failure != nil {
 			t.Fatal(failure)
 		}
 		called := false
-		port := NewRecallPort(nil, nil, func(_ context.Context, got RecallRequest, sources RecallSources) (RecallSelection, error) {
+		port := NewRecallPort(nil, nil, nil, func(_ context.Context, got RecallRequest, sources RecallSources) RecallResult {
 			called = true
 			if got.Scene() != scene || len(sources.Ledger()) != 0 || len(sources.Extension()) != 0 {
 				t.Fatalf("scene request = %v, sources = %+v", got.Scene().Name(), sources)
 			}
 			row := proto.AssistantEntry{ID: proto.AssistantEntryID(scene.Name())}
-			return NewRecallSelection([]proto.AssistantEntry{row}, nil, len(row.ID), []proto.AssistantEntry{row}, nil, len(row.ID), nil), nil
+			return NewRecallResult([]proto.AssistantEntry{row}, nil)
 		}, nil)
 		result, failure := outcome.Unpack(port.Recall(t.Context(), request.WithSources(RecallSources{})))
 		if failure != nil || !called || len(result.Entries()) != 1 || result.Trace().Scene() != scene {

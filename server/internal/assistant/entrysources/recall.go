@@ -3,7 +3,6 @@ package entrysources
 import (
 	"context"
 	"errors"
-	"os"
 	"slices"
 	"strings"
 
@@ -75,13 +74,6 @@ func SceneFor(role int, memoryRole string, task bool) RecallScene {
 	default:
 		return RecallScene{}
 	}
-}
-
-func recallSceneName(s RecallScene) string {
-	if name := s.Name(); name != "" {
-		return name
-	}
-	return "unknown"
 }
 
 func ParseRecallScene(raw string) (out outcome.Of[RecallScene, RecallFailure]) {
@@ -168,10 +160,19 @@ type RecallTrace struct {
 	legacyBytes   int
 	unifiedBytes  int
 	providerError bool
+	changed       bool
 }
 
-func newRecallTrace(scene RecallScene, mode RecallMode, legacyIDs, unifiedIDs []string, legacyBytes, unifiedBytes int, providerError bool) RecallTrace {
-	return RecallTrace{scene: scene, mode: mode, legacyIDs: slices.Clone(legacyIDs), unifiedIDs: slices.Clone(unifiedIDs), legacyBytes: max(legacyBytes, 0), unifiedBytes: max(unifiedBytes, 0), providerError: providerError}
+func newRecallTrace(scene RecallScene, legacy *RecallResult, unified RecallResult, providerError bool) RecallTrace {
+	trace := RecallTrace{scene: scene, mode: RecallUnified(), unifiedIDs: memoryapp.EntryIDs(unified.entries), unifiedBytes: unified.bytes, providerError: providerError}
+	if legacy != nil {
+		trace.mode = RecallShadow()
+		trace.legacyIDs, trace.legacyBytes = memoryapp.EntryIDs(legacy.entries), legacy.bytes
+		trace.changed = !slices.Equal(legacy.sensitive, unified.sensitive) || !slices.EqualFunc(legacy.entries, unified.entries, func(a, b proto.AssistantEntry) bool {
+			return a.ID == b.ID && a.Text == b.Text
+		})
+	}
+	return trace
 }
 
 func (t RecallTrace) Scene() RecallScene   { return t.scene }
@@ -181,9 +182,7 @@ func (t RecallTrace) UnifiedIDs() []string { return slices.Clone(t.unifiedIDs) }
 func (t RecallTrace) LegacyBytes() int     { return t.legacyBytes }
 func (t RecallTrace) UnifiedBytes() int    { return t.unifiedBytes }
 func (t RecallTrace) ProviderError() bool  { return t.providerError }
-func (t RecallTrace) Changed() bool {
-	return t.legacyBytes != t.unifiedBytes || !slices.Equal(t.legacyIDs, t.unifiedIDs)
-}
+func (t RecallTrace) Changed() bool        { return t.changed }
 
 type RecallResult struct {
 	entries     []proto.AssistantEntry
@@ -193,8 +192,8 @@ type RecallResult struct {
 	providerErr error
 }
 
-func newRecallResult(entries []proto.AssistantEntry, sensitive []string, bytes int, trace RecallTrace, providerErr error) RecallResult {
-	return RecallResult{entries: slices.Clone(entries), sensitive: slices.Clone(sensitive), bytes: max(bytes, 0), trace: trace, providerErr: providerErr}
+func NewRecallResult(entries []proto.AssistantEntry, sensitive []string) RecallResult {
+	return RecallResult{entries: slices.Clone(entries), sensitive: slices.Clone(sensitive), bytes: memoryapp.EntryBytes(entries)}
 }
 
 func (r RecallResult) Entries() []proto.AssistantEntry { return slices.Clone(r.entries) }
@@ -234,6 +233,7 @@ type RecallRequest struct {
 	personal   bool
 	sources    RecallSources
 	hasSources bool
+	shadow     *RecallResult
 }
 
 func NewRecallRequest(scene RecallScene, assembly memoryapp.Assembly, params proto.AssistantEntriesParams, personal bool) (out outcome.Of[RecallRequest, RecallFailure]) {
@@ -247,22 +247,17 @@ func (r RecallRequest) WithSources(s RecallSources) RecallRequest {
 	r.sources, r.hasSources = s, true
 	return r
 }
+func (r RecallRequest) WithShadowResult(legacy RecallResult) RecallRequest {
+	r.shadow = &legacy
+	return r
+}
 func (r RecallRequest) Scene() RecallScene                         { return r.scene }
 func (r RecallRequest) Assembly() memoryapp.Assembly               { return r.assembly }
 func (r RecallRequest) LedgerParams() proto.AssistantEntriesParams { return r.params }
 func (r RecallRequest) Personal() bool                             { return r.personal }
 func (r RecallRequest) Sources() (RecallSources, bool)             { return r.sources, r.hasSources }
 
-type RecallSelection struct {
-	legacy  RecallResult
-	unified RecallResult
-}
-
-func NewRecallSelection(legacyEntries []proto.AssistantEntry, legacySensitive []string, legacyBytes int, unifiedEntries []proto.AssistantEntry, unifiedSensitive []string, unifiedBytes int, providerErr error) RecallSelection {
-	return RecallSelection{legacy: newRecallResult(legacyEntries, legacySensitive, legacyBytes, RecallTrace{}, providerErr), unified: newRecallResult(unifiedEntries, unifiedSensitive, unifiedBytes, RecallTrace{}, providerErr)}
-}
-
-type RecallSelector func(context.Context, RecallRequest, RecallSources) (RecallSelection, error)
+type RecallSelector func(context.Context, RecallRequest, RecallSources) RecallResult
 
 // RecallPort is the Manager-side recall boundary used by Assistant callers.
 type RecallPort interface {
@@ -270,32 +265,29 @@ type RecallPort interface {
 }
 
 type recallPort struct {
-	ledger                     func(context.Context, RecallRequest) ([]proto.AssistantEntry, error)
-	ledgerSource               func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error)
+	ledger                     func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error)
 	ext                        func(context.Context, RecallRequest) (RecallSources, error)
 	currentExtensionGeneration func() uint64
 	selectFn                   RecallSelector
 	logf                       func(string, ...any)
 }
 
-func NewRecallPort(ledger func(context.Context, RecallRequest) ([]proto.AssistantEntry, error), ext func(context.Context, RecallRequest) (RecallSources, error), selectFn RecallSelector, logf func(string, ...any)) RecallPort {
-	return recallPort{ledger: ledger, ext: ext, selectFn: selectFn, logf: logf}
-}
-
-func NewRecallPortFromEntrySource(ledger func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error), ext func(context.Context, RecallRequest) (RecallSources, error), currentGeneration func() uint64, selectFn RecallSelector, logf func(string, ...any)) RecallPort {
-	return recallPort{ledgerSource: ledger, ext: ext, currentExtensionGeneration: currentGeneration, selectFn: selectFn, logf: logf}
+func NewRecallPort(ledger func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error), ext func(context.Context, RecallRequest) (RecallSources, error), currentGeneration func() uint64, selectFn RecallSelector, logf func(string, ...any)) RecallPort {
+	return recallPort{ledger: ledger, ext: ext, currentExtensionGeneration: currentGeneration, selectFn: selectFn, logf: logf}
 }
 
 func (p recallPort) Recall(ctx context.Context, req RecallRequest) (out outcome.Of[RecallResult, RecallFailure]) {
+	if !req.Scene().valid() {
+		return out.Err(invalidRecall("scene"))
+	}
+	if p.selectFn == nil {
+		return out.Err(unavailableRecall())
+	}
 	sources, hasSources := req.Sources()
 	var providerErr error
 	if !hasSources {
-		if p.ledgerSource != nil {
-			ledger, err := p.ledgerSource(ctx, req.LedgerParams(), req.Personal())
-			providerErr = errors.Join(providerErr, err)
-			sources = NewRecallSources(ledger, nil, false, 0, nil)
-		} else if p.ledger != nil {
-			ledger, err := p.ledger(ctx, req)
+		if p.ledger != nil {
+			ledger, err := p.ledger(ctx, req.LedgerParams(), req.Personal())
 			providerErr = errors.Join(providerErr, err)
 			sources = NewRecallSources(ledger, nil, false, 0, nil)
 		}
@@ -311,43 +303,36 @@ func (p recallPort) Recall(ctx context.Context, req RecallRequest) (out outcome.
 			}
 		}
 	}
-	if p.selectFn == nil {
-		return out.Err(unavailableRecall())
-	}
 	if sources.extensionGeneration != nil && (p.currentExtensionGeneration == nil ||
 		*sources.extensionGeneration != p.currentExtensionGeneration()) {
 		sources = RecallSources{ledger: sources.ledger}
 	}
-	selected, err := p.selectFn(ctx, req, sources)
-	providerErr = errors.Join(providerErr, err, selected.legacy.providerErr, selected.unified.providerErr)
-	mode := RecallModeFromEnvironment(os.Getenv)
-	if req.Scene() == RecallSceneSupervision() {
-		mode = RecallUnified()
+	unified := p.selectFn(ctx, req, sources)
+	trace := newRecallTrace(req.Scene(), req.shadow, unified, providerErr != nil)
+	if req.shadow != nil {
+		if p.logf != nil {
+			p.logf("memory recall shadow scene=%s changed=%t legacy_count=%d unified_count=%d legacy_bytes=%d unified_bytes=%d provider_error=%t", req.Scene().Name(), trace.Changed(), len(req.shadow.entries), len(unified.entries), trace.legacyBytes, trace.unifiedBytes, providerErr != nil)
+		}
+		legacy := *req.shadow
+		legacy.trace = trace
+		return out.Ok(legacy)
 	}
-	legacy := selected.legacy
-	unified := selected.unified
-	legacy.trace = newRecallTrace(req.Scene(), mode, memoryapp.EntryIDs(legacy.entries), memoryapp.EntryIDs(unified.entries), legacy.bytes, unified.bytes, providerErr != nil)
-	unified.trace = legacy.trace
-	if mode == RecallShadow() && p.logf != nil {
-		p.logf("memory recall shadow scene=%s changed=%t legacy_count=%d unified_count=%d legacy_bytes=%d unified_bytes=%d provider_error=%t", recallSceneName(req.Scene()), legacy.trace.Changed(), len(legacy.entries), len(unified.entries), legacy.bytes, unified.bytes, providerErr != nil)
-	}
-	if mode == RecallUnified() {
-		unified.providerErr = providerErr
-		return out.Ok(unified)
-	}
-	legacy.providerErr = providerErr
-	return out.Ok(legacy)
+	unified.trace, unified.providerErr = trace, providerErr
+	return out.Ok(unified)
 }
 
 // Assemble validates a Manager assembly, invokes the internal port and keeps
 // provider errors alongside the selected result for legacy callers.
-func Assemble(ctx context.Context, port RecallPort, scene RecallScene, assembly memoryapp.Assembly, params proto.AssistantEntriesParams, personal bool, sources *RecallSources) (RecallResult, error) {
+func Assemble(ctx context.Context, port RecallPort, scene RecallScene, assembly memoryapp.Assembly, params proto.AssistantEntriesParams, personal bool, sources *RecallSources, shadow *RecallResult) (RecallResult, error) {
 	request, failure := outcome.Unpack(NewRecallRequest(scene, assembly, params, personal))
 	if failure != nil {
 		return RecallResult{}, errors.New("memory recall request rejected")
 	}
 	if sources != nil {
 		request = request.WithSources(*sources)
+	}
+	if shadow != nil {
+		request = request.WithShadowResult(*shadow)
 	}
 	result, failure := outcome.Unpack(port.Recall(ctx, request))
 	if failure != nil {

@@ -1,6 +1,7 @@
 package entrysources
 
 import (
+	"context"
 	"slices"
 	"testing"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -50,6 +52,15 @@ func fixedRecallUsage(info sceneuse.InfoUse, scene sceneuse.Scene) sceneuse.Usag
 func TestRecallSelectionFixedLedgerExtensionAcrossScenes(t *testing.T) {
 	ledger := fixedRecallLedger()
 	extension := fixedRecallExtension(t)
+	taskExtension := slices.Clone(extension)
+	for _, taskID := range []string{"task-a", "task-b"} {
+		entry, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: taskID, Text: "shared memory for " + taskID, Standing: true, Status: "active",
+			Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "task", ID: wire.MemoryPlaceID(taskID)}}}})
+		if !ok {
+			t.Fatalf("invalid extension fixture for %s", taskID)
+		}
+		taskExtension = append(taskExtension, entry)
+	}
 	place := memoryapp.CurrentPlace(memoryapp.SystemPersona, "", "", "task-a")
 	base := memoryapp.NewScene("", "", nil, "")
 	cases := []struct {
@@ -64,27 +75,27 @@ func TestRecallSelectionFixedLedgerExtensionAcrossScenes(t *testing.T) {
 			name:      "main",
 			scene:     RecallSceneMain(),
 			assembly:  memoryapp.NewAssembly(base, memoryapp.RoleStanding, "shared memory").WithSource("", true, nil, false).WithMemory(false, place, true, "main", time.Time{}, "English", nil).WithBudget(4096, false),
-			extension: memoryapp.StandingOnly(extension),
+			extension: extension,
 			want:      []string{"memory-extension:ext-general", "ledger-general"},
 		},
 		{
 			name:      "leader",
 			scene:     RecallSceneLeader(),
 			assembly:  memoryapp.NewAssembly(base, memoryapp.RoleStanding, "shared memory").WithSource("", true, nil, false).WithMemory(false, place, false, "leader", time.Time{}, "English", nil).WithBudget(4096, false),
-			extension: memoryapp.StandingOnly(extension),
+			extension: extension,
 			want:      []string{"memory-extension:ext-general", "ledger-general"},
 		},
 		{
 			name:      "task",
 			scene:     RecallSceneTask(),
-			assembly:  memoryapp.NewAssembly(base.ForTask(), memoryapp.RoleStanding, "shared memory").WithSource("", true, nil, false).WithMemory(true, place, false, "worker", time.Now(), "English", nil).WithBudget(4096, false),
-			extension: memoryapp.StandingOnly(extension),
-			want:      []string{"memory-extension:ext-general", "ledger-general"},
+			assembly:  memoryapp.NewAssembly(base.ForTask(), memoryapp.RoleStanding, "shared memory").WithSource("", true, nil, false).WithMemory(true, place, false, "worker", time.Time{}, "English", nil).WithBudget(4096, false),
+			extension: taskExtension,
+			want:      []string{"memory-extension:ext-general", "memory-extension:task-a", "ledger-general"},
 		},
 		{
 			name:          "worker",
 			scene:         RecallSceneWorker(),
-			assembly:      memoryapp.NewAssembly(base, memoryapp.RoleHandOff, "shared memory").WithSource("", true, []string{"finance"}, true).WithMemory(false, place, false, "worker", time.Time{}, "English", nil).WithBudget(4096, false),
+			assembly:      memoryapp.NewAssembly(base, memoryapp.RoleHandOff, "shared memory").WithSource("", true, []string{"finance"}, true).WithMemory(false, place, false, "worker", time.Time{}, "English", nil).WithBudget(4096, false).WithHandoffRules(true),
 			extension:     extension,
 			want:          []string{"memory-extension:ext-general", "memory-extension:ext-fact", "ledger-general", "ledger-sensitive"},
 			wantSensitive: []string{"ledger-sensitive"},
@@ -99,20 +110,34 @@ func TestRecallSelectionFixedLedgerExtensionAcrossScenes(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if !tc.scene.valid() {
-				t.Fatal("fixture scene is invalid")
+			ext := tc.extension
+			if tc.assembly.Role() == memoryapp.RoleStanding {
+				ext = memoryapp.StandingOnly(ext)
 			}
-			legacy, legacySensitive, unified, unifiedSensitive := memoryapp.SelectRecall(
-				ledger, tc.extension, true, tc.assembly, "English", fixedRecallLedgerUse, fixedRecallExtensionUse, fixedRecallUsage,
-			)
-			if got := memoryapp.EntryIDs(legacy); !slices.Equal(got, tc.want) {
-				t.Fatalf("legacy ids=%v want=%v", got, tc.want)
+			all, info := memoryapp.Sources(ledger, ext, tc.assembly.Scene(), "English", fixedRecallLedgerUse, fixedRecallExtensionUse)
+			var legacy []proto.AssistantEntry
+			var sensitive []string
+			if tc.assembly.HandoffRules() {
+				legacy, sensitive = memoryapp.SelectHandoff(all, ext, tc.assembly, info, fixedRecallUsage)
+			} else {
+				legacy, sensitive = memoryapp.SelectEntries(all, tc.assembly, info, fixedRecallUsage)
 			}
-			if got := memoryapp.EntryIDs(unified); !slices.Equal(got, tc.want) {
-				t.Fatalf("unified ids=%v want=%v", got, tc.want)
+			port := NewRecallPort(nil, nil, nil, func(_ context.Context, req RecallRequest, sources RecallSources) RecallResult {
+				entries, sensitive := memoryapp.SelectRecall(sources.Ledger(), sources.Extension(), req.Assembly(), fixedRecallLedgerUse, fixedRecallExtensionUse, fixedRecallUsage)
+				return NewRecallResult(entries, sensitive)
+			}, nil)
+			req, failure := outcome.Unpack(NewRecallRequest(tc.scene, tc.assembly, proto.AssistantEntriesParams{}, true))
+			if failure != nil {
+				t.Fatal(failure)
 			}
-			if !slices.Equal(legacySensitive, tc.wantSensitive) || !slices.Equal(unifiedSensitive, tc.wantSensitive) {
-				t.Fatalf("sensitive legacy=%v unified=%v want=%v", legacySensitive, unifiedSensitive, tc.wantSensitive)
+			req = req.WithSources(NewRecallSources(ledger, tc.extension, true, 4096, nil))
+			shadow, failure := outcome.Unpack(port.Recall(t.Context(), req.WithShadowResult(NewRecallResult(legacy, sensitive))))
+			if failure != nil || shadow.Trace().Mode() != RecallShadow() || shadow.Trace().Changed() || !slices.Equal(shadow.Trace().LegacyIDs(), tc.want) || !slices.Equal(shadow.Trace().UnifiedIDs(), tc.want) {
+				t.Fatalf("shadow trace = %+v, failure = %v, want ids %v", shadow.Trace(), failure, tc.want)
+			}
+			unified, failure := outcome.Unpack(port.Recall(t.Context(), req))
+			if failure != nil || !slices.Equal(memoryapp.EntryIDs(unified.Entries()), tc.want) || !slices.Equal(shadow.SensitiveIDs(), tc.wantSensitive) || !slices.Equal(unified.SensitiveIDs(), tc.wantSensitive) || unified.Bytes() != shadow.Bytes() {
+				t.Fatalf("scene selection: shadow=%+v unified=%+v failure=%v want ids=%v sensitive=%v", shadow, unified, failure, tc.want, tc.wantSensitive)
 			}
 		})
 	}

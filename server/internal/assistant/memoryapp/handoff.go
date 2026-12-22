@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -147,21 +146,6 @@ func MergeHandoff(groups ...[]proto.AssistantEntry) []proto.AssistantEntry {
 		}
 	}
 	return out
-}
-
-func SelectHandoffChannels(all []proto.AssistantEntry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule, extension []Entry) ([]proto.AssistantEntry, []string) {
-	var ruleIDs []string
-	for _, entry := range extension {
-		if entry.IsStanding() {
-			ruleIDs = append(ruleIDs, ExtensionEntryIDPrefix+entry.ID())
-		}
-	}
-	rules, facts := PartitionHandoff(all, ruleIDs)
-	withRules := f
-	withRules.role = RoleHandOffRules
-	ruleEntries, ruleSensitive := SelectEntries(rules, withRules, info, rule)
-	factEntries, factSensitive := SelectEntries(facts, f, info, rule)
-	return MergeHandoff(ruleEntries, factEntries), MergeIDs(ruleSensitive, factSensitive)
 }
 
 // MergeIDs joins id lists in order without duplicates, for the sensitive-id
