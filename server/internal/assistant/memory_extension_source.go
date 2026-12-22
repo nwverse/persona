@@ -66,7 +66,12 @@ func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatc
 	c.once.Do(func() {
 		c.bc = memrecall.NewBatchCache(
 			func(ctx context.Context) (memoryExtensionBatch, bool) {
+				gen := c.r.MemorySourcesGeneration()
 				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, memoryReadBounds()))
+				if gen != c.r.MemorySourcesGeneration() {
+					return memoryExtensionBatch{}, true
+				}
+				b.generation = &gen
 				if len(dropped) > 0 && c.logf != nil {
 					c.logf("memory: ignored invalid applicability dimensions (entries kept): %s", memoryapp.FormatDrops(dropped))
 				}
@@ -171,6 +176,9 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	ctx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
 	defer cancel()
 	gen := c.r.MemorySourcesGeneration()
+	if pool.generation != nil && *pool.generation != gen {
+		pool = memoryExtensionBatch{}
+	}
 	reads := reader.MemorySceneReads(ctx, memoryReadBounds(), scene.Request(auto))
 	if gen != c.r.MemorySourcesGeneration() {
 		return memoryExtensionBatch{}
@@ -179,6 +187,7 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 		return pool
 	}
 	b, _ := memoryExtensionMerge(reads)
+	b.generation = &gen
 	// A cold cache has no trust decision yet.
 	if pool.Entries == nil && pool.Names == nil && pool.Drops == nil && pool.StandingBytes == 0 {
 		return b

@@ -14,12 +14,49 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	pserve "github.com/nwverse/persona/server/internal/extension/serve"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+func TestMemorySourcePurgeQuarantinesLegacyRecall(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	installForTest(t, h, memorySourcePackage(t))
+	ctx := t.Context()
+	bounds := MemoryReadBounds{PageLimit: 200, ReadTimeout: time.Second * 10, TotalMost: 1 << 20, CallTimeout: time.Second * 3, AnswerMost: 1 << 20}
+	waitLong(t, "memory source read", func() bool {
+		reads := h.MemorySourceReads(ctx, bounds)
+		return len(reads) == 1 && reads[0].Err == nil && len(reads[0].Pages) > 0
+	})
+	st := memorypurge.StoreOf(h.store)
+	if st == nil {
+		t.Fatal("durable ledger unavailable")
+	}
+	gen := h.MemorySourcesGeneration()
+	i, err := memorypurge.Accept(ctx, st, "forget", assistantwire.PurgeSelector{Source: "connector"}, h.memoryPurgeInventory())
+	if err != nil || len(i.Receipts) != 1 {
+		t.Fatalf("inventory: %+v %v", i, err)
+	}
+	if h.MemorySourcesGeneration() == gen {
+		t.Fatal("purge did not invalidate the cache generation")
+	}
+	i, err = memorypurge.ArchiveDone(ctx, st, i.Tombstone, assistantwire.KBForgotten{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	i, err = memorypurge.ResumeEngines(ctx, st, i, h.resolvePurgeEngine)
+	if err != nil || i.Phase != assistantwire.PurgeEnginePending {
+		t.Fatalf("legacy provider was considered clean: %+v %v", i, err)
+	}
+	reads := h.MemorySourceReads(ctx, bounds)
+	if len(reads) != 1 || !errors.Is(reads[0].Err, memorypurge.ErrRevoked) || len(reads[0].Pages) != 0 {
+		t.Fatalf("legacy provider recalled revoked data: %+v", reads)
+	}
+}
 
 // serveMemorySourceExtensionForTest is a fake memory extension's program: memory.entries answers two pages of fake
 // entries, the second after the cursor "page-2".
