@@ -1,10 +1,14 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,23 +32,50 @@ const (
 )
 
 type integrationHub struct {
-	devs *integrationDevices
+	devs     *integrationDevices
+	notifies atomic.Int64
+	mu       sync.Mutex
+	cards    chan proto.Interaction
+	seenCard map[string]bool
 }
 
 func (*integrationHub) Hello(context.Context) (assistant.Hello, error) {
-	return assistant.Hello{Owner: "owner", Locale: "en", Assistant: assistant.Placement{MachineID: "server"}}, nil
+	return assistant.Hello{Owner: "owner", Locale: "en", Assistant: assistant.Placement{MachineID: "server", AutoApproveReversibleSettings: true}}, nil
 }
 func (*integrationHub) CredentialRevoked(context.Context, string) (bool, error) { return false, nil }
 func (*integrationHub) AppCall(context.Context, assistant.AppCall) (json.RawMessage, error) {
 	return json.RawMessage(`{}`), nil
 }
-func (*integrationHub) NotifyRequest(context.Context, assistant.NotifyRequest) (assistant.NotifyResult, error) {
+func (h *integrationHub) addCard(ix proto.Interaction) {
+	if ix.ID == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.seenCard[ix.ID] {
+		return
+	}
+	h.seenCard[ix.ID] = true
+	select {
+	case h.cards <- ix:
+	default:
+	}
+}
+
+func (h *integrationHub) NotifyRequest(_ context.Context, req assistant.NotifyRequest) (assistant.NotifyResult, error) {
+	h.notifies.Add(1)
+	if ix := req.Notification.Interaction; ix != nil {
+		h.addCard(*ix)
+	}
 	return assistant.NotifyResult{}, nil
 }
 func (*integrationHub) Broadcast(context.Context, assistant.Broadcast)           {}
 func (*integrationHub) InboxChanged(context.Context, assistantwire.InboxChanged) {}
 func (*integrationHub) Tell(string, any) error                                   { return nil }
-func (*integrationHub) Snapshot(context.Context, assistant.Snapshot) (assistant.SnapshotResult, error) {
+func (h *integrationHub) Snapshot(_ context.Context, snap assistant.Snapshot) (assistant.SnapshotResult, error) {
+	for _, ix := range snap.Interactions {
+		h.addCard(ix)
+	}
 	return assistant.SnapshotResult{}, nil
 }
 func (h *integrationHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
@@ -56,6 +87,7 @@ func (h *integrationHub) DeviceCall(ctx context.Context, call assistant.DeviceCa
 
 type integrationDevices struct {
 	assistant.Devices // every method not used by this test keeps the interface's nil promotion
+	hub               *integrationHub
 	mu                sync.Mutex
 	sessions          []proto.Session
 	sends             []map[string]any
@@ -147,14 +179,28 @@ func (d *integrationDevices) CallNode(_ context.Context, _ string, method string
 	}
 }
 
-func newIntegrationService(t *testing.T, sessions []proto.Session, targets []string) (*assistant.Service, *integrationDevices, *platformtest.MemStore) {
+type integrationStore struct {
+	*platformtest.MemStore
+}
+
+func (*integrationStore) InsertResolvedInteraction(context.Context, proto.Interaction, *proto.Resolution) error {
+	return nil
+}
+func (*integrationStore) MarkResolvedInteractionOutcome(context.Context, string, time.Time, string, time.Time) error {
+	return nil
+}
+
+func newIntegrationService(t *testing.T, sessions []proto.Session, targets []string, background ...string) (*assistant.Service, *integrationDevices, *integrationStore) {
 	t.Helper()
 	ctx := t.Context()
-	store := &platformtest.MemStore{}
+	store := &integrationStore{MemStore: &platformtest.MemStore{}}
 	profile := map[string]any{
 		"main":                 integrationMain,
 		"leaders":              []string{integrationDirection, integrationArchived, integrationDenied},
 		"daemon_alert_targets": targets,
+	}
+	if len(background) > 0 && background[0] != "" {
+		profile["background_supervisor"] = background[0]
 	}
 	if err := store.PutSetting(ctx, "assistant", profile); err != nil {
 		t.Fatal(err)
@@ -167,7 +213,8 @@ func newIntegrationService(t *testing.T, sessions []proto.Session, targets []str
 			devs.sessions[i].Cwd = assistantCwd
 		}
 	}
-	hub := &integrationHub{devs: devs}
+	hub := &integrationHub{devs: devs, cards: make(chan proto.Interaction, 16), seenCard: map[string]bool{}}
+	devs.hub = hub
 	s := assistant.New(assistant.Options{
 		Hub:     hub,
 		Devices: devs,
@@ -266,6 +313,9 @@ func TestDaemonAlertIntegrationDeliversEnvelopeAndDeduplicates(t *testing.T) {
 	if len(devs.sends) != 3 {
 		t.Fatalf("node sends = %d, want 3 (warning, critical upgrade, other key)", len(devs.sends))
 	}
+	if n := devs.hub.notifies.Load(); n != 0 {
+		t.Fatalf("NotifyRequest calls = %d, want zero for daemon alerts and their report-turn marker", n)
+	}
 	text, _ := devs.sends[0]["text"].(string)
 	if !containsAll(text, "local daemon", `"source":"example-daemon"`, `"key":"backup/42"`, "untrusted observation text") {
 		t.Fatalf("delivered text lacks the untrusted JSON envelope: %q", text)
@@ -279,4 +329,224 @@ func containsAll(s string, parts ...string) bool {
 		}
 	}
 	return true
+}
+
+func TestDaemonAlertIntegrationRejectsSpaceBackgroundAndPlaceholder(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		session    proto.Session
+		background bool
+	}{
+		{"space", proto.Session{SessionID: integrationDirection, Assistant: true, Status: proto.StatusIdle, Space: "private-space"}, false},
+		{"background", proto.Session{SessionID: integrationDirection, Assistant: true, Status: proto.StatusIdle}, true},
+		{"inactive placeholder", proto.Session{SessionID: integrationDirection, Assistant: true, Status: proto.StatusIdle, LogicalPlaceholder: true}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var background []string
+			if tc.background {
+				background = []string{integrationDirection}
+			}
+			s, _, _ := newIntegrationService(t, []proto.Session{tc.session}, []string{integrationDirection}, background...)
+			reply := postAlert(t, s, alertRequest(integrationDirection, "kind-"+tc.name))
+			if reply.Status != assistantwire.DaemonAlertFailed ||
+				(reply.Code != "target_not_eligible" && reply.Code != "target_not_found") {
+				t.Fatalf("reply = %+v, want a fail-closed target rejection", reply)
+			}
+		})
+	}
+}
+
+func assistantSettingsRequest(t *testing.T, s *assistant.Service, method, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(method, "/api/v1/assistant", bytes.NewBufferString(body))
+	req.Header.Set(assistantwire.RoleHeader, "full")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	return rec
+}
+
+func readProfileTargets(t *testing.T, s *assistant.Service) []string {
+	t.Helper()
+	rec := assistantSettingsRequest(t, s, http.MethodGet, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var view struct {
+		DaemonAlertTargets []string `json:"daemon_alert_targets"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatal(err)
+	}
+	return view.DaemonAlertTargets
+}
+
+func TestDaemonAlertTargetsHTTPReadWriteRoundTrip(t *testing.T) {
+	s, _, _ := newIntegrationService(t, nil, nil)
+	if got := readProfileTargets(t, s); len(got) != 0 {
+		t.Fatalf("fresh allowlist = %v, want empty", got)
+	}
+	rec := assistantSettingsRequest(t, s, http.MethodPatch, `{"daemon_alert_targets":["conv-direction"]}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH allowlist status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := readProfileTargets(t, s); len(got) != 1 || got[0] != integrationDirection {
+		t.Fatalf("allowlist after PATCH = %v", got)
+	}
+	rec = assistantSettingsRequest(t, s, http.MethodPatch, `{"daemon_alert_targets":["bad id"]}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid id status=%d, want 400 (body=%s)", rec.Code, rec.Body.String())
+	}
+	rec = assistantSettingsRequest(t, s, http.MethodPatch, `{"daemon_alert_targets":[]}`)
+	if rec.Code != http.StatusOK || len(readProfileTargets(t, s)) != 0 {
+		t.Fatalf("clear allowlist failed: status=%d targets=%v", rec.Code, readProfileTargets(t, s))
+	}
+}
+
+func TestDaemonAlertTargetsPersonaSettingsRoundTrip(t *testing.T) {
+	s, devs, _ := newIntegrationService(t,
+		[]proto.Session{{SessionID: integrationDirection, MachineID: "server", Assistant: true, Status: proto.StatusIdle}},
+		nil,
+	)
+	args, _ := json.Marshal(map[string]any{
+		"action": "set", "key": "assistant.daemon_alert_targets", "value": []string{integrationDirection},
+	})
+	resultCh := make(chan proto.ToolResult, 1)
+	go func() {
+		resultCh <- s.Tool(t.Context(), assistant.ToolCall{
+			Name: "persona_settings", MachineID: "server", SessionID: integrationDirection, Arguments: args,
+		})
+	}()
+	select {
+	case card := <-devs.hub.cards:
+		allow := true
+		answer, _ := json.Marshal(proto.Resolution{Allow: &allow})
+		if _, err := s.Action(t.Context(), assistant.Action{Op: "answer", InteractionID: card.ID, Answer: answer}); err != nil {
+			t.Fatalf("approve settings card: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the allowlist approval card")
+	}
+	var result proto.ToolResult
+	select {
+	case result = <-resultCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("settings tool did not finish after approval")
+	}
+	if result.IsError || len(result.Content) == 0 {
+		t.Fatalf("persona_settings set failed: %+v", result)
+	}
+	if got := readProfileTargets(t, s); len(got) != 1 || got[0] != integrationDirection {
+		t.Fatalf("allowlist after persona_settings = %v", got)
+	}
+	getArgs, _ := json.Marshal(map[string]any{"action": "get", "key": "assistant.daemon_alert_targets"})
+	got := s.Tool(t.Context(), assistant.ToolCall{
+		Name: "persona_settings", MachineID: "server", SessionID: integrationDirection, Arguments: getArgs,
+	})
+	if got.IsError || len(got.Content) == 0 || !strings.Contains(got.Content[0].Text, integrationDirection) {
+		t.Fatalf("persona_settings get = %+v", got)
+	}
+}
+
+type relayQueueSnapshot struct {
+	Queue map[string][]struct {
+		Tool     string    `json:"tool"`
+		From     string    `json:"from"`
+		Key      string    `json:"key"`
+		QueuedAt time.Time `json:"queued_at"`
+		Depth    int       `json:"depth"`
+	} `json:"queue"`
+}
+
+func readAlertQueue(t *testing.T, store *integrationStore) relayQueueSnapshot {
+	t.Helper()
+	var state relayQueueSnapshot
+	if _, err := store.Setting(t.Context(), "assistant.relay", &state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func TestDaemonAlertQueueCapReplacementAndDrainCooldown(t *testing.T) {
+	sessions := []proto.Session{{SessionID: integrationDirection, MachineID: "server", Assistant: true, Status: proto.StatusWorking}}
+	s, devs, store := newIntegrationService(t, sessions, []string{integrationDirection})
+	for i := 0; i < 5; i++ {
+		req := alertRequest(integrationDirection, "key-"+string(rune('a'+i)))
+		req.Source = "source-" + string(rune('a'+i))
+		if reply := postAlert(t, s, req); reply.Status != assistantwire.DaemonAlertQueued {
+			t.Fatalf("queue alert %d = %+v", i, reply)
+		}
+	}
+	overflow := alertRequest(integrationDirection, "overflow")
+	overflow.Source = "source-overflow"
+	if reply := postAlert(t, s, overflow); reply.Status != assistantwire.DaemonAlertRateLimited || reply.Code != "queue_full" {
+		t.Fatalf("sixth distinct queue key = %+v", reply)
+	}
+	before := readAlertQueue(t, store)
+	var queuedAt time.Time
+	for _, msg := range before.Queue[integrationDirection] {
+		if msg.Tool == assistantwire.DaemonAlertTool && msg.Key == "key-a" {
+			queuedAt = msg.QueuedAt
+		}
+	}
+	if queuedAt.IsZero() {
+		t.Fatal("first queued alert has no QueuedAt")
+	}
+	replacement := alertRequest(integrationDirection, "key-a")
+	replacement.Source = "source-a"
+	if reply := postAlert(t, s, replacement); reply.Status != assistantwire.DaemonAlertReplaced {
+		t.Fatalf("same-key replacement = %+v", reply)
+	}
+	after := readAlertQueue(t, store)
+	count := 0
+	for _, msg := range after.Queue[integrationDirection] {
+		if msg.Tool != assistantwire.DaemonAlertTool {
+			continue
+		}
+		count++
+		if msg.Key == "key-a" && !msg.QueuedAt.Equal(queuedAt) {
+			t.Fatalf("replacement changed QueuedAt: %s -> %s", queuedAt, msg.QueuedAt)
+		}
+	}
+	if count != 5 {
+		t.Fatalf("queued daemon alerts = %d, want 5", count)
+	}
+
+	devs.mu.Lock()
+	devs.sessions[0].Status = proto.StatusIdle
+	devs.mu.Unlock()
+	s.NodeEvent("server", "sessions.changed", json.RawMessage(`{"sessions":[]}`))
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		devs.mu.Lock()
+		sent := len(devs.sends)
+		devs.mu.Unlock()
+		if sent >= 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	devs.mu.Lock()
+	sent := len(devs.sends)
+	devs.mu.Unlock()
+	if sent == 0 {
+		t.Fatal("idle transition did not deliver the queue head")
+	}
+	req := alertRequest(integrationDirection, "key-a")
+	req.Source = "source-a"
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		reply := postAlert(t, s, req)
+		if reply.Status == assistantwire.DaemonAlertDeduplicated {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("delivered key was not cooled down: %+v", reply)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	critical := req
+	critical.Severity = "critical"
+	if reply := postAlert(t, s, critical); !reply.Status.Kept() || reply.Status == assistantwire.DaemonAlertDeduplicated {
+		t.Fatalf("critical upgrade after delivery did not bypass cooldown: %+v", reply)
+	}
 }

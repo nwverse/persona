@@ -88,7 +88,7 @@ func TestDaemonAlertUsageErrorsNeverDial(t *testing.T) {
 		{"bad severity", []string{"conv-1", "--key", "k", "--title", "t", "--severity", "info"}, ""},
 		{"direct body too long", []string{"conv-1", "--key", "k", "--title", "t", "--body", strings.Repeat("b", 4001)}, ""},
 		{"stdin body too long", []string{"conv-1", "--key", "k", "--title", "t", "--body", "-"}, strings.Repeat("b", 4001)},
-		{"stdin too many bytes", []string{"conv-1", "--key", "k", "--title", "t", "--body", "-"}, strings.Repeat("b", (16<<10)+10)},
+		{"stdin too many bytes", []string{"conv-1", "--key", "k", "--title", "t", "--body", "-"}, strings.Repeat("b", (64<<10)+10)},
 		{"invalid utf8", []string{"conv-1", "--key", "k", "--title", "t", "--body", "-"}, string([]byte{0xff, 0xfe})},
 	}
 	for _, tc := range cases {

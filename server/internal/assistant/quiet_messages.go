@@ -5,11 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
-	"net/http"
-	"slices"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -18,6 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
+	"maps"
+	"net/http"
+	"slices"
+	"time"
 )
 
 const quietMessageBodyMax = 32 << 10 // 32 KiB JSON body limit
@@ -67,7 +66,6 @@ func (s *Service) postQuietMessage(ctx context.Context, rawTargetID string, in a
 	if d, known, ok := s.directionSnapshot(ctx, targetID); ok && known && d.Outside != nil {
 		return assistantwire.QuietMessageReceipt{}, keptwatch.NewQuietMessageError(http.StatusConflict, "direction_no_conversation", "outside direction has no Persona conversation to receive quiet messages", 0)
 	}
-
 	machine, c, ok := s.findQuietTargetSession(ctx, targetID, cfg.mainRouteMachine())
 	_, guest, gerr := s.guestOf(ctx, machine, targetID)
 	space, spaceKnown := "", true
@@ -84,7 +82,6 @@ func (s *Service) postQuietMessage(ctx context.Context, rawTargetID string, in a
 	if qerr != nil {
 		return assistantwire.QuietMessageReceipt{}, qerr
 	}
-
 	fromID := caller.DefaultFrom()
 	if fromMachine != "" && fromSession != "" {
 		fromID = fromMachine + "/" + fromSession
@@ -93,7 +90,6 @@ func (s *Service) postQuietMessage(ctx context.Context, rawTargetID string, in a
 		fromTitle = keptwatch.ResolveFromTitle(ctx, fromMachine, fromSession, caller.DefaultTitle(), caller.Scoped(), caller.IsExtension(),
 			s.session, s.logicalHistory().ConversationRowSpace, s.extensionHidesConversation)
 	}
-
 	now := s.quietMessages.Clock()
 	if idempotencyKey != "" {
 		qCount, expAt, dup, stateOK := s.isExternalQuietDuplicate(targetID, idempotencyKey, now)
@@ -104,12 +100,10 @@ func (s *Service) postQuietMessage(ctx context.Context, rawTargetID string, in a
 			return keptwatch.QuietReceipt(targetID, qCount, expAt, true), nil
 		}
 	}
-
 	rateTok, RetryAfter, limited := s.quietMessages.Reserve(caller.RateKey(), targetID, now)
 	if limited {
 		return assistantwire.QuietMessageReceipt{}, keptwatch.NewQuietMessageError(http.StatusTooManyRequests, "rate_limited", "too many quiet messages posted recently; try again later", RetryAfter)
 	}
-
 	state := ""
 	if caller.IsExtension() {
 		state = "extension"
@@ -179,22 +173,50 @@ type daemonAlertHost struct {
 func (h daemonAlertHost) Resolve(ctx context.Context, id string) (assistantwire.DaemonAlertTarget, *assistantwire.DaemonAlertRejection) {
 	s := h.s
 	machine, c, ok := s.findQuietTargetSession(ctx, id, cmp.Or(h.machine, h.cfg.mainRouteMachine()))
-	t := assistantwire.DaemonAlertTarget{ID: wireids.ConversationID(id), Machine: wireids.MachineID(machine), MainID: wireids.ConversationID(h.cfg.Main), Allowed: daemonalert.NormalizeTargets(h.cfg.DaemonAlertTargets), SpaceKnown: true}
+	t := assistantwire.DaemonAlertTarget{ID: wireids.ConversationID(id), Machine: wireids.MachineID(machine), MainID: wireids.ConversationID(h.cfg.Main), Allowed: daemonalert.NormalizeTargets(h.cfg.DaemonAlertTargets)}
 	if !ok || machine == "" {
 		return t, nil
 	}
-	t.Found, t.Assistant, t.Pane, t.Deleted, t.Archived = true, c.Assistant, c.PaneID != "", c.IsDeleted(), c.Archived || s.isArchived(id)
-	if _, guest, err := s.guestOf(ctx, machine, id); err != nil || guest {
+	var stateErr error
+	archives, aerr := s.archiveSnapshot(ctx)
+	stateErr = errors.Join(stateErr, aerr)
+	_, deleted, derr := s.deletedConversation(ctx, machine, id)
+	stateErr = errors.Join(stateErr, derr)
+	t.Found, t.Assistant, t.Pane = true, c.Assistant, c.PaneID != ""
+	t.Deleted = c.IsDeleted() || deleted
+	t.Archived = c.Archived || archives[id] != nil
+	if _, guest, gerr := s.guestOf(ctx, machine, id); gerr != nil {
+		stateErr = errors.Join(stateErr, gerr)
+	} else if guest {
 		t.Guest = true
 	}
-	t.Background, t.Room, t.Aside, t.PlaceholderInactive = s.isBackgroundSession(ctx, id), s.isRoom(id), s.isAside(ctx, id), c.LogicalPlaceholder && !s.logicalHistory().IsZeroTurnPlaceholderConversation(ctx, machine, id)
-	if d, known, loaded := s.directionSnapshot(ctx, id); loaded && known && d.Outside != nil {
+	_, aside, asideKnown, _ := s.asideParent(ctx, machine, id)
+	t.Aside = aside
+	if !asideKnown {
+		stateErr = errors.Join(stateErr, errors.New("conversation origin state could not be read"))
+	}
+	t.Background, t.Room = s.isBackgroundSession(ctx, id), s.isRoom(id)
+	t.PlaceholderInactive = c.LogicalPlaceholder && !s.logicalHistory().IsZeroTurnPlaceholderConversation(ctx, machine, id)
+	d, known, loaded := s.directionSnapshot(ctx, id)
+	if !loaded {
+		stateErr = errors.Join(stateErr, errors.New("direction state could not be read"))
+	}
+	if known && d.Outside != nil {
 		t.Outside = true
 	}
 	seat, active := s.activeSupervisor(ctx, id)
 	if active {
 		t.DirectionSupervisor = seat.IsDirection() && seat.Space == ""
 		t.Space = seat.IsSpace() || seat.Space != ""
+		if len(seat.Outside) > 0 && string(seat.Outside) != "null" {
+			t.Outside = true
+		}
+	}
+	space, spaceKnown := s.logicalHistory().ConversationRowSpace(ctx, c)
+	t.SpaceKnown = spaceKnown
+	t.Space = t.Space || space != ""
+	if stateErr != nil {
+		return t, daemonalert.Unavailable("target_state_unavailable", stateErr.Error())
 	}
 	return t, nil
 }
@@ -202,8 +224,13 @@ func (h daemonAlertHost) Deliver(ctx context.Context, target assistantwire.Daemo
 	s := h.s
 	targetID, targetMachine := target.ID.String(), target.Machine.String()
 	c, ok := s.session(ctx, targetMachine, targetID)
-	if !ok || c.IsDeleted() || c.Archived || s.isArchived(targetID) {
-		return assistantwire.DaemonAlertDelivery{}, &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertFailed, Code: "target_not_found", Reason: "active conversation not found"}
+	archives, aerr := s.archiveSnapshot(ctx)
+	_, deleted, derr := s.deletedConversation(ctx, targetMachine, targetID)
+	if stateErr := errors.Join(aerr, derr); stateErr != nil {
+		return assistantwire.DaemonAlertDelivery{}, daemonalert.Unavailable("target_state_unavailable", stateErr.Error())
+	}
+	if !ok || c.IsDeleted() || deleted || c.Archived || archives[targetID] != nil {
+		return assistantwire.DaemonAlertDelivery{}, daemonalert.Failed("target_not_found", "active conversation not found")
 	}
 	msg := relayMsg{From: in.Source, FromTitle: in.SourceTitle, Tool: assistantwire.DaemonAlertTool, Key: in.Key, Title: in.Title, State: in.Severity, Text: in.Text, At: s.relays.clock().UTC()}
 	delivery, err := s.deliverObservedEvent(ctx, targetMachine, targetID, c, msg, observedEventOptions{

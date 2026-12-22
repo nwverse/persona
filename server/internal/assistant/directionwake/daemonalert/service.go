@@ -25,7 +25,7 @@ func Post(ctx context.Context, in assistantwire.DaemonAlertRequest, book *Book, 
 		return replyFor("", rejection)
 	}
 	if book == nil || host == nil {
-		return replyFor(alert.ConversationID.String(), failed("unavailable", "daemon alert delivery is not initialized"))
+		return replyFor(alert.ConversationID.String(), unavailable("unavailable", "daemon alert delivery is not initialized"))
 	}
 	target, rejection := host.Resolve(ctx, alert.ConversationID.String())
 	if rejection != nil {
@@ -71,7 +71,7 @@ func Post(ctx context.Context, in assistantwire.DaemonAlertRequest, book *Book, 
 	case assistantwire.DaemonAlertQueued, assistantwire.DaemonAlertReplaced:
 	default:
 		book.Refund(token)
-		return replyFor(alert.ConversationID.String(), failed("delivery_failed", "the relay did not accept the alert"))
+		return replyFor(alert.ConversationID.String(), unavailable("delivery_failed", "the relay did not accept the alert"))
 	}
 	return assistantwire.DaemonAlertReply{
 		Status:         delivery.Status,
@@ -80,16 +80,22 @@ func Post(ctx context.Context, in assistantwire.DaemonAlertRequest, book *Book, 
 	}
 }
 
-// DeliveryRejection maps the shared relay adapter's error to a CLI-facing refusal. A full per-target alert queue is
-// rate limiting with a bounded wait; every other relay persistence/delivery failure is a failed delivery.
+// DeliveryRejection maps relay errors to a CLI-facing refusal. Queue saturation is rate limiting; confirmed missing
+// or read-only destinations are deterministic failures; transport, store and manager-unavailable errors exit 4.
 func DeliveryRejection(err error) *assistantwire.DaemonAlertRejection {
 	var rpcErr *rpc.Error
-	if errors.As(err, &rpcErr) && rpcErr.Code == assistantwire.CodeQueueFull {
-		return &assistantwire.DaemonAlertRejection{
-			Status: assistantwire.DaemonAlertRateLimited, Code: "queue_full", Reason: err.Error(), RetryAfter: 60,
+	if errors.As(err, &rpcErr) {
+		switch rpcErr.Code {
+		case assistantwire.CodeQueueFull:
+			return &assistantwire.DaemonAlertRejection{
+				Status: assistantwire.DaemonAlertRateLimited, Code: "queue_full", Reason: err.Error(), RetryAfter: 60,
+			}
+		case assistantwire.CodeConversationNotFound, assistantwire.CodeNoMainConversation,
+			"permission_denied", "side_chat_readonly", "conversation_unavailable", "invalid_params":
+			return failed(rpcErr.Code, err.Error())
 		}
 	}
-	return &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertFailed, Code: "relay_unavailable", Reason: err.Error()}
+	return unavailable("relay_unavailable", err.Error())
 }
 
 func replyFor(id string, r *assistantwire.DaemonAlertRejection) assistantwire.DaemonAlertReply {

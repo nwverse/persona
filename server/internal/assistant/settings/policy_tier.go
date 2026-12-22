@@ -136,6 +136,7 @@ func fleetSetting(key string) bool {
 		"assistant.idle_auto_rotate_turns",
 		"assistant.idle_auto_rotate_days",
 		"assistant.main_tasks_quiet",
+		"assistant.daemon_alert_targets",
 		"assistant.approval_mirror_main",
 		"assistant.approval_plain_explain",
 		"assistant.supervised_tasks_quiet_unread",

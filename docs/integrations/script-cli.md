@@ -11,7 +11,7 @@ Let scripts, CI, long-running jobs, and programs that don't run in herdr reach t
 - `personad daemon-alert <conversation-id> --key <key> --title <title> [--severity warning|critical] [--source <label>] [--body <text|->] [--state <state>]`: asks an allowlisted active direction supervisor to look at a local observation without adding a report-turn phone push.
 - `personad decision raise --file decision.json`: raises a rich Needs-you decision and returns its durable id immediately; `get` polls the answer and `withdraw` cancels it.
 
-Inspired by the commands of the same name in moshi-hook. Like `personad hook`, all seven commands only talk to the local node (`~/.persona/node.sock`, 0600, same system user).
+Inspired by the commands of the same name in moshi-hook. Like `personad hook`, all eight commands only talk to the local node (`~/.persona/node.sock`, 0600, same system user).
 They never touch the hub token and need no network configuration: if node is connected to the hub they work; if not, they follow the exit codes below.
 
 A resident node (Persona Link, the Mac's launchd node, a service node) still answers while its manager is away, in standby:

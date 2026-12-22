@@ -62,6 +62,9 @@ func pruneAlertTimes(times []time.Time, cutoff time.Time) []time.Time {
 			keep = append(keep, at)
 		}
 	}
+	for i := len(keep); i < len(times); i++ {
+		times[i] = time.Time{} // do not retain expired time values in a reused backing array
+	}
 	return keep
 }
 
@@ -85,6 +88,25 @@ func (b *Book) Reserve(source, target string, now time.Time) (Token, int, bool) 
 	pk := pairKey{source: source, target: target}
 	pt := pruneAlertTimes(b.pair[pk], cutoff)
 	gt := pruneAlertTimes(b.global, cutoff)
+	// Persist pruning before either early refusal: an expired slice must not stay in the map or global window, and
+	// refused calls must never append another active timestamp.
+	if len(pt) == 0 {
+		delete(b.pair, pk)
+	} else {
+		b.pair[pk] = pt
+	}
+	b.global = gt
+	for other, times := range b.pair {
+		if other == pk {
+			continue
+		}
+		kept := pruneAlertTimes(times, cutoff)
+		if len(kept) == 0 {
+			delete(b.pair, other)
+		} else {
+			b.pair[other] = kept
+		}
+	}
 	if len(pt) >= PairMax {
 		return Token{}, retryAfter(pt[0], now), true
 	}

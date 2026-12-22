@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	// SettingKey is the assistant profile setting naming the conversation ids that may receive daemon alerts.
-	// It is a JSON array of strings; the empty/unset value denies every target.
-	SettingKey = "assistant.daemon_alert_targets"
+	// ProfileField is the assistant profile's JSON field; SettingKey is the persona_settings catalog key.
+	ProfileField = "daemon_alert_targets"
+	SettingKey   = "assistant." + ProfileField
 
 	SourceDefault = "local-daemon"
 
@@ -46,6 +46,18 @@ func invalid(code, reason string) *assistantwire.DaemonAlertRejection {
 
 func failed(code, reason string) *assistantwire.DaemonAlertRejection {
 	return &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertFailed, Code: code, Reason: reason}
+}
+
+func unavailable(code, reason string) *assistantwire.DaemonAlertRejection {
+	return &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertUnavailable, Code: code, Reason: reason}
+}
+
+// Failed exposes a deterministic business rejection to the assistant adapter.
+func Failed(code, reason string) *assistantwire.DaemonAlertRejection { return failed(code, reason) }
+
+// Unavailable exposes a relay/state-read unavailability to the assistant adapter.
+func Unavailable(code, reason string) *assistantwire.DaemonAlertRejection {
+	return unavailable(code, reason)
 }
 
 // CheckRequest validates and normalizes a node request. It never creates or resolves a conversation.
@@ -170,6 +182,9 @@ func ParseTargetsValue(raw json.RawMessage) ([]string, error) {
 	parts := strings.FieldsFunc(text, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' || r == ' ' || r == '\t' })
 	return checkedTargets(parts)
 }
+
+// CheckTargets validates and normalizes profile-provided conversation ids without changing their order.
+func CheckTargets(in []string) ([]string, error) { return checkedTargets(in) }
 
 func checkedTargets(in []string) ([]string, error) {
 	out := NormalizeTargets(in)

@@ -239,6 +239,7 @@ func (s *Service) queueObservedEvent(machine, to string, msg relayMsg, directFai
 	}
 	decision := daemonalert.EvaluateQueue(entries, msg.From, msg.Key, opts.queueMost, opts.replace)
 	if decision.ReplaceIndex >= 0 {
+		msg = msg.queuedAs(q[decision.ReplaceIndex])
 		q[decision.ReplaceIndex] = msg
 		s.saveRelayBestEffortLocked()
 		queuedCopy = q[decision.ReplaceIndex]

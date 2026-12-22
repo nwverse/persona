@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/physicalctx"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
@@ -260,7 +261,7 @@ func (h logicalHistoryHost) ForgetSearchRefusals() {
 // PhysicalCall is the single raw boundary to a physical segment. It rebuilds the root's PhysicalCtx basis from the port
 // descriptor and the lease the component holds (any other descriptor leaves it zero, which admit refuses).
 func (h logicalHistoryHost) PhysicalCall(ctx context.Context, basis logicalhistory.PhysicalBasis, epoch int64, lease *logicalhistory.HeldLease, machine, method string, params any) (json.RawMessage, error) {
-	var pc PhysicalCtx
+	var pc physicalctx.Ctx
 	switch basis {
 	case logicalhistory.PhysicalSwitch:
 		pc = switchProtocolPhysical(ctx, epoch)

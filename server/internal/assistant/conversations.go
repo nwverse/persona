@@ -1166,7 +1166,7 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 	if msg.Tool == assistantwire.DaemonAlertTool {
 		// Reaching the conversation starts the 10-minute same-key cooldown. The notice-tool branch below returns
 		// without noteReportTurn, so the supervisor's answer gets no automatic phone-push marker from this alert.
-		s.relays.daemonAlerts.MarkDelivered(to, msg.From, msg.Key, msg.State, s.relays.clock().UTC())
+		s.relays.daemonAlerts.MarkDelivered(to, msg.From, msg.Key, msg.State, s.relays.daemonAlerts.Clock())
 	}
 	if msg.standalonePermission() {
 		if ix, ok := s.pendingStandalonePermission(to, msg, time.Now()); ok {

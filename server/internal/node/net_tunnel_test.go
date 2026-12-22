@@ -7,6 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/streams"
 	"io"
 	"log"
 	"net"
@@ -19,12 +24,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/herdr"
-	"github.com/nwverse/persona/server/internal/node/netdiag"
-	"github.com/nwverse/persona/server/internal/nodeproto"
-	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/streams"
 )
 
 type netSyncLog struct {
@@ -52,19 +51,17 @@ type netStreamCloseEvent struct {
 
 // netTunnelRig wires a Node to a fake manager rpc.Peer + streams.Mux and serves node.sock on a short temp Unix socket.
 type netTunnelRig struct {
-	t           *testing.T
-	n           *Node
-	dir         string
-	sockPath    string
-	logs        *netSyncLog
-	managerPeer *rpc.Peer
-	managerMux  *streams.Mux
-
+	t             *testing.T
+	n             *Node
+	dir           string
+	sockPath      string
+	logs          *netSyncLog
+	managerPeer   *rpc.Peer
+	managerMux    *streams.Mux
 	exposedEvents chan nodeproto.NetExposed
 	closeEvents   chan netStreamCloseEvent
-
-	mu     sync.Mutex
-	answer func(ctx context.Context, method string, params json.RawMessage) (any, error)
+	mu            sync.Mutex
+	answer        func(ctx context.Context, method string, params json.RawMessage) (any, error)
 }
 
 func newNetTunnelRig(t *testing.T, managerAnnouncesNetTunnel bool) *netTunnelRig {
@@ -80,25 +77,21 @@ func newNetTunnelRig(t *testing.T, managerAnnouncesNetTunnel bool) *netTunnelRig
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 	sockPath := filepath.Join(sockDir, "s")
-
 	logs := &netSyncLog{}
 	n.dir = dir
 	n.logger = log.New(logs, "", 0)
 	n.runtimes = newRuntimeRegistry()
 	n.codices = newCodexRegistry()
 	n.hosts = herdrHosts(&herdr.Client{Bin: filepath.Join(dir, "no-herdr")})
-
 	ctx, cancel := context.WithCancel(context.Background())
 	n2mR, n2mW := io.Pipe()
 	m2nR, m2nW := io.Pipe()
-
 	n.peer = rpc.New("n", n2mW)
 	n.peer.OnRequest = n.handle
 	n.streams = streams.New(n.peer.Notify)
 	n.peer.OnEvent = func(event string, params json.RawMessage) {
 		n.streams.Event(event, params)
 	}
-
 	rig := &netTunnelRig{
 		t:             t,
 		n:             n,
@@ -138,10 +131,8 @@ func newNetTunnelRig(t *testing.T, managerAnnouncesNetTunnel bool) *netTunnelRig
 		}
 		return nil, fmt.Errorf("unexpected manager call %s", method)
 	}
-
 	go func() { _ = n.peer.Serve(ctx, m2nR) }()
 	go func() { _ = rig.managerPeer.Serve(ctx, n2mR) }()
-
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +146,6 @@ func newNetTunnelRig(t *testing.T, managerAnnouncesNetTunnel bool) *netTunnelRig
 			go n.serveSock(ctx, c)
 		}
 	}()
-
 	t.Cleanup(func() {
 		cancel()
 		_ = ln.Close()
@@ -164,7 +154,6 @@ func newNetTunnelRig(t *testing.T, managerAnnouncesNetTunnel bool) *netTunnelRig
 		_ = n2mW.Close()
 		_ = m2nW.Close()
 	})
-
 	var q nodeproto.NodeInfoQuery
 	if managerAnnouncesNetTunnel {
 		q.ManagerFeatures = []string{nodeproto.NetTunnel}
@@ -244,7 +233,6 @@ func TestNetTunnelCapabilityAnnouncedAndNegotiated(t *testing.T) {
 	if !slices.Contains(nodeproto.Announced, nodeproto.NetTunnel) {
 		t.Fatalf("nodeproto.Announced missing %q", nodeproto.NetTunnel)
 	}
-
 	rig := newNetTunnelRig(t, true)
 	if !rig.n.managerNetTunnel.Load() {
 		t.Fatal("managerNetTunnel = false after manager announced net_tunnel_v1")
@@ -260,7 +248,6 @@ func TestNetTunnelCapabilityAnnouncedAndNegotiated(t *testing.T) {
 	if !slices.Contains(info.Capabilities, nodeproto.NetTunnel) {
 		t.Fatalf("node.info capabilities missing %q: %v", nodeproto.NetTunnel, info.Capabilities)
 	}
-
 	oldRig := newNetTunnelRig(t, false)
 	if oldRig.n.managerNetTunnel.Load() {
 		t.Fatal("managerNetTunnel = true when manager did not announce net_tunnel_v1")
@@ -269,7 +256,6 @@ func TestNetTunnelCapabilityAnnouncedAndNegotiated(t *testing.T) {
 
 func TestNetAcceptRefusals(t *testing.T) {
 	rig := newNetTunnelRig(t, true)
-
 	assertRefused := func(t *testing.T, params any, wantCode nodeproto.NetCode, wantMsgSubstr string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -289,7 +275,6 @@ func TestNetAcceptRefusals(t *testing.T) {
 			t.Fatalf("message = %q, want substring %q", rpcErr.Message, wantMsgSubstr)
 		}
 	}
-
 	t.Run("missing expose file", func(t *testing.T) {
 		assertRefused(t, nodeproto.NetAccept{
 			ID:            nodeproto.NetTargetPrefix + "tok-1",
@@ -299,7 +284,6 @@ func TestNetAcceptRefusals(t *testing.T) {
 			StreamVersion: nodeproto.NetStreamVersion,
 		}, nodeproto.NetCodeNotExposed, "")
 	})
-
 	t.Run("port not listed", func(t *testing.T) {
 		rig.saveExpose(22)
 		assertRefused(t, nodeproto.NetAccept{
@@ -310,7 +294,6 @@ func TestNetAcceptRefusals(t *testing.T) {
 			StreamVersion: nodeproto.NetStreamVersion,
 		}, nodeproto.NetCodeNotExposed, "")
 	})
-
 	t.Run("unreadable expose file", func(t *testing.T) {
 		path := netdiag.NetExposePath(rig.dir)
 		for _, body := range []string{`not json`, `{"ports":[22,"bad"]}`, `{"ports":[0]}`} {
@@ -356,7 +339,6 @@ func TestNetAcceptRefusals(t *testing.T) {
 			_ = os.Chmod(path, 0o600)
 		}
 	})
-
 	t.Run("bad id, port, version or payload", func(t *testing.T) {
 		rig.saveExpose(22)
 		for _, tc := range []struct {
@@ -379,7 +361,6 @@ func TestNetAcceptRefusals(t *testing.T) {
 			})
 		}
 	})
-
 	t.Run("closed loopback port", func(t *testing.T) {
 		// Reserve an unused loopback port, then close it so nothing listens there.
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -388,7 +369,6 @@ func TestNetAcceptRefusals(t *testing.T) {
 		}
 		closedPort := ln.Addr().(*net.TCPAddr).Port
 		_ = ln.Close()
-
 		rig.saveExpose(closedPort)
 		wantMsg := fmt.Sprintf("nothing listens on 127.0.0.1:%d or [::1]:%d", closedPort, closedPort)
 		assertRefused(t, nodeproto.NetAccept{
@@ -399,7 +379,6 @@ func TestNetAcceptRefusals(t *testing.T) {
 			StreamVersion: nodeproto.NetStreamVersion,
 		}, nodeproto.NetCodePortClosed, wantMsg)
 	})
-
 	logged := rig.logs.String()
 	for _, want := range []string{`from="laptop"`, `tunnel="tun-unlisted"`, `tunnel="tun-closed"`, `code=net_not_exposed`, `code=net_port_closed`} {
 		if !strings.Contains(logged, want) {
@@ -412,7 +391,6 @@ func TestNetAcceptLoopbackOnlyDialer(t *testing.T) {
 	rig := newNetTunnelRig(t, true)
 	const port = 18080
 	rig.saveExpose(port)
-
 	var mu sync.Mutex
 	var dialed []string
 	swap(t, &netLoopbackDial, func(_ context.Context, addr string) (net.Conn, error) {
@@ -421,7 +399,6 @@ func TestNetAcceptLoopbackOnlyDialer(t *testing.T) {
 		mu.Unlock()
 		return nil, errors.New("connection refused")
 	})
-
 	// Carry extra host/addr fields that a malicious or confused caller might include: they must be ignored.
 	raw := map[string]any{
 		"id":             nodeproto.NetTargetPrefix + "tok-host",
@@ -447,7 +424,6 @@ func TestNetAcceptLoopbackOnlyDialer(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("dialed addresses = %v, want %v", got, want)
 	}
-
 	// Verify IPv6 fallback succeeds when 127.0.0.1 fails and [::1] answers.
 	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -477,7 +453,6 @@ func TestNetAcceptLoopbackOnlyDialer(t *testing.T) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", ln.Addr().String())
 	})
-
 	id := nodeproto.NetTargetPrefix + "tok-v6"
 	if err := rig.managerMux.Open(id); err != nil {
 		t.Fatal(err)
@@ -518,14 +493,12 @@ func TestNetAcceptHalfCloseStreamAndExposeAbort(t *testing.T) {
 		defer ln.Close()
 		port := ln.Addr().(*net.TCPAddr).Port
 		rig.saveExpose(port)
-
 		serverConnCh := make(chan *net.TCPConn, 1)
 		go func() {
 			if c, err := ln.AcceptTCP(); err == nil {
 				serverConnCh <- c
 			}
 		}()
-
 		const id = nodeproto.NetTargetPrefix + "tok-hc1"
 		if err := rig.managerMux.Open(id); err != nil {
 			t.Fatal(err)
@@ -548,7 +521,6 @@ func TestNetAcceptHalfCloseStreamAndExposeAbort(t *testing.T) {
 		if rig.n.netTunnels.acceptedCount() != 1 {
 			t.Fatalf("acceptedCount = %d, want 1", rig.n.netTunnels.acceptedCount())
 		}
-
 		var serverConn *net.TCPConn
 		select {
 		case serverConn = <-serverConnCh:
@@ -557,10 +529,8 @@ func TestNetAcceptHalfCloseStreamAndExposeAbort(t *testing.T) {
 		}
 		defer serverConn.Close()
 		_ = serverConn.SetDeadline(time.Now().Add(5 * time.Second))
-
 		client, bridge := netTCPPair(t)
 		rig.managerMux.StartHalfClose(id, bridge, false)
-
 		// Direction 1: client writes request and half-closes; target reads through EOF.
 		wantReq := "request-before-half-close"
 		if _, err := io.WriteString(client, wantReq); err != nil {
@@ -576,7 +546,6 @@ func TestNetAcceptHalfCloseStreamAndExposeAbort(t *testing.T) {
 		if rig.n.streams.Len() != 1 || rig.managerMux.Len() != 1 {
 			t.Fatalf("one-way EOF closed the stream early: node=%d manager=%d", rig.n.streams.Len(), rig.managerMux.Len())
 		}
-
 		// Direction 2: target writes response AFTER seeing EOF, then half-closes; target reports full stream.close.
 		wantResp := "response-after-half-close"
 		if _, err := io.WriteString(serverConn, wantResp); err != nil {
@@ -589,7 +558,6 @@ func TestNetAcceptHalfCloseStreamAndExposeAbort(t *testing.T) {
 		if err != nil || string(gotResp) != wantResp {
 			t.Fatalf("client read = %q, %v; want %q", gotResp, err, wantResp)
 		}
-
 		select {
 		case ce := <-rig.closeEvents:
 			if ce.ID != id || ce.Abort {
@@ -598,7 +566,6 @@ func TestNetAcceptHalfCloseStreamAndExposeAbort(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("target did not report full stream.close after both directions reached EOF")
 		}
-
 		waitFor(t, "both muxes and accepted tracker clean up", func() bool {
 			return rig.n.streams.Len() == 0 && rig.managerMux.Len() == 0 && rig.n.netTunnels.acceptedCount() == 0
 		})
@@ -1221,5 +1188,38 @@ func TestNetTunnelStateNotSharedAcrossConnections(t *testing.T) {
 	}
 	if !changed {
 		t.Fatal("expected changed=true after reset cleared last reported expose list")
+	}
+}
+
+func TestDaemonAlertLocalSocketDeliveredAndOldManagerUnavailable(t *testing.T) {
+	rig := newNetTunnelRig(t, false)
+	call := func() map[string]any {
+		t.Helper()
+		conn, err := net.Dial("unix", rig.sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		input, _ := json.Marshal(map[string]any{"conversation_id": "conv-direction", "key": "backup", "title": "Backup stopped"})
+		if err := json.NewEncoder(conn).Encode(map[string]any{"kind": "conversation.daemon_alert", "input": input}); err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]any
+		if err := json.NewDecoder(conn).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	rig.setAnswer(func(context.Context, string, json.RawMessage) (any, error) {
+		return map[string]any{"status": "delivered", "conversation_id": "conv-direction"}, nil
+	})
+	if out := call(); out["status"] != "delivered" {
+		t.Fatalf("new manager reply = %v", out)
+	}
+	rig.setAnswer(func(context.Context, string, json.RawMessage) (any, error) {
+		return nil, errors.New("unknown kind")
+	})
+	if out := call(); out["status"] != "unavailable" {
+		t.Fatalf("old manager reply = %v, want unavailable", out)
 	}
 }

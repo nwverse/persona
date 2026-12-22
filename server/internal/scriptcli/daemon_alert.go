@@ -19,7 +19,7 @@ import (
 
 const (
 	daemonAlertCallTimeout = 120 * time.Second
-	daemonAlertStdinMax    = 16 << 10 // read guard; the rune limit below is the contract
+	daemonAlertStdinMax    = 64 << 10 // read guard; the rune limit below is the contract
 	daemonAlertBodyMost    = 4000
 	daemonAlertUsage       = "scriptcli-daemon_alert.usage"
 )

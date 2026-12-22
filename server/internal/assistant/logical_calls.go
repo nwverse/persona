@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/physicalctx"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
@@ -171,12 +172,12 @@ var withLogicalTransport = logicalhistory.WithLogicalTransport
 // fenced public identity; it never re-applies a physical session's model or role.
 // It takes no plain context: pc names the basis of the call (an execution lease, a
 // switch-protocol step or a read), and is refused without one (physical_ctx.go).
-func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params any) (result json.RawMessage, err error) {
-	ctx, err := pc.admit(method)
+func (s *Service) logicalPhysical(pc physicalctx.Ctx, machine, method string, params any) (result json.RawMessage, err error) {
+	ctx, err := pc.Admit(method)
 	if err != nil {
 		return nil, err
 	}
-	params = pc.fenceParams(method, params)
+	params = pc.FenceParams(method, params, logicalSendMethod)
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return nil, err
