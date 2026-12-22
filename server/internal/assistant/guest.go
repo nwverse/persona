@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
@@ -16,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/meetingsessionwire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -179,22 +179,25 @@ func (s *Service) checkGuest(ctx context.Context, g *GuestSpec) error {
 	if g == nil {
 		return nil
 	}
-	if len(g.Tools) == 0 || len(g.Tools) > maxGuestTools {
-		return fmt.Errorf("guest.tools: 1 to %d connector tools", maxGuestTools)
+	return larkxdm.ValidateGuestTools(g.Tools, maxGuestTools, func(name string) bool {
+		return s.ext != nil && s.ext.ConnectorTool(name) && !s.isOwnTool(ctx, name)
+	})
+}
+
+func (s *Service) visitorOfNonGuest(ctx context.Context, machine, id string) string {
+	if s.isGuest(ctx, machine, id) {
+		return ""
 	}
-	seen := map[string]bool{}
-	for i, name := range g.Tools {
-		name = strings.TrimSpace(name)
-		if name == "" || seen[name] {
-			return fmt.Errorf("guest.tools[%d]: empty or repeated", i)
-		}
-		seen[name] = true
-		if s.ext == nil || !s.ext.ConnectorTool(name) || s.isOwnTool(ctx, name) {
-			return fmt.Errorf("guest.tools[%d]: %q is not a connector's tool", i, name)
-		}
-		g.Tools[i] = name
-	}
-	return nil
+	return s.visitor(ctx, machine, id)
+}
+func (s *Service) isConfirmedVisitor(ctx context.Context, machine, id string) bool {
+	root := s.visitorOfNonGuest(ctx, machine, id)
+	return root != "" && root != larkxdm.Unsure
+}
+
+func (s *Service) nodeSupportsVisitor(machine string) bool {
+	nodes, ok := s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
+	return !ok || !s.devs.Has(machine) || nodes.NodeAnnounced(machine, nodeproto.VisitorIsolation)
 }
 
 // guestPrepare makes a guest conversation's directory on machine and says where it is. A node that does not know
@@ -254,47 +257,34 @@ func (h larkxDMHost) AppCall(ctx context.Context, app, method string, p, out any
 
 func (h larkxDMHost) SessionReusable(ctx context.Context, machine, session string) bool {
 	s, eff := h.s, h.s.guestEffectiveSession(ctx, machine, session)
-	if s.isArchived(session) || eff != session && s.isArchived(eff) {
-		return false
-	}
-	if arch, ok, _ := s.archivedRow(ctx, machine, eff); ok && arch.Archived {
-		return false
-	}
-	if _, deleted, _ := s.deletedConversation(ctx, machine, eff); deleted {
-		return false
-	}
+	arch, ok, _ := s.archivedRow(ctx, machine, eff)
+	_, deleted, _ := s.deletedConversation(ctx, machine, eff)
 	sess, p, err := s.sessionState(ctx, machine, eff)
-	return larkxdm.SessionLiveReusable(err != nil, p == sessionPresenceMissing, p == sessionPresencePresent, sess.Archived, sess.IsDeleted())
+	return larkxdm.SessionReusableCheck(s.isArchived(session) || eff != session && s.isArchived(eff), ok && arch.Archived, deleted, err != nil, p == sessionPresenceMissing, p == sessionPresencePresent, sess.Archived, sess.IsDeleted())
 }
 func (h larkxDMHost) MemoryContents(ctx context.Context, names []string) (map[string]string, error) {
 	return larkxdm.DecodeMemoryList(func(out any) error { return h.s.memory(ctx, map[string]any{"op": "list", "names": names}, out) })
 }
 func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
 	s := h.s
-	if fullSession {
-		sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: true, Purpose: purpose, DMVisitor: id})
-		return sess.SessionID, err
-	}
-	tools, err := larkxdm.RegisterGuest(ctx, s.meetingSession(), machine, id, key, tools)
-	if err != nil {
-		return "", err
-	}
-	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: tools,
-		GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Purpose: purpose})
-	if err != nil {
-		_ = s.guestDrop(context.WithoutCancel(ctx), id)
-		return "", err
-	}
-	if sess.SessionID != id {
-		return "", errors.New("guest session id changed")
-	}
-	return sess.SessionID, nil
+	return larkxdm.RunStartGuest(fullSession, tools,
+		func() (string, error) {
+			sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: true, Purpose: purpose, DMVisitor: id})
+			return sess.SessionID, err
+		},
+		func(t []string) error {
+			_, err := larkxdm.RegisterGuest(ctx, s.meetingSession(), machine, id, key, t)
+			return err
+		},
+		func(t []string) (string, error) {
+			sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: t, GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Purpose: purpose})
+			return sess.SessionID, err
+		},
+		func() { _ = s.guestDrop(context.WithoutCancel(ctx), id) }, id)
 }
-
 func (h larkxDMHost) KnowsSession(ctx context.Context, key, requestSession, session string) bool {
 	return larkxdm.KnowsSession(ctx, h.s.meetingSession(), key, requestSession, session)
 }
-
 func (h larkxDMHost) Audit(ctx context.Context, a, reason string, turn assistantwire.LarkxDMGuestTurn, session string) {
 	_ = h.s.appCall(ctx, AppPlugins, assistantwire.PluginsLarkxDMAudit, larkxdm.AuditPayload(a, reason, turn, session), nil)
 }
@@ -329,16 +319,12 @@ func (h larkxDMHost) caller() *outsideCaller {
 }
 func (h larkxDMHost) RaiseDecision(ctx context.Context, req assistantwire.OutsideDecisionRequest) (string, error) {
 	d, _, err := h.s.raiseOutsideDecision(ctx, h.caller(), req)
-	if err != nil {
-		return "", err
-	}
-	return d.ID, nil
+	return d.ID, err
 }
 func (h larkxDMHost) WithdrawDecision(ctx context.Context, id string) error {
 	_, err := h.s.withdrawOutsideDecision(ctx, h.caller(), id)
 	return err
 }
-
 func (h larkxDMHost) ReviewModel(ctx context.Context, system, question, answer string) (string, string, error) {
 	return larkxdm.RunReviewModel(question, answer, func(u string, out any) error {
 		return h.s.models().PurposeModel("inbox.triage").JSONMaxNoThinking(ctx, system, u, 300, out)
@@ -347,17 +333,9 @@ func (h larkxDMHost) ReviewModel(ctx context.Context, system, question, answer s
 
 // StopGuestSession stops a revoked research guest; a retired/missing session is success, a transport failure is retried.
 func (h larkxDMHost) StopGuestSession(ctx context.Context, machine, session string) bool {
-	if machine == "" || session == "" {
-		return true
-	}
-	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-	defer cancel()
-	err := h.s.call(stopCtx, machine, deviceSessionStop, map[string]any{"session_id": session}, nil)
-	if larkxdm.StopOutcome(err, retirementPaneMissing(err)) {
-		return true
-	}
-	h.s.logf("larkx dm: stop revoked guest %s on %s failed (revision checks still fail closed): %v", session, machine, err)
-	return false
+	return larkxdm.StopRevokedGuest(ctx, machine, session, func(c context.Context) error {
+		return h.s.call(c, machine, deviceSessionStop, map[string]any{"session_id": session}, nil)
+	}, retirementPaneMissing, h.s.logf)
 }
 
 var (
