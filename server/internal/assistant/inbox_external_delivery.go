@@ -468,10 +468,13 @@ func (s *Service) expireExternalReviews(ctx context.Context, now time.Time) erro
 		writes = append(writes, write)
 	}
 	b.mu.Unlock()
-	if len(writes) > 0 && len(s.saveWrites(ctx, writes, "expired Inbox reviews")) > 0 {
-		return errInboxNotPersisted
+	var err error
+	for _, w := range writes {
+		if s.saveWrites(ctx, []*inboxWrite{w}, "an expired Inbox review")[w.it.ID] && !w.superseded {
+			err = errInboxNotPersisted
+		}
 	}
-	return nil
+	return err
 }
 
 func (it *InboxItem) canClassifyReview(work w.ExternalInboxWork) bool {
@@ -480,7 +483,8 @@ func (it *InboxItem) canClassifyReview(work w.ExternalInboxWork) bool {
 }
 
 func (it *InboxItem) reviewPending() bool {
-	return currentSuggestion(it) == nil && it.Handling != nil && it.Handling.State == HandlingLooking && it.Handling.SessionID == ""
+	return it.MergedInto == "" && it.ReplyInstruction == nil && currentSuggestion(it) == nil &&
+		it.Handling != nil && it.Handling.State == HandlingLooking && it.Handling.SessionID == ""
 }
 
 // Recheck after any policy or task lookup that released the book lock.

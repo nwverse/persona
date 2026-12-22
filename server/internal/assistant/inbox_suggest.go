@@ -621,6 +621,10 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		b.mu.Unlock()
 		return "", nil, nil, false, false, nil, errStaleInboxTurn
 	}
+	if review == nil && from != nil && (b.items[item] != it || !it.open() || it.hasExternalReviewHistory()) {
+		b.mu.Unlock()
+		return "", nil, nil, false, false, nil, errStaleInboxTurn
+	}
 	if review == nil && it.externallyRouted() && (it.Urgent || it.ownerOK()) && in.Kind == SuggestConclusion {
 		b.mu.Unlock()
 		return "", nil, nil, false, false, nil, errSuggestion{"leave the item open for the owner's follow-up"}
@@ -714,6 +718,10 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 			g.Owner, g.ToneCard = &SessionRef{MachineID: it.Agent.MachineID, SessionID: it.Agent.SessionID}, s.tonecards().SpokenOr(it.Agent.SessionID, it.Agent.ToneCard)
 		}
 		g.SourceOf = suggestionReplyTarget(it)
+		if review != nil && in.Kind != SuggestReply && in.Kind != SuggestAgent {
+			// The reviewer is provenance, never a reply target for a task.
+			g.Conversation, g.SourceOf = nil, review.EventKey
+		}
 		snapshotReplyPolicy(g, it, replyPolicy)
 		if in.Kind == SuggestReply && !in.Handback {
 			g.MailTarget = mailTarget(*it)
@@ -839,7 +847,7 @@ suggestionKept:
 	// restart would lose. Undone, the event is back where the turn found it, so handing it in again works. One that
 	// something else moved meanwhile stays (that move's save writes the row) and goes on as kept.
 	receipt := timing.Writing(version, suggested)
-	s.saveInboxRows(ctx, []*InboxItem{it}, nil, nil, s.undoWrites([]*inboxWrite{w}, "its suggestion"), nil, false, receipt)
+	s.saveInboxRows(ctx, []*InboxItem{it}, nil, nil, s.undoWrites([]*inboxWrite{w}, "its suggestion"), nil, false, receipt, w)
 	receipt.Report(w.undone, s.logf)
 	if w.undone {
 		return id, nil, from, titleIgnored, cwdFallback, linkRes, errInboxNotPersisted

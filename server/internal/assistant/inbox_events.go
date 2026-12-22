@@ -398,7 +398,10 @@ func (it *InboxItem) status() string {
 	if it.Handling != nil {
 		handState = it.Handling.State
 	}
-	return inboxcontext.ItemStatus(it.open(), it.Tier, it.Suggestion != nil, sugKind, it.Handling != nil, handState, it.Urgent)
+	// Ordinary reply waits keep their section. A supervisor follow-up must
+	// leave an urgent request visible even without a processing conversation.
+	urgent := it.Urgent && (handState != HandlingWaiting || it.hasExternalReviewHistory())
+	return inboxcontext.ItemStatus(it.open(), it.Tier, it.Suggestion != nil, sugKind, it.Handling != nil, handState, urgent)
 }
 
 // handled protects active work and pending decisions when filing or applying rules.

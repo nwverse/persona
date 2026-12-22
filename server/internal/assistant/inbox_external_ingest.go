@@ -15,15 +15,13 @@ import (
 )
 
 type externalInboxStore interface {
-	taskapp.ExternalDispatchStore
+	taskapp.ExternalSweepStore
 	ConfiguredExternalRefs(context.Context, []assistantwire.ExternalRef) ([]assistantwire.ExternalRef, error)
 	taskapp.ExternalRouteReader
 	ClaimExternalWatchHit(context.Context, assistantwire.ExternalWatchID, string, time.Time) (assistantwire.ExternalWatch, bool, error)
 	ReleaseExternalWatchHit(context.Context, assistantwire.ExternalWatchID, string, time.Time) error
 	SaveExternalInboxItems(context.Context, []db.InboxRow, []assistantwire.ExternalInboxEvent, time.Time) error
 	ClaimLegacyExternalInbox(context.Context, []assistantwire.ExternalInboxEvent, string, time.Time) (bool, error)
-	AcquireExternalInboxSweepLease(context.Context, string, time.Duration) (*db.ManagerBackgroundLease, error)
-	ReleaseExternalInboxSweepLease(context.Context, *db.ManagerBackgroundLease) error
 	LoadExternalInboxItem(context.Context, assistantwire.ExternalInboxItemID) (json.RawMessage, error)
 }
 
@@ -38,8 +36,16 @@ func (it *InboxItem) externallyRouted() bool {
 	return it.Last != "" && (it.ExternalRouteOf == it.Last || it.externalChecking)
 }
 
+func (it *InboxItem) commandFYI() bool {
+	return it.Source == "command" && !it.Urgent && (it.Tier == TierFYI || it.Connector != nil && it.Connector.RuleTier == TierFYI)
+}
+
 func (b *inboxBook) captureExternalInbox(it *InboxItem, sourceEvent []string) {
-	if it.Source == "command" && it.Tier == TierFYI {
+	if c := it.Connector; c != nil && c.Oncall != nil && c.Oncall.Severity == connectorwire.OncallSeverityP0 {
+		it.Urgent, it.Tier = true, TierAction
+		b.explainExternalAction(it)
+	}
+	if it.commandFYI() {
 		return // The command filter has already settled this record.
 	}
 	if !b.externalCapture || len(it.ExternalPath) == 0 || !it.open() || it.Read || it.Kind == "bot_handoff" {
@@ -204,9 +210,6 @@ func (s *Service) prepareExternalInbox(ctx context.Context, changed []*InboxItem
 		}
 		if routes.Scoped(it.ExternalPath) {
 			it.ExternalRouteOf = it.Last
-			if c := it.Connector; c != nil && c.Oncall != nil && c.Oncall.Severity == connectorwire.OncallSeverityP0 {
-				it.Urgent = true
-			}
 			if err != nil || it.Urgent || it.ownerOK() {
 				it.TriagedAt = it.Last
 				it.Tier = TierAction

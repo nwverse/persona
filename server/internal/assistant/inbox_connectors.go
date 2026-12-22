@@ -241,6 +241,8 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 				rc.index.Note(open.ID)
 				b.replaceContextKeepingMergedMembers(open, open.Context)
 				index.note(open)
+				// Capture against this move's read state. The read pass below applies its receipt.
+				open.Read = t.Read
 				b.noteReceived(open, prev, nil)
 				if t.Tier != "" {
 					b.noteTriaged(open)

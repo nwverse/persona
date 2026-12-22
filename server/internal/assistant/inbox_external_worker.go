@@ -7,39 +7,16 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/assistant/triagepace"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-const externalInboxSweepInterval = 15 * time.Second
-
 func (s *Service) externalInboxLoop(ctx context.Context) {
 	s.inbox.init()
-	tick := time.NewTicker(externalInboxSweepInterval)
-	defer tick.Stop()
-	eventExpiry := time.NewTicker(time.Hour)
-	defer eventExpiry.Stop()
-	s.pruneSystemEventPayloads(ctx)
-	for {
-		cctx, stop := context.WithTimeout(ctx, 90*time.Second)
-		if err := s.sweepExternalInbox(cctx, triagepace.Now()); err != nil && cctx.Err() == nil {
-			s.logf("inbox: external routing: %v", err)
-		}
-		stop()
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.inbox.externalWake:
-		case <-tick.C:
-		case <-eventExpiry.C:
-			s.pruneSystemEventPayloads(ctx)
-		}
-	}
+	taskapp.RunExternalInbox(ctx, s.inbox.externalWake, s.sweepExternalInbox, s.pruneSystemEventPayloads, s.logf)
 }
 
 func (s *Service) sweepExternalInbox(ctx context.Context, now time.Time) error {
@@ -54,20 +31,7 @@ func (s *Service) sweepExternalInbox(ctx context.Context, now time.Time) error {
 	if err := s.expireExternalReviews(ctx, now); err != nil {
 		return err
 	}
-	work, err := store.ReadyExternalInboxEvents(ctx, now, 1)
-	if err != nil || len(work) == 0 {
-		return err
-	}
-	lease, err := store.AcquireExternalInboxSweepLease(ctx, "external-inbox:"+randomHex(8), taskapp.ExternalInboxSweepLeaseTTL)
-	if err != nil || lease == nil {
-		return err
-	}
-	defer func() {
-		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		_ = store.ReleaseExternalInboxSweepLease(relCtx, lease)
-	}()
-	return taskapp.DispatchExternalInbox(ctx, externalDispatch{s, store}, store, &s.inbox.pace, lease, now)
+	return taskapp.SweepExternalInbox(ctx, externalDispatch{s, store}, store, &s.inbox.pace, "external-inbox:"+randomHex(8), now)
 }
 
 type externalDispatch struct {
@@ -99,54 +63,7 @@ func (h externalDispatch) RecordFYI(ctx context.Context, work w.ExternalInboxWor
 }
 
 func (h externalDispatch) Select(ctx context.Context, work w.ExternalInboxWork) (externalSelection, error) {
-	s, store := h.Service, h.store
-	if work.ManualTask != "" {
-		links, ok := taskapp.TaskLinkStore(s.store())
-		if !ok {
-			return externalSelection{}, taskapp.ErrInboxUnavailable
-		}
-		row, found, err := links.GetInboxTaskLinkState(ctx, string(work.ManualTask), taskapp.InboxLinkID(work.ManualTask, work.InboxID), string(work.InboxID))
-		if err != nil {
-			return externalSelection{}, err
-		}
-		if !found || !taskapp.TaskLinkAllowsAutomation(row) {
-			return externalSelection{}, nil
-		}
-		target := externalTarget{ID: w.ExternalTargetID(work.ManualTask), Kind: w.ExternalTargetTodo}
-		var policy w.ExternalPolicy
-		if len(work.Path) > 0 {
-			config, err := store.ExternalRoutingConfiguration(ctx, work.Path)
-			if err != nil {
-				return externalSelection{}, err
-			}
-			binding := taskapp.InboxTaskBinding(work.Path, config.Bindings, work.ManualTask)
-			effective, err := externalbindingadapt.Resolve(work.Path[0], config.Policies, binding)
-			if err != nil {
-				return externalSelection{}, err
-			}
-			policy = effective.Policy
-		}
-		cand := taskapp.NewExternalCandidate(target, "", "", "", policy, true, false, work.ReceivedAt)
-		return taskapp.NewExternalSelection(w.ExternalRef{}, []taskapp.ExternalCandidate{cand}, nil, work.ReceivedAt, false), nil
-	}
-	config, err := store.ExternalRoutingConfiguration(ctx, work.Path)
-	if err != nil {
-		return externalSelection{}, err
-	}
-	if len(config.Bindings) == 0 && len(config.Policies) == 0 && len(config.Watches) == 0 {
-		return externalSelection{}, nil
-	}
-	if work.WatchOnly {
-		return selectExternalCandidates(work, config, nil)
-	}
-	briefs, err := s.externalTargetBriefs(ctx, config)
-	if err != nil {
-		return externalSelection{}, err
-	}
-	return selectExternalCandidates(work, config, func(key externalTarget) (externalCandidateBrief, bool) {
-		brief, ok := briefs[key]
-		return brief, ok
-	})
+	return taskapp.LoadExternalSelection(ctx, work, h.store, h.Service.store(), h.externalTargetBriefs)
 }
 
 func (s *Service) externalTargetBriefs(ctx context.Context, config w.ExternalRoutingConfiguration) (map[externalTarget]externalCandidateBrief, error) {

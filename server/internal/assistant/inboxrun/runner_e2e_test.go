@@ -54,8 +54,8 @@ func (h *fakeRunHost) ApplyRound(_ context.Context, r assistantwire.InboxRound) 
 	h.rounds = append(h.rounds, r)
 	return nil
 }
-func (h *fakeRunHost) Exists(_ context.Context, source, thread, last string) (bool, error) {
-	return h.exists[ConnectorItemID(source, thread, last)], nil
+func (h *fakeRunHost) Existing(context.Context, []string) (map[string]bool, error) {
+	return h.exists, nil
 }
 
 func writeExec(t *testing.T, name, body string) string {
@@ -119,11 +119,8 @@ func TestApplyRoundDropsStaticTierForExistingMoves(t *testing.T) {
 		t.Fatal(err)
 	}
 	things := host.rounds[0].Sources[0].Things
-	if things[0].Tier != "" || things[0].Why != "" {
-		t.Fatalf("existing move must lose static tier/why, got tier=%q why=%q", things[0].Tier, things[0].Why)
-	}
-	if things[1].Tier != connectorwire.TierAction || things[1].Why != "static" {
-		t.Fatalf("new move must keep static tier/why, got tier=%q why=%q", things[1].Tier, things[1].Why)
+	if len(things) != 1 || things[0].Last != fresh.Last || things[0].Tier != connectorwire.TierAction || things[0].Why != "static" {
+		t.Fatalf("only the new move may publish with its static tier: %+v", things)
 	}
 }
 
@@ -140,14 +137,11 @@ func TestConcurrentCommandPollsFilterOnlyOneMove(t *testing.T) {
 	}
 	polls.Wait()
 	log, err := LoadAudit(t.Context(), host.kv)
-	if err != nil || len(log.Entries) != 3 || len(host.rounds) != 2 {
+	if err != nil || len(log.Entries) != 3 || len(host.rounds) != 1 {
 		t.Fatalf("duplicate script runs: %+v rounds=%d err=%v", log, len(host.rounds), err)
 	}
-	for i, round := range host.rounds {
-		things := round.Sources[0].Things
-		if len(things) != 1 || (things[0].Done == connectorwire.DoneRead) != (i == 0) || i == 1 && (things[0].Tier != "" || things[0].Why != "") {
-			t.Fatalf("poll %d replaced a prior decision: %+v", i, things)
-		}
+	if things := host.rounds[0].Sources[0].Things; len(things) != 1 || things[0].Done != connectorwire.DoneRead {
+		t.Fatalf("poll replaced a prior decision: %+v", things)
 	}
 }
 

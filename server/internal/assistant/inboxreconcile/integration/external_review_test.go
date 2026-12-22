@@ -273,3 +273,101 @@ func TestExternalHandoffCannotConcludeProtectedReviewAfterTimeout(t *testing.T) 
 		}
 	}
 }
+
+func TestExternalReviewRejectsHistoricalHandoff(t *testing.T) {
+	for _, end := range []string{"timeout", "handback"} {
+		for _, outcome := range []string{"done", "fyi"} {
+			t.Run(end+"-"+outcome, func(t *testing.T) {
+				it := externalReviewItem()
+				it.Handoffs = []assistant.InboxHandoff{{SessionID: "work", MachineID: "server"}}
+				if end == "timeout" {
+					it.ExternalReview, it.Handling, it.Tier = nil, nil, assistant.TierAction
+					it.ExternalReviewGen++
+				}
+				s, st := reviewService(t, it)
+				if end == "handback" {
+					if err := submitReview(t, s, "work", map[string]any{"item": it.ID, "kind": "conclusion", "text": "Check with owner", "outcome": "done",
+						"processing_turn": inboxreconcile.ReviewTurn(it.ExternalReview), "handback": true, "summary": "Needs confirmation"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				args := map[string]any{"item": it.ID, "kind": "conclusion", "outcome": outcome, "text": "Old conclusion", "summary": "Already resolved"}
+				if err := submitReview(t, s, "work", args); err == nil {
+					t.Fatal("a historical handoff bypassed the review")
+				}
+				got := readStoredInboxItem(t, st, it.ID)
+				if got.DoneAt != nil || got.Tier != assistant.TierAction || got.Summary == args["summary"] {
+					t.Fatalf("stale decision changed the item: %+v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestExternalReviewOwnerTakesOver(t *testing.T) {
+	for _, action := range []string{"instruct", "merge", "undo"} {
+		t.Run(action, func(t *testing.T) {
+			it := externalReviewItem()
+			other := externalReviewItem()
+			other.ID, other.UpdatedAt = "other", it.UpdatedAt.Add(-time.Second)
+			if action == "undo" {
+				it.MergedFrom = []assistant.InboxMergeRef{{ID: other.ID}}
+				other.MergedInto = it.ID
+			}
+			s, st := reviewService(t, it)
+			raw, _ := json.Marshal(other)
+			st.items[other.ID] = raw
+			items := []assistant.InboxItem{it, other}
+			switch action {
+			case "merge":
+				slotRequest(t, s, "merge", `{"items":[{"id":"request"},{"id":"other"}]}`)
+			case "undo":
+				slotRequest(t, s, "merge/undo", `{"id":"request"}`)
+			default:
+				items = items[:1]
+				slotRequest(t, s, it.ID+"/suggestion", `{"action":"instruct","text":"Let me decide"}`)
+			}
+			for _, before := range items {
+				got := readStoredInboxItem(t, st, before.ID)
+				if got.ExternalReview != nil || got.ExternalReviewGen <= before.ExternalReviewGen || action == "instruct" && got.ReplyInstruction == nil {
+					t.Fatalf("%s still holds a review or lost the instruction: %+v", before.ID, got)
+				}
+				args := map[string]any{"item": before.ID, "processing_turn": inboxreconcile.ReviewTurn(before.ExternalReview), "kind": "conclusion", "outcome": "done", "text": "Resolved", "summary": "Resolved"}
+				if err := submitReview(t, s, "work", args); err == nil {
+					t.Fatal("accepted a stale review after the owner took control")
+				}
+			}
+		})
+	}
+}
+
+func TestExternalReviewFollowReclaimedAfterRestart(t *testing.T) {
+	for _, urgent := range []bool{false, true} {
+		it := externalReviewItem()
+		it.Urgent = urgent
+		s, st := reviewService(t, it)
+		if err := submitReview(t, s, "work", map[string]any{"item": it.ID, "processing_turn": inboxreconcile.ReviewTurn(it.ExternalReview),
+			"follow": map[string]string{"who": "Reviewer", "next": "Check the release"}, "summary": "Waiting for approval"}); err != nil {
+			t.Fatal(err)
+		}
+		got := readStoredInboxItem(t, st, it.ID)
+		if got.Agent != nil || got.Follow == nil || got.Follow.CheckAt == nil || got.Handling.State != assistant.HandlingWaiting || got.Urgent != urgent {
+			t.Fatalf("unexpected waiting item: %+v", got)
+		}
+		due := time.Now().Add(-time.Second)
+		got.Follow.CheckAt = &due
+		raw, _ := json.Marshal(got)
+		st.mu.Lock()
+		st.items[it.ID] = raw
+		st.mu.Unlock()
+		h := slotHub(1)
+		h.cfg.Agent.Enabled = !urgent
+		restarted := slotService(t, h, st)
+		triggerInboxPass(t, t.Context(), restarted, 1)
+		waitUntil(t, 4*time.Second, "owner follow-up due", func() bool {
+			row := readStoredInboxItem(t, st, it.ID)
+			return row.Follow != nil && row.Follow.CheckAt == nil && row.Follow.Due && row.Handling != nil &&
+				row.Handling.State == assistant.HandlingDone && row.Tier == assistant.TierAction && row.DoneAt == nil
+		})
+	}
+}

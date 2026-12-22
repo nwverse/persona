@@ -246,6 +246,8 @@ func (b *inboxBook) applyMigrated(id string, things []connector.InboxThing, now 
 				fillMigrated(open, t)
 				b.setConnectorExternalPath(open, t)
 				rc.index.Note(open.ID)
+				// Capture against this move's read state. The read pass below applies its receipt.
+				open.Read = t.Read
 				b.noteReceived(open, prev, nil)
 				if t.Tier != "" {
 					b.noteTriaged(open)

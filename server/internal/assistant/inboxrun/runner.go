@@ -19,40 +19,73 @@ type Host interface {
 	// ApplyRound applies one inbox round through the normal collection path
 	// (dedup, persistence, deterministic rule tier).
 	ApplyRound(ctx context.Context, round assistantwire.InboxRound) error
-	// Exists reports whether the item for one source move is already in the book.
-	Exists(ctx context.Context, sourceID, thread, last string) (bool, error)
+	// Existing includes filed items that aged out of the book but remain in history.
+	Existing(ctx context.Context, ids []string) (map[string]bool, error)
 	// Logf records a diagnostic line.
 	Logf(format string, args ...any)
+}
+
+// IncludeHistory looks up all cache misses in one read. A storage failure
+// leaves the entire poll retryable without running any filter.
+func IncludeHistory(ctx context.Context, history interface {
+	DoneInboxItemsByID(context.Context, []string) ([][]byte, error)
+}, found map[string]bool) (map[string]bool, error) {
+	var missing []string
+	for id, ok := range found {
+		if !ok {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 || history == nil {
+		return found, nil
+	}
+	rows, err := history.DoneInboxItemsByID(ctx, missing)
+	if err != nil {
+		return nil, err
+	}
+	for _, raw := range rows {
+		var item struct{ ID string }
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return nil, err
+		}
+		found[item.ID] = true
+	}
+	return found, nil
 }
 
 // applyRound publishes each move once, with the script's decision already applied.
 // Repeated polls must leave the saved decision alone.
 func (r *Runner) applyRound(ctx context.Context, cfg Config, name string, things []connectorwire.InboxThing) error {
-	existed := make(map[string]bool, len(things))
+	seen := make(map[string]bool, len(things))
+	ids := make([]string, 0, len(things))
 	unique := things[:0]
 	for _, t := range things {
 		id := ConnectorItemID(SourceID, t.Thread, t.Last)
-		if _, seen := existed[id]; seen {
-			continue
+		if !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+			unique = append(unique, t)
 		}
-		found, err := r.host.Exists(ctx, SourceID, t.Thread, t.Last)
-		if err != nil {
-			return err
-		}
-		existed[id] = found
-		unique = append(unique, t)
 	}
-	things = unique
+	existed, err := r.host.Existing(ctx, ids)
+	if err != nil {
+		return err
+	}
+	things = unique[:0]
+	for i, id := range ids {
+		if !existed[id] {
+			things = append(things, unique[i])
+		}
+	}
+	if len(things) == 0 {
+		return nil
+	}
 	scripts := map[string]Script{}
 	for _, sc := range cfg.Scripts {
 		scripts[sc.ID] = sc
 	}
 	for i, it := range CollectedFromThings(things, existed, ConnectorItemID) {
 		t := &things[i]
-		if !it.New {
-			t.Tier, t.Why = "", ""
-			continue
-		}
 		if t.Oncall != nil && t.Oncall.Severity == connectorwire.OncallSeverityP0 {
 			t.Tier = connectorwire.TierAction
 			continue

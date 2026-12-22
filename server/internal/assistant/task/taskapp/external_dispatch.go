@@ -409,3 +409,54 @@ func (s *externalDispatcher) deliverExternalPlan(ctx context.Context, store Exte
 	}
 	return store.SaveExternalInboxProgress(ctx, ev.work.Key, when, plan, when.IsZero())
 }
+
+const externalInboxSweepInterval = 15 * time.Second
+
+// RunExternalInbox wakes on a committed source event or a periodic deadline.
+func RunExternalInbox(ctx context.Context, wake <-chan struct{}, sweep func(context.Context, time.Time) error,
+	prune func(context.Context), logf func(string, ...any)) {
+	tick := time.NewTicker(externalInboxSweepInterval)
+	defer tick.Stop()
+	eventExpiry := time.NewTicker(time.Hour)
+	defer eventExpiry.Stop()
+	prune(ctx)
+	for {
+		cctx, stop := context.WithTimeout(ctx, 90*time.Second)
+		if err := sweep(cctx, triagepace.Now()); err != nil && cctx.Err() == nil {
+			logf("inbox: external routing: %v", err)
+		}
+		stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+		case <-tick.C:
+		case <-eventExpiry.C:
+			prune(ctx)
+		}
+	}
+}
+
+type ExternalSweepStore interface {
+	ExternalDispatchStore
+	AcquireExternalInboxSweepLease(context.Context, string, time.Duration) (*db.ManagerBackgroundLease, error)
+	ReleaseExternalInboxSweepLease(context.Context, *db.ManagerBackgroundLease) error
+}
+
+// SweepExternalInbox takes a lease only when the outbox has ready work.
+func SweepExternalInbox(ctx context.Context, host ExternalDispatchHost, store ExternalSweepStore, pace *triagepace.Book, owner string, now time.Time) error {
+	work, err := store.ReadyExternalInboxEvents(ctx, now, 1)
+	if err != nil || len(work) == 0 {
+		return err
+	}
+	lease, err := store.AcquireExternalInboxSweepLease(ctx, owner, ExternalInboxSweepLeaseTTL)
+	if err != nil || lease == nil {
+		return err
+	}
+	defer func() {
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = store.ReleaseExternalInboxSweepLease(relCtx, lease)
+	}()
+	return DispatchExternalInbox(ctx, host, store, pace, lease, now)
+}
