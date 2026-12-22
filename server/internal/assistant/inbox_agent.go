@@ -388,7 +388,7 @@ func (b *inboxBook) releaseInboxAgent(it *InboxItem, state, reason string, now t
 // inboxAgentReleaseState identifies unfinished handling and queued work while the caller holds the inbox lock.
 func inboxAgentReleaseState(it *InboxItem) (active, pending bool) {
 	a, h := it.Agent, it.Handling
-	active = it.open() && (h != nil && (h.State == HandlingLooking || h.State == HandlingAgent) ||
+	active = it.open() && it.ExternalReview == nil && (h != nil && (h.State == HandlingLooking || h.State == HandlingAgent) ||
 		h == nil && a != nil && (a.State == AgentQueued || a.State == AgentRunning))
 	pending = a != nil && (len(a.Pending) > 0 || a.Wake || a.Back != "" || a.RetryAfter != nil || !a.DebounceUntil.IsZero() || a.DeferredAt != nil || a.WakeSlot)
 	return active, pending
@@ -651,9 +651,6 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			restoreReservation(j)
 			continue
 		}
-		if err != nil && !definiteStartError(err) {
-			s.models().RecordInboxStartUpstreamFailure(ctx, machineID, j.it.ID+":"+j.turn, err, time.Now().UTC())
-		}
 		b.lockAfterClosure(j.it)
 		a = j.it.Agent
 		// A note that asks for work while the start was on its way queued the event again (tell, no conversation yet):
@@ -796,9 +793,10 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 	if !authorized {
 		return "", "", errInboxStartAuthorization
 	}
-	sess, err := s.Start(ctx, StartParams{Text: prompt, Purpose: models.PurposeAgent, MachineID: machine, Untitled: true, Origin: OriginInbox,
-		OriginRef: it.ID})
+	startCtx, attempt := s.models().BeginInboxStart(ctx, machine)
+	sess, err := s.Start(startCtx, StartParams{Text: prompt, Purpose: models.PurposeAgent, MachineID: machine, Untitled: true, Origin: OriginInbox, OriginRef: it.ID})
 	if err != nil {
+		s.models().FinishInboxStartFailure(context.WithoutCancel(ctx), machine, it.ID+":"+turn, attempt, definiteStartError(err), err, time.Now().UTC())
 		return machine, "", err
 	}
 	// "MMDD | Inbox | the item's title" from the start, not its prompt's first line (#3264).
@@ -853,15 +851,15 @@ func tryReuseInboxChatSession(
 			sess, found, reachable := s.inboxAgentSession(ctx, m, sid)
 			v, originKnown, originIsInbox := s.settings(ctx), false, false
 			s.origins.mu.Lock()
-			if s.originsLocked(ctx) {
-				if o := s.origins.m[sid]; o != nil {
-					originKnown, originIsInbox = true, o.Origin == OriginInbox
-				}
+			if s.originsLocked(ctx) && s.origins.m[sid] != nil {
+				originKnown, originIsInbox = true, s.origins.m[sid].Origin == OriginInbox
 			}
 			s.origins.mu.Unlock()
-			unsendable := inboxreconcile.SessionUnsendable(sess) || inboxSessionDeleted(ctx, s, m, sid) || slices.Contains(v.Leaders, sid)
-			return inboxautoagent.IsHealthyReusableTwinSession(sess, found, reachable, unsendable, OriginInbox, v.Main, v.BackgroundSupervisor, s.queuedFor(sid), originKnown, originIsInbox) &&
-				s.models().InboxSessionEngineCompatible(ctx, m, sess)
+			if unsendable := inboxreconcile.SessionUnsendable(sess) || inboxSessionDeleted(ctx, s, m, sid) || slices.Contains(v.Leaders, sid); !inboxautoagent.IsHealthyReusableTwinSession(sess, found, reachable, unsendable, OriginInbox, v.Main, v.BackgroundSupervisor, s.queuedFor(sid), originKnown, originIsInbox) {
+				return false
+			}
+			compat, err := s.models().InboxSessionEngineCompatible(ctx, m, sess)
+			return err == nil && compat
 		},
 		func() (bool, bool, bool) {
 			var err error

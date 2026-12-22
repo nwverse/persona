@@ -6,7 +6,7 @@ import { compatibleEnvelope, setCompatibilityFeatures } from "./compatibility";
 // App-wide state: what the hub pushes over the WebSocket (machines, sessions, interactions), plus the assistant.
 // Views read it with useStore(selector); per-session item streams go to listeners (ChatView subscribes).
 
-import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager } from "./manager-choice";
+import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
 import { BASE } from "./base";
 import { todoReadsChanged } from "./todo-read-changes";
 import { mainConversationMachine, clearMemoryPages, discardFeedCache, feedCacheScope, readFeedCache } from "./feed-cache";
@@ -43,6 +43,22 @@ import { answersIn } from "./delegate-reads";
 import { nextLaunchExpiry, registerLaunchRowObserver, settledLaunches } from "./launch-handoff";
 import type { AgentLaunch } from "./new-agent";
 import { isClosedForHistory, isSpacesSupported, makeSessionLookup, TODO_LIST_CLOSED_LIMIT, type SessionLookup, type Todo } from "./todos";
+import {
+  mergeDomainTodoRows,
+  moduleFeatureEnabled,
+  personalItemToTodo,
+  strictClosedManagerIds,
+  taskDomainBackboneEnabled,
+  taskSummaryToTodo,
+  TASK_INCLUDE_OWNER_ROWS,
+  TASK_OWNER_ROWS_HEADER,
+  PERSONAL_TODOS_MODULE_FEATURE,
+  TASK_WORKSPACE_MODULE_FEATURE,
+} from "./todo-domain-wire";
+import { isPreHandlerRouteAbsent } from "./task-twin";
+// currentRoster/initialRosterRead are read at call time only; the managers module already imports store, and the cycle
+// is safe because neither side reads the other's binding during module evaluation.
+import { currentRoster, initialRosterRead } from "./managers";
 import { HANDOFF_TODO_LEGACY_GRACE_MS } from "./handoff-todo-sync";
 import { releaseAttachments } from "./attachment-reads";
 import { dropElicitationDraft } from "./elicitation-drafts";
@@ -921,7 +937,7 @@ const hubListeners = new Map<string, Set<HubListener>>();
 // Private UI trees retain their original JSON for strict numeric/schema validation.
 const privateStreamListeners = new Set<(raw: string) => void>();
 const uiPlacementListeners = new Set<HubListener>();
-const socketListeners = new Set<(connected: boolean) => void>();
+const socketListeners = new Set<(connected: boolean, code?: number) => void>();
 export function onPrivateUIStream(listener: (raw: string) => void) {
   privateStreamListeners.add(listener);
   return () => { privateStreamListeners.delete(listener); };
@@ -931,14 +947,15 @@ export function onUIPlacementMessage(listener: HubListener) {
   uiPlacementListeners.add(listener);
   return () => { uiPlacementListeners.delete(listener); };
 }
-export function onAppSocket(listener: (connected: boolean) => void) {
+/** Called at each hello (true) and when the socket goes down (false, with its close event's code when it closed). */
+export function onAppSocket(listener: (connected: boolean, code?: number) => void) {
   socketListeners.add(listener);
   return () => { socketListeners.delete(listener); };
 }
 let receiptOwner: string | undefined;
-function socketChanged(connected: boolean) {
+function socketChanged(connected: boolean, code?: number) {
   if (!connected) { authenticatedSocket = null; receiptOwner = undefined; }
-  socketListeners.forEach((listener) => listener(connected));
+  socketListeners.forEach((listener) => listener(connected, code));
 }
 /** A WebSocket open event or cached features cannot substitute for this connection's authenticated hello. */
 export function appSocketReady() { return authenticatedSocket !== null && authenticatedSocket === ws && socketToken === getToken() && isOpen(); }
@@ -1141,7 +1158,7 @@ export function connect() {
     const wasLive = authenticatedSocket === sock;
     ws = null;
     setCompatibilityFeatures([]);
-    socketChanged(false);
+    socketChanged(false, ev.code);
     if (ev.code === 1008 && isCompatCode(ev.reason)) {
       noteClientCompatRefusal(ev.reason);
       return;
@@ -2298,9 +2315,19 @@ type TodosListAnswer = TodoBoardRead & TodoReadMetadata & { todos: Todo[]; todo_
 let todoBoardReads: typeof import("../features/tasks/board-reads") | undefined;
 let keptTodos: { owner: string; etag: string; revision: string } | null = null;
 
-async function readTodos(dedupe = false) {
-  const owner = credentialOwner();
-  const kept = keptTodos?.owner === owner ? keptTodos : null;
+/** The normalized result every backbone reader returns; applyTodos consumes exactly this shape. */
+interface TodosRead {
+  answer: TodosListAnswer;
+  owner: string;
+  etag: string;
+  revision: string;
+  writeSeq: number;
+  notModified: boolean;
+  boardReady: boolean;
+}
+
+/** The legacy merged `/todos` backbone read, unchanged for N-1 hubs and as the single strict fallback. */
+async function readTodosLegacy(dedupe: boolean, kept: { etag: string } | null, owner: string): Promise<TodosRead> {
   let etag = "", revision = "", writeSeq = 0, notModified = false;
   const answer = await api<TodosListAnswer>("/todos", {
     query: { closed_limit: TODO_LIST_CLOSED_LIMIT, fields: "list" },
@@ -2320,11 +2347,165 @@ async function readTodos(dedupe = false) {
   return { answer, owner, etag, revision, writeSeq, notModified, boardReady };
 }
 
+interface DomainTasksPage {
+  tasks?: Parameters<typeof taskSummaryToTodo>[0][];
+  next_cursor?: string;
+}
+interface DomainPersonalPage {
+  items?: Parameters<typeof personalItemToTodo>[0][];
+}
+
+/**
+ * Strict domain backbone (#34745 / #34278, PR-W1): read the Core task domain, the Personal To-dos module and the
+ * Task Workspace board separately and fold them into the same whole-list answer `applyTodos` consumes.
+ *
+ * Module sources degrade independently: a switched-off/absent module (a non-JSON 404 or any module-route absence)
+ * simply contributes no rows/board. The Core `/tasks` read is the one load-bearing route: when it is provably absent
+ * *before a handler ran* (an N-1 hub), this makes exactly one legacy `/todos` request and returns its full envelope
+ * (board + metadata included). Any handler-level refusal or transport error is rethrown without a replay.
+ */
+async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | null, owner: string): Promise<TodosRead> {
+  let tasksRevision = "";
+  let tasksEtag = "";
+  // The Core `/tasks` validator lives in its own `tr-task-v1` ETag namespace; a legacy `t1-` tag from the merged
+  // `/todos` route must never be sent to it. Push-driven revision checks carry the current tasks revision instead.
+  const tasksHeaders: Record<string, string> = {};
+
+  const activeTasks: NonNullable<DomainTasksPage["tasks"]> = [];
+  let cursor: string | undefined;
+  // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
+  // page at 200). A safety bound keeps a pathological cursor from looping; the closed window stays bounded below.
+  // The include opt-in repeats on every cursor page: the cursor binds to the owner_rows projection.
+  for (let page = 0; page < 10; page += 1) {
+    let pageBody: DomainTasksPage;
+    let pageHonored = false;
+    try {
+      pageBody = await api<DomainTasksPage>("/tasks", {
+        query: { filter: "active", limit: "200", include: TASK_INCLUDE_OWNER_ROWS, ...(cursor ? { cursor } : {}) },
+        dedupe: page === 0 ? dedupe : false,
+        headers: tasksHeaders,
+        onResponse: (headers) => {
+          pageHonored = headers?.get(TASK_OWNER_ROWS_HEADER) === "1";
+          if (page === 0) {
+            tasksEtag = headers?.get("ETag") ?? "";
+            tasksRevision = headers?.get("X-Persona-Tasks-Revision") ?? "";
+          }
+        },
+      });
+    } catch (error) {
+      // Only the first request may trigger the single N-1 legacy fallback; a later page failure keeps the rows read.
+      if (page === 0 && isPreHandlerRouteAbsent(error)) return readTodosLegacy(dedupe, null, owner);
+      if (page === 0) throw error;
+      break;
+    }
+    // A marker-less 200 is an N-1 peer that ignored include=owner_rows: the strict projection omits standalone
+    // concerns and expired asks, so the complete legacy /todos ledger is the authoritative whole list.
+    if (!pageHonored) return readTodosLegacy(dedupe, null, owner);
+    if (Array.isArray(pageBody.tasks)) activeTasks.push(...pageBody.tasks);
+    cursor = pageBody.next_cursor;
+    if (!cursor) break;
+  }
+
+  // The bounded closed window mirrors legacy `closed_limit=20`. The merged `/tasks` cursor is a cross-manager keyset
+  // that a manager-stamped `loadOlderClosed(manager)` replay cannot use, so each owner's closed window is read directly
+  // and its own cursor seeded into `closed_cursors` (the same per-manager shape the merged `/todos` answer carries).
+  // Wait for the roster when a cold read started before it landed; row managers and the local default cover gaps.
+  if (!currentRoster()) await initialRosterRead()?.catch(() => undefined);
+  const closedCursors: Record<string, TodoClosedCursor> = {};
+  const closedTasks: Todo[] = [];
+  const managerIds = strictClosedManagerIds(
+    currentRoster(),
+    activeTasks.map((task) => task?.manager),
+    defaultManager(),
+  );
+  await Promise.all(managerIds.map(async (manager) => {
+    try {
+      const closedPage = await api<DomainTasksPage>("/tasks", {
+        // include=owner_rows keeps the closed owner-only rows and mints a cursor bound to that projection; the
+        // matching loadOlderClosed replay sends the same include (the server rejects a cursor across projections).
+        query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT, include: TASK_INCLUDE_OWNER_ROWS },
+        dedupe: false,
+        headers: stampedHeaders(manager),
+      });
+      for (const summary of Array.isArray(closedPage.tasks) ? closedPage.tasks : []) {
+        closedTasks.push(taskSummaryToTodo(summary));
+      }
+      closedCursors[manager] = closedPage.next_cursor
+        ? { next_cursor: closedPage.next_cursor, has_more: true }
+        : { next_cursor: "", has_more: false };
+    } catch {
+      // One manager's closed window must not lose the open backbone or the other managers' history. No cursor is
+      // seeded; a cursor already held in state survives the answer merge.
+    }
+  }));
+
+  const coreRows = [
+    ...activeTasks.map(taskSummaryToTodo),
+    ...closedTasks,
+  ];
+
+  // Personal domain: only when the module is advertised. An absent module degrades to no personal rows.
+  let personalRows: Todo[] = [];
+  if (moduleFeatureEnabled(state.features, PERSONAL_TODOS_MODULE_FEATURE)) {
+    try {
+      const personal = await api<DomainPersonalPage>("/modules/personal-todos/items", { dedupe });
+      personalRows = (Array.isArray(personal.items) ? personal.items : [])
+        // schedule_only items are represented by their delegated Core task row; never double-count them.
+        .filter((item) => item?.schedule_only !== true)
+        .map((item) => personalItemToTodo(item));
+    } catch (error) {
+      if (isPreHandlerRouteAbsent(error)) personalRows = [];
+      else throw error;
+    }
+  }
+
+  // Workspace board projection is the exact TodoBoardProjection shape the legacy list carried.
+  let board: TodoBoardProjection | undefined;
+  if (moduleFeatureEnabled(state.features, TASK_WORKSPACE_MODULE_FEATURE)) {
+    try {
+      board = await api<TodoBoardProjection>("/modules/task-workspace/board", { dedupe });
+    } catch (error) {
+      if (isPreHandlerRouteAbsent(error)) board = undefined;
+      else throw error;
+    }
+  }
+
+  const todos = mergeDomainTodoRows(coreRows, personalRows);
+  const answer: TodosListAnswer = {
+    todos,
+    ...(Object.keys(closedCursors).length ? { closed_cursors: closedCursors } : {}),
+    ...(board ? { board } : {}),
+  };
+  // The lazy board-read chunk still powers scoped per-manager board refresh.
+  const boardReady = !board
+    || !!(todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined));
+  return {
+    answer,
+    owner,
+    etag: tasksEtag,
+    revision: tasksRevision,
+    writeSeq: 0,
+    notModified: false,
+    boardReady,
+  };
+}
+
+async function readTodos(dedupe = false) {
+  const owner = credentialOwner();
+  const kept = keptTodos?.owner === owner ? keptTodos : null;
+  // Capability-gated strict domain cutover: hubs that advertise the Core Task contract (or the kernel profile) read
+  // the split domains; an unadvertised/N-1 hub keeps the merged legacy transport. The domain reader itself performs
+  // the one strict pre-handler fallback when the `/tasks` route is missing despite the advertisement.
+  if (taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel)) {
+    return readTodosByDomains(dedupe, kept, owner);
+  }
+  return readTodosLegacy(dedupe, kept, owner);
+}
+
 export function applyScopedTodoBoard(scopedTodoBoard: NonNullable<State["scopedTodoBoard"]>, source: TodoBoardProjection) {
   if (!state.boardsByManager && state.todoBoard === source) publishTodoCache({ scopedTodoBoard });
 }
 
-type TodosRead = Awaited<ReturnType<typeof readTodos>>;
 const todosAsked = numbered("/todos");
 const assistantAsked = numbered("/assistant");
 
@@ -2442,7 +2623,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
 
 function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boardReady }: TodosRead) {
   if (notModified) {
-    if (revision && keptTodos?.etag === etag) keptTodos.revision = revision;
+    if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
     set({ todosLoaded: true, todosSupported: true, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
     return;
   }
@@ -2617,12 +2798,21 @@ export function todosPushed() {
     }
     resetPushedTodos = m.reset;
     // Positional hooks keep their property names out of the first-screen chunk; the lazy module names the tuple.
+    // The revision token and endpoint follow the active backbone domain: the strict `/tasks` domain reuses only the
+    // Core snapshot (`X-Persona-Tasks-Revision`), while personal-side changes keep the coarse full-list refresh.
+    const domainBackbone = taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel);
     m.push([
-      () => hubHas(state.features, "todo_revision") && keptTodos?.owner === credentialOwner() ? keptTodos.revision : "",
+      () => {
+        if (!keptTodos || keptTodos.owner !== credentialOwner()) return "";
+        if (domainBackbone) return keptTodos.revision;
+        return hubHas(state.features, "todo_revision") ? keptTodos.revision : "";
+      },
       refreshTodos,
       pageInFront,
       api,
       () => todoReadsChanged("detail"),
+      () => domainBackbone ? "/tasks/revision" : "/todos/revision",
+      () => !domainBackbone,
     ]);
   });
 }
