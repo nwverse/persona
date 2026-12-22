@@ -5,7 +5,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { useHubGrouping } from "./agents-display";
 import { onCredentialChange } from "./api";
 import { storedValue } from "./compatibility";
-import { GROUPING_KEY, onGrouping, PREVIOUS_GROUPING_KEY, shownGrouping, type ShownGrouping } from "./sidebar-api";
+import { GROUPING_KEY, onGrouping, onWorkspaceTree, PREVIOUS_GROUPING_KEY, shownGrouping, workspaceTreeShown, type ShownGrouping } from "./sidebar-api";
 import { getState, useStore } from "./store";
 
 // ── whether Highlights is offered ────────────────────────
@@ -35,11 +35,13 @@ export function useHighlightsEnabled(): boolean {
 
 // ── the grouping shown ───────────────────────────────────
 
-/** The grouping shown now, following this browser's choice (setAgentGrouping), the hub's and Labs. */
+/** The grouping shown now, following this browser's choice (setAgentGrouping), a workspace opened in its tree
+ *  (setWorkspaceTree), the hub's and Labs. */
 export function useShownGrouping(): ShownGrouping {
   const highlights = useHighlightsEnabled();
   const hub = useHubGrouping();
   const [local, setLocal] = useState(() => storedValue(GROUPING_KEY));
   useEffect(() => onGrouping(setLocal), []);
-  return shownGrouping({ hub, local, previous: storedValue(PREVIOUS_GROUPING_KEY), highlights });
+  const workspaceTree = useSyncExternalStore(onWorkspaceTree, workspaceTreeShown, workspaceTreeShown);
+  return shownGrouping({ hub, local, previous: storedValue(PREVIOUS_GROUPING_KEY), highlights, workspaceTree });
 }
