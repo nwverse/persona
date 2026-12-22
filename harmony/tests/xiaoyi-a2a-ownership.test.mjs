@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  fixture, ark, sink, request, a2a, XiaoYiA2AEngine, State, runtime, profile
+  fixture, ark, sink, request, a2a, XiaoYiA2AEngine, State, runtime, profile, scopeKey, storageKey
 } from './xiaoyi-runtime-fixture.mjs';
 
 const adapter = 'xiaoyi/agent/PersonaAgentExtensionAbility';
@@ -187,6 +187,283 @@ test('Cancel during an answer revokes its reply capability and releases its conv
   assert.equal((await run(engine, turn('fresh', 'Hello', 'fresh', 'another'))).state, State.COMPLETED);
 });
 
+const questions = async f => Object.keys(JSON.parse(await f.hub.readReplay(true) || '{}'));
+function askOnMain(f) {
+  f.rows.interactions[0].session_id = 'main';
+  Object.assign(f.rows.sessions[0], { id: 'main', state: 'idle' });
+}
+
+test('the conversation is already fenced at POST, across engines, direct sends and restart', async () => {
+  const f = fixture();
+  askOnMain(f);
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const requestJson = f.hub.requestJson.bind(f.hub);
+  f.hub.requestJson = async (conn, path, ...args) => {
+    if (path.endsWith('/messages') && !f.writes().length) {
+      entered.resolve();
+      await resume.promise;
+    }
+    return requestJson(conn, path, ...args);
+  };
+  const engine = engineFor(f);
+  const initial = turn('owner', 'Hello');
+  const running = run(engine, initial);
+  await entered.promise;
+  const keys = await questions(f);
+  assert.equal(keys.length, 1);
+  assert.match(keys[0], /^[a-f0-9]{64}$/);
+  assert.equal((await run(engineFor(f), turn('second', 'Hello', 'other', 'other'))).state, State.REJECTED);
+  await assert.rejects(f.hub.sendAgentTask('Hello'), /needs_screen/);
+  await assert.rejects(f.hub.sendShareMessage('Hello'), /needs_screen/);
+  await assert.rejects(f.hub.askPersona('Hello'), /needs_screen/);
+  assert.deepEqual(f.writes(), []);
+  resume.resolve();
+  assert.equal((await running).state, State.INPUT_REQUIRED);
+  assert.deepEqual(await questions(f), keys);
+  const restarted = fixture();
+  for (const [key, value] of f.store) restarted.store.set(key, value);
+  await assert.rejects(restarted.hub.askPersona('Hello'), /needs_screen/);
+  assert.equal((await run(engine, initial, 'Cancel')).state, State.CANCELED);
+  assert.deepEqual(await questions(f), []);
+});
+
+test('two unbound dialogues racing the same target have exactly one writer', async () => {
+  const f = fixture();
+  askOnMain(f);
+  const results = await Promise.all(['left', 'right'].map(id => run(engineFor(f), turn(id, 'Hello', id, id))));
+  assert.deepEqual(results.map(r => r.state).sort(), [State.INPUT_REQUIRED, State.REJECTED]);
+  assert.equal(f.writes().length, 1);
+  assert.equal((await questions(f)).length, 1);
+});
+
+test('Cancel while final delivery awaits the lock check immediately releases the target', async () => {
+  const f = fixture();
+  askOnMain(f);
+  const bridge = new HeadlessA2ABridge(f.hub);
+  const engine = new XiaoYiA2AEngine(bridge);
+  const req = turn('owner', 'Hello');
+  const checking = Promise.withResolvers(), resume = Promise.withResolvers();
+  const ask = bridge.askPersona.bind(bridge);
+  bridge.askPersona = async (...args) => {
+    const result = await ask(...args);
+    bridge.isDeviceLocked = () => { checking.resolve(); return resume.promise; };
+    return result;
+  };
+  const running = run(engine, req);
+  await checking.promise;
+  assert.equal((await run(engine, req, 'Cancel')).state, State.CANCELED);
+  assert.deepEqual(await questions(f), []);
+  resume.resolve(false);
+  assert.ok(!(await running).parts.some(p => p.artifact.name === 'persona_input_required'));
+});
+
+test('Cancel on INPUT_REQUIRED revokes the newly transferred reply before Execute unwinds', async () => {
+  const f = fixture();
+  askOnMain(f);
+  const engine = engineFor(f);
+  const req = turn('owner', 'Hello');
+  const out = sink();
+  let cancel;
+  out.updateStatus = (_, state) => {
+    if (state === State.INPUT_REQUIRED) cancel = run(engine, req, 'Cancel');
+  };
+  await engine.handleMethod('Execute', req, out);
+  assert.equal((await cancel).state, State.CANCELED);
+  assert.deepEqual(await questions(f), []);
+  assert.equal((await run(engine, turn('owner', 'Reply', 'again'))).state, State.REJECTED);
+  assert.equal(f.writes().length, 1);
+});
+
+test('release conflicts and storage errors retry only cleanup, never the committed delivery', async () => {
+  for (const mode of ['dialogue', 'direct', 'share', 'one-shot']) {
+    const f = fixture();
+    const replace = f.hub.replaceReplay.bind(f.hub);
+    let releases = 0;
+    f.hub.replaceReplay = async (old, next, ledger) => {
+      if (ledger && next === '{}') {
+        if (++releases === 1) throw new Error('unavailable');
+        if (releases <= 10) return false;
+      }
+      return replace(old, next, ledger);
+    };
+    if (mode === 'dialogue') assert.equal((await run(engineFor(f), turn('owner', 'Hello'))).state, State.COMPLETED);
+    if (mode === 'direct') await f.hub.sendAgentTask('Hello');
+    if (mode === 'share') await f.hub.sendShareMessage('Hello');
+    if (mode === 'one-shot') await f.hub.askPersona('Hello');
+    assert.equal(f.writes().length, 1);
+    assert.deepEqual(await questions(f), []);
+  }
+});
+
+test('a repeated question renews the same claim without a release gap, even at capacity', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const f = fixture();
+  askOnMain(f);
+  const engine = engineFor(f);
+  assert.equal((await run(engine, turn('owner', 'Hello'))).state, State.INPUT_REQUIRED);
+  const [key] = await questions(f);
+  const raw = await f.hub.readReplay(true);
+  const full = JSON.parse(raw);
+  for (let i = 0; i < 63; i++) full[i.toString(16).padStart(64, '0')] = Date.now();
+  await f.hub.replaceReplay(raw, JSON.stringify(full), true);
+  t.mock.timers.tick(599999);
+  const writes = [];
+  const replace = f.hub.replaceReplay.bind(f.hub);
+  f.hub.replaceReplay = async (old, next, ledger) => {
+    if (ledger) writes.push(JSON.parse(next)[key]);
+    return replace(old, next, ledger);
+  };
+  assert.equal((await run(engine, turn('owner', 'Again', 'reply'))).state, State.INPUT_REQUIRED);
+  assert.ok(writes.length && writes.every(at => at === Date.now()));
+  t.mock.timers.tick(1);
+  await assert.rejects(f.hub.sendAgentTask('Other'), /needs_screen/);
+  f.rows.interactions = [];
+  assert.equal((await run(engine, turn('owner', 'Done', 'last'))).state, State.COMPLETED);
+  assert.deepEqual(await questions(f), []);
+});
+
+test('both reply budgets reject before askPersona and reclaim expired entries', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  for (const mode of ['ledger', 'memory']) {
+    const f = fixture();
+    const bridge = new HeadlessA2ABridge(f.hub);
+    const engine = new XiaoYiA2AEngine(bridge);
+    if (mode === 'ledger') {
+      const full = {};
+      for (let i = 0; i < 64; i++) full[i.toString(16).padStart(64, '0')] = Date.now();
+      await f.hub.replaceReplay('', JSON.stringify(full), true);
+    } else {
+      for (let i = 0; i < 64; i++) {
+        assert.equal((await run(engine, turn(`correction-${i}`, 'Add todo:'))).state, State.INPUT_REQUIRED);
+      }
+    }
+    const ask = t.mock.method(bridge, 'askPersona');
+    assert.equal((await run(engine, turn('overflow', 'Hello'))).state, State.REJECTED, mode);
+    assert.equal(ask.mock.callCount(), 0);
+    assert.deepEqual(f.writes(), []);
+    t.mock.timers.tick(600000);
+    assert.equal((await run(engine, turn('fresh', 'Hello'))).state, State.COMPLETED);
+    assert.equal(ask.mock.callCount(), 1);
+    assert.deepEqual(await questions(f), []);
+  }
+});
+
+test('legacy manager pin rejects roster drift and snapshot changes; explicit selection keeps the fence', async () => {
+  for (const mode of ['drift', 'contextless', 'root', 'snapshot', 'explicit', 'unresolved']) {
+    const f = fixture();
+    askOnMain(f);
+    select(f, { manager: '' });
+    let resolved = mode === 'unresolved' ? '' : 'personal';
+    const open = f.hub.openConnection;
+    f.hub.openConnection = async (...args) => {
+      const conn = await open(...args);
+      if (!conn.profile.manager && !args[2]) conn.profile.manager = resolved;
+      conn.scope = scopeKey({ groupId: conn.profile.id, managerId: conn.profile.manager });
+      return conn;
+    };
+    const bridge = new HeadlessA2ABridge(f.hub);
+    const validate = bridge.commandSelection.bind(bridge);
+    bridge.commandSelection = async ctx => {
+      const selection = await validate(ctx);
+      if (['drift', 'contextless', 'root'].includes(mode)) resolved = 'other';
+      if (mode === 'snapshot') select(f, profile);
+      return selection;
+    };
+    const engine = new XiaoYiA2AEngine(bridge);
+    const first = await run(engine, turn('first', mode === 'root' ? 'Log water 250' : 'Hello', 'initial', mode === 'contextless' ? '' : 'ctx'));
+    if (mode !== 'explicit') {
+      assert.equal(first.state, State.REJECTED, mode);
+      assert.deepEqual(f.calls, []);
+      continue;
+    }
+    assert.equal(first.state, State.INPUT_REQUIRED);
+    select(f, profile);
+    assert.equal((await run(engineFor(f), turn('other', 'Hello', 'second', 'another'))).state, State.REJECTED);
+    f.rows.interactions = [];
+    assert.equal((await run(engine, turn('first', 'Reply', 'reply'))).state, State.COMPLETED);
+    assert.equal(f.writes().length, 2);
+  }
+});
+
+test('identical session IDs in other resolved workspaces and different main sessions remain usable', async () => {
+  const f = fixture();
+  askOnMain(f);
+  const engine = engineFor(f);
+  assert.equal((await run(engine, turn('home', 'Hello'))).state, State.INPUT_REQUIRED);
+  f.rows.interactions = [];
+  for (const [id, changes] of [['office', { id: 'office' }], ['hub', { hubId: 'another' }], ['manager', { manager: 'team' }]]) {
+    select(f, changes);
+    assert.equal((await run(engine, turn(id, 'Hello', id, id))).state, State.COMPLETED, id);
+    assert.equal((await run(engine, turn(id + '-bound', 'Again', id + '-reply', id))).state, State.COMPLETED, id);
+  }
+  select(f, profile);
+  f.respond = path => path.endsWith('/assistant') ? { main: 'new-main', main_machine_id: 'm1' } : undefined;
+  assert.equal((await run(engine, turn('new', 'Hello', 'fresh', 'new'))).state, State.COMPLETED);
+  await assert.rejects(f.hub.sendAgentTask('Other'), /needs_screen/);
+  assert.equal((await questions(f)).length, 1);
+});
+
+test('a reply cannot move to a different persisted target', async () => {
+  const f = fixture();
+  askOnMain(f);
+  const engine = engineFor(f);
+  assert.equal((await run(engine, turn('first', 'Hello'))).state, State.INPUT_REQUIRED);
+  const bindings = JSON.parse(f.store.get(storageKey));
+  bindings.ctx.sessionId = 'other';
+  f.store.set(storageKey, JSON.stringify(bindings));
+  assert.equal((await run(engine, turn('first', 'Reply', 'next'))).state, State.REJECTED);
+  assert.equal(f.writes().length, 1);
+  assert.deepEqual(await questions(f), []);
+});
+
+test('unanswerable, withheld, failed and cancelled questions leave no capability or ledger entry', async () => {
+  for (const mode of ['contextless', 'messageless', 'progress', 'final', 'error', 'cancel-reserve', 'cancel-promote']) {
+    const f = fixture();
+    askOnMain(f);
+    const bridge = new HeadlessA2ABridge(f.hub);
+    const engine = new XiaoYiA2AEngine(bridge);
+    const req = turn('first', 'Hello');
+    if (mode === 'contextless') req.contextId = '';
+    if (mode === 'messageless') req.messageId = undefined;
+    if (mode === 'progress') {
+      // The service stays unlocked. Only the first queued progress check sees a
+      // lock; the engine must remember it even after the device unlocks again.
+      let checks = 0;
+      bridge.isDeviceLocked = async () => ++checks === 2;
+    }
+    if (mode === 'final') {
+      const ask = bridge.askPersona.bind(bridge);
+      bridge.askPersona = async (...args) => {
+        const result = await ask(...args);
+        f.locked = true;
+        return result;
+      };
+    }
+    if (mode === 'error') f.respond = path => { if (path.includes('after_seq')) throw new Error('offline'); };
+    if (mode.startsWith('cancel-')) {
+      const replace = f.hub.replaceReplay.bind(f.hub);
+      let count = 0;
+      f.hub.replaceReplay = async (old, next, ledger) => {
+        const ok = await replace(old, next, ledger);
+        if (ledger && ++count === (mode === 'cancel-reserve' ? 1 : 2)) await run(engine, req, 'Cancel');
+        return ok;
+      };
+    }
+    const out = await run(engine, req);
+    assert.notEqual(out.state, State.INPUT_REQUIRED, mode);
+    if (['contextless', 'messageless', 'progress', 'final'].includes(mode)) assert.equal(out.state, State.COMPLETED, mode);
+    if (mode === 'progress') assert.deepEqual(out.parts, []);
+    assert.ok(!out.parts.some(p => p.artifact.name === 'persona_input_required'), mode);
+    assert.deepEqual(await questions(f), [], mode);
+    assert.equal((await run(engine, req, 'Cancel')).state, State.REJECTED, mode);
+    assert.equal(f.writes().length, mode === 'cancel-reserve' ? 0 : 1, mode);
+    f.locked = false;
+    f.respond = undefined;
+    f.rows.interactions = [];
+    assert.equal((await run(engineFor(f), turn('fresh', 'Hello', 'fresh', 'other'))).state, State.COMPLETED, mode);
+  }
+});
+
 test('invalid amounts and empty prompts accept typed corrections, never new command dispatch', async () => {
   for (const [initial, correction, field, expected] of [
     ['Add todo:', 'log water', 'title', 'log water'], ['Send to agent: on Computer:', 'add todo: walk', 'text', 'add todo: walk'],
@@ -267,7 +544,7 @@ test('PerceptionSuggest avoids locked Hub I/O and never exposes pairing state af
   }
 });
 
-test('outer security fields veto nested inline approvals; nested status wins with outer fallback', async () => {
+test('outer security fields veto nested inline approvals; either terminal status closes the interaction', async () => {
   for (const [key, value] of Object.entries({ outward_write: true, message_preview: 'outbound', decision_class: 'money',
     tool_name: 'Write', tool_input: { command: 'change' }, plan_then: 'bypassPermissions', fields: [{ optional: false }],
     sender_options: [{ id: 'a' }], editable_text: '', lint_report: { hard_blocks: ['blocked'] } })) {
@@ -278,11 +555,13 @@ test('outer security fields veto nested inline approvals; nested status wins wit
     assert.equal((await f.hub.approveFirstPending()).needsScreen, true, key);
     assert.deepEqual(f.writes(), []);
   }
-  for (const [inner, outer] of [['closed', 'open'], [undefined, 'closed']]) {
+  for (const [inner, outer] of [['closed', 'open'], ['open', 'closed'], ['pending', 'resolved'], ['dismissed', 'pending'], [undefined, 'closed']]) {
     const f = fixture();
     f.rows.interactions = [{ status: outer, interaction: { ...f.rows.interactions[0], status: inner } }];
     await assert.rejects(f.hub.approveFirstPending(), /nothing_pending/);
     assert.deepEqual(f.writes(), []);
+    f.rows.interactions[0].interaction.session_id = 'main';
+    assert.equal((await f.hub.askPersona('Hello')).askUserPrompt, '');
   }
 });
 

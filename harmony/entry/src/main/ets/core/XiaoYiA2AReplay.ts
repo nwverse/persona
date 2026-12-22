@@ -1,6 +1,7 @@
 import { sha256Hex } from './DraftSha256.ts';
 
 export const MAX_ACCEPTED_TASKS: number = 8192;
+export const MAX_PENDING_REPLIES: number = 64;
 export const REPLY_WINDOW_MS: number = 10 * 60 * 1000;
 export const REPLAY_WINDOW_MS: number = 24 * 60 * 60 * 1000;
 
@@ -24,38 +25,66 @@ export async function reserveA2AMutation(store: A2AReplayStore, taskId: string, 
   reply: boolean): Promise<boolean> {
   const task = sha256Hex('task:' + taskId);
   const message = messageId ? sha256Hex('message:' + messageId) : '';
-  return updateLedger(store, false, (live: Record<string, number>, now: number): boolean => {
+  return updateLedger(store, false, (live: Record<string, number>, now: number): Record<string, number> | undefined => {
     const count = Object.keys(live).length;
-    if ((!reply && live[task] !== undefined) || (message && live[message] !== undefined)) return false;
-    if (count + (live[task] === undefined ? 1 : 0) + (message ? 1 : 0) > MAX_ACCEPTED_TASKS * 2) return false;
+    if ((!reply && live[task] !== undefined) || (message && live[message] !== undefined)) return undefined;
+    if (count + (live[task] === undefined ? 1 : 0) + (message ? 1 : 0) > MAX_ACCEPTED_TASKS * 2) return undefined;
     live[task] = now;
     if (message) live[message] = now;
-    return true;
+    return live;
   });
 }
 
-export function conversationKey(selection: string, machine: string, session: string): string {
-  return sha256Hex(JSON.stringify([selection, machine, session]));
+export function conversationKey(scope: string, machine: string, session: string): string {
+  return sha256Hex(JSON.stringify([scope, machine, session]));
 }
 
 // Persist only the target digest and timestamp, not the question or a reusable
 // reply capability. After a restart the old turn is fenced until its expiry.
-export async function questionAvailable(store: A2AReplayStore, key: string, issuedAt?: number): Promise<boolean> {
-  const live = liveEntries(await store.readReplay(true), Date.now(), REPLY_WINDOW_MS);
-  return live[key] === issuedAt;
+export interface QuestionClaim {
+  key: string;
+  issuedAt: number;
 }
 
-export async function setQuestion(store: A2AReplayStore, key: string, issuedAt: number, release: boolean): Promise<boolean> {
-  return updateLedger(store, true, (live: Record<string, number>): boolean => {
-    if (release) {
-      if (live[key] !== issuedAt) return false;
-      delete live[key];
-    } else {
-      if (live[key] !== undefined || Object.keys(live).length >= 64) return false;
-      live[key] = issuedAt;
-    }
-    return true;
+// Fast rejection before resolving (possibly creating) a main conversation.
+// The compare-and-swap below remains authoritative if another engine races us.
+export async function hasQuestionCapacity(store: A2AReplayStore): Promise<boolean> {
+  const live = liveEntries(await store.readReplay(true), Date.now(), REPLY_WINDOW_MS);
+  return Object.keys(live).length < MAX_PENDING_REPLIES;
+}
+
+export async function reserveQuestion(store: A2AReplayStore, key: string,
+  previous?: QuestionClaim): Promise<QuestionClaim> {
+  const claim: QuestionClaim = { key: key, issuedAt: Date.now() };
+  const reserved = await updateLedger(store, true, (live: Record<string, number>, now: number): Record<string, number> | undefined => {
+    // Renew an owned slot in place. Never drop the fence between questions.
+    if (previous && previous.key !== key) return undefined;
+    if (live[key] !== previous?.issuedAt || (!previous && Object.keys(live).length >= MAX_PENDING_REPLIES)) return undefined;
+    claim.issuedAt = now;
+    live[key] = now;
+    return live;
   });
+  if (!reserved) throw new Error('xiaoyi_needs_screen');
+  return claim;
+}
+
+export async function releaseQuestion(store: A2AReplayStore, claim: QuestionClaim): Promise<void> {
+  const remove = (live: Record<string, number>): Record<string, number> | undefined => {
+    if (live[claim.key] !== claim.issuedAt) return undefined;
+    const remaining: Record<string, number> = {};
+    for (const key of Object.keys(live)) {
+      if (key !== claim.key) remaining[key] = live[key];
+    }
+    return remaining;
+  };
+  // Only retry the conditional cleanup, never turn a committed send into a
+  // retryable failure. If storage stays down, the persisted fence expires.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await updateLedger(store, true, remove, MAX_PENDING_REPLIES + 1);
+      return;
+    } catch (_) {}
+  }
 }
 
 function liveEntries(raw: string, now: number, ttl: number): Record<string, number> {
@@ -71,13 +100,15 @@ function liveEntries(raw: string, now: number, ttl: number): Record<string, numb
 }
 
 async function updateLedger(store: A2AReplayStore, questions: boolean,
-  change: (live: Record<string, number>, now: number) => boolean): Promise<boolean> {
-  for (let attempt = 0; attempt < 8; attempt++) {
+  change: (live: Record<string, number>, now: number) => Record<string, number> | undefined,
+  attempts: number = 8): Promise<boolean> {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     const previous = await store.readReplay(questions);
     const now = Date.now();
     const live = liveEntries(previous, now, questions ? REPLY_WINDOW_MS : REPLAY_WINDOW_MS);
-    if (!change(live, now)) return false;
-    if (await store.replaceReplay(previous, JSON.stringify(live), questions)) return true;
+    const next = change(live, now);
+    if (!next) return false;
+    if (await store.replaceReplay(previous, JSON.stringify(next), questions)) return true;
   }
   return false;
 }

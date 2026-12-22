@@ -49,6 +49,7 @@ import {
   formatStatusSummary,
   formatWatchesSummary,
   hasSensitiveXiaoYiText,
+  isInteractionClosed,
   isRecordingModuleAllowed,
   parseStoredHubModules,
   planXiaoYiVoiceCapture,
@@ -68,8 +69,9 @@ import {
 } from '../core/XiaoYiActions';
 import { approvalImpact } from '../core/ApprovalExplanation';
 import { evaluateInteractiveApprovalSafety } from '../core/XiaoYiInteractiveCardState';
-import type { A2AOperation } from '../core/XiaoYiA2AEngine';
-import type { A2AReplayStore } from '../core/XiaoYiA2AReplay';
+import type { A2AOperation, A2ASelection } from '../core/XiaoYiA2AEngine';
+import type { A2AReplayStore, QuestionClaim } from '../core/XiaoYiA2AReplay';
+import { conversationKey, releaseQuestion, reserveQuestion } from '../core/XiaoYiA2AReplay';
 import { validA2AId } from '../core/XiaoYiIntentCatalog';
 import { XiaoYiRoute, buildXiaoYiRouteUri, createXiaoYiRoute, sanitizeHttpUrl } from '../core/XiaoYiRoutes';
 import { loadAgentSetups, RecentAgentSetup } from '../models/AgentLaunchChoices';
@@ -463,6 +465,7 @@ function decodeInteractions(rows: Record<string, Object>[]): XiaoYiInteraction[]
     const id = Wire.text(data, 'id', Wire.text(row, 'id'));
     const kind = Wire.text(data, 'kind', Wire.text(row, 'kind'));
     const sources = data === row ? [data] : [data, row];
+    const outerStatus = Wire.text(row, 'status', 'open');
     const hasRequiredFields = sources.some((source: Record<string, Object>): boolean =>
       Wire.rows(source, 'fields').some((f: Record<string, Object>): boolean => !Wire.bool(f, 'optional')));
     const hasSenderOptions = sources.some((source: Record<string, Object>): boolean => Wire.rows(source, 'sender_options').length > 0);
@@ -475,7 +478,7 @@ function decodeInteractions(rows: Record<string, Object>[]): XiaoYiInteraction[]
       machineId: Wire.text(data, 'machine_id', Wire.text(row, 'machine_id')),
       sessionId: Wire.text(data, 'session_id', Wire.text(row, 'session_id')),
       kind: kind,
-      status: Wire.text(data, 'status', Wire.text(row, 'status', 'open')),
+      status: isInteractionClosed(outerStatus) ? outerStatus : Wire.text(data, 'status', outerStatus),
       summary: Wire.text(data, 'summary', Wire.text(data, 'plan', Wire.text(data, 'prompt', Wire.text(data, 'question')))),
       toolName: Wire.text(data, 'tool_name'),
       createdAt: Wire.text(data, 'created_at', Wire.text(row, 'created_at')),
@@ -617,29 +620,48 @@ export class HeadlessHubService implements A2AReplayStore {
     return selected;
   }
 
-  async commandSelection(contextId: string): Promise<string> {
-    const profile = await this.loadActiveProfile();
-    if (contextId) {
-      let scope = scopeKey({ groupId: profile.id, managerId: profile.manager });
-      if (!profile.manager) {
-        const conn = await this.openConnection(profile.id, profile.manager);
-        scope = conn.scope;
-        conn.transport.close();
+  private workspace(profile: HubProfile, manager: string = profile.manager): string {
+    return JSON.stringify([profile.id, profile.hubId, manager]);
+  }
+
+  private async resolveManager(profile: HubProfile, operation?: A2AOperation): Promise<string> {
+    this.checkSelection(profile, operation);
+    if (profile.manager) return profile.manager;
+    const conn = await this.openConnection(profile.id, profile.manager);
+    try {
+      this.checkOperation(conn, operation);
+      if (!conn.profile.manager || this.workspace(conn.profile, conn.selectedManager) !== this.workspace(profile)) {
+        throw new HeadlessHubFailure('xiaoyi_needs_screen');
       }
+      return conn.profile.manager;
+    } finally {
+      conn.transport.close();
+    }
+  }
+
+  async commandSelection(contextId: string): Promise<A2ASelection> {
+    const profile = await this.loadActiveProfile();
+    const snapshot = this.workspace(profile);
+    const manager = await this.resolveManager(profile);
+    if (contextId) {
+      const scope = scopeKey({ groupId: profile.id, managerId: manager });
       const owner = this.contextOwners.get(contextId);
       if (owner && owner !== scope) throw new HeadlessHubFailure('xiaoyi_needs_screen');
       const binding = await this.readContext(contextId, scope);
       if (owner && !binding) throw new HeadlessHubFailure('xiaoyi_needs_screen');
     }
-    return JSON.stringify([profile.id, profile.hubId, profile.manager]);
+    return { snapshot: snapshot, scope: this.workspace(profile, manager) };
   }
 
   private checkOperation(conn: ActiveHubConnection, operation?: A2AOperation): void {
     this.checkSelection(conn.profile, operation, conn.selectedManager);
+    if (operation && operation.selection.scope !== this.workspace(conn.profile)) {
+      throw new HeadlessHubFailure('xiaoyi_needs_screen');
+    }
   }
 
   private checkSelection(profile: HubProfile, operation?: A2AOperation, manager: string = profile.manager): void {
-    if (operation && operation.selection !== JSON.stringify([profile.id, profile.hubId, manager])) {
+    if (operation && operation.selection.snapshot !== this.workspace(profile, manager)) {
       throw new HeadlessHubFailure('xiaoyi_needs_screen');
     }
   }
@@ -652,6 +674,7 @@ export class HeadlessHubService implements A2AReplayStore {
     if (route.dest !== 'session' && profile.manager) return;
     const conn = await this.openConnection(profile.id, profile.manager);
     try {
+      this.checkOperation(conn, operation);
       route.manager = conn.profile.manager;
       if (route.dest !== 'session') return;
       const response = await this.requestJson(conn, '/api/v1/sessions');
@@ -987,8 +1010,10 @@ export class HeadlessHubService implements A2AReplayStore {
       (contextId && (options?.conversationId || options?.machineId))) throw new HeadlessHubFailure('xiaoyi_needs_screen');
     const text = question.trim();
     const conn = await this.openConnection();
+    let localClaim: QuestionClaim | undefined = undefined;
     try {
       this.checkOperation(conn, options?.operation);
+      if (!conn.profile.manager) throw new HeadlessHubFailure('xiaoyi_needs_screen');
       conn.isCancelled = options?.isCancelled;
       if (conn.isCancelled?.()) throw new HeadlessHubFailure('xiaoyi_cancelled');
       const previousOwner = this.contextOwners.get(contextId);
@@ -1004,7 +1029,10 @@ export class HeadlessHubService implements A2AReplayStore {
       }
       if (!validXiaoYiId(machineId) || !validXiaoYiId(sessionId)) throw new HeadlessHubFailure('xiaoyi_needs_screen');
 
-      if (options?.operation && !await options.operation.allowsTarget(machineId, sessionId)) throw new HeadlessHubFailure('xiaoyi_needs_screen');
+      // A2A keeps ownership through polling and any follow-up. One-shot intents
+      // have no reply channel and release their own claim on every exit.
+      if (options?.operation) await options.operation.reserveTarget(machineId, sessionId);
+      else localClaim = await reserveQuestion(this, conversationKey(this.workspace(conn.profile), machineId, sessionId));
 
       // Never retry a stale conversation on main, nor replay old replies after a failed baseline read.
       const sessionPath = '/api/v1/sessions/' + segment(machineId) + '/' + segment(sessionId);
@@ -1065,7 +1093,7 @@ export class HeadlessHubService implements A2AReplayStore {
           const inters = decodeInteractions(Wire.rows(interRes, 'interactions'));
           const pendingAsk = inters.find((item: XiaoYiInteraction): boolean =>
             item.machineId === machineId && item.sessionId === sessionId &&
-            (item.status === 'open' || item.status === 'pending' || !item.status) &&
+            !isInteractionClosed(item.status) &&
             (item.kind === 'question' || item.kind === 'permission' || item.kind === 'plan')
           );
           if (pendingAsk) {
@@ -1111,6 +1139,7 @@ export class HeadlessHubService implements A2AReplayStore {
       };
     } finally {
       conn.transport.close();
+      if (localClaim) await releaseQuestion(this, localClaim);
     }
   }
 
@@ -1134,6 +1163,18 @@ export class HeadlessHubService implements A2AReplayStore {
       await this.interruptSessionWithConn(conn, machineId, sessionId);
     } finally {
       conn.transport.close();
+    }
+  }
+
+  private async postDirectMessage(conn: ActiveHubConnection, machine: string, session: string,
+    text: string, opId: string): Promise<void> {
+    if (!conn.profile.manager) throw new HeadlessHubFailure('xiaoyi_needs_screen');
+    const claim = await reserveQuestion(this, conversationKey(this.workspace(conn.profile), machine, session));
+    try {
+      await this.requestJson(conn, '/api/v1/sessions/' + segment(machine) + '/' + segment(session) + '/messages',
+        'POST', Wire.payload(['text', 'client_msg_id'], [text, opId]), opId);
+    } finally {
+      await releaseQuestion(this, claim);
     }
   }
 
@@ -1202,16 +1243,9 @@ export class HeadlessHubService implements A2AReplayStore {
         throw new HeadlessHubFailure(pickedSession.errorCode, conn.host, pickedSession.target || machine.name);
       }
       const session = pickedSession.session;
-      if (operation && !await operation.allowsTarget(machine.id, session.id)) throw new HeadlessHubFailure('xiaoyi_needs_screen');
       if (choiceScope && sessionName && session.id !== sessionName) throw new HeadlessHubFailure('xiaoyi_needs_screen');
       try {
-        await this.requestJson(
-          conn,
-          '/api/v1/sessions/' + segment(machine.id) + '/' + segment(session.id) + '/messages',
-          'POST',
-          Wire.payload(['text', 'client_msg_id'], [cleanPrompt, opId]),
-          opId
-        );
+        await this.postDirectMessage(conn, machine.id, session.id, cleanPrompt, opId);
       } catch (error) {
         if (error instanceof HeadlessHubFailure && error.code === 'xiaoyi_hub_update_required') {
           throw new HeadlessHubFailure('xiaoyi_no_live_session', conn.host, session.title || session.id);
@@ -1261,13 +1295,7 @@ export class HeadlessHubService implements A2AReplayStore {
         throw new HeadlessHubFailure('xiaoyi_no_live_session', conn.host);
       }
       const opId = (clientMsgId || '').trim() || util.generateRandomUUID().toLowerCase();
-      await this.requestJson(
-        conn,
-        '/api/v1/sessions/' + segment(targetMachine) + '/' + segment(targetSession) + '/messages',
-        'POST',
-        Wire.payload(['text', 'client_msg_id'], [cleanText, opId]),
-        opId
-      );
+      await this.postDirectMessage(conn, targetMachine, targetSession, cleanText, opId);
       return {
         machineId: targetMachine,
         machineName: targetMachine,
@@ -1432,7 +1460,10 @@ export class HeadlessHubService implements A2AReplayStore {
     // Health intake always runs on the default manager (`managerOverride: ''`).
     const conn = await this.openConnection('', '', true);
     try {
-      if (operation) this.checkOperation(conn, operation);
+      this.checkSelection(conn.profile, operation, conn.selectedManager);
+      // Root routing intentionally clears the manager. For a legacy selection,
+      // revalidate the roster separately rather than comparing against root.
+      if (operation && !conn.selectedManager) await this.resolveManager(conn.profile, operation);
       conn.isCancelled = isCancelled;
       const state = await this.requestJson(conn, intakeRoute + HEALTH_QUERY);
       if (Wire.has(state, 'items')) {
@@ -2063,8 +2094,8 @@ export class HeadlessHubService implements A2AReplayStore {
       throw new HeadlessHubFailure('xiaoyi_cancelled');
     }
     const profile = await this.loadActiveProfile();
-    if (operation) this.checkSelection(profile, operation);
-    const plan = planXiaoYiVoiceCapture(content, target, notes, false, profile.id, profile.manager);
+    const manager = operation ? await this.resolveManager(profile, operation) : profile.manager;
+    const plan = planXiaoYiVoiceCapture(content, target, notes, false, profile.id, manager);
     if (!plan.ok) {
       throw new HeadlessHubFailure(plan.errorCode || 'xy2_capture_empty');
     }

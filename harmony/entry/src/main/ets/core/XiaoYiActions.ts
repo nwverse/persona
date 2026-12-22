@@ -308,7 +308,7 @@ function parseTimestampMs(raw: string): number {
   return frac ? ms + Number('0.' + frac[1]) : ms;
 }
 
-function isInteractionClosed(status: string): boolean {
+export function isInteractionClosed(status: string): boolean {
   const s = (status || '').toLowerCase();
   return s !== '' && s !== 'open' && s !== 'pending';
 }

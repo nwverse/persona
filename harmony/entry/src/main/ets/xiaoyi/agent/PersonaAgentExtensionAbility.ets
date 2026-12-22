@@ -20,6 +20,7 @@ import {
   A2AOperation,
   A2APart,
   A2ARequestSnapshot,
+  A2ASelection,
   A2ASendTaskResult,
   A2ATaskSink,
   A2ATaskState,
@@ -95,7 +96,7 @@ class HeadlessA2ABridge implements A2AHubBridge {
     this.replayStore = hub;
   }
 
-  commandSelection(contextId: string): Promise<string> {
+  commandSelection(contextId: string): Promise<A2ASelection> {
     return this.hub.commandSelection(contextId);
   }
 

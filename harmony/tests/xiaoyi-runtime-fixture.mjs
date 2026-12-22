@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import * as replay from '../entry/src/main/ets/core/XiaoYiA2AReplay.ts';
 import * as actions from '../entry/src/main/ets/core/XiaoYiActions.ts';
 import * as catalog from '../entry/src/main/ets/core/XiaoYiIntentCatalog.ts';
 import * as routes from '../entry/src/main/ets/core/XiaoYiRoutes.ts';
@@ -49,7 +50,7 @@ class HubTransport {
   close() {}
 }
 const service = ark('xiaoyi/HeadlessHubService', 'HeadlessHubService, HeadlessHubFailure', {
-  ...actions, ...catalog, ...meetings, ...watches, ...routes, ...compat, Wire, HubProfile,
+  ...replay, ...actions, ...catalog, ...meetings, ...watches, ...routes, ...compat, Wire, HubProfile,
   intakeAmount, intakeRoute, screenLock, HttpFailure, HubTransport, EndpointConfig: class {}, scopeKey, approvalImpact, evaluateInteractiveApprovalSafety,
   util: { generateRandomUUID: () => 'op-1' }, LocalStore: class {}, CredentialVault: class {},
   loadAgentSetups: JSON.parse, setTimeout: (fn) => setTimeout(fn, 0)
