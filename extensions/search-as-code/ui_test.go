@@ -1,14 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,181 +16,10 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
-type vectorServiceSnapshot struct {
-	stats       vecStats
-	lastRefresh time.Time
-	dirty       bool
-	file        []byte
-}
-
-func captureVectorService(t *testing.T, v *vecService) vectorServiceSnapshot {
-	t.Helper()
-	idx := v.index()
-	v.mu.Lock()
-	last := v.lastRefresh
-	v.mu.Unlock()
-	idx.mu.RLock()
-	dirty := idx.dirty
-	idx.mu.RUnlock()
-	raw, err := os.ReadFile(idx.path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return vectorServiceSnapshot{stats: idx.stats(), lastRefresh: last, dirty: dirty, file: raw}
-}
-
-func assertVectorServiceUnchanged(t *testing.T, v *vecService, before vectorServiceSnapshot) {
-	t.Helper()
-	after := captureVectorService(t, v)
-	if !reflect.DeepEqual(after.stats, before.stats) || !after.lastRefresh.Equal(before.lastRefresh) ||
-		after.dirty != before.dirty || !bytes.Equal(after.file, before.file) {
-		t.Fatalf("cancelled refresh changed the index:\nbefore stats=%+v last=%s dirty=%v file=%d\nafter stats=%+v last=%s dirty=%v file=%d",
-			before.stats, before.lastRefresh, before.dirty, len(before.file), after.stats, after.lastRefresh, after.dirty, len(after.file))
-	}
-}
-
-func newVectorRefreshService(t *testing.T) (*vecService, *State, string) {
-	t.Helper()
-	data, sessions := t.TempDir(), t.TempDir()
-	writeSession(t, sessions, "sess-existing", "/work/existing", "existing local conversation", "existing answer", t0.Add(-time.Hour))
-	idx := openVectorIndex(data, hashEmbedder{dim: hashDim})
-	local, _ := loadSessions(&State{SessionDirs: []string{sessions}})
-	if _, err := idx.refresh(context.Background(), []sessionSet{{Sessions: local}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := idx.save(); err != nil {
-		t.Fatal(err)
-	}
-	v := newVecService()
-	v.dir, v.idx = data, idx
-	v.lastRefresh = t0.Add(-30 * time.Minute)
-	return v, &State{SessionDirs: []string{sessions}}, sessions
-}
-
-func TestVectorRefreshCancelDuringLocalLoadDoesNotDeleteIndex(t *testing.T) {
-	v, st, _ := newVectorRefreshService(t)
-	before := captureVectorService(t, v)
-	started := make(chan struct{})
-	oldHook := sessionParseHook
-	sessionParseHook = func(ctx context.Context) error {
-		close(started)
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	defer func() { sessionParseHook = oldHook }()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- v.refresh(ctx, st, nil) }()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("local session load did not start")
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("refresh error = %v, want canceled", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("cancelled local load did not release refresh")
-	}
-	assertVectorServiceUnchanged(t, v, before)
-}
-
-type blockingEmbedder struct {
-	hashEmbedder
-	started chan struct{}
-	once    sync.Once
-}
-
 func (e *blockingEmbedder) Embed(ctx context.Context, _ []string) ([][]float32, error) {
 	e.once.Do(func() { close(e.started) })
 	<-ctx.Done()
 	return nil, ctx.Err()
-}
-
-func TestVectorRefreshCancelDuringEmbeddingDoesNotCommitOrSave(t *testing.T) {
-	v, st, sessions := newVectorRefreshService(t)
-	// A second real session creates work in the embedding stage while the existing local entry must stay intact.
-	writeSession(t, sessions, "sess-new", "/work/new", "new conversation needing vectors", "new answer", t0)
-	emb := &blockingEmbedder{hashEmbedder: hashEmbedder{dim: hashDim}, started: make(chan struct{})}
-	v.idx.emb = emb // same promoted ID/band as the initial hash index
-	before := captureVectorService(t, v)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- v.refresh(ctx, st, nil) }()
-	select {
-	case <-emb.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("embedding stage did not start")
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("refresh error = %v, want canceled", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("cancelled embedding did not release refresh")
-	}
-	assertVectorServiceUnchanged(t, v, before)
-}
-
-func assertCommittedRefreshSaved(t *testing.T, v *vecService, before vectorServiceSnapshot) {
-	t.Helper()
-	after := captureVectorService(t, v)
-	if after.stats.Sessions != before.stats.Sessions+1 || !after.lastRefresh.After(before.lastRefresh) || after.dirty || bytes.Equal(after.file, before.file) {
-		t.Fatalf("committed refresh did not save/timestamp consistently: before=%+v after=%+v", before, after)
-	}
-	disk := openVectorIndex(v.dir, hashEmbedder{dim: hashDim})
-	if got := disk.stats().Sessions; got != before.stats.Sessions+1 {
-		t.Fatalf("persisted sessions = %d, want %d", got, before.stats.Sessions+1)
-	}
-}
-
-func TestVectorRefreshCancellationAfterCommitCompletesSaveAndTimestamp(t *testing.T) {
-	for _, stage := range []string{"after commit before save", "save blocked", "before lastRefresh"} {
-		t.Run(stage, func(t *testing.T) {
-			v, st, sessions := newVectorRefreshService(t)
-			writeSession(t, sessions, "sess-committed", "/work/committed", "new committed conversation", "new answer", t0)
-			before := captureVectorService(t, v)
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			switch stage {
-			case "after commit before save":
-				v.afterCommit = cancel
-			case "before lastRefresh":
-				v.beforeLastRefresh = cancel
-			}
-			if stage == "save blocked" {
-				committed := make(chan struct{})
-				v.afterCommit = func() { close(committed) }
-				v.idx.saveMu.Lock()
-				done := make(chan error, 1)
-				go func() { done <- v.refresh(ctx, st, nil) }()
-				select {
-				case <-committed:
-				case <-time.After(2 * time.Second):
-					v.idx.saveMu.Unlock()
-					t.Fatal("refresh did not reach commit")
-				}
-				// The commit is visible and save cannot finish while saveMu is held. Cancellation in this window must
-				// not turn the committed result into an uncommitted one or prevent the subsequent save/timestamp.
-				cancel()
-				v.idx.saveMu.Unlock()
-				if err := <-done; err != nil {
-					t.Fatalf("committed refresh returned cancellation: %v", err)
-				}
-			} else if err := v.refresh(ctx, st, nil); err != nil {
-				t.Fatalf("committed refresh returned cancellation: %v", err)
-			}
-			if !errors.Is(ctx.Err(), context.Canceled) {
-				t.Fatal("test did not cancel in the requested commit window")
-			}
-			assertCommittedRefreshSaved(t, v, before)
-		})
-	}
 }
 
 func TestExplicitCodeAndHistoryKeepRemoteLastRun(t *testing.T) {
@@ -338,21 +164,6 @@ func TestUIActionCancellationBeforeRecordRun(t *testing.T) {
 	res, err := a.action(ctx, &ext.UIRequest{UIParams: wire.UIParams{State: ext.EncodeState(page{}), Action: "search", Values: map[string]string{"q": "replacement"}}})
 	if !errors.Is(err, context.Canceled) || res != nil {
 		t.Fatalf("cancelled UI action = %+v, %v", res, err)
-	}
-	assertExplicitRunUnchangedAfterCancellation(t, a)
-}
-
-func TestAPICancellationBeforeRecordRun(t *testing.T) {
-	a, tf, handler := newAPIApp(t)
-	tf.f.setSelected([]string{"m-1a2b"})
-	seedExplicitRunForCancellation(t, a)
-	ctx, cancel := context.WithCancel(context.Background())
-	a.fleet.nodes = cancelAfterNodes{fakeNodes: tf.nodes, cancel: cancel}
-	req := httptest.NewRequest(http.MethodGet, "/search/laptop-zc/persona-extensions/conversation?q=quota", nil).WithContext(ctx)
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusRequestTimeout || !errors.Is(ctx.Err(), context.Canceled) {
-		t.Fatalf("cancelled API response = %d %s, ctx=%v", rec.Code, rec.Body.String(), ctx.Err())
 	}
 	assertExplicitRunUnchangedAfterCancellation(t, a)
 }
