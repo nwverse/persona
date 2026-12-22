@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -33,7 +34,14 @@ func newSessionBridgeHarness(t *testing.T) *sessionBridgeHarness {
 	t.Helper()
 	svc := meetingsessionapp.NewService(nil)
 	adapter := meetingsessionapp.NewPortAdapter(svc, nil)
-	path := filepath.Join(t.TempDir(), "session.sock")
+	// A unix socket path holds at most 108 bytes; t.TempDir() adds the full subtest name and the runner's temp
+	// number. Keep the harness socket path short.
+	dir, err := os.MkdirTemp("", "sbr-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "s.sock")
 	b, err := startSessionBridge(path, adapter, nil, "recording")
 	if err != nil {
 		t.Fatal(err)
@@ -352,7 +360,7 @@ func TestSessionBridgeConcurrentMarksSameSessionKeepBothHandles(t *testing.T) {
 		firstStarted:         make(chan struct{}),
 		releaseFirst:         make(chan struct{}),
 	}
-	path := filepath.Join(t.TempDir(), "session.sock")
+	path := filepath.Join(shortTempDir(t), "session.sock")
 	b, err := startSessionBridge(path, backend, nil, "recording")
 	if err != nil {
 		t.Fatal(err)
@@ -460,7 +468,7 @@ func (b failingJustMeBackend) SessionJustMeMarkE(string, string) (func(), error)
 }
 
 func TestSessionBridgeJustMeMarkFailureIsNotAcked(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "session.sock")
+	path := filepath.Join(shortTempDir(t), "session.sock")
 	backend := failingJustMeBackend{err: errors.New("settings unavailable")}
 	b, err := startSessionBridge(path, backend, nil, "recording")
 	if err != nil {
@@ -483,7 +491,7 @@ func TestSessionBridgeJustMeMarkFailureIsNotAcked(t *testing.T) {
 func TestSessionBridgeConsumersFailClosed(t *testing.T) {
 	svc := meetingsessionapp.NewService(nil)
 	adapter := meetingsessionapp.NewPortAdapter(svc, nil)
-	path := filepath.Join(t.TempDir(), "session.sock")
+	path := filepath.Join(shortTempDir(t), "session.sock")
 	b, err := startSessionBridge(path, adapter, nil)
 	if err != nil {
 		t.Fatal(err)

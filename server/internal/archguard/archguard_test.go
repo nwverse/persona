@@ -175,20 +175,22 @@ var (
 	legacyExecutionDomains = []string{"internal/agentexec", "internal/sessionexec", "internal/hooks", "internal/execpolicy"}
 	// nodeExecutionDomainRoots are the new internal/node/<domain> homes Plan C sinks
 	// to in W10-1 (new clusters land directly) and W10-2 (the rest git-move). The
-	// machineops/larkgate homes are recognized now even though their moves land in
-	// W10-2, so the hybrid window never loses the edge.
+	// machineops home is recognized now even though its move lands in W10-2, so the
+	// hybrid window never loses the edge.
 	nodeExecutionDomainRoots = []string{
 		"internal/node/agentexec", "internal/node/sessionexec", "internal/node/hooks", "internal/node/execpolicy",
-		"internal/node/machineops", "internal/node/larkgate",
+		"internal/node/machineops",
 	}
 	// executionDomains recognizes BOTH the legacy top-level paths and the new node
 	// namespace during the W10-1/W10-2 hybrid window.
 	executionDomains = slices.Concat(legacyExecutionDomains, nodeExecutionDomainRoots)
-	localExecutors   = []string{
-		"internal/taskworkspace/local", "internal/preview/local", "internal/machineops/local",
-		// W10-2b (#33387) moved the preview executor under internal/node/preview/local;
-		// keep the legacy path recognized for the rest of the hybrid window.
-		"internal/node/preview/local",
+	// localExecutors keeps the W10-1a0 taskworkspace and preview paths recognized
+	// alongside their W10-2 node homes during the hybrid window; the shared contract
+	// roots stay neutral.
+	localExecutors = []string{
+		"internal/taskworkspace/local", "internal/node/taskworkspace/local",
+		"internal/preview/local", "internal/node/preview/local",
+		"internal/machineops/local",
 	}
 	nodePart = slices.Concat([]string{"internal/node"}, executionDomains, localExecutors)
 	// dualHostCollectors are device-local collector leaves linked by both the standalone node

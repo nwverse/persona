@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
@@ -119,6 +120,14 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		in.OwnerWordsTriageEnabled = moduleValue(value)
 	}
+	if fields.Has(daemonalert.ProfileField) {
+		targets, targetErr := daemonalert.CheckTargets(in.DaemonAlertTargets)
+		if targetErr != nil {
+			apierr.Write(w, http.StatusBadRequest, targetErr)
+			return
+		}
+		in.DaemonAlertTargets = targets
+	}
 	labsSeen, err := settings.NormalizeLabsSeen(in.LabsSeen)
 	if err != nil {
 		apierr.Write(w, http.StatusBadRequest, err)
@@ -136,7 +145,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	resets := settings.UILabResets(raw, in.UILabs, in.ExpectedUILabs)
 	if (in.Permission != nil || in.WorkGuide != nil || in.PromptRuntimeSlim != nil || in.ConversationTopicsContext != nil || in.ConversationTopicsAuto != nil ||
-		in.AutoApproveReversibleSettings != nil ||
+		in.AutoApproveReversibleSettings != nil || fields.Has(daemonalert.ProfileField) ||
 		in.UsageTaskOutcomes != nil || in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.AgentBackgroundSearch != nil || settings.ToolBudgetsTouched(in.ToolBudgets) ||
 		in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
@@ -629,6 +638,9 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		v.Notes = cmp.Or(in.Notes, v.Notes)
 		if in.OwnerAliases != nil {
 			v.OwnerAliases = knowledge.OwnerAliases(in.OwnerAliases)
+		}
+		if fields.Has(daemonalert.ProfileField) {
+			v.DaemonAlertTargets = in.DaemonAlertTargets
 		}
 		settings.ApplyOptionalBools(
 			settings.CopyBool(&v.MainTasksQuiet, in.MainTasksQuiet),
