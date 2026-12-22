@@ -1,8 +1,10 @@
 package larkauth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -100,4 +102,175 @@ func TestCLIBrand(t *testing.T) {
 			t.Errorf("brand for %q = %q, want %q", domain, got, want)
 		}
 	}
+}
+
+func TestTokenErrorPreservesNumericCodeAndRedactsProviderText(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		wantCode int
+		wantMsg  string
+	}{
+		{
+			name:     "expired code with oauth error",
+			body:     `{"code":20037,"error":"invalid_grant","error_description":"leaked-refresh-token ou_private"}`,
+			wantCode: 20037,
+			wantMsg:  "invalid_grant (code 20037)",
+		},
+		{
+			name:     "revoked code with oauth error",
+			body:     `{"code":20064,"error":"invalid_grant","msg":"leaked-refresh-token"}`,
+			wantCode: 20064,
+			wantMsg:  "invalid_grant (code 20064)",
+		},
+		{
+			name:     "rotation conflict code with oauth error",
+			body:     `{"code":20073,"error":"invalid_grant","error_description":"already used leaked-refresh-token"}`,
+			wantCode: 20073,
+			wantMsg:  "invalid_grant (code 20073)",
+		},
+		{
+			name:     "invalid token code without oauth error",
+			body:     `{"code":20074,"msg":"invalid leaked-refresh-token"}`,
+			wantCode: 20074,
+			wantMsg:  "HTTP 400, code 20074",
+		},
+		{
+			name:     "oauth error without numeric code",
+			body:     `{"error":"invalid_grant","error_description":"leaked-refresh-token"}`,
+			wantCode: 0,
+			wantMsg:  "invalid_grant",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			app := App{AppID: "cli_test", AppSecret: "synthetic-app-secret", Open: srv.URL, Accounts: srv.URL}
+			client := NewClient(srv.Client(), time.Now, app, nil)
+			_, err := client.Refresh(t.Context(), "leaked-refresh-token")
+			var failure *Error
+			if !errors.As(err, &failure) {
+				t.Fatalf("expected *Error, got %T (%v)", err, err)
+			}
+			if failure.Kind != wire.ErrKindInvalidGrant || failure.Code != tc.wantCode || failure.Msg != tc.wantMsg {
+				t.Fatalf("got kind=%q code=%d msg=%q, want kind=%q code=%d msg=%q",
+					failure.Kind, failure.Code, failure.Msg, wire.ErrKindInvalidGrant, tc.wantCode, tc.wantMsg)
+			}
+			if tc.wantCode != 0 && !strings.Contains(failure.Error(), fmt.Sprintf("code %d", tc.wantCode)) {
+				t.Fatalf("Error() missing numeric code %d: %q", tc.wantCode, failure.Error())
+			}
+			for _, secret := range []string{"leaked-refresh-token", "ou_private", "synthetic-app-secret"} {
+				if strings.Contains(failure.Error(), secret) || strings.Contains(failure.Msg, secret) {
+					t.Fatalf("diagnostic leaked %q: %q", secret, failure.Error())
+				}
+			}
+		})
+	}
+}
+
+func TestFormatErrorDetail(t *testing.T) {
+	cases := []struct {
+		kind string
+		code int
+		msg  string
+		want string
+	}{
+		{"invalid_grant", 20064, "invalid_grant (code 20064)", "invalid_grant: invalid_grant (code 20064)"},
+		{"invalid_grant", 20037, "HTTP 400, code 20037", "invalid_grant: HTTP 400, code 20037"},
+		{"invalid_grant", 20073, "invalid_grant", "invalid_grant: invalid_grant (code 20073)"},
+		{"invalid_grant", 20074, "", "invalid_grant: code 20074"},
+		{"invalid_grant", 0, "invalid_grant", "invalid_grant: invalid_grant"},
+	}
+	for _, tc := range cases {
+		if got := FormatErrorDetail(tc.kind, tc.code, tc.msg); got != tc.want {
+			t.Errorf("FormatErrorDetail(%q, %d, %q) = %q, want %q", tc.kind, tc.code, tc.msg, got, tc.want)
+		}
+	}
+}
+
+func TestRefreshTokenAndPersistTokenDurability(t *testing.T) {
+	t.Run("RefreshToken aborts before calling when parent ctx already canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		called := false
+		_, err := RefreshToken(ctx, func(context.Context) (string, error) {
+			called = true
+			return "ok", nil
+		})
+		if !errors.Is(err, context.Canceled) || called {
+			t.Fatalf("got err=%v called=%v, want context.Canceled with called=false", err, called)
+		}
+	})
+
+	t.Run("RefreshToken detaches mid-flight parent cancellation with bounded deadline", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		got, err := RefreshToken(ctx, func(rctx context.Context) (string, error) {
+			cancel()
+			if rctx.Err() != nil {
+				return "", fmt.Errorf("detached ctx unexpectedly canceled: %w", rctx.Err())
+			}
+			if _, ok := rctx.Deadline(); !ok {
+				return "", errors.New("detached refresh ctx missing deadline")
+			}
+			return "rotated", nil
+		})
+		if err != nil || got != "rotated" {
+			t.Fatalf("got (%q, %v), want (rotated, nil)", got, err)
+		}
+	})
+
+	t.Run("PersistToken detaches canceled parent ctx and retries transient failures", func(t *testing.T) {
+		prev := persistTokenBackoff
+		persistTokenBackoff = []time.Duration{time.Millisecond, time.Millisecond}
+		t.Cleanup(func() { persistTokenBackoff = prev })
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		var attempts atomic.Int32
+		err := PersistToken(ctx, func(attemptCtx context.Context) (struct{}, error) {
+			if attemptCtx.Err() != nil {
+				return struct{}{}, fmt.Errorf("attempt ctx canceled: %w", attemptCtx.Err())
+			}
+			if _, ok := attemptCtx.Deadline(); !ok {
+				return struct{}{}, errors.New("attempt ctx missing deadline")
+			}
+			if attempts.Add(1) == 1 {
+				return struct{}{}, errors.New("transient db timeout")
+			}
+			return struct{}{}, nil
+		}, nil)
+		if err != nil || attempts.Load() != 2 {
+			t.Fatalf("got err=%v attempts=%d, want nil with 2 attempts", err, attempts.Load())
+		}
+	})
+
+	t.Run("PersistToken stops immediately on terminal error", func(t *testing.T) {
+		sentinel := errors.New("no binding")
+		var attempts atomic.Int32
+		err := PersistToken(t.Context(), func(context.Context) (struct{}, error) {
+			attempts.Add(1)
+			return struct{}{}, sentinel
+		}, sentinel)
+		if !errors.Is(err, sentinel) || attempts.Load() != 1 {
+			t.Fatalf("got err=%v attempts=%d, want sentinel with 1 attempt", err, attempts.Load())
+		}
+	})
+
+	t.Run("PersistToken returns last error after exhausting retries", func(t *testing.T) {
+		prev := persistTokenBackoff
+		persistTokenBackoff = []time.Duration{time.Millisecond, time.Millisecond}
+		t.Cleanup(func() { persistTokenBackoff = prev })
+
+		var attempts atomic.Int32
+		err := PersistToken(t.Context(), func(context.Context) (struct{}, error) {
+			return struct{}{}, fmt.Errorf("attempt %d failed", attempts.Add(1))
+		}, nil)
+		if err == nil || attempts.Load() != persistTokenAttempts || !strings.Contains(err.Error(), fmt.Sprintf("attempt %d failed", persistTokenAttempts)) {
+			t.Fatalf("got err=%v attempts=%d, want attempt %d failed", err, attempts.Load(), persistTokenAttempts)
+		}
+	})
 }

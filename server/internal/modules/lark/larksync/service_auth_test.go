@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 	"github.com/nwverse/persona/server/internal/modules/lark/larkauth"
@@ -741,4 +742,186 @@ func TestLarkSyncOAuthInheritsAndRevokesGrant(t *testing.T) {
 		t.Fatal("revocation did not stop refreshes")
 	}
 	noSecretIn(t, "saved binding", w.store.raw(bindingsKey), "old-access", "old-refresh", "rotated-access", "rotated-refresh")
+}
+
+// A mid-flight parent cancellation plus a transient settings write timeout must not strand or lose
+// a newly rotated refresh token: both ua.Refresh and saveToken detach via context.WithoutCancel and
+// saveToken retries before falling back to rt.unsaved.
+func TestLarkSyncRefreshPersistsRotatedTokenOnParentCancelAndTransientWrite(t *testing.T) {
+	w := newServiceWorld(t)
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_durable", "acc-old", "ref-old", 5*time.Minute)
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	w.ua.refreshCtx = func(rctx context.Context, _ larksyncwire.App, refreshToken string) (larksyncwire.Token, error) {
+		if refreshToken != "ref-old" {
+			t.Errorf("refresh token = %q, want ref-old", refreshToken)
+		}
+		cancelRun()
+		if rctx.Err() != nil {
+			return larksyncwire.Token{}, rctx.Err()
+		}
+		if _, ok := rctx.Deadline(); !ok {
+			return larksyncwire.Token{}, errors.New("detached refresh context missing deadline")
+		}
+		return larksyncwire.Token{
+			AccessToken:  "acc-rotated",
+			RefreshToken: "ref-rotated",
+			ExpiresAt:    w.now().Add(2 * time.Hour),
+		}, nil
+	}
+
+	w.store.mu.Lock()
+	w.store.checkCtx = true
+	w.store.failPutRemaining = 1
+	w.store.putAttempts = 0
+	w.store.mu.Unlock()
+
+	gotAccess, err := w.svc.accessToken(runCtx, key, "")
+	if err != nil || gotAccess != "acc-rotated" {
+		t.Fatalf("accessToken = (%q, %v), want (acc-rotated, nil)", gotAccess, err)
+	}
+	w.store.mu.Lock()
+	attempts := w.store.putAttempts
+	w.store.checkCtx = false
+	w.store.mu.Unlock()
+	if attempts != 2 {
+		t.Fatalf("PutSetting attempts = %d, want 2 (1 transient failure + 1 retry success)", attempts)
+	}
+	b := w.binding(t, key)
+	savedAccess, err := w.svc.open(b.AccessTokenEnc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedRefresh, err := w.svc.open(b.RefreshTokenEnc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if savedAccess != "acc-rotated" || savedRefresh != "ref-rotated" {
+		t.Fatalf("persisted tokens = (%q, %q), want (acc-rotated, ref-rotated)", savedAccess, savedRefresh)
+	}
+	if rt := w.svc.runtime(key); rt.unsaved != nil {
+		t.Fatalf("rt.unsaved = %+v, want nil after durable persistence", rt.unsaved)
+	}
+	noSecretIn(t, "saved binding", w.store.raw(bindingsKey), "acc-old", "ref-old", "acc-rotated", "ref-rotated")
+}
+
+// When all saveToken retries fail, the rotated pair stays in rt.unsaved with a redacted warning log
+// and is flushed on the next call without re-invoking ua.Refresh.
+func TestLarkSyncRefreshSaveExhaustionFallsBackToUnsavedWithRedactedLog(t *testing.T) {
+	w := newServiceWorld(t)
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_exhaust", "acc-old-secret", "ref-old-secret", 5*time.Minute)
+	w.ua.refresh = func(larksyncwire.App, string) (larksyncwire.Token, error) {
+		return larksyncwire.Token{
+			AccessToken:  "acc-rotated-secret",
+			RefreshToken: "ref-rotated-secret",
+			ExpiresAt:    w.now().Add(2 * time.Hour),
+		}, nil
+	}
+
+	w.store.mu.Lock()
+	w.store.failPutRemaining = 10
+	w.store.putAttempts = 0
+	w.store.mu.Unlock()
+
+	if _, err := w.svc.accessToken(t.Context(), key, ""); err == nil {
+		t.Fatal("expected error when all persistence retries fail")
+	}
+	w.store.mu.Lock()
+	attempts := w.store.putAttempts
+	w.store.failPutRemaining = 0
+	w.store.checkCtx = true
+	w.store.mu.Unlock()
+	if attempts != 3 {
+		t.Fatalf("PutSetting attempts = %d, want 3", attempts)
+	}
+	if rt := w.svc.runtime(key); rt.unsaved == nil || rt.unsaved.RefreshToken != "ref-rotated-secret" {
+		t.Fatalf("rt.unsaved = %+v, want rotated pair kept in memory", rt.unsaved)
+	}
+	joinedLogs := strings.Join(w.host.logged(), "\n")
+	if !strings.Contains(joinedLogs, "persist rotated token failed") {
+		t.Fatalf("missing redacted persistence failure warning in logs: %q", joinedLogs)
+	}
+	for _, secret := range []string{"acc-old-secret", "ref-old-secret", "acc-rotated-secret", "ref-rotated-secret", "primary-secret"} {
+		if strings.Contains(joinedLogs, secret) {
+			t.Fatalf("logs leaked secret %q: %q", secret, joinedLogs)
+		}
+	}
+
+	// Once storage recovers, even a canceled caller flushes rt.unsaved without calling ua.Refresh again.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _ = w.svc.accessToken(canceledCtx, key, "")
+	w.store.mu.Lock()
+	w.store.checkCtx = false
+	w.store.mu.Unlock()
+	if w.ua.refreshes.Load() != 1 {
+		t.Fatalf("refreshes = %d, want 1 (must not refresh again while flushing unsaved pair)", w.ua.refreshes.Load())
+	}
+	if rt := w.svc.runtime(key); rt.unsaved != nil {
+		t.Fatalf("rt.unsaved not cleared after recovery flush: %+v", rt.unsaved)
+	}
+	b := w.binding(t, key)
+	if got, _ := w.svc.open(b.RefreshTokenEnc); got != "ref-rotated-secret" {
+		t.Fatalf("flushed refresh token = %q, want ref-rotated-secret", got)
+	}
+}
+
+// When accessToken refresh fails with invalid_grant, the numeric Feishu error code is preserved in
+// LastError and logs (strictly redacted) and FullSync.LastAttemptAt is not falsely advanced.
+func TestLarkSyncInvalidGrantPreservesNumericCodeWithoutAdvancingFullSyncAttempt(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx := t.Context()
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_code", "acc-1", "ref-secret-1", -time.Minute)
+
+	prevAttempt := w.now().Add(-6 * time.Hour)
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		b := st.binding(key)
+		b.LastRunAt = prevAttempt
+		b.FullSync = b.FullSync.Observe(prevAttempt, 0, "")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /open-apis/authen/v2/oauth/token", func(rw http.ResponseWriter, r *http.Request) {
+		rw.WriteHeader(http.StatusBadRequest)
+		_, _ = rw.Write([]byte(`{"code":20073,"error":"invalid_grant","error_description":"already used ref-secret-1 ou_code"}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	w.svc.userAuth = larkauth.NewUserAuth(srv.URL, srv.URL, srv.Client())
+
+	_, err := w.svc.accessToken(ctx, key, "")
+	var le *larksyncwire.Error
+	if !errors.As(err, &le) || le.Kind != larksyncwire.ErrKindInvalidGrant || le.Code != 20073 {
+		t.Fatalf("accessToken err = %v, want invalid_grant with code 20073", err)
+	}
+	b := w.binding(t, key)
+	if b.Health != larksyncwire.HealthNeedsReauth {
+		t.Fatalf("health = %q, want %q", b.Health, larksyncwire.HealthNeedsReauth)
+	}
+	if !strings.Contains(b.LastError, "code 20073") || !strings.Contains(b.LastError, "invalid_grant") {
+		t.Fatalf("LastError = %q, want invalid_grant with code 20073", b.LastError)
+	}
+	if !b.FullSync.LastAttemptAt.Equal(prevAttempt) {
+		t.Fatalf("FullSync.LastAttemptAt = %v, want unchanged %v", b.FullSync.LastAttemptAt, prevAttempt)
+	}
+	joinedLogs := strings.Join(w.host.logged(), "\n")
+	if !strings.Contains(joinedLogs, "code 20073") {
+		t.Fatalf("logs missing numeric code 20073: %q", joinedLogs)
+	}
+	for _, secret := range []string{"ref-secret-1", "ou_code", "primary-secret"} {
+		if strings.Contains(b.LastError, secret) || strings.Contains(joinedLogs, secret) {
+			t.Fatalf("leaked %q in LastError=%q or logs=%q", secret, b.LastError, joinedLogs)
+		}
+	}
+	// Connector incidents still project a reconnect outage via HealthNeedsReauth without touching FullSync.LastAttemptAt.
+	incidents, err := syncConnector{w.svc}.SourceSyncIncidents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(incidents) == 0 || incidents[0].Health.State != connectorwire.SyncReconnect || incidents[0].Health.Code != connectorwire.SyncReadLoginRefused {
+		t.Fatalf("incidents = %+v, want reconnect / login_refused", incidents)
+	}
 }
