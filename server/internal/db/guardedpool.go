@@ -397,16 +397,12 @@ func (g *guardedPool) pick(ctx context.Context) *rolePool {
 	return g.primary
 }
 
-// acquire borrows a connection from the pool ctx picks, under the guards.
-// acquire is acquireConn, inside a traced request a span for the wait (telemetry.DBAcquire).
-func (g *guardedPool) acquire(ctx context.Context) (*pgxpool.Conn, *rolePool, error) {
+// acquire borrows a connection from the pool ctx picks, under the guards. Inside a traced request the wait is a span
+// (telemetry.DBAcquire), started and ended here rather than in a wrapper, so the holder's stack (newHolder) still starts
+// at the pool method that called acquire: checkReentrant logs a re-entry once a minute for each such method.
+func (g *guardedPool) acquire(ctx context.Context) (_ *pgxpool.Conn, _ *rolePool, failed error) {
 	_, end := telemetry.DBAcquire(ctx)
-	c, rp, err := g.acquireConn(ctx)
-	end(err != nil)
-	return c, rp, err
-}
-
-func (g *guardedPool) acquireConn(ctx context.Context) (*pgxpool.Conn, *rolePool, error) {
+	defer func() { end(failed != nil) }()
 	rp := g.pick(ctx)
 	if g.guard.off {
 		c, err := rp.p.Acquire(ctx)
