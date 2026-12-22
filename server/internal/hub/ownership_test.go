@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -629,10 +630,15 @@ func TestMergedExtensionsExcludeRemovedExternalAssistant(t *testing.T) {
 	if code != http.StatusOK || len(out["extensions"].([]any)) != 2 || out["who"] != b {
 		t.Fatalf("warm external managers: %d %v", code, out)
 	}
+	// busConnOf is nil as soon as the hang-up starts; the merged list reads busRoster, which keeps the connection until
+	// its reader ends.
+	gone := func(id string) bool {
+		return !slices.ContainsFunc(h.busRoster(), func(p busPresence) bool { return p.ID == id })
+	}
 	if ok, err := h.revokeBusToken(context.Background(), a); err != nil || !ok {
 		t.Fatalf("revoke external assistant: %v %v", ok, err)
 	}
-	eventually(t, 5*time.Second, "external assistant disconnected", func() bool { return h.busConnOf(a) == nil })
+	eventually(t, 5*time.Second, "external assistant disconnected", func() bool { return gone(a) })
 	code, out = ownershipGet(t, h, srv, http.MethodGet, "/api/v1/extensions", nil)
 	items, _ := out["extensions"].([]any)
 	if code != http.StatusOK || len(items) != 1 || items[0].(map[string]any)["manager"] != b {
@@ -647,7 +653,7 @@ func TestMergedExtensionsExcludeRemovedExternalAssistant(t *testing.T) {
 	if ok, err := h.revokeBusToken(context.Background(), b); err != nil || !ok {
 		t.Fatalf("revoke last external manager: %v %v", ok, err)
 	}
-	eventually(t, 5*time.Second, "last external manager disconnected", func() bool { return h.busConnOf(b) == nil })
+	eventually(t, 5*time.Second, "last external manager disconnected", func() bool { return gone(b) })
 	if code, out := ownershipGet(t, h, srv, http.MethodGet, "/api/v1/extensions", nil); code != http.StatusServiceUnavailable {
 		t.Fatalf("empty roster with cached answers: %d %v", code, out)
 	}
