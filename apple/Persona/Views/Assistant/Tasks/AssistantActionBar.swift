@@ -197,6 +197,13 @@ nonisolated enum AssistantEntries {
         return a
     }
 
+    /// A decision held for the next briefing (`ask.for_briefing`): listed in To-dos and the briefing, not a conversation
+    /// Needs You row (the web's `heldForBriefing`).
+    static func heldForBriefing(_ todo: TodoItem) -> Bool {
+        guard todo.doneAt == nil, !todo.isCancelled, let a = openAsk(todo) else { return false }
+        return a.outcome == "decide" && a.isForBriefing
+    }
+
     /// It waits for the user's review while nothing of it runs or asks (the web's `awaitsReview`): rank 2.
     static func rank(_ todo: TodoItem, _ status: Status) -> Double {
         // TaskState has no interrupted / usage-limit cases: keep the raw status's rest semantics instead of letting
@@ -397,6 +404,7 @@ nonisolated enum AssistantEntries {
             let waits = !directAttention && legacyWaits
             let decision = directAttention ? (status != .failed && !isSuperseded && directUserDecision(todo)) : legacyDecision
             let deliveryApproval = (!directAttention || status != .failed) && legacyDelivery
+            if heldForBriefing(todo), asks.isEmpty, !legacyDelivery { listed(); continue }
             if !asks.isEmpty, !directAttention || status != .failed { asking.append((row, asks.map { $0.createdAt ?? .distantPast }.min())); listed() }
             else if legacyWaits || legacyDecision || legacyDelivery {
                 if waits || decision || deliveryApproval {

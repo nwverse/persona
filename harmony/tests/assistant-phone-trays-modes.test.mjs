@@ -132,6 +132,23 @@ test('a deferred turn error leaves the task out of Needs You in its conversation
   assert.deepEqual(project({ state: 'unread', turn_error_kind: 'usage_limit' }), [['progress', 'usage_limit']]);
 });
 
+test('a decision held for the briefing stays out of conversation trays unless a live agent asks', () => {
+  const now=Date.parse('2026-06-01T10:00:00Z'), at=new Date(now-3600e3).toISOString();
+  const agent={machine_id:'machine',session_id:'idle'};
+  const held={id:'held',title:'Pick the release window',origin:'main',agents:[agent],created_at:at,updated_at:at,
+    ask:{outcome:'decide',verdict:'Pick the release window',asked_at:at,for_briefing:true},
+    supervision:{supervisor:'main',state:'needs_user'}};
+  const immediate={id:'immediate',title:'Choose the rollout',origin:'main',agents:[agent],created_at:at,updated_at:at,
+    ask:{outcome:'decide',verdict:'Choose the rollout',asked_at:at,for_briefing:false},
+    supervision:{supervisor:'main',state:'needs_user'}};
+  const sessions=[session('idle')];
+  const needs=(rows)=>rows.filter((r)=>r.bucket==='needs').map((r)=>r.id);
+  assert.deepEqual(needs(assistantTrayRows([held,immediate],sessions,[],{},[],'owner','group','main','main',now)),['immediate']);
+  assert.deepEqual(needs(assistantTrayRows([held],sessions,[],{},[],'owner','group','other','main',now)),[]);
+  const question=new TrayRequest('machine','idle','ask','Which port?',now,true);
+  assert.deepEqual(needs(assistantTrayRows([held],[session('idle','needs_you')],[],{},[question],'owner','group','main','main',now)),['held']);
+});
+
 test('Main lists normal open plans and direct user decisions while routing delegated questions, ordinary permissions, failed starts and supervisor reviews', async()=>{
   const {directUserRequest}=await import('../entry/src/main/ets/models/InteractionDecision.ets');
   const decision=(kind,raw={})=>directUserRequest({kind,raw:JSON.stringify({interaction:raw})});

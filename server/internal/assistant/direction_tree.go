@@ -1069,7 +1069,7 @@ func newTreeBuild(s *Service, main string, leads []string, all []listedTodo, lis
 		v := tb.views[t.ID]
 		tb.index(t)
 		tb.placed[t.ID] = todoTriageFromProjectionView(t, v, look)
-		if projectionViewCountsAsOpen(v) {
+		if projectionViewCountsAsOpen(v) && v.Reason != assistantwire.TodoReasonCanWait {
 			tb.open = append(tb.open, t.ID)
 		}
 	}

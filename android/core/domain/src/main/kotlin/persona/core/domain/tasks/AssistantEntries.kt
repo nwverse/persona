@@ -112,6 +112,13 @@ fun Todo.awaitsDecision(now: Long): Boolean {
     return openAsk != null || supervision?.state == "needs_user" || supervision?.state == "user_check"
 }
 
+/** A decision held for the next briefing (`ask.for_briefing`): listed in To-dos and the briefing, never a conversation Needs you row. */
+fun Todo.heldForBriefing(): Boolean {
+    if (isDone || isCancelled) return false
+    val ask = openAsk ?: return false
+    return ask.outcome == "decide" && ask.forBriefing
+}
+
 /** Nothing of the task runs or asks (the web's `awaitsReview` statuses). */
 private val RESTING = setOf(TriageStatus.FollowUp, TriageStatus.Unread, TriageStatus.NotStarted)
 
@@ -285,6 +292,11 @@ fun assistantEntries(
             activeSubtaskStatus(todo.id, todos, lookup, now, pendingCards) ?: rawStatus
         } else rawStatus
         val asks = own.flatMap { asksOf[GroupKeys.rawKey(it.key)].orEmpty() }
+        // A decision held for the briefing stays in To-dos and the briefing; a live Agent card still needs the owner here.
+        if (todo.heldForBriefing() && asks.isEmpty() && todo.hold?.unblock != HoldUnblock.User) {
+            folded += active.map { it.key }
+            continue
+        }
         val placed = todo.triage(lookup, now, restored[todo.id] ?: 0L, superseded = todo.id in superseded, pendingCards = pendingCards)
         val supervisorHandling = ownTodo.isSupervisorHandling(status, pendingCards)
         val bucket = when {

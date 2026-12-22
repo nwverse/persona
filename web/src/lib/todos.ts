@@ -403,6 +403,12 @@ export function openAsk(todo: Pick<Todo, "ask">): TodoAsk | undefined {
   return a && a.verdict && a.asked_at ? a : undefined;
 }
 
+/** A decision held for the next briefing (`ask.for_briefing`): listed in To-dos and the briefing, not a conversation Needs you row. */
+export function heldForBriefing(todo: Todo): boolean {
+  const ask = openAsk(todo);
+  return !todo.done_at && !isCancelled(todo) && ask?.outcome === "decide" && ask.for_briefing === true;
+}
+
 /** The current Pass round of a task its supervisor explicitly asked the owner to verify. */
 export function personalVerificationAsk(todo: Todo): TodoAsk | undefined {
   const ask = openAsk(todo);

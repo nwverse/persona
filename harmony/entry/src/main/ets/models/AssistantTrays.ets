@@ -51,6 +51,12 @@ export class TaskTrayRow {
   key():string { return this.kind+':'+this.id; }
 }
 
+function heldForBriefing(todo:TodoWorkspaceItem):boolean {
+  if (todo.isDone() || todo.cancelledAt) return false;
+  const verdict=Wire.text(todo.ask,'verdict'), askedAt=Wire.text(todo.ask,'asked_at');
+  return !!verdict && !!askedAt && Wire.text(todo.ask,'outcome')==='decide' && Wire.bool(todo.ask,'for_briefing');
+}
+
 function statusOf(todo:TodoWorkspaceItem, agents:TodoWorkspaceAgent[], lookup:Map<string,ResourceRow>):string {
   if (todo.startError) return 'failed';
   if (todo.isDone()) return 'done';
@@ -311,6 +317,11 @@ export function assistantTrayRows(directory:Fields[], sessions:ResourceRow[], it
       const ownStatus=statusOf(todo,own,lookup); status=ownStatus==='not_started' ? 'working' : ownStatus;
     }
     const nowAsks=own.map((a:TodoWorkspaceAgent) => asking.get(pair(a.machineId,a.sessionId))).filter((at:number|undefined):boolean => at!==undefined);
+    const heldDelivery=todo.isDone() ? false : Wire.text(todo.delivery,'unblock')==='user' && ['pr','merged','off'].includes(Wire.text(todo.delivery,'state'));
+    if (heldForBriefing(todo) && !nowAsks.length && !heldDelivery) {
+      for (const agent of active) folded.add(pair(agent.machineId,agent.sessionId));
+      continue;
+    }
     const last=lastMoved(todo,lookup), closed=closingTime(todo,last), sup=todo.supervision;
     const review=Wire.text(sup,'state'), reviewAt=date(Wire.text(sup,'pending_since'));
     const reviewing=!todo.isDone() && review==='pending_review' && reviewAt>0 && now-reviewAt<hour;

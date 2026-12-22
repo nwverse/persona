@@ -83,7 +83,9 @@ type directionTreeNode struct {
 	Name      string `json:"name"`
 	Secretary bool   `json:"secretary"`
 	Counts    struct {
-		Planned int `json:"planned"`
+		Planned  int `json:"planned"`
+		NeedsYou int `json:"needs_you"`
+		Working  int `json:"working"`
 	} `json:"counts"`
 	Tasks []struct {
 		ID     string `json:"id"`
@@ -238,6 +240,57 @@ func TestDirectionTreeUsesRecordedConversationHostWithoutDeviceProbe(t *testing.
 	empty := directionTreeGET[map[string]json.RawMessage](t, newDirectionTreeService(t, emptyStore, h), conversationTreePath)
 	if empty["conversations"] != nil {
 		t.Fatalf("empty conversations must be omitted: %s", empty["conversations"])
+	}
+}
+
+func TestDirectionTreePlacesHeldForBriefingDecisionsOutOfConversationAttention(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		v2   bool
+	}{{"legacy task projection", false}, {"current task projection", true}} {
+		t.Run(mode.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := newDirectionTreeStore(t, assistant.Settings{
+				MachineID: "box", MainMachineID: "box", Main: "main", TodosV2: &mode.v2,
+			})
+			now := time.Now().UTC()
+			asked := now.Add(-time.Hour)
+			store.todos = []db.TodoRow{
+				{ID: "held", Title: "Pick the release window", ConversationID: "main", CreatedAt: asked, UpdatedAt: now},
+				{ID: "immediate", Title: "Choose the rollout", ConversationID: "main", CreatedAt: asked, UpdatedAt: now},
+			}
+			store.supervision = []db.TodoSupervisionRow{
+				{TodoID: "held", Supervisor: "main", State: "needs_user"},
+				{TodoID: "immediate", Supervisor: "main", State: "needs_user"},
+			}
+			ask := func(forBriefing bool) map[string]any {
+				return map[string]any{
+					"message_id": "", "machine_id": "box", "session_id": "", "changed": "", "how": "",
+					"asked_at": asked.Format(time.RFC3339Nano), "conclusion": true, "outcome": "decide",
+					"recommend": "Wednesday", "why_owner": "timing", "for_briefing": forBriefing,
+				}
+			}
+			if err := store.PutSetting(ctx, "assistant.acceptance", map[string]any{
+				"held": ask(true), "immediate": ask(false),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			h := &hub{rows: []proto.Session{{SessionID: "main", Assistant: true, Title: "Main"}}}
+			svc := newDirectionTreeService(t, store, h)
+			tree := directionTreeGET[struct {
+				Directions []directionTreeNode `json:"directions"`
+			}](t, svc, conversationTreePath)
+			if len(tree.Directions) != 1 || !tree.Directions[0].Secretary {
+				t.Fatalf("secretary group: %+v", tree.Directions)
+			}
+			sec := tree.Directions[0]
+			if got := slices.Sorted(slices.Values(sec.taskIDs())); !slices.Equal(got, []string{"immediate"}) {
+				t.Fatalf("conversation attention tasks: got %v, want only the immediate decision", got)
+			}
+			if sec.Counts.NeedsYou != 1 || sec.Counts.Working != 0 {
+				t.Fatalf("conversation attention counts: %+v, want needs_you=1 working=0", sec.Counts)
+			}
+		})
 	}
 }
 
