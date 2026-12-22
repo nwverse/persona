@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"slices"
 	"strings"
@@ -13,11 +14,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -153,10 +156,48 @@ func TestWatchWakeFromNonOwnerIsNotOwnerPostgres(t *testing.T) {
 	}
 
 	create("outward", "alphaone")
+	create("owner-chat", "betatwo")
 	go func() { defer close(ran); s.Run(runCtx) }()
 
 	woken := fire("alphaone")
 	if err := refresh(woken); err == nil || !strings.Contains(err.Error(), kb.ErrNotOwner.Error()) {
 		t.Fatalf("wake %s of a rule the non-owner outward conversation created: kb refresh err=%v, want %q", woken, err, kb.ErrNotOwner)
+	}
+
+	ownerWoken := fire("betatwo")
+	if err := refresh(ownerWoken); err != nil {
+		t.Fatalf("wake %s of a rule the owner conversation created: kb refresh err=%v, want nil", ownerWoken, err)
+	}
+}
+
+// TestWatchSourceRefusesWhenCallerOwnershipUnknown verifies the fail-closed dispatch guard: when conversation origins
+// cannot be read, watch_source refuses the call rather than persisting a rule as owner.
+func TestWatchSourceRefusesWhenCallerOwnershipUnknown(t *testing.T) {
+	ctx := t.Context()
+	store := &platformtest.MemStore{}
+	store.FailKey("assistant.origins", errors.New("origins unavailable"))
+	hub := newTrustSettingsTestHub(assistant.Device{ID: "server", Online: true, Reachable: true})
+	s := assistant.New(assistant.Options{
+		Hub:     hub,
+		Store:   func() assistant.Store { return store },
+		Modules: []modapi.Module{},
+		Logf:    t.Logf,
+	})
+	res := s.Tool(ctx, assistant.ToolCall{
+		Name:      "watch_source",
+		MachineID: "server",
+		SessionID: "chat-unknown",
+		Arguments: json.RawMessage(`{"action":"create","title":"x","external_ref":{"provider":"github","container":{"kind":"repository","id":"example/repo"}},"on_match":"wake","new_conversation":true,"user_requested":true}`),
+	})
+	if !res.IsError {
+		t.Fatalf("expected watch_source error when origins cannot be read, got %+v", res)
+	}
+	want := i18n.Localize(i18n.Err("assistant-aside.source_unverified"), i18n.Lang("en"))
+	var got strings.Builder
+	for _, c := range res.Content {
+		got.WriteString(c.Text)
+	}
+	if !strings.Contains(got.String(), want) {
+		t.Fatalf("watch_source refusal = %q, want substring %q", got.String(), want)
 	}
 }

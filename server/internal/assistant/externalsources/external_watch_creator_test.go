@@ -1,6 +1,7 @@
 package externalsources
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -8,7 +9,8 @@ import (
 )
 
 // Creating a watch records the caller's #34993 visitor mark from the dispatch context on the rule, server-derived and
-// never from the client arguments. The stored input is what the store persists and the wake replays.
+// never from the client arguments. The stored input is what the store persists and the wake replays, and the mark fields
+// stay out of the JSON returned to the model.
 func TestWatchSourceCreateRecordsCreatorRole(t *testing.T) {
 	args := []byte(`{"action":"create","external_ref":{"provider":"lark","container":{"kind":"chat","id":"oc_group"}},"on_match":"wake","new_conversation":true,"user_requested":true}`)
 
@@ -29,6 +31,13 @@ func TestWatchSourceCreateRecordsCreatorRole(t *testing.T) {
 		got := store.created[0]
 		if !got.CreatorVisitor || got.CreatorDMVisitor != "visitor-full-session" {
 			t.Fatalf("stored creator mark = (%v, %q), want (true, visitor-full-session)", got.CreatorVisitor, got.CreatorDMVisitor)
+		}
+		for _, block := range res.Content {
+			for _, forbidden := range []string{"creator_visitor", "creator_dm_visitor", "visitor-full-session"} {
+				if strings.Contains(block.Text, forbidden) {
+					t.Fatalf("tool JSON leaked %q: %s", forbidden, block.Text)
+				}
+			}
 		}
 	})
 
