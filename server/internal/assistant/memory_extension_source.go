@@ -18,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// Memory-extension source (#13586): extmgr reads memory_sources, memoryExtensionBatchOf maps pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
+// Memory-extension source (#13586): extmgr reads memory_sources, memoryapp validates and merges the pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
 
 // memorySourceReader is the extensions' manager as the memory source reads it.
 type memorySourceReader interface {
@@ -34,6 +34,19 @@ const (
 	// memoryRecallMax is the most bytes of the memory extension's entries one recall returns, the most important first; memoryInboxMax the most the Inbox's helper is given, as much as an extension's Inbox context was.
 	memoryRecallMax = 3072
 	memoryInboxMax  = 1 << 10
+)
+
+// Bounds of reading one complete memory_sources contribution into the shared cache. Entry validation,
+// applicability and ordering live in memoryapp; these are this manager's read limits for extmgr.
+const (
+	memoryExtensionPageLimit = 200
+	memoryExtensionMaxPages  = 250
+	// Time and byte limits fail the read rather than caching a prefix that hides later targeted-recall entries.
+	memoryExtensionReadTimeout = 2 * time.Minute
+	memoryExtensionTotalMost   = 128 << 20
+	memoryExtensionCallTimeout = 10 * time.Second
+	// Answer bytes; limit only caps entries, and the extension ends a page early to stay within it.
+	memoryExtensionAnswerMost = 1 << 20
 )
 
 // memoryExtensionCache is the memoryExtensionSource of the extensions' manager, delegating stale-while-revalidate caching and bounded retry backoff (10s -> 20s -> 30s, 15m stale cap) to memrecall.BatchCache.
@@ -67,7 +80,7 @@ func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatc
 		c.bc = memrecall.NewBatchCache(
 			func(ctx context.Context) (memoryExtensionBatch, bool) {
 				generation := c.r.MemorySourcesGeneration()
-				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, extmgr.DefaultMemoryReadBounds()))
+				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, memoryReadBounds()))
 				if generation != c.r.MemorySourcesGeneration() {
 					return memoryExtensionBatch{}, true
 				}
@@ -93,6 +106,13 @@ func (c *memoryExtensionCache) MemoryExtensionEntries(ctx context.Context, _ boo
 // CachedMemoryExtensionEntries returns the current generation's cached batch without waiting (principle 7).
 func (c *memoryExtensionCache) CachedMemoryExtensionEntries(ctx context.Context) memoryExtensionBatch {
 	return c.cache().Cached(ctx)
+}
+
+// memoryReadBounds gives the extensions' manager this manager's limits for one memory_sources read.
+func memoryReadBounds() extmgr.MemoryReadBounds {
+	return extmgr.MemoryReadBounds{PageLimit: memoryExtensionPageLimit, MaxPages: memoryExtensionMaxPages,
+		ReadTimeout: memoryExtensionReadTimeout, TotalMost: memoryExtensionTotalMost,
+		CallTimeout: memoryExtensionCallTimeout, AnswerMost: memoryExtensionAnswerMost}
 }
 
 // memoryExtensionMerge merges sources' reads, dropping duplicate ids (the first wins). A failed source contributes no entries and marks failed; an untagged source's entries move to entryTrackUnknown.
@@ -182,7 +202,7 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 		pool = memoryExtensionBatch{}
 	}
 	configured := s.memorySceneConfigured()
-	reads := reader.MemorySceneReads(ctx, extmgr.DefaultMemoryReadBounds(), scene.Request(auto))
+	reads := reader.MemorySceneReads(ctx, memoryReadBounds(), scene.Request(auto))
 	if gen != c.r.MemorySourcesGeneration() {
 		return memoryExtensionBatch{}
 	}
@@ -267,7 +287,7 @@ func (s *Service) withStandingMemoryWith(ctx context.Context, machine, session, 
 
 // agentStartMemory is the memory block for an Agent started outside a plan: general query-selected entries on the owner's computer, never sensitive ones.
 func (s *Service) agentStartMemory(ctx context.Context, machine, query string) string {
-	if machine == "" || machine != s.settings(ctx).MachineID {
+	if machine == "" || machine != s.settings(ctx).MachineID || s.visitorTodo(ctx, "") != "" {
 		return ""
 	}
 	b := s.extensionMemoryBatch(ctx)

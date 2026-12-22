@@ -90,7 +90,10 @@ function isSupervisionSegment(seg: Segment | undefined): boolean {
 
 function isSourcedLaterRound(seg: Segment): boolean {
   const u = seg.user;
-  return Boolean(u && !u.from && !u.queued && u.source && u.source.kind !== "notice" && u.injected?.kind !== "task_notice");
+  if (!u || u.from || u.queued || u.injected?.kind === "task_notice") return false;
+  if (u.injected?.kind === "system" && u.injected.state === "lost_tasks") return true;
+  if (u.source?.kind === "notice") return Boolean(u.source.owner_subscribed || u.source.owner_quoted);
+  return Boolean(u.source);
 }
 
 function segmentStartMs(seg: Segment): number {
@@ -98,8 +101,8 @@ function segmentStartMs(seg: Segment): number {
   return raw ? Date.parse(raw) : NaN;
 }
 
-function activeDuringFollowUp(plan: LatestPlan, working: boolean, segs?: Segment[], pendingOwner = false): LatestPlan {
-  if (!working || !plan.superseded || plan.done >= plan.total) return plan;
+function activeDuringFollowUp(plan: LatestPlan, working: boolean, segs?: Segment[], pendingOwner = false, blockResurrect = false): LatestPlan {
+  if (blockResurrect || !working || !plan.superseded || plan.done >= plan.total) return plan;
   if (!pendingOwner && segs?.length && isSupervisionSegment(segs[segs.length - 1])) return plan;
   if (plan.todos.some((todo) => todo.status === "in_progress") || plan.done > 0) {
     return { ...plan, superseded: false };
@@ -128,17 +131,34 @@ export function withSessionPlan(
     const todos = sessionPlanTodos(info);
     const list = { todos, done: info.done, total: info.total, step: Math.min(info.done + 1, info.total) };
     if (!isPlanOfTwo(list)) return undefined;
-    // If earlier unloaded turns exist and the loaded tail shows a user turn, a supervision round, or a non-notice
-    // sourced round strictly past `info.at`, mark the off-window plan superseded while leaving other synthetic rows open.
+    // If earlier unloaded turns exist and the loaded tail shows a user turn, a supervision round, or a wake/sourced
+    // round (lost_tasks restart wake, owner-subscribed ask_user notice, or non-notice sourced round) strictly past `info.at`,
+    // mark the off-window plan superseded while leaving informational notices and other-session/queued rows open.
     const plannedAt = info.at ? Date.parse(info.at) : NaN;
-    const tailHasLaterRound = Boolean(opts.segs?.some((seg) => {
-      if (startsTurn(seg)) return true;
+    let turnCount = 0;
+    let tailHasLaterRound = false;
+    let tailBlocksResurrection = false;
+    for (const seg of opts.segs ?? []) {
       const segMs = segmentStartMs(seg);
-      if (isSupervisionSegment(seg)) return !Number.isFinite(plannedAt) || !Number.isFinite(segMs) || segMs > plannedAt;
-      return isSourcedLaterRound(seg) && Number.isFinite(plannedAt) && Number.isFinite(segMs) && segMs > plannedAt;
-    }));
+      const afterPlan = Number.isFinite(plannedAt) && Number.isFinite(segMs) && segMs > plannedAt;
+      if (startsTurn(seg)) {
+        turnCount++;
+        tailHasLaterRound = true;
+        if (turnCount >= 2 || (afterPlan && segMs - plannedAt > 6 * 3600_000)) {
+          tailBlocksResurrection = true;
+        }
+        continue;
+      }
+      if (isSupervisionSegment(seg) && (!Number.isFinite(plannedAt) || !Number.isFinite(segMs) || segMs > plannedAt)) {
+        tailHasLaterRound = true;
+        tailBlocksResurrection = true;
+      } else if (isSourcedLaterRound(seg) && afterPlan) {
+        tailHasLaterRound = true;
+        tailBlocksResurrection = true;
+      }
+    }
     const superseded = Boolean(opts.hasMore && tailHasLaterRound);
-    return activeDuringFollowUp({ id: "session-plan", ...list, superseded, session: true }, working, opts.segs, pendingOwner);
+    return activeDuringFollowUp({ id: "session-plan", ...list, superseded, session: true }, working, opts.segs, pendingOwner, tailBlocksResurrection);
   }
   if (!info) return undefined;
   const todos = sessionPlanTodos(info);
