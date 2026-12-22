@@ -601,6 +601,9 @@ func (r *reading) ownerDecides() (placement, bool) {
 // canWait keeps deferred owner decisions visible and counted, with their urgency marker intact.
 // A run awaiting a plain-text reply stays in the uncounted fold.
 func (r *reading) canWait() (placement, bool) {
+	if r.liveWork() {
+		return placement{}, false
+	}
 	if a, src := r.ownAsk(); src != nil && a.CanWait {
 		p := r.at(assistantwire.TodoPhaseNeedsYou, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait)
 		p.CanWait = true
@@ -639,7 +642,11 @@ func (r *reading) externalRunAsks() (placement, bool) {
 // local execution axis that is not idle).
 func (r *reading) localRunActive() bool {
 	return slices.ContainsFunc(r.runs, func(rn run) bool {
-		return rn.kind == runRunning || rn.kind == runPersona || rn.kind == runStarting || rn.kind == runBackground
+		kind := rn.kind
+		if r.f.Canonical != nil {
+			kind = runReading(rn, r.now)
+		}
+		return kind == runRunning || kind == runPersona || kind == runStarting || kind == runBackground
 	})
 }
 

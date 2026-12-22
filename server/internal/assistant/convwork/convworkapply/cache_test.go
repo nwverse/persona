@@ -39,7 +39,7 @@ func sourceOfFacts(facts []fact) convworkapply.TodoSource {
 	}
 	return func(yield convworkapply.TodoYield) {
 		for i, f := range facts {
-			yield(ids[i], f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision)
+			yield(ids[i], f.origin, f.doneAt, f.startError, f.waitState, f.doneBy, f.cancelledAt, f.phase, f.supervision, f.held)
 		}
 	}
 }

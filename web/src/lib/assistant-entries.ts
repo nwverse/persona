@@ -355,17 +355,19 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     // a plan task with no to-do yet is its plan's row (below); a to-do the hub no longer sends is finished
     if (!sourceTodo) continue;
     const { todo, active, own, linked, routed, ownAsks, asks } = requestsFor(sourceTodo);
-    // A decision held for the briefing stays in To-dos and the briefing; a live Agent card still needs the owner here.
-    if (heldForBriefing(todo) && asks.length === 0 && heldDelivery(todo)?.unblock !== "user") {
-      for (const agent of active) folded.add(sessionKey(agent.machine_id, agent.session_id));
-      if (linked) folded.add(sessionKey(linked.machine_id, linked.session_id));
-      continue;
-    }
     // what the task waits on the user for is its own Agents' (an Agent another task holds asks there)
     let status = own.length < active.length ? withNeeds(entryStatus(todo, lookup, plans), todoStatus({ ...todo, agents: own }, lookup)) : entryStatus(todo, lookup, plans);
     if (status === "not_started" && !todo.done_at) {
       const rolled = activeSubtaskStatus(todo.id, todos, lookup);
       if (rolled) status = rolled;
+    }
+    // A decision held for the briefing stays in To-dos and the briefing; a live Agent card or running
+    // Agent still keeps its conversation entry (the held decision's own pending row is dropped below).
+    const briefingHeld = heldForBriefing(todo) && asks.length === 0 && heldDelivery(todo)?.unblock !== "user";
+    if (briefingHeld && !runsLive(todo, status, lookup)) {
+      for (const agent of active) folded.add(sessionKey(agent.machine_id, agent.session_id));
+      if (linked) folded.add(sessionKey(linked.machine_id, linked.session_id));
+      continue;
     }
     const key = `task:${todo.id}`;
     const isSuperseded = superseded.has(todo.id) || isSupersededFailedStart(todo);
@@ -383,10 +385,10 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     // #15638: an interrupted run (e.g. a transient 503) under a direction supervisor stays with that supervisor
     // until it escalates; an unsupervised personal terminal still waits on its owner.
     const supervisedInterrupted = status === "interrupted" && supervised;
-    const waits = status === "failed"
+    const waits = briefingHeld ? false : status === "failed"
       ? bucket === "open" && !supervised
       : !todo.done_at && WAITS_ON_YOU.has(status) && !supervisedInterrupted && !held;
-    const decision = taskAwaitsDecision(todo);
+    const decision = taskAwaitsDecision(todo) && !briefingHeld;
     const deliveryApproval = heldDelivery(todo)?.unblock === "user";
     const userCheck = !todo.done_at && reviewState(todo) === "user_check";
     // The global badge skips quiet tasks. Explicit reviews can still ask the owner in the conversation tray. A quiet
@@ -398,7 +400,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
       (reviewState(todo) === "user_check" ||
         (openSupervisorNeedsUser(todo) && !input.deferred?.[decisionLaterKey(todo)]));
     // The hub's view decides when there is one, so this tray, the To-dos badge and the hub's needs_you agree.
-    const hub = hubNeedsYou(quietOwnerAskHere ? { ...todo, quiet: false } : todo, (id) => carried.has(todo.id) && openOf(id));
+    const hub = !briefingHeld && hubNeedsYou(quietOwnerAskHere ? { ...todo, quiet: false } : todo, (id) => carried.has(todo.id) && openOf(id));
     const item: NeedsYouTask = { kind: "task", key, todo, status, asks, countsOpen };
     // Only the review decision is hidden; a live Agent question still has its home.
     // A user_check round follows the same Later/Dismiss rules as a decision. Its parent may still carry live

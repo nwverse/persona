@@ -149,6 +149,25 @@ test('a decision held for the briefing stays out of conversation trays unless a 
   assert.deepEqual(needs(assistantTrayRows([held],[session('idle','needs_you')],[],{},[question],'owner','group','main','main',now)),['held']);
 });
 
+test('briefing-held decisions respect the hub view, running agents and cancelled outcomes', () => {
+  const now=Date.parse('2026-06-01T10:00:00Z'), at=new Date(now-3600e3).toISOString();
+  const agent={machine_id:'machine',session_id:'idle'};
+  const base={title:'Pick the release window',origin:'main',agents:[agent],created_at:at,updated_at:at,
+    ask:{outcome:'decide',verdict:'Pick the release window',asked_at:at,for_briefing:true},
+    supervision:{supervisor:'main',state:'needs_user'}};
+  const stale={...base,id:'stale',view:{phase:'needs_you',section:'needs_you',reason:'owner_decides',rank:0}};
+  const held={...base,id:'held',view:{phase:'needs_you',section:'needs_you',reason:'can_wait',rank:0}};
+  const running={...base,id:'running',view:{phase:'working',section:'working',reason:'agent_running',rank:0}};
+  const cancelled={...base,id:'cancelled',done_by:'review',supervision:{supervisor:'main',state:'cancelled'}};
+  const needs=(rows)=>rows.filter((r)=>r.bucket==='needs').map((r)=>r.id);
+  const progress=(rows)=>rows.filter((r)=>r.bucket==='progress').map((r)=>r.id);
+  assert.deepEqual(needs(assistantTrayRows([stale], [session('idle')], [], {}, [], 'owner', 'group', 'main', 'main', now)), ['stale']);
+  assert.deepEqual(needs(assistantTrayRows([held], [session('idle')], [], {}, [], 'owner', 'group', 'main', 'main', now)), []);
+  assert.deepEqual(needs(assistantTrayRows([running], [session('idle', 'working')], [], {}, [], 'owner', 'group', 'main', 'main', now)), []);
+  assert.deepEqual(progress(assistantTrayRows([running], [session('idle', 'working')], [], {}, [], 'owner', 'group', 'main', 'main', now)), ['running']);
+  assert.deepEqual(needs(assistantTrayRows([cancelled], [session('idle')], [], {}, [], 'owner', 'group', 'main', 'main', now)), ['cancelled']);
+});
+
 test('Main lists normal open plans and direct user decisions while routing delegated questions, ordinary permissions, failed starts and supervisor reviews', async()=>{
   const {directUserRequest}=await import('../entry/src/main/ets/models/InteractionDecision.ets');
   const decision=(kind,raw={})=>directUserRequest({kind,raw:JSON.stringify({interaction:raw})});

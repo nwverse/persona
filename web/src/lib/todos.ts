@@ -403,10 +403,11 @@ export function openAsk(todo: Pick<Todo, "ask">): TodoAsk | undefined {
   return a && a.verdict && a.asked_at ? a : undefined;
 }
 
-/** A decision held for the next briefing (`ask.for_briefing`): listed in To-dos and the briefing, not a conversation Needs you row. */
+/** A decision held for the next briefing (`ask.for_briefing`): listed in To-dos and the briefing, not a conversation Needs you row. The hub's view is authoritative once present: `owner_decides` means the hold ended (for example at the Can wait SLA). */
 export function heldForBriefing(todo: Todo): boolean {
   const ask = openAsk(todo);
-  return !todo.done_at && !isCancelled(todo) && ask?.outcome === "decide" && ask.for_briefing === true;
+  if (todo.done_at || isCancelled(todo) || ask?.outcome !== "decide" || ask.for_briefing !== true) return false;
+  return todo.view?.reason !== "owner_decides";
 }
 
 /** The current Pass round of a task its supervisor explicitly asked the owner to verify. */

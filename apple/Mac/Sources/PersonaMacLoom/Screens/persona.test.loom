@@ -194,3 +194,19 @@ test "role pipeline dock scopes non-main chats and sorts multi pipelines by urge
     expect(count(state("todos")) == 2)
     expect(element("pipeline-dock-capsule").exists)
 }
+
+test "main conversation shows an immediate owner decision entry and hides a held briefing decision" {
+    handle("appear")
+    advance(50)
+    set(
+        todos: [
+            ["id": "t-now", "title": "Choose the rollout", "origin": "main-1", "view": ["section": "needs_you", "reason": "owner_decides"]],
+            ["id": "t-held", "title": "Pick the release window", "origin": "main-1", "view": ["section": "needs_you", "reason": "can_wait"]]
+        ]
+    )
+    expect(element("pending-tasks").exists)
+    expect(element("pending-t-now").exists)
+    expect(!element("pending-t-held").exists)
+    tap("pending-open-t-now")
+    expectCall("app.openWeb", args: ["/todos/t-now"], count: 1)
+}

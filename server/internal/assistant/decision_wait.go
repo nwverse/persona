@@ -156,17 +156,19 @@ func (s *Service) waitsForBriefing(id string) bool {
 func (s *Service) endWait(ctx context.Context, id string, asked, pushed time.Time) bool {
 	b := &s.accept
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	cur := b.asks[id]
-	if !heldForBriefing(cur) || !cur.AskedAt.Equal(asked) {
-		return false
+	if heldForBriefing(cur) && cur.AskedAt.Equal(asked) {
+		cur.ForBriefing, cur.RaisedBy = false, ""
+		if !pushed.IsZero() {
+			cur.PushedAt, cur.NoCard = pushed.UTC(), false
+		}
+		s.saveAcceptLocked(ctx)
+		b.mu.Unlock()
+		s.askChanged(ctx)
+		return true
 	}
-	cur.ForBriefing, cur.RaisedBy = false, ""
-	if !pushed.IsZero() {
-		cur.PushedAt, cur.NoCard = pushed.UTC(), false
-	}
-	s.saveAcceptLocked(ctx)
-	return true
+	b.mu.Unlock()
+	return false
 }
 
 // briefListed: a briefing with the rows of f reached the owner: its run ended and its finished push says its counts,
@@ -178,19 +180,16 @@ func (s *Service) briefListed(f *briefFacts) {
 	defer cancel()
 	b := &s.accept
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.loadAcceptLocked(ctx) {
-		return
-	}
-	changed := false
-	for _, r := range f.Accept {
-		if a := b.asks[r.ID]; a != nil && a.ForBriefing && a.AskedAt.Equal(r.Asked) {
-			a.ForBriefing, changed = false, true
+	if s.loadAcceptLocked(ctx) {
+		for _, r := range f.Accept {
+			if a := b.asks[r.ID]; a != nil && a.ForBriefing && a.AskedAt.Equal(r.Asked) {
+				a.ForBriefing = false
+			}
 		}
-	}
-	if changed {
 		s.saveAcceptLocked(ctx)
 	}
+	b.mu.Unlock()
+	s.askChanged(ctx)
 }
 
 // directionWakeCheck reads, without writing, what would wake leader's direction now: running or

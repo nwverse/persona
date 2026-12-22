@@ -38,6 +38,10 @@ func reworkPipes() = filter(scopedPipes(), t => t.role_pipeline?.state == "rewor
 func runningPipes() = filter(scopedPipes(), t => t.role_pipeline?.state == "running")
 func readyPipes() = filter(scopedPipes(), t => t.role_pipeline?.state == "ready")
 func reviewPipes() = filter(scopedPipes(), t => t.role_pipeline?.state == "pending_review")
+func pendingTask(t) = t.done_at == nil && pipeMatchesManager(t) && pipeMatchesChat(t) &&
+    (t.view != nil ? t.view?.section == "needs_you" && t.view?.reason != "can_wait"
+        : (t.supervision?.state == "needs_user" || (t.ask?.outcome == "decide" && t.ask?.for_briefing != true)))
+func pendingTasks() = filter(todos, t => pendingTask(t))
 func firstPipe() = first(urgentPipes()) ?? first(reworkPipes()) ?? first(runningPipes()) ?? first(readyPipes()) ?? first(reviewPipes()) ?? first(scopedPipes())
 func activeSinglePipe() = count(scopedPipes()) == 1 ? firstPipe() : first(filter(scopedPipes(), t => t.id == selectedPipelineId))
 func stageKindLabel(kind) = kind == "investigate" ? l10n("Pipeline.Kind.investigate") : kind == "design" ? l10n("Pipeline.Kind.design") : kind == "implement" ? l10n("Pipeline.Kind.implement") : kind == "verify" ? l10n("Pipeline.Kind.verify") : kind == "review" ? l10n("Pipeline.Kind.review") : kind == "custom" ? l10n("Pipeline.Kind.custom") : l10n("Pipeline.Stage")
@@ -102,18 +106,18 @@ on appear() {
 on loadPipelines() {
     try {
         let cfg = await hub.get("/api/v1/assistant")
-        let enabled = cfg?.collaboration_roles == true
-        collaborationRoles = enabled
-        if enabled {
-            let list = await hub.get("/api/v1/todos")
-            todos = list?.todos ?? []
-        } else {
-            todos = []
-            pipelineOpen = false
-            selectedPipelineId = ""
-        }
+        collaborationRoles = cfg?.collaboration_roles == true
     } catch _ {
         collaborationRoles = false
+    }
+    if !collaborationRoles {
+        pipelineOpen = false
+        selectedPipelineId = ""
+    }
+    try {
+        let list = await hub.get("/api/v1/todos")
+        todos = list?.todos ?? []
+    } catch _ {
         todos = []
     }
 }
@@ -134,6 +138,10 @@ on collapsePipelineDock() {
 
 on openPipelineDetails(id) {
     app.openWeb("/todos/\(seg(id))")
+}
+
+on openPending(id) {
+    if id != "" { app.openWeb("/todos/\(seg(id))") }
 }
 
 on selectPipeline(id) {
@@ -181,7 +189,7 @@ on loadItems() {
 
 on hubEvent(type, event) {
     if type == "items" && event.machine_id == selected.machine_id && event.session_id == selected.session_id { emit("loadItems") }
-    if collaborationRoles && (type == "todos" || type == "todo" || type == "todo_changed") { emit("loadPipelines") }
+    if type == "todos" || type == "todo" || type == "todo_changed" { emit("loadPipelines") }
 }
 
 on fillSavedPrompt(choice) {
@@ -213,6 +221,28 @@ exclusive on send() {
             error = str(err)
         }
         sending = false
+    }
+}
+
+component PendingTaskRow(task) {
+    HStack(spacing: 8) {
+        Image("exclamationmark.circle").frame(width: 14, height: 14).color(.orange)
+        Text(task.title ?? "").font(.callout).lineLimit(1).grow()
+        Button(l10n("Common.Open")) { emit("openPending", task.id) }.id("pending-open-\(task.id)")
+    }.padding(h: 10, v: 6).background(.card).cornerRadius(8)
+        .onTap { emit("openPending", task.id) }.id("pending-\(task.id)")
+        .accessibilityLabel(task.title ?? "")
+}
+
+component PendingTasksStrip(tasks) {
+    if count(tasks) > 0 {
+        VStack(spacing: 6, alignment: .leading) {
+            HStack(spacing: 8) {
+                Pill(text: l10n("Nav.NeedsYou"), tone: "orange")
+                Text(l10n("Sidebar.NeedsYou", count(tasks))).font(.caption).color(.secondary)
+            }
+            for task in tasks key task.id { PendingTaskRow(task: task) }
+        }.padding(h: 12, v: 8).fillWidth().background(.surface).id("pending-tasks")
     }
 }
 
@@ -248,6 +278,7 @@ HStack(spacing: 0) {
             }.padding(v: 10)
         }.grow().id("feed")
         if count(items) == 0 && error == "" { EmptyState(text: l10n("Persona.Empty")).id("empty") }
+        PendingTasksStrip(tasks: pendingTasks())
         RolePipelineDock(
             collaborationRoles: collaborationRoles,
             pipes: scopedPipes(),

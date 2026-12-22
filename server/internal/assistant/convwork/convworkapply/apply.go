@@ -13,9 +13,10 @@ import (
 // recentWindow is how long a finished todo, workflow or subagent stays in done_recent.
 const recentWindow = 24 * time.Hour
 
-// TodoYield is one todo fact: id, origin, completion/start evidence, phase and wait, cancellation and supervision.
+// TodoYield is one todo fact: id, origin, completion/start evidence, phase and wait, cancellation, supervision and
+// whether its owner decision is held for the next briefing.
 type TodoYield func(id, origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
-	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string)
+	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool)
 
 // TodoSource calls yield once for each todo while the caller holds its lock.
 type TodoSource func(TodoYield)
@@ -195,11 +196,11 @@ func streamOriginTotals(now time.Time, todos TodoSource) (map[string]convwork.To
 	var byOrigin map[string]convwork.Totals
 	var validUntil time.Time
 	todos(func(id, origin string, doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
-		doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string) {
+		doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool) {
 		if origin == "" {
 			return
 		}
-		b, ok := todoBucket(doneAt, startError, waitState, doneBy, cancelledAt, phase, supervision, now)
+		b, ok := todoBucket(doneAt, startError, waitState, doneBy, cancelledAt, phase, supervision, held, now)
 		if !ok {
 			return
 		}
@@ -226,7 +227,7 @@ func noBucket() (convwork.Bucket, bool) {
 // todoBucket classifies one todo, or returns false for work that contributes no count (cancelled, parked externally
 // or older than the recent window).
 func todoBucket(doneAt *time.Time, startError string, waitState *assistantwire.TaskWaitState,
-	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, now time.Time) (convwork.Bucket, bool) {
+	doneBy string, cancelledAt *time.Time, phase assistantwire.TaskPhase, supervision string, held bool, now time.Time) (convwork.Bucket, bool) {
 	if cancelledAt != nil || doneBy == "cancelled" || supervision == "cancelled" {
 		return noBucket()
 	}
@@ -241,6 +242,13 @@ func todoBucket(doneAt *time.Time, startError string, waitState *assistantwire.T
 	}
 	if startError != "" {
 		return convwork.BucketFailed(), true
+	}
+	if held {
+		// A briefing-held decision is not an owner wait in conversation work; live work keeps running.
+		if phase == assistantwire.TaskPhaseWorking {
+			return convwork.BucketRunning(), true
+		}
+		return noBucket()
 	}
 	switch supervision {
 	case "needs_user", "user_check":
