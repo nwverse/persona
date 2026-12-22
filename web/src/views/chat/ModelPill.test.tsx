@@ -354,6 +354,25 @@ describe("an Agent's pill", () => {
     expect(modes()).toEqual([]);
   });
 
+  it("names a model that waits for the turn from the session's own list, read on its host (#38181)", async () => {
+    const levels = ["low", "high", "xhigh"];
+    listAnswer = () => json({ agent: "agy", models: [
+      { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)", efforts: levels, default_effort: "high", default: true },
+      { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)", efforts: levels, default_effort: "xhigh" },
+    ] });
+    await show(agent({
+      source_kind: "runtime", source_instance_id: "agy", agent: "agy", agent_label: "Antigravity", launcher: "agy", pane_id: undefined,
+      status: "working", state: "working", model: "gemini-4-neon-high", effort: "high",
+      capabilities: { read: true, send: true, modes: true, model: true, model_queue: true },
+      pending_model: { model: "gemini-4-neon-xhigh", at: "2026-12-22T03:00:00Z" },
+    }));
+    expect(pill()!.dataset.modelPill).toBe("pending");
+    const next = pill()!.title.split("\n")[1] ?? "";
+    expect(next).toContain("Antigravity · Gemini 4 Neon");
+    expect(next).not.toContain("Xhigh");
+    expect(calls.filter((c) => c.url.includes("/models")).every((c) => c.url.includes("agy"))).toBe(true);
+  });
+
   it("reloads when the default manager becomes known or the credential owner changes", async () => {
     await show(agent());
     expect(calls.filter((c) => c.url.includes("/models"))).toHaveLength(1);

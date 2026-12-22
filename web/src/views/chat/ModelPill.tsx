@@ -275,7 +275,8 @@ export const AgentModelPill = memo(function AgentModelPill({ session }: { sessio
   }, [namesLauncher, mid, scope]);
 
   const launchers = machineLauncherList(mid);
-  const waiting = pendingView(session, (name) => modelList(mid, name));
+  // the session's own launcher is read on its host (a model that waits for the turn is named from that list)
+  const waiting = pendingView(session, (name) => (name === own ? modelList(mid, own, undefined, ownHost) : modelList(mid, name)));
   const pending = waiting ? { ...waiting, launcherName: !waiting.queued || session.launcher ? launcherTitle(waiting.provider, launchers) : undefined } : null;
   if (!opens && !view.model) return null;
   const workflow = ultracodeOn(session) ? {} : view.engine === "codex" && session.effort === CODEX_ULTRA ? { label: t("ultracode.codex_ultra_title"), title: t("ultracode.codex_ultra_title") } : undefined;
