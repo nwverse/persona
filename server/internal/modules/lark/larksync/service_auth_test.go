@@ -925,3 +925,164 @@ func TestLarkSyncInvalidGrantPreservesNumericCodeWithoutAdvancingFullSyncAttempt
 		t.Fatalf("incidents = %+v, want reconnect / login_refused", incidents)
 	}
 }
+
+// When accessToken transitions a binding to HealthNeedsReauth outside a full run (e.g. OwnerToken
+// or ArchiveMedia) after an earlier P1 notice was recorded after LastRunAt, AuthFailedAt anchors
+// FailureSince/OutageSince to the new auth failure so SyncNotices emits a P1 reconnect notice instead
+// of suppressing it; re-authorizing clears AuthFailedAt.
+func TestLarkSyncAuthFailedAtTriggersP1NoticeWhenLastP1AfterLastRun(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx := t.Context()
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_p1", "acc-1", "ref-1", -time.Minute)
+
+	t1 := w.now()
+	t2 := t1.Add(2 * time.Hour)
+	t3 := t2.Add(14 * time.Hour)
+	t4 := t3.Add(2 * time.Hour)
+	if _, err := w.svc.change(ctx, func(st *syncState) error {
+		b := st.binding(key)
+		b.LastRunAt = t1
+		b.FullSync = b.FullSync.Observe(t1, 0, "")
+		b.FullSync.LastP1At = t2
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	w.advance(t3.Sub(t1))
+
+	w.ua.refresh = func(larksyncwire.App, string) (larksyncwire.Token, error) {
+		return larksyncwire.Token{}, &larksyncwire.Error{Kind: larksyncwire.ErrKindInvalidGrant, Op: "refresh", Code: 20073, Msg: "invalid_grant (code 20073)"}
+	}
+	if _, err := w.svc.accessToken(ctx, key, ""); errorKindOf(err) != larksyncwire.ErrKindInvalidGrant {
+		t.Fatalf("accessToken err = %v, want invalid_grant", err)
+	}
+	b := w.binding(t, key)
+	if !b.AuthFailedAt.Equal(t3) {
+		t.Fatalf("AuthFailedAt = %v, want %v", b.AuthFailedAt, t3)
+	}
+	if !b.FullSync.LastAttemptAt.Equal(t1) {
+		t.Fatalf("FullSync.LastAttemptAt = %v, want unchanged %v", b.FullSync.LastAttemptAt, t1)
+	}
+	if !b.OutageSince.Equal(t3) {
+		t.Fatalf("OutageSince = %v, want %v", b.OutageSince, t3)
+	}
+
+	incidents, err := syncConnector{w.svc}.SourceSyncIncidents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(incidents) != 1 || !incidents[0].Health.FailureSince.Equal(t3) {
+		t.Fatalf("incidents = %+v, want 1 incident with FailureSince=%v", incidents, t3)
+	}
+	notices := connectorwire.SyncNotices(incidents, t4, true)
+	if len(notices) != 1 || notices[0].Level != connectorwire.SyncNoticeImportant {
+		t.Fatalf("SyncNotices = %+v, want 1 P1 important reconnect notice", notices)
+	}
+
+	// Re-authorizing clears AuthFailedAt back to zero.
+	w.ua.refresh = nil
+	w.adopt(t, larksyncwire.PrimaryBot, "ou_p1", "acc-2", "ref-2", 2*time.Hour)
+	if got := w.binding(t, key).AuthFailedAt; !got.IsZero() {
+		t.Fatalf("AuthFailedAt after reauth = %v, want zero", got)
+	}
+}
+
+// End-to-end through larksync.Service: when the caller context is already canceled before refresh,
+// accessToken makes zero refresh calls and leaves rt.unsaved nil.
+func TestLarkSyncAccessTokenPreCanceledSkipsRefreshAndUnsaved(t *testing.T) {
+	w := newServiceWorld(t)
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_precancel", "acc-old", "ref-old", -time.Minute)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := w.svc.accessToken(ctx, key, "")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("accessToken err = %v, want context.Canceled", err)
+	}
+	if w.ua.refreshes.Load() != 0 {
+		t.Fatalf("ua.Refresh calls = %d, want 0", w.ua.refreshes.Load())
+	}
+	if rt := w.svc.runtime(key); rt.unsaved != nil {
+		t.Fatalf("rt.unsaved = %+v, want nil", rt.unsaved)
+	}
+}
+
+// End-to-end through larksync.Service: if a binding is deleted while ua.Refresh is in flight,
+// saveToken halts on the first errNoBinding attempt without retrying and without caching rt.unsaved.
+func TestLarkSyncRefreshBindingRemovedHaltsSaveOnFirstAttempt(t *testing.T) {
+	w := newServiceWorld(t)
+	ctx := t.Context()
+	key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_removed", "acc-old", "ref-old", -time.Minute)
+
+	var readsBeforeSave int
+	w.ua.refreshCtx = func(_ context.Context, _ larksyncwire.App, _ string) (larksyncwire.Token, error) {
+		if _, err := w.svc.change(ctx, func(st *syncState) error {
+			st.bindings = nil
+			return nil
+		}); err != nil {
+			t.Errorf("remove binding mid-refresh: %v", err)
+		}
+		w.store.mu.Lock()
+		readsBeforeSave = w.store.bindingsReads
+		w.store.putAttempts = 0
+		w.store.mu.Unlock()
+		return larksyncwire.Token{
+			AccessToken:      "acc-rotated",
+			RefreshToken:     "ref-rotated",
+			ExpiresAt:        w.now().Add(time.Hour),
+			RefreshExpiresAt: w.now().Add(30 * 24 * time.Hour),
+		}, nil
+	}
+
+	_, err := w.svc.accessToken(ctx, key, "")
+	if !errors.Is(err, errNoBinding) {
+		t.Fatalf("accessToken err = %v, want errNoBinding", err)
+	}
+	w.store.mu.Lock()
+	saveReads := w.store.bindingsReads - readsBeforeSave
+	putAttempts := w.store.putAttempts
+	w.store.mu.Unlock()
+	if saveReads != 1 {
+		t.Fatalf("saveToken binding reads = %d, want 1 (must halt on first errNoBinding without retrying)", saveReads)
+	}
+	if putAttempts != 0 {
+		t.Fatalf("PutSetting attempts = %d, want 0", putAttempts)
+	}
+	if rt := w.svc.runtime(key); rt.unsaved != nil {
+		t.Fatalf("rt.unsaved = %+v, want nil when binding was removed", rt.unsaved)
+	}
+}
+
+// When a binding is already in HealthNeedsReauth with a numeric Feishu error code and finishRun
+// records a context cancellation error, the prior reauth diagnostic is preserved instead of being
+// overwritten with "context canceled".
+func TestLarkSyncFinishRunPreservesReauthCodeOnContextCancellation(t *testing.T) {
+	for _, cancelErr := range []error{context.Canceled, context.DeadlineExceeded} {
+		t.Run(cancelErr.Error(), func(t *testing.T) {
+			w := newServiceWorld(t)
+			ctx := t.Context()
+			key, _ := w.adopt(t, larksyncwire.PrimaryBot, "ou_fin", "acc-1", "ref-1", -time.Minute)
+			authAt := w.binding(t, key).AuthorizedAt
+
+			const wantErr = "invalid_grant: invalid_grant (code 20073)"
+			w.ua.refresh = func(larksyncwire.App, string) (larksyncwire.Token, error) {
+				return larksyncwire.Token{}, &larksyncwire.Error{Kind: larksyncwire.ErrKindInvalidGrant, Op: "refresh", Code: 20073, Msg: "invalid_grant (code 20073)"}
+			}
+			if _, err := w.svc.accessToken(ctx, key, ""); errorKindOf(err) != larksyncwire.ErrKindInvalidGrant {
+				t.Fatalf("accessToken err = %v, want invalid_grant", err)
+			}
+
+			gone := w.svc.finishRun(ctx, key, larksyncwire.ModeFull, larksyncwire.Result{}, cancelErr, nil, false, 0, 0, authAt, namesRound{})
+			if gone {
+				t.Fatal("finishRun reported binding gone")
+			}
+			b := w.binding(t, key)
+			if b.Health != larksyncwire.HealthNeedsReauth {
+				t.Fatalf("Health = %q, want %q", b.Health, larksyncwire.HealthNeedsReauth)
+			}
+			if b.LastError != wantErr {
+				t.Fatalf("LastError = %q, want preserved %q", b.LastError, wantErr)
+			}
+		})
+	}
+}

@@ -1,6 +1,8 @@
 package larkauth
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -45,4 +47,13 @@ func FormatErrorDetail(kind string, code int, msg string) string {
 		}
 	}
 	return strings.TrimSpace(kind + ": " + msg)
+}
+
+// PreserveReauthError keeps a previously recorded re-authorization diagnostic when a
+// subsequent run ends with context cancellation rather than a fresh authentication error.
+func PreserveReauthError(prevErr, nextErr string, runErr error) string {
+	if prevErr != "" && (errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded)) {
+		return prevErr
+	}
+	return nextErr
 }

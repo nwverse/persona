@@ -317,7 +317,7 @@ func (s *Service) accessToken(ctx context.Context, key, refused string) (string,
 			s.host.Logf("lark sync: %s: the refresh token was refused (%s): authorize again", key, detail)
 			_, _ = s.change(context.WithoutCancel(ctx), func(st *syncState) error {
 				if b := st.binding(key); b != nil {
-					b.Health, b.LastError = larksyncwire.HealthNeedsReauth, detail
+					b.Health, b.LastError, b.AuthFailedAt = larksyncwire.HealthNeedsReauth, detail, now
 				}
 				return nil
 			})
@@ -339,11 +339,7 @@ func (s *Service) accessToken(ctx context.Context, key, refused string) (string,
 
 // saveToken keeps a refreshed pair on key's binding, sealed (rt.refreshMu held).
 func (s *Service) saveToken(ctx context.Context, key string, tok larksyncwire.Token) error {
-	access, err := s.seal(tok.AccessToken)
-	if err != nil {
-		return err
-	}
-	refresh, err := s.seal(tok.RefreshToken)
+	access, refresh, err := extauth.SealTokenPair(tok.AccessToken, tok.RefreshToken, s.seal)
 	if err != nil {
 		return err
 	}
@@ -1548,8 +1544,8 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 			}
 			health = healthOf(worst)
 		}
-		if health == larksyncwire.HealthNeedsReauth || b.Health == larksyncwire.HealthNeedsReauth && runErr != nil {
-			health = larksyncwire.HealthNeedsReauth
+		if b.Health == larksyncwire.HealthNeedsReauth && runErr != nil && health != larksyncwire.HealthNeedsReauth {
+			health, detail = larksyncwire.HealthNeedsReauth, extauth.PreserveReauthError(b.LastError, detail, runErr)
 		}
 		o := runOutcome{at: now, code: syncHealthCode(health), partial: res.Partial}
 		if failed {

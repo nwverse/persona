@@ -54,3 +54,16 @@ func PersistToken[T any](ctx context.Context, save func(context.Context) (T, err
 	}
 	return lastErr
 }
+
+// SealTokenPair seals an access and refresh token pair using seal, stopping on the first error.
+func SealTokenPair(access, refresh string, seal func(string) (string, error)) (string, string, error) {
+	sealedAccess, err := seal(access)
+	if err != nil {
+		return "", "", err
+	}
+	sealedRefresh, err := seal(refresh)
+	if err != nil {
+		return "", "", err
+	}
+	return sealedAccess, sealedRefresh, nil
+}

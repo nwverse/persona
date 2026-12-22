@@ -168,8 +168,8 @@ the node's confirmation path for suspected outbound writes.
 | A-L04 | extensions/lark/larkauth/configure.go | RedirectResult | Interpret the app configuration response and select the manual fallback. |
 | A-L04 | extensions/lark/larkauth/device.go | Client.DeviceBegin, Client.DevicePoll | Start and poll a device grant without a second polling loop. |
 | A-L04 | extensions/lark/larkauth/token.go | Client.Exchange, Client.Refresh | Read user identity and token lifetimes without retaining a grant. |
-| A-L04 | extensions/lark/larkauth/error.go | FormatErrorDetail | Format redacted OAuth diagnostics preserving numeric platform error codes without raw provider text. |
-| A-L04 | extensions/lark/larkauth/persist.go | RefreshToken, PersistToken | Detach in-flight rotated refresh-token exchange and persistence from parent cancellation with bounded timeouts and retries. |
+| A-L04 | extensions/lark/larkauth/error.go | FormatErrorDetail, PreserveReauthError | Format redacted OAuth diagnostics preserving numeric platform error codes without raw provider text, and keep prior reauth diagnostics on context cancellation. |
+| A-L04 | extensions/lark/larkauth/persist.go | RefreshToken, PersistToken, SealTokenPair | Detach in-flight rotated refresh-token exchange and persistence from parent cancellation with bounded timeouts and retries, and seal rotated token pairs. |
 | A-L04 | extensions/lark/larkauth/cli.go | CLIBrand, DecodeCLI | Select the profile cloud and interpret CLI login and refresh expiry. |
 | A-L04 | larkauth/larkauth.go | NewUserAuth, UserAuth.AuthorizeURL, Challenge | Build an authorization request with a proof challenge. |
 | A-L04 | larkauth/configure.go | UserAuth.ConfigureRedirect | Configure the app redirect on the selected cloud. |

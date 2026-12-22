@@ -107,36 +107,56 @@ func TestCLIBrand(t *testing.T) {
 func TestTokenErrorPreservesNumericCodeAndRedactsProviderText(t *testing.T) {
 	cases := []struct {
 		name     string
+		status   int
 		body     string
 		wantCode int
 		wantMsg  string
 	}{
 		{
 			name:     "expired code with oauth error",
+			status:   http.StatusBadRequest,
 			body:     `{"code":20037,"error":"invalid_grant","error_description":"leaked-refresh-token ou_private"}`,
 			wantCode: 20037,
 			wantMsg:  "invalid_grant (code 20037)",
 		},
 		{
 			name:     "revoked code with oauth error",
+			status:   http.StatusBadRequest,
 			body:     `{"code":20064,"error":"invalid_grant","msg":"leaked-refresh-token"}`,
 			wantCode: 20064,
 			wantMsg:  "invalid_grant (code 20064)",
 		},
 		{
 			name:     "rotation conflict code with oauth error",
+			status:   http.StatusBadRequest,
 			body:     `{"code":20073,"error":"invalid_grant","error_description":"already used leaked-refresh-token"}`,
 			wantCode: 20073,
 			wantMsg:  "invalid_grant (code 20073)",
 		},
 		{
 			name:     "invalid token code without oauth error",
+			status:   http.StatusBadRequest,
 			body:     `{"code":20074,"msg":"invalid leaked-refresh-token"}`,
 			wantCode: 20074,
 			wantMsg:  "HTTP 400, code 20074",
 		},
 		{
+			name:     "http 200 business error with oauth slug and numeric code",
+			status:   http.StatusOK,
+			body:     `{"code":20073,"error":"invalid_grant","msg":"leaked-refresh-token ou_private"}`,
+			wantCode: 20073,
+			wantMsg:  "invalid_grant (code 20073)",
+		},
+		{
+			name:     "http 200 business error with numeric code only",
+			status:   http.StatusOK,
+			body:     `{"code":20037,"msg":"expired leaked-refresh-token"}`,
+			wantCode: 20037,
+			wantMsg:  "HTTP 200, code 20037",
+		},
+		{
 			name:     "oauth error without numeric code",
+			status:   http.StatusBadRequest,
 			body:     `{"error":"invalid_grant","error_description":"leaked-refresh-token"}`,
 			wantCode: 0,
 			wantMsg:  "invalid_grant",
@@ -145,7 +165,7 @@ func TestTokenErrorPreservesNumericCodeAndRedactsProviderText(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(http.StatusBadRequest)
+				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.body))
 			}))
 			defer srv.Close()
@@ -273,4 +293,101 @@ func TestRefreshTokenAndPersistTokenDurability(t *testing.T) {
 			t.Fatalf("got err=%v attempts=%d, want attempt %d failed", err, attempts.Load(), persistTokenAttempts)
 		}
 	})
+}
+
+func TestDeviceBeginPreservesStatusAndNumericCode(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		wantKind wire.ErrorKind
+		wantCode int
+		wantMsg  string
+	}{
+		{
+			name:     "http 400 numeric code without oauth slug keeps status and code",
+			status:   http.StatusBadRequest,
+			body:     `{"code":20037,"msg":"sensitive-secret-text"}`,
+			wantKind: wire.ErrKindOther,
+			wantCode: 20037,
+			wantMsg:  "HTTP 400, code 20037",
+		},
+		{
+			name:     "http 200 numeric code with unknown oauth slug keeps status and code",
+			status:   http.StatusOK,
+			body:     `{"code":20064,"error":"provider_specific_slug","msg":"sensitive-secret-text"}`,
+			wantKind: wire.ErrKindOther,
+			wantCode: 20064,
+			wantMsg:  "HTTP 200, code 20064",
+		},
+		{
+			name:     "allowlisted oauth slug combines numeric code",
+			status:   http.StatusBadRequest,
+			body:     `{"code":20064,"error":"invalid_scope","error_description":"sensitive-secret-text"}`,
+			wantKind: wire.ErrKindScope,
+			wantCode: 20064,
+			wantMsg:  "invalid_scope (code 20064)",
+		},
+		{
+			name:     "http 200 missing device code uses fallback message",
+			status:   http.StatusOK,
+			body:     `{"code":0}`,
+			wantKind: wire.ErrKindOther,
+			wantCode: 0,
+			wantMsg:  "no device code or page in the answer",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			app := App{AppID: "cli_test", AppSecret: "synthetic-app-secret", Open: srv.URL, Accounts: srv.URL}
+			client := NewClient(srv.Client(), time.Now, app, nil)
+			_, err := client.DeviceBegin(t.Context(), []string{"offline_access"})
+			var failure *Error
+			if !errors.As(err, &failure) {
+				t.Fatalf("expected *Error, got %T (%v)", err, err)
+			}
+			if failure.Kind != tc.wantKind || failure.Code != tc.wantCode || failure.Msg != tc.wantMsg {
+				t.Fatalf("got kind=%q code=%d msg=%q, want kind=%q code=%d msg=%q",
+					failure.Kind, failure.Code, failure.Msg, tc.wantKind, tc.wantCode, tc.wantMsg)
+			}
+			if strings.Contains(failure.Error(), "sensitive-secret-text") || strings.Contains(failure.Error(), "synthetic-app-secret") {
+				t.Fatalf("diagnostic leaked provider text or secret: %q", failure.Error())
+			}
+		})
+	}
+}
+
+func TestPreserveReauthErrorAndSealTokenPair(t *testing.T) {
+	const prev = "invalid_grant: invalid_grant (code 20073)"
+	if got := PreserveReauthError(prev, "context canceled", context.Canceled); got != prev {
+		t.Fatalf("PreserveReauthError(Canceled) = %q, want %q", got, prev)
+	}
+	if got := PreserveReauthError(prev, "context deadline exceeded", context.DeadlineExceeded); got != prev {
+		t.Fatalf("PreserveReauthError(DeadlineExceeded) = %q, want %q", got, prev)
+	}
+	if got := PreserveReauthError(prev, "transient: boom", errors.New("boom")); got != "transient: boom" {
+		t.Fatalf("PreserveReauthError(other) = %q, want transient: boom", got)
+	}
+	if got := PreserveReauthError("", "context canceled", context.Canceled); got != "context canceled" {
+		t.Fatalf("PreserveReauthError(empty prev) = %q, want context canceled", got)
+	}
+
+	a, r, err := SealTokenPair("acc", "ref", func(s string) (string, error) { return "sealed:" + s, nil })
+	if err != nil || a != "sealed:acc" || r != "sealed:ref" {
+		t.Fatalf("SealTokenPair = (%q, %q, %v), want (sealed:acc, sealed:ref, nil)", a, r, err)
+	}
+	boom := errors.New("seal failed")
+	if _, _, err := SealTokenPair("acc", "ref", func(s string) (string, error) {
+		if s == "ref" {
+			return "", boom
+		}
+		return "sealed:" + s, nil
+	}); !errors.Is(err, boom) {
+		t.Fatalf("SealTokenPair error = %v, want %v", err, boom)
+	}
 }

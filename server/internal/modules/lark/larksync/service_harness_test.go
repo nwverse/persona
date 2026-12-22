@@ -57,6 +57,7 @@ type memSettingsStore struct {
 	checkCtx         bool
 	failPutRemaining int
 	putAttempts      int
+	bindingsReads    int
 	putErr           error
 }
 
@@ -66,6 +67,9 @@ func newMemSettingsStore() *memSettingsStore {
 
 func (s *memSettingsStore) Setting(ctx context.Context, key string, out any) (bool, error) {
 	s.mu.Lock()
+	if key == bindingsKey {
+		s.bindingsReads++
+	}
 	checkCtx := s.checkCtx
 	raw, ok := s.vals[key]
 	s.mu.Unlock()
