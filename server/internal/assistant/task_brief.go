@@ -1226,11 +1226,8 @@ func ownerAsked(b TaskBrief) bool {
 
 // ---- who asked ----
 
-// briefOrigin is who started the work conversation is handing out now, read off that conversation on machine: the
-// latest message in it decides. One the owner wrote is the request, verbatim. One Persona or another conversation put
-// there (a supervision message, a notice, a follow-up, a routine's run, a relayed message) means the owner did not
-// ask for this just now: the work is marked as started by the assistant, a leader or a routine, with what it followed,
-// and no older message of the owner's is attributed. A conversation that cannot be read says unknown.
+// briefOrigin reads the latest input that started work. An automatic continuation resumes that work.
+// The owner's input supplies the request verbatim. A relay, wake, supervision, or scheduled input starts its own work.
 func (s *Service) briefOrigin(ctx context.Context, machine, conversation string) briefRecord {
 	rec := briefRecord{StartedBy: briefByUnknown, Conversation: conversation}
 	if machine == "" || conversation == "" {
@@ -1251,6 +1248,9 @@ func (s *Service) briefOrigin(ctx context.Context, machine, conversation string)
 			continue // a tool result, a picture, a background task's notice inside the turn
 		}
 		src := prompts.ItemSource(it)
+		if src != nil && src.Kind == proto.SourceAutoContinue && !it.Wake {
+			continue
+		}
 		if src == nil && it.From == "" && !it.Wake {
 			text := stripContext(it.Text)
 			if text == "" {
