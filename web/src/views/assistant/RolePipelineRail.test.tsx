@@ -270,7 +270,7 @@ it("ignores a stale hydrated summary whose revision does not match the loaded pi
 
 it("keeps the current stage and ! marker when a matched summary projects current false for attention states", async () => {
   for (const effective of ["blocked", "needs_user", "rework"] as const) {
-    const p: RolePipeline = { ...running, state: "needs_user", current: 0, revision: 6, updated_at: "2026-12-14T01:00:00Z" };
+    const p: RolePipeline = { ...running, state: "needs_user", current: 0, rework_rounds: 1, revision: 6, updated_at: "2026-12-14T01:00:00Z" };
     const live = {
       state: "needs_user", effective_state: effective, revision: 6, current: 0, total: 2, rework_rounds: 1, max_rework_rounds: 2,
       stages: [
@@ -286,5 +286,27 @@ it("keeps the current stage and ! marker when a matched summary projects current
     expect(stage?.getAttribute("data-role-stage-current")).not.toBeNull();
     expect(stage?.textContent).toContain("!");
     expect(host.querySelector('[data-role-stage="1"]')?.getAttribute("data-role-stage-current")).toBeNull();
+    expect(host.querySelector("[data-role-pipeline-state]")?.getAttribute("data-role-pipeline-state")).toBe(effective);
+  }
+});
+
+it("hides current and sent-back stage markers while the task is waiting or closed", async () => {
+  for (const effective of ["task_waiting", "closed"] as const) {
+    const p: RolePipeline = { ...running, state: "needs_user", current: 0, rework_rounds: 1, revision: 7, updated_at: "2026-12-14T01:00:00Z" };
+    const live = {
+      state: "needs_user", effective_state: effective, revision: 7, current: 0, total: 2, rework_rounds: 1, max_rework_rounds: 2,
+      stages: [
+        { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), current: true, sent_back: true },
+        { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review") },
+      ],
+      updated_at: p.updated_at,
+    };
+    reads.pipeline.mockResolvedValue(p);
+    Object.assign(getState(), { todos: [{ ...linked(), role_pipeline: live } as Todo], sessions: {} });
+    await act(async () => { root.render(<RolePipelineRail todoId="todo_1" />); });
+    const stage = host.querySelector('[data-role-stage="0"]');
+    expect(stage?.getAttribute("data-role-stage-current")).toBeNull();
+    expect(stage?.textContent).not.toContain("!");
+    expect(host.querySelector("[data-role-pipeline-state]")?.getAttribute("data-role-pipeline-state")).toBe(effective);
   }
 });

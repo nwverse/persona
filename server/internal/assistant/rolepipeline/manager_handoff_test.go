@@ -16,19 +16,21 @@ import (
 type handoffTestHost struct {
 	ManagerHost
 
-	mu             sync.Mutex
-	pipeline       *assistantwire.RolePipeline
-	logs           []string
-	dispatchCtxErr error
-	dispatchCalls  int
-	startCtxErr    error
-	startCalls     int
-	linkCalls      int
-	newWorktreeErr error
-	applyCalls     int
-	started        chan struct{}
-	saved          chan struct{}
-	logged         chan struct{}
+	mu              sync.Mutex
+	pipeline        *assistantwire.RolePipeline
+	logs            []string
+	dispatchCtxErr  error
+	dispatchCalls   int
+	startCtxErr     error
+	startCalls      int
+	linkCalls       int
+	newWorktreeErr  error
+	deliverySaveErr error
+	applyErr        error
+	applyCalls      int
+	started         chan struct{}
+	saved           chan struct{}
+	logged          chan struct{}
 }
 
 func newHandoffTestHost(p *assistantwire.RolePipeline) *handoffTestHost {
@@ -65,7 +67,7 @@ func (h *handoffTestHost) ApplyReceipt(context.Context, string, assistantwire.Ro
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.applyCalls++
-	return Clone(h.pipeline), assistantwire.RolePipelineDecision{}, nil
+	return Clone(h.pipeline), assistantwire.RolePipelineDecision{}, h.applyErr
 }
 
 func (h *handoffTestHost) Load(context.Context, string) (*assistantwire.RolePipeline, error) {
@@ -111,6 +113,11 @@ func (d *handoffTestDelivery) Load(context.Context) (*assistantwire.RolePipeline
 
 func (d *handoffTestDelivery) Save(_ context.Context, p *assistantwire.RolePipeline, _ int64, _ time.Time) (*assistantwire.RolePipeline, error) {
 	d.h.mu.Lock()
+	if d.h.deliverySaveErr != nil {
+		err := d.h.deliverySaveErr
+		d.h.mu.Unlock()
+		return nil, err
+	}
 	p = Clone(p)
 	p.Revision++
 	d.h.pipeline = Clone(p)
@@ -222,6 +229,42 @@ func TestStartWorkerAsyncUsesUncanceledContextAndLogsWorkspaceFailure(t *testing
 		defer host.mu.Unlock()
 		if host.startCalls != 0 {
 			t.Fatalf("worker started despite workspace failure: %d", host.startCalls)
+		}
+	})
+
+	t.Run("non-conflict finish failure falls back to load and block stage", func(t *testing.T) {
+		p := testPipeline(t, 2)
+		p.State = assistantwire.RolePipelineRunning
+		plan := newPlan(p, true)
+		host := newHandoffTestHost(p)
+		host.newWorktreeErr = errors.New("not a git repository")
+		host.deliverySaveErr = errors.New("store down")
+		host.applyErr = errors.New("blocked save failed")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		StartWorkerAsync(ctx, host, "t1", p, plan)
+		timeout := time.NewTimer(2 * time.Second)
+		defer timeout.Stop()
+		var logs []string
+		for {
+			_, logs = host.snapshot()
+			if strings.Contains(strings.Join(logs, "\n"), "blocked receipt") {
+				break
+			}
+			select {
+			case <-host.logged:
+			case <-timeout.C:
+				t.Fatalf("fallback was not logged: %v", logs)
+			}
+		}
+		host.mu.Lock()
+		defer host.mu.Unlock()
+		if host.applyCalls == 0 {
+			t.Fatalf("BlockStage was not attempted: logs=%v", logs)
+		}
+		joined := strings.Join(logs, "\n")
+		if !strings.Contains(joined, "record handoff workspace failure") || !strings.Contains(joined, "blocked receipt") {
+			t.Fatalf("fallback logs missing: %v", logs)
 		}
 	})
 }

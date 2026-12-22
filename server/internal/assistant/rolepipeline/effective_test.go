@@ -435,3 +435,27 @@ func TestSummaryOfNeedsUserKeepsCurrentStageMarker(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeSummarySeatsClearsMarkersOnSettledEffectiveStates(t *testing.T) {
+	for _, state := range []assistantwire.RolePipelineEffectiveState{
+		assistantwire.RolePipelineEffectiveStateTaskWaiting, assistantwire.RolePipelineEffectiveStateClosed,
+		assistantwire.RolePipelineEffectiveStateCancelled, assistantwire.RolePipelineEffectiveStateCompleted,
+	} {
+		sum := &assistantwire.RolePipelineSummary{EffectiveState: state, Current: 1, Stages: []assistantwire.RolePipelineSummaryStage{
+			{ID: "investigate", Current: true, SentBack: true},
+			{ID: "review", Current: true, SentBack: true},
+		}}
+		NormalizeSummarySeats(sum)
+		for i, st := range sum.Stages {
+			if st.Current || st.SentBack {
+				t.Fatalf("%s stage %d kept current/sent_back: %+v", state, i, st)
+			}
+		}
+	}
+	kept := &assistantwire.RolePipelineSummary{EffectiveState: assistantwire.RolePipelineEffectiveStateBlocked,
+		Stages: []assistantwire.RolePipelineSummaryStage{{ID: "investigate", Current: true, SentBack: true}}}
+	NormalizeSummarySeats(kept)
+	if !kept.Stages[0].Current || !kept.Stages[0].SentBack {
+		t.Fatalf("attention markers were cleared: %+v", kept.Stages[0])
+	}
+}

@@ -307,8 +307,9 @@ type projectedTodo struct {
 		EffectiveState string `json:"effective_state"`
 		Current        int    `json:"current"`
 		Stages         []struct {
-			Done    bool `json:"done"`
-			Current bool `json:"current"`
+			Done     bool `json:"done"`
+			Current  bool `json:"current"`
+			SentBack bool `json:"sent_back"`
 		} `json:"stages"`
 	} `json:"role_pipeline"`
 }
@@ -523,6 +524,14 @@ func TestTodoListProjectsNeedsUserOnlyForOpenDecisions(t *testing.T) {
 			rp := projected.RolePipeline
 			if rp.Current < 0 || rp.Current >= len(rp.Stages) || !rp.Stages[rp.Current].Current {
 				t.Fatalf("%s %s projection lost the current stage marker: %+v", sd.id, sd.want, rp.Stages)
+			}
+		}
+		if sd.want == "task_waiting" || sd.want == "closed" {
+			rp := projected.RolePipeline
+			for i, st := range rp.Stages {
+				if st.Current || st.SentBack {
+					t.Fatalf("%s %s stage %d kept current/sent_back: %+v", sd.id, sd.want, i, rp.Stages)
+				}
 			}
 		}
 	}

@@ -188,6 +188,7 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
   const rework = state === "rework" || state === "needs_user";
   const blocked = state === "blocked";
   const attention = rework || blocked;
+  const showStageMarker = active || attention;
   const currentStage = pipeline.stages[pipeline.current];
   const parallelCurrent = (currentStage?.parallel_roles?.length ?? 0) > 1 || (currentStage?.verify_seats?.length ?? 0) > 1;
   const stop = stopped?.stop;
@@ -225,8 +226,8 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
           {pipeline.stages.map((stage, i) => {
             const projected = matchedSummary?.stages[i];
             const accepted = !!projected?.done;
-            const current = projected?.current === true || (i === pipeline.current && (active || attention || stopped !== undefined));
-            const sentBack = projected ? !!projected.sent_back : rework && lastRework?.from_stage === i;
+            const current = showStageMarker && (projected?.current === true || (i === pipeline.current && (active || attention || stopped !== undefined)));
+            const sentBack = showStageMarker && (projected ? !!projected.sent_back : rework && lastRework?.from_stage === i);
             const halted = current && stopped !== undefined;
             const glyph = sentBack || (attention && current) || halted ? "!" : accepted ? "✓" : current ? "●" : "○";
             const glyphTone = halted ? (stopped.red ? "text-red" : "text-orange") : sentBack ? "text-orange" : accepted ? "text-green"

@@ -106,17 +106,32 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 		h := p.HotSwaps[len(p.HotSwaps)-1]
 		lastSwap = &assistantwire.RolePipelineSummarySwap{FromRole: h.FromRole, ToRole: h.ToRole}
 	}
-	return &assistantwire.RolePipelineSummary{State: p.State, EffectiveState: BaseEffectiveState(p), Revision: int(p.Revision), Current: p.Current, Total: len(p.Stages),
+	sum := &assistantwire.RolePipelineSummary{State: p.State, EffectiveState: BaseEffectiveState(p), Revision: int(p.Revision), Current: p.Current, Total: len(p.Stages),
 		ReworkRounds: p.ReworkRounds, MaxReworkRounds: p.MaxReworkRounds, Stages: stages,
 		LastHead: lastHead, LastArtifact: lastArtifact, LastFinding: lastFinding, LastSwap: lastSwap,
 		UpdatedAt: p.UpdatedAt}
+	NormalizeSummarySeats(sum)
+	return sum
 }
 
 // NormalizeSummarySeats clears residual running seat states on a projected summary unless the effective pipeline is
-// actively running a parallel group at the current stage. Older managers may send raw running states.
+// actively running a parallel group at the current stage, and removes current/sent-back stage markers for effective
+// states that neither run, need attention nor stopped with a bound session. Older managers may send raw markers.
 func NormalizeSummarySeats(sum *assistantwire.RolePipelineSummary) {
 	if sum == nil {
 		return
+	}
+	switch sum.EffectiveState {
+	case assistantwire.RolePipelineEffectiveStateReady, assistantwire.RolePipelineEffectiveStateRunning,
+		assistantwire.RolePipelineEffectiveStateRework, assistantwire.RolePipelineEffectiveStateNeedsUser,
+		assistantwire.RolePipelineEffectiveStateBlocked, assistantwire.RolePipelineEffectiveStateReceiptMissing,
+		assistantwire.RolePipelineEffectiveStateInterrupted, assistantwire.RolePipelineEffectiveStateUsageLimit,
+		assistantwire.RolePipelineEffectiveStateFailed:
+	default:
+		for i := range sum.Stages {
+			sum.Stages[i].Current = false
+			sum.Stages[i].SentBack = false
+		}
 	}
 	active := sum.EffectiveState == assistantwire.RolePipelineEffectiveStateRunning ||
 		sum.EffectiveState == assistantwire.RolePipelineEffectiveStateRework
