@@ -411,18 +411,25 @@ func (s *Service) Starting(machine, method string) func(res *json.RawMessage, er
 	}
 }
 
-// FirstMessage is call(), the manager's own send of method on machine (params, read as StartRequest reads a start). One
-// to a waiting row (listed: the row its computer lists under that id; proto.Session.AwaitingFirstMessage, a Codex opened
-// with no first message) begins a thread under an id its node picks, so it is an owner's start under way there, as
-// KeepStart notes the manager's own, whoever's conversation sends it: until its answer names that thread, which names
-// the start from then on (and the row's next message begins none: begun), or says nothing went in (sent_before: one
-// sent before under its message id, hub/assistant_channels.go). Else (no thread named, an answer lost, or one that does
-// not say nothing went in) the thread may come still, and it stays under way until ownerStartingFor. A thread named
-// that was stopped as a visitor's start's answer meanwhile is logged: the message went in, so its caller keeps the answer.
+// firstMessageMethods are the manager's node calls that send a session a message its node types in: session.send,
+// session.send_once (the hub's once-only guard on it), and an A2A delivery (session.a2a.send, a2ahop: its node sends it
+// as session.send once the session is idle, as a waiting row is). session.a2a.wake resumes a session stopped idle or
+// for a restart, which a waiting row is not (its node refuses it), and begins no thread.
+var firstMessageMethods = map[string]bool{assistantwire.DeviceSessionSend: true, assistantwire.DeviceSessionSendOnce: true, "session.a2a.send": true}
+
+// FirstMessage is call(), the manager's own send of method on machine (params, read as StartRequest reads a start; a
+// message: firstMessageMethods). One to a waiting row (listed: the row its computer lists under that id;
+// proto.Session.AwaitingFirstMessage, a Codex opened with no first message) begins a thread under an id its node picks,
+// so it is an owner's start under way there, as KeepStart notes the manager's own, whoever's conversation sends it (an
+// A2A delivery too): until its answer names that thread, which names the start from then on (and the row's next message
+// begins none: begun), or says nothing went in (sent_before: one sent before under its message id,
+// hub/assistant_channels.go). Else (no thread named, an answer lost, or one that does not say nothing went in) the
+// thread may come still, and it stays under way until ownerStartingFor. A thread named that was stopped as a visitor's
+// start's answer meanwhile is logged: the message went in, so its caller keeps the answer.
 func (s *Service) FirstMessage(machine, method string, params any, listed func(machine, id string) (proto.Session, bool),
 	call func() (json.RawMessage, error)) (json.RawMessage, error) {
 	id := ""
-	if method == assistantwire.DeviceSessionSend || method == assistantwire.DeviceSessionSendOnce {
+	if firstMessageMethods[method] {
 		id, _ = s.StartRequest(params, true)["session_id"].(string)
 	}
 	if id == "" {

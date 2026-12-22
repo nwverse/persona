@@ -167,3 +167,32 @@ func TestVisitorStartsAnsweredUnderAClearOrSwitchOfAWaitingCodex(t *testing.T) {
 		})
 	}
 }
+
+// An A2A delivery the manager makes to a Codex the owner opened with no first message (session.a2a.send: its node sends
+// it as session.send once the row is idle, as a waiting row is) begins that Codex's thread as the owner's own message
+// does: the owner's start, so a visitor's start its node answers under that thread is refused with nothing kept, bound,
+// stopped or named to them, and the owner keeps mail_list on it, also after a restart.
+func TestVisitorStartsAnsweredUnderAThreadAnA2ADeliveryBegan(t *testing.T) {
+	w := newVisitorWorld(t)
+	const row, thread = "c0de0000-6666-4777-8888-999900001111", "codex-thread-a2a"
+	w.waitingCodex(row, "")
+	w.hub.node("session.a2a.send", func(p map[string]any) (any, error) {
+		if p["session_id"] != row {
+			return map[string]any{"ok": true}, nil
+		}
+		return map[string]any{"ok": true, "session": proto.Session{SessionID: thread, MachineID: "server", Cwd: "/home/u/work/codex",
+			Agent: "codex", Launcher: "codex", Status: proto.StatusWorking, UpdatedAt: w.at}}, nil
+	})
+	sentBefore := w.sentNow()
+	must(t, w.s.Call(t.Context(), "server", "session.a2a.send", map[string]any{"session_id": row, "text": "the task from another Agent",
+		"client_msg_id": "a2a-task-1-1"}, nil))
+	w.answersUnder(thread)
+	out, refused := w.on("full session", w.full, true).Call("agent_start", `{"machine":"server","cwd":"/home/u/work/codex","prompt":"build it"}`)
+	w.answersUnder("")
+	if !refused || slices.Contains(w.stoppedNow(), thread) || strings.Contains(out, thread) {
+		t.Errorf("a visitor's start answered under the thread an A2A delivery began: refused %v, stopped %v: %s", refused, w.stoppedNow(), out)
+	}
+	w.hub.list("server", proto.Session{SessionID: thread, MachineID: "server", Cwd: "/home/u/work/codex", Agent: "codex", Launcher: "codex",
+		Status: proto.StatusIdle, UpdatedAt: w.at, StartedByPersona: true})
+	w.ownersApp(thread, out, sentBefore)
+}

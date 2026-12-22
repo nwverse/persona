@@ -550,6 +550,21 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 		t.Errorf("a first message answered with no thread: under way %v", s.starts.Owners)
 	}
 	s.starts.Owners = nil
+	// An A2A delivery to a waiting row (session.a2a.send, which its node sends as session.send) is its first message too;
+	// a wake (session.a2a.wake) begins none.
+	a2a := func(method, row string) (under int) {
+		_, _ = s.FirstMessage("mac", method, map[string]any{"session_id": row}, waiting, func() (json.RawMessage, error) {
+			under = len(s.starts.Owners)
+			return json.RawMessage(`{"ok":true,"session":{"session_id":"` + row + `-thread"}}`), nil
+		})
+		return under
+	}
+	if under := a2a("session.a2a.send", "c0de-a2a"); under != 1 || len(s.starts.Owners) != 0 || !s.starts.begun(s.host, "mac", "c0de-a2a") {
+		t.Errorf("an A2A delivery to a waiting row: under way while sent %d, after %v, begun %v", under, s.starts.Owners, s.starts.begun(s.host, "mac", "c0de-a2a"))
+	}
+	if gave, _ := s.starts.gave(s.host, "c0de-a2a-thread"); !gave || a2a("session.a2a.wake", "c0de-woken") != 0 {
+		t.Errorf("an A2A delivery's thread named %v; a wake noted as a start", gave)
+	}
 	// A conversation's next segment (assistant.segment.prepare, a call KeepStart does not read) is a start under way
 	// until it answers, under the id it answers; another call is none.
 	s.Starting("mac", "session.send")(nil, nil)
