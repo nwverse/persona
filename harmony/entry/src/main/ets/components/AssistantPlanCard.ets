@@ -2,6 +2,7 @@ import {
   computePlanStartReadiness,
   ExecutionPermissionChoice,
   isOwnerConfirmablePreview,
+  unverifiedPlanCopy,
   ownerConfirmModeForRow,
   parsePlanPermissionReview,
   type PlanPermissionReview,
@@ -331,6 +332,20 @@ export struct AssistantPlanCard {
     const p = this.planTaskPreview(item, index);
     const machine = p ? (p.machine || '') : '';
     return this.machineLabel(machine) || machine || tr('assistant_feed_machine');
+  }
+  @Builder unverifiedNotice(preview: TaskPermissionPreview, machine: string) {
+    Text(tr(unverifiedPlanCopy(preview).why).replace('{machine}', () => machine).replace('{launcher}', () => preview.launcher))
+      .id('plan.task.permission.blocked')
+      .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('caption'))
+      .maxFontScale(Tokens.typeMaxScale('caption'))
+      .fontColor(Colors.working).width('100%')
+    Text(tr(unverifiedPlanCopy(preview).next).replace('{edit}', () => tr('edit')))
+      .id('plan.task.permission.next')
+      .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('caption'))
+      .maxFontScale(Tokens.typeMaxScale('caption'))
+      .fontColor(Colors.secondary).width('100%')
   }
   private canConfirmPlanTask(item: Record<string, Object>): boolean {
     const pid = this.planId(item);
@@ -842,12 +857,7 @@ export struct AssistantPlanCard {
               }.width('100%').alignItems(VerticalAlign.Center)
             } else {
               Column({ space: Tokens.spaceXs }) {
-                Text(tr('perm_reason_unverified').replace('{machine}', this.planTaskMachineText(item, index)))
-                  .id('plan.task.permission.blocked')
-                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-                  .minFontScale(Tokens.typeMinScale('caption'))
-                  .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontColor(Colors.danger).width('100%')
+                this.unverifiedNotice(this.planTaskPreview(item, index)!, this.planTaskMachineText(item, index))
                 Text(tr('perm_unverified_confirm_note'))
                   .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('caption'))
@@ -865,10 +875,10 @@ export struct AssistantPlanCard {
                   .onClick(() => this.confirm(item, index))
               }.width('100%').alignItems(HorizontalAlign.Start)
             }
+          } else if (this.planTaskPreview(item, index)?.reason === 'unverified') {
+            this.unverifiedNotice(this.planTaskPreview(item, index)!, this.planTaskMachineText(item, index))
           } else if (this.planTaskExecChoice(item, index)!.isBlocked && permissionBlockedReasonKey(this.planTaskExecChoice(item, index)!.reason)) {
-            Text((this.planTaskExecChoice(item, index)!.reason || '').trim() === 'unverified'
-              ? tr('perm_reason_unverified').replace('{machine}', this.planTaskMachineText(item, index))
-              : tr(permissionBlockedReasonKey(this.planTaskExecChoice(item, index)!.reason)))
+            Text(tr(permissionBlockedReasonKey(this.planTaskExecChoice(item, index)!.reason)))
               .id('plan.task.permission.blocked.detail')
               .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))

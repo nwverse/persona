@@ -1,3 +1,5 @@
+import type { ModelPickPlan, ModelQueueState } from '../core/QueuedModelChange';
+import { isAntigravity, queuedModelPlan, queueRunningModel, waitingEffort, waitingModel } from '../core/QueuedModelChange';
 import { catalogModelName, modelDisplayName, explicitEffort } from '../core/ModelDisplay';
 import { util } from '@kit.ArkTS';
 import type { MutationRecord } from './MutationStore';
@@ -101,7 +103,7 @@ function modelCapable(data: Fields): boolean {
   const raw = data as Object as JsonObject;
   const caps = Wire.object(data, 'capabilities');
   if (Wire.has(caps, 'models') || Wire.has(caps, 'model')) return sessionHasModelsCapability(raw);
-  if (Wire.bool(data, 'assistant')) return true;
+  if (Wire.bool(data, 'assistant') || Wire.bool(caps, 'model_queue')) return true;
   if (isPiSessionRow(raw)) {
     return Wire.text(data, 'status') !== 'offline' && (Wire.bool(caps, 'terminal') || !Wire.text(data, 'source_kind'));
   }
@@ -245,7 +247,7 @@ export class SessionComposerModes {
   }
 
   private canSwitchSessionRow(client: ClientModel, row: ResourceRow): boolean {
-    if (!row || this.isAssistantRow(client, row) || !client.canCompose()) return false;
+    if (!row || client.decision || this.isAssistantRow(client, row) || !client.canCompose()) return false;
     const d = row.data();
     if (Wire.bool(d, 'deleted') || Wire.bool(d, 'is_subagent') || (row.session || row.id).includes('@')) return false;
     const feats = client.features || [];
@@ -260,7 +262,7 @@ export class SessionComposerModes {
     if (this.isAssistantRow(client, row) && assistantPickerActive(client.features)) {
       return true;
     }
-    return !!(this.currentModel(client) || Wire.text(d, 'effort') || parseServiceTiers(d).length > 0 || readPendingSwitch(d) || this.canSwitchSessionRow(client, row));
+    return !!(row.modelQueue().pending || row.modelQueue().enabled || this.currentModel(client) || Wire.text(d, 'effort') || parseServiceTiers(d).length > 0 || readPendingSwitch(d) || this.canSwitchSessionRow(client, row));
   }
 
   data(client: ClientModel): Fields { return liveRow(client)?.data() || {}; }
@@ -280,8 +282,11 @@ export class SessionComposerModes {
     return this.stagedSwitch || readPendingSwitch(this.data(client));
   }
 
+  /** The menu has one cancel action: a pending model and a pending launcher are mutually exclusive. */
   hasPendingSwitch(client: ClientModel): boolean {
-    return !!this.pendingSwitch(client);
+    const queue = this.queueState(client);
+    if (queue.pending) return queue.enabled;
+    return this.canSwitchLauncher(client) && !!this.pendingSwitch(client);
   }
 
   currentLauncher(client: ClientModel): string {
@@ -351,6 +356,38 @@ export class SessionComposerModes {
     return explicitEffort(Wire.text(pick, 'launcher') ? Wire.text(pick, 'effort') : Wire.text(d, 'effort'));
   }
 
+  queueState(client: ClientModel): ModelQueueState {
+    return liveRow(client)?.modelQueue() || { enabled: false, busy: false };
+  }
+
+  queuesNow(client: ClientModel): boolean {
+    const queue = this.queueState(client);
+    return queue.enabled && queue.busy;
+  }
+
+  queuesEffort(client: ClientModel): boolean {
+    return this.queuesNow(client) && isAntigravity(this.data(client));
+  }
+
+  queuedRow(client: ClientModel, id: string): boolean {
+    return waitingModel(this.queueState(client), this.catalog, id);
+  }
+
+  runningModel(client: ClientModel): string {
+    return queueRunningModel(this.data(client), this.currentModel(client) || this.chosenModel(client));
+  }
+
+  queuedEffort(client: ClientModel): string {
+    return waitingEffort(this.queueState(client), this.data(client), this.runningModel(client));
+  }
+
+  private pickPlan(client: ClientModel, field: string, value: string): ModelPickPlan | undefined {
+    if (!['model', 'custom_model', 'effort', 'cancel_queued_model'].includes(field)) return undefined;
+    return queuedModelPlan(this.queueState(client), this.data(client), this.catalog,
+      this.runningModel(client), field, value,
+      this.pendingSwitch(client)?.launcher || '', this.currentLauncher(client));
+  }
+
   pendingEffort(client: ClientModel): string { return explicitEffort(Wire.text(this.data(client), 'pending_effort') || this.pending); }
   efforts(client: ClientModel): string[] { return effortValues(this.data(client)); }
   speedOptions(client: ClientModel): SpeedOption[] { return speedOptionsForSession(this.data(client)); }
@@ -391,7 +428,8 @@ export class SessionComposerModes {
   acceptsModel(client: ClientModel): boolean {
     const row = this.current(client);
     if (!row || !modelCapable(row.data()) || this.locked || Wire.bool(row.data(), 'starting')) return false;
-    if (['working', 'needs_you', 'offline'].includes(row.state) || Wire.text(row.data(), 'status') === 'offline') return false;
+    if (row.state === 'offline' || Wire.text(row.data(), 'status') === 'offline') return false;
+    if (row.modelQueue().busy && !row.modelQueue().enabled) return false;
     if (isPiSessionRow(row.data() as Object as JsonObject) && !isPiEffortSwitchingAllowed(row.data() as Object as JsonObject)) return false;
     return true;
   }
@@ -421,7 +459,6 @@ export class SessionComposerModes {
     this.owner = client;
     this.key = key;
     this.repo = client.repo();
-    this.stagedSwitch = readPendingSwitch(row.data());
     const needModels = models && modelCapable(row.data()) && !!launcher(row);
     const needLaunchers = this.canSwitchLauncher(client);
     if (!needModels && !needLaunchers) return;
@@ -469,7 +506,7 @@ export class SessionComposerModes {
       const isCross = this.isCrossEngineSwitchTarget(client, targetLauncher);
       if (isCross && !feats.includes(ENGINE_SWITCH_FEAT)) return false;
       if (!isCross && !feats.includes(LAUNCHER_SWITCH_FEAT)) return false;
-    } else if (!this.hasPendingSwitch(client)) {
+    } else if (!this.pendingSwitch(client)) {
       return false;
     }
 
@@ -513,7 +550,7 @@ export class SessionComposerModes {
 
   async cancelPendingSwitch(client: ClientModel): Promise<boolean> {
     const cur = this.currentLauncher(client);
-    if (!cur || !this.hasPendingSwitch(client)) return false;
+    if (!cur || !this.pendingSwitch(client)) return false;
     const match = this.launchers.find((entry: SessionLauncher) => entry.name === cur);
     const target = match || new SessionLauncher(cur, this.currentEngine(client), cur, true);
     return this.stageLauncherSwitch(client, target);
@@ -521,20 +558,28 @@ export class SessionComposerModes {
 
   private allowed(client: ClientModel, field: string, value: string, ownOp: string = ''): boolean {
     const actual = this.current(client);
-    if (!actual || !value || Wire.bool(actual.data(), 'deleted') || client.decision) return false;
+    if (!actual || !value || Wire.bool(actual.data(), 'deleted')) return false;
+    const plan = this.pickPlan(client, field, value);
+    if (client.decision && !plan?.body) return false;
+    if (plan && (!plan.body || !actual.machine || !actual.session || actual.state === 'offline' ||
+      Wire.text(actual.data(), 'status') === 'offline' || Wire.bool(actual.data(), 'starting'))) return false;
     const path = modePath(actual);
     if (!ownOp && client.operationBlocked(path) || this.repo?.mutations?.blocked().some((r: MutationRecord) => r.path === path && r.id !== ownOp)) return false;
-    if (field === 'effort') return this.efforts(client).includes(value) && (value !== this.currentEffort(client) || !!this.pendingEffort(client));
+    if (field === 'cancel_queued_model') return !!plan?.body;
+    if (field === 'effort') return this.efforts(client).includes(value) &&
+      (plan ? this.acceptsModel(client) : value !== this.currentEffort(client) || !!this.pendingEffort(client));
     if (field === 'service_tier') return speedOptionsForSession(actual.data()).some((opt: SpeedOption) => opt.id === value) &&
       !speedUnavailableReason(actual.data()) && readCurrentServiceTier(actual.data()) !== value;
     if (field === 'ultracode') return this.ultracodeOffered(client) && (value === 'on') !== ultracodeSwitch(actual.data()).on;
     if (field === 'header_permission') return new SessionHeaderPermissions(actual).permits(value);
     if (field === 'permission_mode') return this.modeValues(client).includes(value) && Wire.text(actual.data(), 'permission_mode') !== value;
-    if (field === 'custom_model') return this.allowsTypedModel(client) && validComposerModelID(value) && this.currentModel(client) !== value && this.chosenModel(client) !== value && !shouldSkipPreTranscriptPick(actual.data() as Object as JsonObject, value);
-    return field === 'model' && this.acceptsModel(client) && this.chosenModel(client) !== value && !shouldSkipPreTranscriptPick(actual.data() as Object as JsonObject, value) && this.catalog.some((entry: Fields) => catalogEntryMatchesModel(entry, value) || Wire.text(entry, 'id') === value);
+    if (!plan && (this.chosenModel(client) === value || shouldSkipPreTranscriptPick(actual.data() as Object as JsonObject, value))) return false;
+    if (field === 'custom_model') return this.allowsTypedModel(client) && validComposerModelID(value);
+    return field === 'model' && this.acceptsModel(client) && this.catalog.some((entry: Fields) => catalogEntryMatchesModel(entry, value));
   }
 
   unsupportedEffort(client: ClientModel, value: string): string {
+    if (this.queuesNow(client) && (isAntigravity(this.data(client)) || this.chosenModel(client) === value)) return '';
     const target = findCatalogEntry(this.catalog, value, false);
     const effort = this.currentEffort(client);
     return target && Wire.has(target, 'efforts') && !Wire.strings(target, 'efforts').includes(effort) ? effort : '';
@@ -544,22 +589,37 @@ export class SessionComposerModes {
     const row = this.current(client), repo = this.repo;
     if (!row || !repo || this.saving || !showing() || !this.allowed(client, field, value)) return false;
     const seq = this.sequence, op = util.generateRandomUUID(), path = modePath(row);
-    const target = field === 'model' ? findCatalogEntry(this.catalog, value, false) : undefined;
+    const plan = this.pickPlan(client, field, value);
+    const target = !plan && field === 'model' ? findCatalogEntry(this.catalog, value, false) : undefined;
     const before = this.currentEffort(client);
     const keep = target && before && Wire.strings(target, 'efforts').includes(before) ? before : '';
-    const body = field === 'service_tier'
+    const body = plan?.body ? plan.body : field === 'service_tier'
       ? buildServiceTierPayload(value)
       : field === 'ultracode' ? Wire.payload(['ultracode'], [value === 'on'])
       : Wire.payload([field === 'custom_model' ? 'model' : field === 'header_permission' ? 'permission_mode' : field], [value]);
-    if (field === 'effort') body['queue_effort'] = true;
+    if (!plan && field === 'effort') body['queue_effort'] = true;
     this.saving = true;
     this.error = '';
     if (field === 'ultracode') this.ultracodeAsk = { on: value === 'on' };
-    const admit = (): boolean => this.sequence === seq && showing() && this.allowed(client, field, value, op);
+    // Recheck the exact intent after journaling: a live push can turn a queue into a cancel, or
+    // a normal pick into an unsafe immediate switch. Never apply a previous sheet's intent.
+    const admitted = (request: string): boolean => {
+      if (this.sequence !== seq || !showing() || !this.allowed(client, field, value, request)) return false;
+      const next = this.pickPlan(client, field, value);
+      return JSON.stringify(next?.body) === JSON.stringify(plan?.body) && (!next?.clearLauncher || next.clearLauncher === plan?.clearLauncher);
+    };
     try {
-      const result = await repo.call(path, 'POST', body, op, admit);
+      if (plan?.clearLauncher) {
+        const clear = util.generateRandomUUID();
+        const reset = Wire.payload(['launcher', 'from'], [plan.clearLauncher, plan.clearLauncher]);
+        const response = await repo.call(path, 'POST', reset, clear, (): boolean => admitted(clear));
+        if (!admitted('')) return false;
+        if (readPendingSwitch(response)) throw new Error('switch_stale');
+        this.stagedSwitch = undefined;
+      }
+      const result = await repo.call(path, 'POST', body, op, (): boolean => admitted(op));
       if (!this.current(client) || this.sequence !== seq) return false;
-      if (field !== 'service_tier') this.pending = Wire.text(result, 'pending_effort');
+      if (!plan && field !== 'service_tier') this.pending = Wire.text(result, 'pending_effort');
       const ps = readPendingSwitch(result);
       if (ps) this.stagedSwitch = ps;
       await client.refresh();

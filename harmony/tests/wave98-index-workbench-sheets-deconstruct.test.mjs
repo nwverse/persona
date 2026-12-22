@@ -533,20 +533,17 @@ test('navigation during receiveForward sends once without selecting or editing t
     const client = read('models/ClientModel');
     const existingRef = { kind: 'forward', msg: 'other', local_transfer: 'older-transfer' };
     const methods = instance(method(client, 'async receiveForward') + '\n' + method(client, 'draftContexts'), {
-      Wire, scopeKey: () => owner.scope(), ChatDraftStore: class {
+      Wire, scopeKey: () => owner.scope(), ForwardTransferCleanup: class {
+        constructor(_local, key, transfer) { this.key = key; this.transfer = transfer; }
+        static async restore() {}
+        valid() { return true; }
+        async acknowledge() { removed.push([JSON.parse(this.key), this.transfer]); }
+      }, ChatDraftStore: class {
         async appendForwards(key, _refs, _images, transfer, admit) {
           entered.resolve(admit);
           await resume.promise;
           const contexts = preExistingDraft ? [existingRef, { local_transfer: transfer }] : [{ local_transfer: transfer }];
           return { text: preExistingDraft ? 'keep draft' : '', context: JSON.stringify({ contexts }), revision: transfer };
-        }
-        async removeForwardTransfer(key, transfer) {
-          removed.push([JSON.parse(key), transfer]);
-          return {
-            text: preExistingDraft ? 'keep draft' : '',
-            context: preExistingDraft ? JSON.stringify({ contexts: [existingRef] }) : '',
-            revision: preExistingDraft ? transfer + ':settled' : ''
-          };
         }
       }
     });
@@ -601,11 +598,10 @@ test('acknowledge prunes delivered transfer from a live view even when storage a
   const deliveredRef = { kind: 'forward', msg: 'sent', local_transfer: 'transfer-a' };
   const targetKey = JSON.stringify([owner.scope(), 'session', 'a', 'accepted']);
   const methods = instance(method(client, 'async receiveForward') + '\n' + method(client, 'draftContexts'), {
-    Wire, scopeKey: () => owner.scope(), ChatDraftStore: class {
+    Wire, scopeKey: () => owner.scope(), ForwardTransferCleanup: class { static async restore() {} valid() { return true; } async acknowledge() {} }, ChatDraftStore: class {
       async appendForwards() {
         return { text: 'keep text', context: JSON.stringify({ contexts: [existingRef, deliveredRef] }), revision: 'rev-b' };
       }
-      async removeForwardTransfer() { return undefined; }
     }
   });
   const liveView = {

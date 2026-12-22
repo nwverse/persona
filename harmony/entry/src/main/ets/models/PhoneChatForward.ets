@@ -347,39 +347,47 @@ export class PhoneChatForward {
     if (!valid()) throw new Error('request_updated');
     const text = note.trim() ? note : tr(ready.refs.length > 1 ? 'chat_forward_several_note' : 'chat_forward_single_note');
     const images = ready.images.map((image: DraftForwardImage): Object => Wire.payload(['mime', 'data'], [image.mime, image.data]));
-    let prompt: string, operation: string;
+    let prompt: string;
     try {
       prompt = withSourceContext(text, JSON.stringify(Wire.payload(['contexts'], [ready.refs])), owner.features);
-      operation = util.generateRandomUUID();
     } catch (_) { throw new Error('failed'); }
-    await owner.repo().send(row, prompt, operation, '', images, valid, owner.imageLimits(row).requestBytes);
+    await owner.repo().send(row, prompt, ready.transfer, '', images, valid, owner.imageLimits(row).requestBytes);
   }
 
   /** An accepted launch owns its first message even after the user leaves the form. */
   async afterNew(owner: ClientModel, row: ResourceRow, ready: CompletedForward, note: string,
     ownsConnection: () => boolean, wanted: () => boolean): Promise<void> {
-    const valid = (): boolean => ownsConnection() && owner.canForwardTo(row, true, true);
+    const valid = (): boolean => ownsConnection() && owner.canForwardTo(row, true, true, 'created');
     const visible = (): boolean => valid() && wanted() && this.newDraft === ready;
-    try {
-      if (!ready.images.length) return; // Text-only forwards were submitted inline.
-      if (!ownsConnection()) return;
-      if (!visible()) {
-        await this.deliverDetached(owner, row, ready, note, valid);
-        return;
-      }
-      const acknowledge = await owner.receiveForward(row, ready.refs, ready.images, ready.transfer, valid, true);
+    const release = (): void => { if (this.newDraft === ready) this.clearNew(); };
+    if (!ready.images.length) { release(); return; } // Text-only forwards were submitted inline.
+    if (!ownsConnection()) throw new Error('request_updated');
+    let acknowledge: (() => Promise<boolean>) | undefined = undefined;
+    if (visible()) {
+      acknowledge = await owner.receiveForward(row, ready.refs, ready.images, ready.transfer, valid, true, 'created');
       if (visible()) await owner.select(row, true, visible);
-      if (!visible() || owner.selected.id !== row.id || owner.selected.machine !== row.machine) {
-        await this.deliverDetached(owner, row, ready, note, valid);
-        await acknowledge?.();
-        return;
-      }
-      if (note) owner.updateDraft(owner.draft ? owner.draft + '\n\n' + note : note);
-      // send captures the selected row and persists its draft before dispatch.
-      await owner.send(valid);
-    } finally {
-      if (this.newDraft === ready) this.clearNew();
     }
+    if (visible() && owner.selected.id === row.id && owner.selected.machine === row.machine) {
+      if (note) owner.updateDraft(owner.draft ? owner.draft + '\n\n' + note : note);
+      // The ordinary outbox and draft now own retry and cleanup.
+      await owner.send(valid);
+      release();
+      return;
+    }
+    try {
+      await this.deliverDetached(owner, row, ready, note, valid);
+    } catch (error) {
+      const failure = Wire.record(error as Object);
+      // Never create a second, retryable copy for an uncertain write.
+      if (ownsConnection() && owner.canForwardTo(row, true, true, 'recovery') &&
+        !Wire.bool(failure, 'resultPending') && !Wire.bool(failure, 'resultUnknown')) {
+        await owner.receiveForward(row, ready.refs, ready.images, ready.transfer, ownsConnection, true, 'recovery', note);
+        release();
+      }
+      throw error as Error;
+    }
+    release();
+    await acknowledge?.();
   }
   clearNew():void {this.newDraft=undefined;}
 }

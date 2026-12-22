@@ -1,3 +1,4 @@
+import type { ModelQueueState } from '../core/QueuedModelChange';
 import type { CallFirstStartOptions, StartGateLock } from '../core/StarterCallCoordinator';
 import {
   canAcknowledgeMissingReceiptFields,
@@ -56,6 +57,7 @@ import { i18n } from '@kit.LocalizationKit';
 import { DemoRepository } from './DemoRepository';
 import { utf8Bytes } from '../core/TranscriptCache';
 import { feedMemoryCacheFor, purgeFeedMemoryCacheForHub } from '../core/FeedCacheSync';
+import { ForwardTransferCleanup } from './ForwardTransferCleanup';
 import { ChatDraftStore, ChatDraft, ChatOutboxEntry, DraftForwardImage, draftForwardRows } from './ChatDraftStore';
 import { clearImagePreviews } from '../platform/NativePreview';
 import { forwardPrefix, forwardOrigin, forwardGroups } from '../core/ChatForwardWire';
@@ -207,6 +209,8 @@ interface PendingShareDraft {
   target: PendingContinuationDraft;
   claim: ShareHandoffClaim;
 }
+
+type ForwardDestination = 'directory' | 'created' | 'recovery';
 
 interface ComposerSessionSnapshot {
   row: ResourceRow;
@@ -917,6 +921,10 @@ export class ClientModel {
   revisionSessionRow(row: ResourceRow = this.selected): ResourceRow {
     return this.sessionStore.revisionSessionRow(row);
   }
+  modelQueue(row: ResourceRow = this.selected): ModelQueueState {
+    const source = row.kind === 'conversation' ? this.revisionConversationRow(row) || row : row;
+    return this.revisionSessionRow(source).modelQueue();
+  }
   revisionConversationRow(row: ResourceRow = this.selected): ResourceRow | undefined {
     return this.sessionStore.revisionConversationRow(row);
   }
@@ -1334,7 +1342,9 @@ export class ClientModel {
     return this.connection.openDebugMockHub(context, probe, spec);
   }
   initialize(context: common.UIAbilityContext): Promise<void> {
-    return this.connection.initialize(context);
+    return this.connection.initialize(context).then((): void => {
+      void ForwardTransferCleanup.resume(this.local).catch((): void => { this.error = 'cache_unavailable'; });
+    });
   }
   scope(): string { return scopeKey({ groupId: this.profile.id, managerId: this.profile.manager }); }
   target(row: ResourceRow = this.selected): string { return JSON.stringify([this.scope(), row.kind, row.machine, row.id]); }
@@ -2717,7 +2727,14 @@ export class ClientModel {
     if (opened && onChatSelected) onChatSelected();
     let continuationApplied = false;
     try {
-      const saved = await new ChatDraftStore(this.local).read(this.target());
+      const target = this.target(), store = new ChatDraftStore(this.local);
+      let saved: ChatDraft, receiptRevision: number;
+      do {
+        receiptRevision = ForwardTransferCleanup.revision;
+        saved = await store.read(target);
+        if (!this.owns(generation, scope) || selection !== this.selectionGeneration) return;
+        if (saved.context.includes('"local_transfer"')) await ForwardTransferCleanup.restore(this.local, target, saved);
+      } while (receiptRevision !== ForwardTransferCleanup.revision);
       if (!this.owns(generation, scope) || selection !== this.selectionGeneration) return;
       this.draft = saved.text; this.sourceContext = saved.context; this.draftRevision = saved.revision;
       if (this.pendingContinuationDraft) {
@@ -3647,26 +3664,33 @@ export class ClientModel {
     const root=this.directoryParent;
     return root && root.profile.id===this.profile.id && root.profile.hubId===this.profile.hubId ? root : this;
   }
-  canForwardTo(row:ResourceRow,ended:boolean=true,allowSelected:boolean=false):boolean {
-    if (!this.connected || (row.group && row.group!==this.profile.id) || !['session','conversation'].includes(row.kind) ||
+  canForwardTo(row: ResourceRow, ended: boolean = true, allowSelected: boolean = false,
+    destination: ForwardDestination = 'directory'): boolean {
+    const created = destination !== 'directory';
+    if ((!this.connected && destination !== 'recovery') || (row.group && row.group!==this.profile.id) || !['session','conversation'].includes(row.kind) ||
       !row.id || !row.machine || !this.profile.id) return false;
     const endpoints=this.forwardDirectory();
+    // The create reply is authoritative while the directory refresh catches up. Never
+    // use it to override a newer read-only/archive flag, or for a picker destination.
+    if (created && (row.kind !== 'session' || row.group !== this.profile.id || row.manager !== this.profile.manager)) return false;
     const current=endpoints.conversations.concat(endpoints.sessions).find((r: ResourceRow): boolean => r.kind===row.kind && r.id===row.id &&
-      r.machine===row.machine && (!r.group || r.group===this.profile.id) && (!r.manager || !row.manager || r.manager===row.manager));
+      r.machine===row.machine && (!r.group || r.group===this.profile.id) && (!r.manager || !row.manager || r.manager===row.manager)) || (created ? row : undefined);
     if(!current)return false;
     const d=current.data(), effective=this.capabilities(current), caps=Wire.object(d,'capabilities');
     if(Wire.bool(d,'deleted') || Wire.has(d,'capabilities') && !Wire.bool(caps,'send'))return false;
     if (!effective.canSend || Wire.bool(d,'archived') || Wire.bool(d,'health') || Wire.bool(d,'is_health') ||
         Wire.text(d,'space')==='health' || Wire.text(d,'purpose')==='health' || Wire.text(d,'kind')==='health') return false;
     if (!allowSelected && this.selected.machine===row.machine && (this.selected.session||this.selected.id)===(row.session||row.id)) return false;
-    if (row.kind==='conversation' || Wire.bool(d,'assistant')) return true;
+    // Retaining an accepted session’s draft is local. Do not require a live computer for it.
+    if (destination === 'recovery' || row.kind==='conversation' || Wire.bool(d,'assistant')) return true;
     const machine=endpoints.machines.find((m:ResourceRow): boolean => m.id===row.machine && (!m.group || m.group===this.profile.id));
-    return !!machine && Wire.bool(machine.data(),'online') && (ended || current.state.toLowerCase()!=='offline');
+    if (!machine) return created && current === row;
+    return Wire.bool(machine.data(),'online') && (ended || current.state.toLowerCase()!=='offline');
   }
-  async receiveForward(target:ResourceRow,refs:Record<string,Object>[],images:DraftForwardImage[],transfer:string,admit:()=>boolean,allowSelected:boolean=false):Promise<(() => Promise<boolean>) | undefined> {
+  async receiveForward(target:ResourceRow,refs:Record<string,Object>[],images:DraftForwardImage[],transfer:string,admit:()=>boolean,allowSelected:boolean=false,destination:ForwardDestination='directory',recoveryNote:string=''):Promise<(() => Promise<boolean>) | undefined> {
     const generation=this.connectionGeneration(),scope=this.scope();
     const key=JSON.stringify([scopeKey({groupId:this.profile.id,managerId:target.manager || this.profile.manager}),target.kind,target.machine,target.id]);
-    const current=():boolean=>admit() && this.owns(generation,scope) && this.canForwardTo(target,true,allowSelected);
+    const current=():boolean=>admit() && this.owns(generation,scope) && this.canForwardTo(target,true,allowSelected,destination);
     if(!current()) throw new Error('request_updated');
     const root=this.directoryParent || this, viewers:ClientModel[]=[root,...Array.from(root.views.values())];
     const active=viewers.filter((v: ClientModel): boolean => !!v.selected.id && v.target()===key && !v.draftLoading && !v.retired);
@@ -3676,30 +3700,45 @@ export class ClientModel {
     const store=new ChatDraftStore(this.local);
     let merged=await store.appendForwards(key,refs,images,transfer,current);
     if(!current())throw new Error('request_updated');
+    if (active.length && merged.context.includes('"local_transfer"')) await ForwardTransferCleanup.restore(this.local, key, merged);
     for(const v of active) if(v.target()===key && !v.retired) {
       if(v.draftRevision!==snapshots.get(v)){
         v.cancelDraftTimer();await v.persistDraft();
         merged=await store.appendForwards(key,refs,images,transfer,current);
+        await ForwardTransferCleanup.restore(this.local, key, merged);
       }
       if(!current() || v.target()!==key || v.retired)continue;
       v.draft=merged.text;v.sourceContext=merged.context;v.draftRevision=merged.revision;
     }
-    // A detached first send bypasses the outbox. Remove only this transfer on success, preserving unrelated draft text or forwards.
+    if (recoveryNote) {
+      // Commit the note against the exact draft we merged, never a newer edit.
+      const storageKey = 'draft:' + key, epoch = this.local.revision(storageKey);
+      const expected = new Map<string, string>(), values = new Map<string, string>();
+      expected.set(storageKey, JSON.stringify(merged));
+      merged.text = merged.text ? merged.text + '\n\n' + recoveryNote : recoveryNote;
+      values.set(storageKey, JSON.stringify(merged));
+      await this.local.updateRecords(storageKey, epoch, values, [], current, expected);
+      for (const v of active) {
+        if (v.target() === key && !v.retired && v.draftRevision === merged.revision) v.draft = merged.text;
+      }
+    }
+    if (!current()) throw new Error('request_updated');
+    const receipt = new ForwardTransferCleanup(this.local, key, transfer, merged.context);
     return async (): Promise<boolean> => {
-      const updated = await store.removeForwardTransfer(key, transfer);
-      let pruned = !!updated;
+      if (!receipt.valid()) return false;
+      // Suppress every live copy synchronously, before even the receipt write can fail.
       const live: ClientModel[] = [root, ...Array.from(root.views.values())];
       for (const v of live) {
-        if (v.target() !== key || v.retired || v.draftLoading) continue;
+        if (v.target() !== key || v.retired) continue;
         const currentRefs = v.draftContexts(v.sourceContext);
         const remaining = currentRefs.filter((ref: Record<string, Object>): boolean =>
           Wire.text(ref, 'local_transfer') !== transfer);
         if (remaining.length === currentRefs.length) continue;
-        pruned = true;
         v.sourceContext = remaining.length ? JSON.stringify(Wire.payload(['contexts'], [remaining])) : '';
-        if (updated && v.draftRevision === transfer) v.draftRevision = updated.revision;
+        if (v.draftRevision === transfer) v.draftRevision = v.draft || v.sourceContext ? transfer + ':settled' : '';
       }
-      return pruned;
+      await receipt.acknowledge();
+      return true;
     };
   }
   async removeForward(item:string,url:string):Promise<void> {
@@ -4390,7 +4429,7 @@ export class ClientModel {
         (selected.manager && selected.manager !== this.profile.manager)) return false;
       if (!this.canCompose() && Wire.bool(data, 'deleted')) return false;
       const held = this.matchingHeldInstruction(expected, selected);
-      return !!held && (!retry || (held.state === 'failed' && !held.deleteOnly));
+      return !!held && held.waitsForWork() === expected.waitsForWork() && (!retry || (held.state === 'failed' && !held.deleteOnly));
     }
     if (!this.features.includes('agent_message_hold')) return false;
     if (!row.machine || !(row.session || row.id) || (row.group && row.group !== this.profile.id) ||
@@ -4401,7 +4440,7 @@ export class ClientModel {
       !capabilities.readOnly && !Wire.bool(data, 'deleted');
     if (!this.canCompose() && !heldPlaceholder) return false;
     const held = this.matchingHeldInstruction(expected, row);
-    return !!held && held.text === expected.text && held.images === expected.images && held.computer === expected.computer &&
+    return !!held && held.waitsForWork() === expected.waitsForWork() && held.text === expected.text && held.images === expected.images && held.computer === expected.computer &&
       held.at === expected.at && (!retry || (held.state === 'failed' && !held.deleteOnly));
   }
   private matchingHeldInstruction(expected: HeldAgentMessage, row: ResourceRow): HeldAgentMessage | undefined {
@@ -4431,6 +4470,12 @@ export class ClientModel {
     return '/api/v1/sessions/' + segment(row.machine) + '/' + segment(row.session || row.id) + '/held/' + segment(id);
   }
   async actOnHeld(message: ChatMessage, retry: boolean, admit?: () => boolean): Promise<void> {
+    // The same delivery control retries failed messages but only interrupts for a waiting one.
+    // The server still owns that message; neither post it again nor mark it delivered here.
+    if (retry && message.held?.waitsForWork()) {
+      await this.stop((): boolean => (!admit || admit()) && !this.hasCompactionInFlight() && this.canActOnHeld(message, false));
+      return;
+    }
     if (admit && !admit() || !this.canActOnHeld(message, retry) || !message.held) return;
     const row = this.selected, expected = message.held, id = expected.id, path = this.heldActionPath(id, expected);
     const repo = this.repo(), scope = this.scope(), generation = this.generation, hub = this.profile.id, pairing = this.pairingRevision();

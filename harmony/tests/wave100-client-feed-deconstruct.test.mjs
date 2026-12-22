@@ -47,8 +47,8 @@ test('Wave 100: observable façades retain their trace, public API and export fi
   assert.match(feed, /@ObservedV2\s+export class AssistantFeedModel/);
   assert.deepEqual(declarations(client), [
     [213, '0b49cecb71fa7f7ebd01a292e1c012cd4f54b085effcda4b5aa385b18e00f3d7'],
-    // Wave 106: receive, take and stage pass the same share claim through to the draft save.
-    [446, '689d6378dfaed0a495be1fd820cec42fa92563f49bfd6f8af0d68cad36601299'],
+    // Wave 108: modelQueue and scoped, recoverable post-create forwards.
+    [447, '18184e04f0da73674fb9dbd68a7e04a984b71d8b476fff3f70d74effa08c9158'],
     [6, '2cb024e78ef1fae85bdba27cc4d2f9522e75a6e7942e7b4a2f61d5d91799966f']
   ]);
   assert.deepEqual(declarations(feed), [
