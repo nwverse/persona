@@ -49,8 +49,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 		f.Topic, f.TopicKnown = t.MemoryTopic, true
 	}
 	if recallMode() != entrysources.RecallLegacy() {
-		sources := entrysources.NewRecallSources(entries, ext.Entries, ext.Tagged, ext.StandingBytes, ext.Names)
-		sources = sources.WithAgentNotes(s.agentNotesForHandoff(ctx, t, machine))
+		sources := recallSources(entries, ext).WithAgentNotes(s.agentNotesForHandoff(ctx, t, machine))
 		if !rulesOn {
 			a, _ := s.recallAssembly(ctx, f, proto.AssistantEntriesParams{}, personal, &sources)
 			a.project = t.Project

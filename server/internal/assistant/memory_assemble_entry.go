@@ -15,8 +15,14 @@ type memoryEntrySource interface {
 }
 
 func (s *Service) recallExtension(ctx context.Context, req entrysources.RecallRequest) (entrysources.RecallSources, error) {
-	b := s.memoryExtensionEntries(ctx, req.Personal())
-	return entrysources.NewRecallSources(nil, b.Entries, b.Tagged, b.StandingBytes, b.Names), nil
+	return recallSources(nil, s.memoryExtensionEntries(ctx, req.Personal())), nil
+}
+func recallSources(ledger []proto.AssistantEntry, b memoryExtensionBatch) entrysources.RecallSources {
+	sources := entrysources.NewRecallSources(ledger, b.Entries, b.Tagged, b.StandingBytes, b.Names)
+	if b.sourceGeneration != nil {
+		return sources.WithExtensionGeneration(*b.sourceGeneration)
+	}
+	return sources
 }
 func (s *Service) selectRecall(ctx context.Context, req entrysources.RecallRequest, sources entrysources.RecallSources) (entrysources.RecallSelection, error) {
 	assembly := req.Assembly()
@@ -126,11 +132,13 @@ const memoryExtensionIDPrefix = memoryapp.ExtensionEntryIDPrefix
 type memoryExtensionEntry = memoryapp.Entry
 
 type memoryExtensionBatch struct {
-	Entries       []memoryExtensionEntry
-	Tagged        bool
-	Names         []string
-	StandingBytes int
-	Drops         map[string]int
+	Entries          []memoryExtensionEntry
+	Tagged           bool
+	Names            []string
+	StandingBytes    int
+	Drops            map[string]int
+	sourceGeneration *uint64
+	// The cache's provider and policy generation is set only for manager-backed batches.
 }
 
 func (b memoryExtensionBatch) standingBudget(owner int) int {
@@ -167,5 +175,9 @@ func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(pro
 }
 
 func (s *Service) memorySources(ctx context.Context, ledger []proto.AssistantEntry, ext memoryExtensionBatch, f assembleFor) ([]proto.AssistantEntry, func(proto.AssistantEntry) infoUse) {
+	if cache, ok := s.memoryExtension.(*memoryExtensionCache); ok && ext.sourceGeneration != nil &&
+		*ext.sourceGeneration != cache.r.MemorySourcesGeneration() {
+		ext = memoryExtensionBatch{}
+	}
 	return memoryapp.Sources(ledger, ext.Entries, f.Scene, f.MemoryLang, s.memoryEntryUses(ctx, ledger), s.memoryExtensionUses(ctx, ext.Tagged))
 }
