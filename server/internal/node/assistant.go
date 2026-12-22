@@ -1493,7 +1493,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// that goes in as before. A process a round started has fewer tools and is never idle-compacted, so once it settled
 	// it is replaced by a plain --resume with every tool, compacted when idle as any other process (assistant_round.go).
 	resumeToolsDisabled := turnresume.From(ctx) != nil
-	routineChanged := p != nil && p.agent == "codex" && p.codexRoutine != codexRoutineScope(want, execution)
+	routineChanged := p != nil && p.agent == "codex" && p.codexRoutine != nodekit.CodexRoutineScope(want, execution.Execution)
 	otherTools := p != nil && (routineChanged || p.toolSet != round.toolSet || p.model.TurnResumeToolsDisabled != resumeToolsDisabled)
 	if otherTools && p.round && superviseRoundFrom(ctx) == nil && recovery == nil && !resumeToolsDisabled {
 		// A message that needs every tool, for a round's process at work: it waits for the turn to end (bounded), so it
@@ -2652,7 +2652,7 @@ func (p *assistantProc) needsRestartFor(mode string) bool {
 // needsRestartForLocked is needsRestartFor with p.mu held.
 func (p *assistantProc) needsRestartForLocked(mode string) bool {
 	if p.agent == "codex" && mode != "" {
-		return p.codexRoutine != codexRoutineScope(mode, p.model)
+		return p.codexRoutine != nodekit.CodexRoutineScope(mode, p.model.Execution)
 	}
 	if p.agent == "claude" && p.tui && p.tuiNote == "" {
 		// Interactive Claude Code takes its permission mode as a start flag only (assistant_tui.go).

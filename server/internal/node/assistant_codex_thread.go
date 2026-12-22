@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -25,30 +23,12 @@ type codexThreadOptions struct {
 	mode          string
 	compactLimit  int
 	compactPrompt string
-}
-
-// Thread config is fixed for the lifetime of the app-server. Changes of
-// scope use the same idle-only restart path as other tool-set changes.
-func codexRoutineScope(mode string, execution modelExecution) string {
-	// A manual follow-up can keep the routine's attribution. Only the
-	// scheduler's task_execution flag requests its execution privileges.
-	if execution.Strict && codexModeIsReadOnly(mode) && execution.Source.Role == "routine" {
-		return execution.Source.Routine
-	}
-	return ""
-}
-
-func (c *codexConn) assistantMCPNames() []string {
-	names := []string{"persona"}
-	if !c.p.personaMCPOnly {
-		names = append(names, compat.MCPServer)
-	}
-	return names
+	routine       string
 }
 
 func (n *Node) codexAssistantConfig(key string, servers []string, opts codexThreadOptions) map[string]any {
 	return nodekit.CodexAssistantConfig(nodekit.CodexThreadConfig(opts.compactLimit, opts.compactPrompt),
-		servers, n.bin, assistantMCPEnv(key, n.dir), codexToolTimeout)
+		servers, n.bin, nodekit.AssistantMCPEnv(key, n.dir), codexToolTimeout, opts.routine)
 }
 
 // start does the handshake and opens the thread: thread/start for a new conversation (Codex picks the id),
@@ -98,18 +78,8 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	mainCodex := c.p.agent == "codex" && c.p.model.IsMain && c.p.origin != originInbox
 	writeBoundary := mainCodex && n.codexBoundaryApplies(ctx, c.p.writeLaunchPolicy)
 	if c.p.agent == "codex" {
-		config := n.codexAssistantConfig(c.key, c.assistantMCPNames(), opts)
-		// Codex rejects unannotated tools under read-only + never before it
-		// can ask decide(). Keep that policy for everything except the named
-		// operations of the built-in routine server. Never trust a prompt tag.
-		if c.p.codexRoutine != "" {
-			env := assistantMCPEnv(c.key, n.dir)
-			env[assistantwire.CodexReadonlyRoutineEnv] = "1"
-			config["mcp_servers.persona.env"] = env
-			for _, name := range assistantwire.CodexReadonlyRoutineTools() {
-				config["mcp_servers.persona.tools."+name+".approval_mode"] = "approve"
-			}
-		}
+		opts.routine = c.p.codexRoutine
+		config := n.codexAssistantConfig(c.key, nodekit.CodexAssistantServers(c.p.personaMCPOnly), opts)
 		if writeBoundary {
 			if err := c.trustBoundaryHook(ctx, cwd, config); err != nil {
 				return err
@@ -346,7 +316,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	waiting := len(c.asks) != 0
 	c.mu.Unlock()
 	mode := n.codexPermissionMode(sessionID)
-	if c.p.agent == "codex" && c.p.codexRoutine != codexRoutineScope(mode, execution) {
+	if c.p.agent == "codex" && c.p.codexRoutine != nodekit.CodexRoutineScope(mode, execution.Execution) {
 		return errAssistantOriginBusy
 	}
 	_, main := n.writeBoundaryMain(sessionID)
