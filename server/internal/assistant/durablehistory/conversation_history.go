@@ -622,7 +622,7 @@ func finalizeItems(items []proto.Item, p Params, tailTruncated bool) []proto.Ite
 		if p.FoldClasses != "" {
 			items = transcript.FoldBackgroundSelected(items, opts, selectedFoldClasses(p.FoldClasses))
 		} else {
-			items = transcript.FoldBackground(items, opts)
+			items = transcript.MarkFormalReplies(transcript.FoldBackground(items, opts), true)
 		}
 	}
 	if p.FoldWork && p.After == nil && p.Through == nil {

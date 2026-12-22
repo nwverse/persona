@@ -8,6 +8,13 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// bgProgress is text a round may end on and still fold: a formal reply would keep it open (#38608).
+func bgProgress(seq int, text string) proto.Item {
+	it := bgText(seq, text)
+	it.Narration = true
+	return it
+}
+
 func bgClose(seq int) proto.Item {
 	return proto.Item{ID: "d" + itoaTest(seq), Seq: seq, Kind: "turn_duration", TS: time.Unix(1700000000+int64(seq), 0),
 		TurnDuration: &proto.TurnDuration{DurationMS: 100, Source: "test"}}
@@ -103,7 +110,7 @@ func TestFinalizeItemsBackgroundReadScopes(t *testing.T) {
 	after, through, before := 9, 14, 15
 	items := []proto.Item{
 		bgSourceUser(10, "patrol", proto.SourcePatrol),
-		bgText(11, "patrol answer"),
+		bgProgress(11, "patrol progress"),
 		bgClose(12),
 	}
 	cases := []struct {
@@ -127,6 +134,51 @@ func TestFinalizeItemsBackgroundReadScopes(t *testing.T) {
 				t.Fatalf("unfolded read changed item count: %d want %d", len(got), len(items))
 			}
 		})
+	}
+}
+
+// TestFinalizeItemsMarksFormalRepliesForFoldingApps pins the field iOS 1.0.1 keeps a round open for (#38608): only a
+// page that asks for background folding carries it, only on the reply of a round that did not finish silently, and the
+// stored items never do.
+func TestFinalizeItemsMarksFormalRepliesForFoldingApps(t *testing.T) {
+	before := 40
+	finish := func(seq int, visibility string) []proto.Item {
+		return []proto.Item{
+			{ID: "f" + itoaTest(seq), Seq: seq, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "fin" + itoaTest(seq),
+				ToolName: "mcp__persona__supervision_finish", ToolInput: []byte(`{}`)},
+			{ID: "r" + itoaTest(seq+1), Seq: seq + 1, Role: "user", Kind: proto.KindToolResult, ToolUseID: "fin" + itoaTest(seq),
+				Text: `{"visibility":"` + visibility + `"}`},
+		}
+	}
+	items := []proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "real question"}, bgText(2, "real answer"), bgClose(3),
+		bgSourceUser(10, "relay", proto.SourceConversation), bgText(11, "The delegated comparison is ready."), bgClose(12),
+		bgSourceUser(20, "check the task", proto.SourceSupervision),
+	}
+	items = append(items, finish(21, "silent")...)
+	items = append(items, bgText(23, "Nothing to report."), bgClose(24))
+	marked := func(got []proto.Item) (ids []string) {
+		for _, it := range got {
+			if it.SupervisionUser {
+				ids = append(ids, it.ID)
+			}
+		}
+		return ids
+	}
+	for _, p := range []Params{{FoldBackground: true}, {FoldBackground: true, FoldWork: true}, {FoldBackground: true, Before: &before}} {
+		got := FinalizeItems(items, p)
+		if ids := marked(got); len(ids) != 1 || ids[0] != "a11" {
+			t.Fatalf("%+v marked %v, want the relay's reply only", p, ids)
+		}
+		if n := countDHBackgroundFolds(got); n != 1 {
+			t.Fatalf("%+v: silent supervision round folds = %d, want 1", p, n)
+		}
+	}
+	if ids := marked(FinalizeItems(items, Params{FoldWork: true})); ids != nil {
+		t.Fatalf("a page without background folding carries marks: %v", ids)
+	}
+	if ids := marked(items); ids != nil {
+		t.Fatalf("the source items were marked: %v", ids)
 	}
 }
 
