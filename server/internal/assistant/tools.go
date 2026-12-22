@@ -33,10 +33,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
@@ -392,8 +394,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolSecretRun(ctx, machine, self, args) // secret_run.go
 	case "skill_import":
 		return s.toolSkillImport(ctx, machine, self, args)
-	case "save_place":
-		return s.toolSavePlace(ctx, args)
 	case "inbox_draft":
 		return s.toolInboxDraft(ctx, self, args)
 	case "inbox_suggest":
@@ -1681,7 +1681,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		// The to-do is there before the start, so the Agent's model requests name it from their first one: the headers are
 		// fixed when the Agent starts, and linking it to the to-do afterwards does not reach them.
-		params["model_source"] = planModelSource(PlanTask{TodoID: task.ID})
+		params["model_source"] = models.PlanModelSource(task.ID, "")
 		if startRun != nil {
 			if _, err := s.updateTaskRuntime(sctx, task.ID, func(_ Todo, st *todoStage) (bool, error) {
 				st.CreationRun = startRun
@@ -1724,6 +1724,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		startTaint := s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, s.canonical(machine), []string{self}, task.InboxItem, startOrigin, a.Prompt, params, time.Now())
 		sctx = context.WithValue(sctx, placementBindKey{}, decision)
 		start := func() error {
+			ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 			return s.startWithCodexRouteNotice(sctx, task.ID, fit.Agent, params, func() error { return s.call(sctx, am.ID, DeviceSessionStart, params, &res) })
 		}
 		err = start()
@@ -1827,7 +1828,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	if slices.Contains(toolfold.TaskKernelToolNames, name) {
 		return s.toolKernelTask(ctx, machine, self, name, args)
 	}
-	if s.kernel != nil { // the components' tools (kernel/seam): owner_messages, home_terminal_read, rulebook_read; tag the runTool caller tuple
+	if s.kernel != nil { // the components' tools (kernel/seam): owner_messages, home_terminal_read, rulebook_read, saved places; tag the runTool caller tuple
 		if out, ok, err := s.kernel.RunTool(platform.WithToolCaller(ctx, machine, self), name, args); ok {
 			return out, err
 		}
@@ -2679,7 +2680,7 @@ func (s *Service) describeAgentsPage(ctx context.Context, callerMachine, self, s
 		} else if ix.Kind == proto.IxScreen {
 			what = "终端对话框等你处理"
 			if safeScreenDialog(ix) {
-				what = "终端对话框：" + terminalQuestionText(ix) // i18n-ignore: agents_list output for the model
+				what = "终端对话框：" + ownercard.TerminalQuestionText(ix) // i18n-ignore: agents_list output for the model
 			}
 		}
 		source := [2]string{ix.MachineID, ix.SessionID}

@@ -242,7 +242,8 @@ export struct AssistantCards {
       this.decisionPager?.reconcile(this.decisionIds);
     }
   }
-  private supervised(request: Decision): TaskQuestionRow | undefined {
+  private supervised(request: Decision | undefined): TaskQuestionRow | undefined {
+    if (!request) return undefined;
     // A conversation's own request uses the conversation's admission and answer path.
     if (this.model.pendingDecisions.some((own:Decision) => own.id === request.id) || this.model.decision?.id === request.id) return undefined;
     return this.taskQuestions.find((row:TaskQuestionRow) => row.card.request.id === request.id && row.card.request.raw === request.raw);
@@ -791,9 +792,16 @@ export struct AssistantCards {
     const cap = this.expandedEntry || this.trayBucket === 'summary'
       ? Math.max(380, Math.min(620, ratioCap))
       : Math.max(280, Math.min(460, Math.round((this.dockRoom || 520) * 0.55)));
-    const actions = this.pinnedTrayPlan ? this.planActionsHeight || 56 : 0;
-    const available = Math.max(actions ? 0 : 48,this.dockRoom-this.composerHeight-this.actionBarHeight-70-actions);
-    return Math.min(cap,available,this.trayContentHeight || 54);
+    if (this.pinnedTrayPlan) {
+      // An open tray hides the decision pager. Match maxControlsHeight before
+      // reserving any chrome; only the keyboard-resized pane is full height.
+      const share = this.environment.keyboardHeightPx > 0 ? 1 : 0.8;
+      const dockLimit = Math.floor(this.dockRoom * share);
+      const fixed = this.composerHeight + this.actionBarHeight + (this.planActionsHeight || 56);
+      return Math.max(0, Math.min(cap, dockLimit - fixed));
+    }
+    const available = Math.max(48, this.dockRoom - this.composerHeight - this.actionBarHeight - 70);
+    return Math.min(cap, available, this.trayContentHeight || 54);
   }
   @Local private expandedEntry:string='';
   @Computed get pinnedTrayPlan(): TaskTrayRow | undefined {
@@ -995,15 +1003,15 @@ export struct AssistantCards {
   }
 
   // Navigation and plan writes belong to the feed host. The card supplies live presentation values.
-  @Builder planDetailButton(item: Record<string, Object>, summary: () => PlanSummaryView) {
+  @Builder planDetailButton(item: () => Record<string, Object>, summary: () => PlanSummaryView) {
     Button({ type: ButtonType.Normal }) {
       planSummaryContent(summary, this.environment)
     }.buttonStyle(ButtonStyleMode.NORMAL).backgroundColor(Colors.styleCard || Colors.sheetBackground).borderRadius(Tokens.card)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.card })
       .shadow(PhoneStyle.cardElevation(this.environment.dark))
       .padding(Tokens.page).width('100%').constraintSize({ minHeight: Tokens.touch }).enabled(this.active)
-      .onClick(() => { Haptics.tap(); this.openDetail(item); })
-      .id('assistant.detail.plan.' + Wire.text(item, 'id')).accessibilityText(summary().accessibilityText)
+      .onClick(() => { Haptics.tap(); this.openDetail(item()); })
+      .id('assistant.detail.plan.' + Wire.text(item(), 'id')).accessibilityText(summary().accessibilityText)
   }
 
   private planIsPending(item: Record<string, Object>): boolean {
@@ -1116,7 +1124,7 @@ export struct AssistantCards {
     AssistantPlanCard({
       model: this.model, feed: this.feed, item: item(), active: this.active, detailOnly: this.detailOnly,
       summary: summary, actionsPinned: actionsPinned,
-      detailButton: (current: Record<string, Object>, view: () => PlanSummaryView): void => this.planDetailButton(current, view),
+      detailButton: (current: () => Record<string, Object>, view: () => PlanSummaryView): void => this.planDetailButton(current, view),
       editButton: (current: Record<string, Object>): void => this.planEditButton(current),
       startButton: (current: Record<string, Object>, label: () => string, enabled: () => boolean, startPlan: (id: string) => void): void =>
         this.planStartButton(current, label, enabled, startPlan),
