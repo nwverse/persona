@@ -384,7 +384,7 @@ test('A2A never downgrades a bad lock probe, oversized payload, invalid amount o
   }
   for (const text of ['log water -1', 'log water 3001', 'log water NaN', 'log water 200 then 300']) {
     const out = sink();
-    await engine.handleMethod('Execute', request(`amount-${index++}`, text), out);
+    await engine.handleMethod('Execute', { ...request(`amount-${index++}`, text), messageId: `msg-${index}` }, out);
     assert.equal(out.states.at(-1)[1], State.INPUT_REQUIRED);
   }
   assert.equal(calls, 0);
@@ -512,4 +512,60 @@ test('production A2A bridge accepts only fresh, exact, scope-bound choice replie
     }
     if (mode === 'meeting') assert.equal(JSON.parse(f.writes()[0].body).event_id, 'e2');
   }
+});
+
+test('R4: legacy empty-manager fence blocks upgraded sends, contextless corrections fail terminally, and releaseQuestion retries CAS exhaustion', async () => {
+  const replay = await import('../entry/src/main/ets/core/XiaoYiA2AReplay.ts');
+  // 1. Pre-upgrade legacy fence `[profileId, hubId, ""]` blocks upgraded reservation for explicit manager `personal`.
+  const now = Date.now();
+  const legacyScope = JSON.stringify(['p1', 'hub-1', '']);
+  const explicitScope = JSON.stringify(['p1', 'hub-1', 'personal']);
+  const legacyDigest = replay.conversationKey(legacyScope, 'm1', 'main');
+  assert.equal(replay.legacyConversationKey(explicitScope, 'm1', 'main'), legacyDigest);
+  let ledger = JSON.stringify({ [legacyDigest]: now });
+  const store = {
+    async readReplay() { return ledger; },
+    async replaceReplay(prev, next) { if (prev !== ledger) return false; ledger = next; return true; }
+  };
+  await assert.rejects(
+    replay.reserveQuestion(store, replay.conversationKey(explicitScope, 'm1', 'main'), undefined, legacyDigest),
+    /xiaoyi_needs_screen/
+  );
+
+  // 2. Contextless or messageless correction request must reject terminally without consuming a reply slot.
+  const engine = new XiaoYiA2AEngine({ formatError: e => e.message, isDeviceLocked: async () => false });
+  for (const req of [
+    { ...request('corr-no-ctx', 'Add todo:'), contextId: '', messageId: 'm1' },
+    { ...request('corr-no-msg', 'Add todo:'), contextId: 'ctx-1', messageId: undefined }
+  ]) {
+    const out = sink();
+    await engine.handleMethod('Execute', req, out);
+    assert.equal(out.states.at(-1)[1], State.REJECTED);
+  }
+
+  // 3. releaseQuestion retries after 65 CAS conflicts (exhausted) and stops immediately when claim is already gone.
+  const claim = { key: replay.conversationKey(explicitScope, 'm1', 's1'), issuedAt: now };
+  let claimedLedger = JSON.stringify({ [claim.key]: claim.issuedAt });
+  let conflictsLeft = replay.MAX_PENDING_REPLIES + 1;
+  let replaceAttempts = 0;
+  const contendedStore = {
+    async readReplay() { return claimedLedger; },
+    async replaceReplay(prev, next) {
+      replaceAttempts++;
+      if (conflictsLeft > 0) { conflictsLeft--; return false; }
+      if (prev !== claimedLedger) return false;
+      claimedLedger = next;
+      return true;
+    }
+  };
+  await replay.releaseQuestion(contendedStore, claim);
+  assert.equal(replaceAttempts, replay.MAX_PENDING_REPLIES + 2);
+  assert.equal(claimedLedger, '{}');
+
+  let abortedReads = 0;
+  await replay.releaseQuestion({
+    async readReplay() { abortedReads++; return '{}'; },
+    async replaceReplay() { assert.fail('must not write when claim is already absent'); }
+  }, claim);
+  assert.equal(abortedReads, 1);
 });

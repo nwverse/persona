@@ -39,6 +39,18 @@ export function conversationKey(scope: string, machine: string, session: string)
   return sha256Hex(JSON.stringify([scope, machine, session]));
 }
 
+export function legacyConversationKey(scope: string, machine: string, session: string): string {
+  try {
+    const parsed = JSON.parse(scope) as Object;
+    if (Array.isArray(parsed) && parsed.length === 3 &&
+      typeof parsed[0] === 'string' && typeof parsed[1] === 'string' &&
+      typeof parsed[2] === 'string' && parsed[2] !== '') {
+      return conversationKey(JSON.stringify([parsed[0], parsed[1], '']), machine, session);
+    }
+  } catch (_) {}
+  return '';
+}
+
 // Persist only the target digest and timestamp, not the question or a reusable
 // reply capability. After a restart the old turn is fenced until its expiry.
 export interface QuestionClaim {
@@ -54,11 +66,13 @@ export async function hasQuestionCapacity(store: A2AReplayStore): Promise<boolea
 }
 
 export async function reserveQuestion(store: A2AReplayStore, key: string,
-  previous?: QuestionClaim): Promise<QuestionClaim> {
+  previous?: QuestionClaim, legacyKey: string = ''): Promise<QuestionClaim> {
   const claim: QuestionClaim = { key: key, issuedAt: Date.now() };
   const reserved = await updateLedger(store, true, (live: Record<string, number>, now: number): Record<string, number> | undefined => {
-    // Renew an owned slot in place. Never drop the fence between questions.
+    // Renew an owned slot in place. Never drop the fence between questions, and honor
+    // any pre-upgrade legacy auto-manager fence (`[profileId, hubId, ""]`) until it expires.
     if (previous && previous.key !== key) return undefined;
+    if (legacyKey && legacyKey !== key && live[legacyKey] !== undefined) return undefined;
     if (live[key] !== previous?.issuedAt || (!previous && Object.keys(live).length >= MAX_PENDING_REPLIES)) return undefined;
     claim.issuedAt = now;
     live[key] = now;
@@ -67,6 +81,8 @@ export async function reserveQuestion(store: A2AReplayStore, key: string,
   if (!reserved) throw new Error('xiaoyi_needs_screen');
   return claim;
 }
+
+type LedgerUpdateStatus = 'updated' | 'aborted' | 'exhausted';
 
 export async function releaseQuestion(store: A2AReplayStore, claim: QuestionClaim): Promise<void> {
   const remove = (live: Record<string, number>): Record<string, number> | undefined => {
@@ -77,12 +93,12 @@ export async function releaseQuestion(store: A2AReplayStore, claim: QuestionClai
     }
     return remaining;
   };
-  // Only retry the conditional cleanup, never turn a committed send into a
-  // retryable failure. If storage stays down, the persisted fence expires.
+  // Only retry conditional cleanup when CAS retries are exhausted or storage fails,
+  // never when the claim is already gone/no longer owned.
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await updateLedger(store, true, remove, MAX_PENDING_REPLIES + 1);
-      return;
+      const status = await updateLedgerStatus(store, true, remove, MAX_PENDING_REPLIES + 1);
+      if (status !== 'exhausted') return;
     } catch (_) {}
   }
 }
@@ -99,16 +115,22 @@ function liveEntries(raw: string, now: number, ttl: number): Record<string, numb
   return live;
 }
 
-async function updateLedger(store: A2AReplayStore, questions: boolean,
+async function updateLedgerStatus(store: A2AReplayStore, questions: boolean,
   change: (live: Record<string, number>, now: number) => Record<string, number> | undefined,
-  attempts: number = 8): Promise<boolean> {
+  attempts: number = 8): Promise<LedgerUpdateStatus> {
   for (let attempt = 0; attempt < attempts; attempt++) {
     const previous = await store.readReplay(questions);
     const now = Date.now();
     const live = liveEntries(previous, now, questions ? REPLY_WINDOW_MS : REPLAY_WINDOW_MS);
     const next = change(live, now);
-    if (!next) return false;
-    if (await store.replaceReplay(previous, JSON.stringify(next), questions)) return true;
+    if (!next) return 'aborted';
+    if (await store.replaceReplay(previous, JSON.stringify(next), questions)) return 'updated';
   }
-  return false;
+  return 'exhausted';
+}
+
+async function updateLedger(store: A2AReplayStore, questions: boolean,
+  change: (live: Record<string, number>, now: number) => Record<string, number> | undefined,
+  attempts: number = 8): Promise<boolean> {
+  return await updateLedgerStatus(store, questions, change, attempts) === 'updated';
 }

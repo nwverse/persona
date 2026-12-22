@@ -16,7 +16,7 @@ import {
 } from './XiaoYiActions';
 import type { A2AReplayStore, QuestionClaim } from './XiaoYiA2AReplay';
 import {
-  a2aOperationId, conversationKey, hasQuestionCapacity, MAX_ACCEPTED_TASKS, MAX_PENDING_REPLIES,
+  a2aOperationId, conversationKey, hasQuestionCapacity, legacyConversationKey, MAX_ACCEPTED_TASKS, MAX_PENDING_REPLIES,
   releaseQuestion, REPLAY_WINDOW_MS, REPLY_WINDOW_MS, reserveA2AMutation, reserveQuestion
 } from './XiaoYiA2AReplay';
 import { validA2AId } from './XiaoYiIntentCatalog';
@@ -649,10 +649,12 @@ export class XiaoYiA2AEngine {
     return this.pendingReplies.size + reserved < MAX_PENDING_REPLIES;
   }
 
-  private async reserveTarget(handle: ActiveTaskHandle, key: string): Promise<void> {
+  private async reserveTarget(handle: ActiveTaskHandle, key: string, legacyKey: string = ''): Promise<void> {
     if (handle.cancelled) throw new Error('xiaoyi_cancelled');
-    if (Array.from(this.pendingReplies.values()).some((p: PendingReply): boolean => p.claim?.key === key) ||
-      Array.from(this.activeTasks.values()).some((t: ActiveTaskHandle): boolean => t !== handle && t.claim?.key === key)) {
+    const matchesTarget = (existingKey?: string): boolean =>
+      existingKey === key || (!!legacyKey && existingKey === legacyKey);
+    if (Array.from(this.pendingReplies.values()).some((p: PendingReply): boolean => matchesTarget(p.claim?.key)) ||
+      Array.from(this.activeTasks.values()).some((t: ActiveTaskHandle): boolean => t !== handle && matchesTarget(t.claim?.key))) {
       throw new Error('xiaoyi_needs_screen');
     }
     const previous = handle.claim;
@@ -665,7 +667,7 @@ export class XiaoYiA2AEngine {
     // timestamp concurrently with a renewal of the same conversation.
     handle.claim = undefined;
     try {
-      handle.claim = await reserveQuestion(this.bridge.replayStore, key, previous);
+      handle.claim = await reserveQuestion(this.bridge.replayStore, key, previous, legacyKey);
     } catch (error) {
       handle.claim = previous;
       throw error as Error;
@@ -889,7 +891,8 @@ export class XiaoYiA2AEngine {
       const operation: A2AOperation = {
         id: a2aOperationId(req.taskId, req.messageId), selection: selection,
         reserveTarget: (machine: string, session: string): Promise<void> =>
-          this.reserveTarget(handle, conversationKey(selection.scope, machine, session)),
+          this.reserveTarget(handle, conversationKey(selection.scope, machine, session),
+            legacyConversationKey(selection.scope, machine, session)),
         onCommitted: (): void => { handle.committed = true; }
       };
       const mutation = handle.dialogue || intent.kind === 'add_todo' || intent.kind === 'log_water' ||
@@ -905,11 +908,15 @@ export class XiaoYiA2AEngine {
       const invalidWater = intent.kind === 'log_water' && !!intent.arg && intent.amountMl === undefined;
       const invalidCapture = intent.kind === 'voice_capture' && !validXiaoYiText(intent.arg, intent.captureTarget === 'draft' ? 2000 : 240);
       if (invalidWater || invalidCapture || ((intent.kind === 'add_todo' || intent.kind === 'send_agent') && !intent.arg)) {
-        if (!this.hasReplySlot()) throw new Error('xiaoyi_needs_screen');
+        const error = invalidCapture ? 'xy2_capture_empty' : 'xiaoyi_nothing_to_send';
+        const message = invalidWater ? undefined : this.bridge.formatError(new Error(error));
+        if (!req.contextId || !req.messageId || !this.hasReplySlot()) {
+          sink.updateStatus(req.taskId, A2ATaskState.REJECTED, message);
+          return;
+        }
         this.pendingReplies.set(req.taskId, { contextId: req.contextId, issuedAt: Date.now(), command: intent,
           workspace: selection.scope, correction: invalidWater ? 'water' : 'text' });
-        const error = invalidCapture ? 'xy2_capture_empty' : 'xiaoyi_nothing_to_send';
-        sink.updateStatus(req.taskId, A2ATaskState.INPUT_REQUIRED, invalidWater ? undefined : this.bridge.formatError(new Error(error)));
+        sink.updateStatus(req.taskId, A2ATaskState.INPUT_REQUIRED, message);
         return;
       }
 

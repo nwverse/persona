@@ -339,7 +339,7 @@ test('Wave 74: A2A grammar, fail-closed recording/capture capabilities, redactio
   // Empty explicit draft directive returns INPUT_REQUIRED and never calls addTodo
   const emptyDraftBridge = makeBaseBridge();
   const sEmpty = makeSink();
-  await new XiaoYiA2AEngine(emptyDraftBridge).handleMethod('Execute', { taskId: 'te', contextId: 'c', userInput: '速记草稿：', parts: [], locale: 'zh-Hans' }, sEmpty);
+  await new XiaoYiA2AEngine(emptyDraftBridge).handleMethod('Execute', { taskId: 'te', contextId: 'c', messageId: 'me', userInput: '速记草稿：', parts: [], locale: 'zh-Hans' }, sEmpty);
   assert.equal(sEmpty.statuses.at(-1).state, A2ATaskState.INPUT_REQUIRED);
   assert.equal(emptyDraftBridge.calls.filter((c) => c.op === 'addTodo').length, 0);
 
