@@ -2145,6 +2145,9 @@ func (s *Service) resolveSendModel(ctx context.Context, machine, sid string, p m
 		}
 		followsSetting = !keep
 	}
+	if followsSetting && s.isConfirmedVisitor(ctx, machine, sid) {
+		followsSetting = false
+	}
 	handedOff := false
 	if l == "" && !picked && followsSetting && !hasLeadPin && s.followHandoff(ctx, machine, sid, p) {
 		// Handed off to the defaults' other kind of agent (follow_handoff.go): the message waits in the switch's queue.

@@ -376,6 +376,9 @@ func (s *Service) beginLogicalSwitchWithBinding(ctx context.Context, machine, id
 	if !known && !p.AllowOfflineSource || known && (!row.Assistant || row.PaneID != "") {
 		return nil, logicalRefusal(ctx, "unavailable")
 	}
+	if s.isConfirmedVisitor(ctx, machine, id) {
+		return nil, logicalRefusal(ctx, convswitch.ReasonVisitorSession)
+	}
 	if p.Carry.Valid() { // settled offline/placeholder sources may rotate (#35614); unknown stays fail-closed
 		cfg := s.settings(ctx)
 		_, guest, guestErr := s.guestOf(ctx, machine, id)

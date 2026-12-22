@@ -529,6 +529,11 @@ func (c *Component) PickModelWithSource(ctx context.Context, sid, machine string
 	if !c.KeepsPickOn(ctx, sid, machine) {
 		return ModelPick{}, RefusePick(http.StatusBadRequest, i18n.Err("assistant-model_pick.err_not_assistant"))
 	}
+	if vh, ok := c.host.(interface {
+		IsVisitorConversation(context.Context, string, string) bool
+	}); ok && vh.IsVisitorConversation(ctx, machine, sid) {
+		return ModelPick{}, RefusePick(http.StatusBadRequest, i18n.Err("assistant-conversation_segments.visitor_switch_unsupported"))
+	}
 	launcherMachine := c.host.LogicalExecutionMachine(ctx, machine, sid)
 	external := proto.IsExternalLauncher(in.Launcher)
 	if external {

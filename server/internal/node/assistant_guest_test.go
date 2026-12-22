@@ -954,14 +954,12 @@ func TestMeetingRoomTwelveToolsLocalGates(t *testing.T) {
 	// 3. Mode / effort gate (modes.go: updateModes).
 	if err := n.setModes(context.Background(), roomID, "", "low"); err != nil {
 		t.Fatalf("setModes(effort=low) on 12-tool meeting room failed: %v", err)
-	}
-	if st, _ := n.state.get(roomID); st.AppEffort != "low" {
+	} else if st, _ := n.state.get(roomID); st.AppEffort != "low" {
 		t.Fatalf("12-tool meeting room effort = %q, want low", st.AppEffort)
 	}
 	if err := n.setModes(context.Background(), roomID, proto.ModeBypass, ""); err == nil {
 		t.Fatal("setModes allowed bypassPermissions on 12-tool meeting room")
-	}
-	if err := n.setModes(context.Background(), badGuestID, "", "low"); !errors.Is(err, errGuestAgent) {
+	} else if err := n.setModes(context.Background(), badGuestID, "", "low"); !errors.Is(err, errGuestAgent) {
 		t.Fatalf("setModes on 12-tool ordinary guest: %v, want errGuestAgent", err)
 	}
 	// 4. Cold compaction gate (assistant_compact.go: assistantCompact).
@@ -980,8 +978,7 @@ func TestMeetingRoomTwelveToolsLocalGates(t *testing.T) {
 	n.mu.Unlock()
 	if compactedProc == nil {
 		t.Fatal("cold assistantCompact did not start Claude for 12-tool meeting room")
-	}
-	if st, _ := n.state.get(roomID); st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
+	} else if st, _ := n.state.get(roomID); st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
 		t.Fatalf("cold assistantCompact state = %+v, want running", st.Compaction)
 	}
 	n.stopAssistant(roomID)
@@ -995,8 +992,7 @@ func TestVisitorUnisolatedStartPathsMarkNewSession(t *testing.T) {
 		t.Helper()
 		if err != nil || id == "" {
 			t.Fatalf("fresh visitor start failed: id=%q err=%v", id, err)
-		}
-		if st, ok := n.state.get(id); !ok || !st.Visitor {
+		} else if st, ok := n.state.get(id); !ok || !st.Visitor {
 			t.Fatalf("session %q missing visitor mark: ok=%v st=%+v", id, ok, st)
 		}
 	}
@@ -1050,6 +1046,13 @@ func TestVisitorUnisolatedStartPathsMarkNewSession(t *testing.T) {
 			t.Fatalf("existing owner session err = %v, want visitor_session_mismatch", err)
 		} else if st, _ := n.state.get("owner-preexisting"); st.Visitor {
 			t.Fatal("existing owner session was marked Visitor=true")
+		}
+		withCodexWaits(t)
+		n.mu.Lock()
+		w := n.watchManualCodexLocked(host.Agent{Agent: "codex", PaneID: "w1:p9", Cwd: home, AgentStatus: proto.StatusIdle})
+		n.mu.Unlock()
+		if b := n.sessionsBefore(true); !b[w.id] || refusalCode(n.noteUnisolatedVisitorStart(b, true, &proto.Session{SessionID: w.id, Agent: "codex", Cwd: home}, nil, "codex")) != "visitor_session_mismatch" {
+			t.Fatalf("manual waiting Codex row %s was not guarded by sessionsBefore", w.id)
 		}
 	})
 }

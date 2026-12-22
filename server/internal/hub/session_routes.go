@@ -161,18 +161,27 @@ func (h *Hub) carrying(w http.ResponseWriter, r *http.Request, m *Machine, start
 	return end, asked, visitor
 }
 
+const visitorSendEndorseTimeout = time.Second
+
 // forks: m's session sid may be carried into a new session, as its manager says (not a private-DM visitor's, nor one
 // whose tree cannot be told, #33523), which notes start (one the hub makes now; "" none; first: AgentForksParams) as the
 // owner's start under way; else, also while no manager can be asked, 409 visitor_session (w nil: none written, the caller
-// goes on). visitor is true only when the connected manager confirms the session belongs to a private-DM visitor's tree
-// (!Forks && !Unsure); on error or Unsure, visitor is false so an owner session is never marked. An older manager, which
-// keeps no visitor's tree from these (no agent_forks), is not asked.
+// goes on, bounded by visitorSendEndorseTimeout so a slow manager does not stall owner sends). visitor is true only when
+// the connected manager confirms the session belongs to a private-DM visitor's tree (!Forks && !Unsure); on error,
+// timeout, or Unsure, visitor is false so an owner session is never marked while existing visitor sessions stay isolated
+// by the node's saved mark. An older manager, which keeps no visitor's tree from these (no agent_forks), is not asked.
 func (h *Hub) forks(w http.ResponseWriter, r *http.Request, m *Machine, start assistantwire.StartKey, first bool) (forks, visitor bool) {
 	ref := assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: r.PathValue("sid")}
 	if conn, asks := h.startConnection(h.sessionOwner(ref.MachineID, ref.SessionID), assistantwire.CapabilityAgentForks); conn != nil && !asks {
 		return true, false
 	}
-	res, err := callAssistant(r.Context(), h.asstOf(h.sessionOwner(ref.MachineID, ref.SessionID)), assistantwire.AgentForksMethod,
+	ctx := r.Context()
+	if w == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, visitorSendEndorseTimeout)
+		defer cancel()
+	}
+	res, err := callAssistant(ctx, h.asstOf(h.sessionOwner(ref.MachineID, ref.SessionID)), assistantwire.AgentForksMethod,
 		assistantwire.AgentForksParams{SessionRef: ref, Start: start, FirstMessage: first})
 	if (err != nil || !res.Forks) && w != nil {
 		writeErrCode(w, http.StatusConflict, "visitor_session", i18n.Err("hub-session_side.visitor_session"))

@@ -60,6 +60,7 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 		{"message to owner Agent strips visitor", `{"text":"hi","visitor":true}`, "", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"message to owner Agent when manager errors sends unmarked", `{"text":"owner follow-up","visitor":true}`, "", "err", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"message to owner Agent when manager unsure sends unmarked", `{"text":"owner follow-up","visitor":true}`, "", "unsure", newNode, 1, "sessions/box/s1/messages", "session.send"},
+		{"message to owner Agent when manager times out sends unmarked", `{"text":"owner follow-up","visitor":true}`, "", "slow", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"first message to a waiting Codex", `{"text":"go"}`, "", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"first message to a waiting Codex, refused", `{"text":"busy"}`, "conversation_busy", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"first message to a waiting Codex, a session not carried", `{"text":"go"}`, "", "no", newNode, 1, "sessions/box/s1/messages", "session.send"},
@@ -76,10 +77,10 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			var got, asked []map[string]any
 			record := func(to *[]map[string]any, raw json.RawMessage, keep bool) (p map[string]any) {
 				mu.Lock()
-				defer mu.Unlock()
 				if _ = json.Unmarshal(raw, &p); keep {
 					*to = append(*to, p)
 				}
+				mu.Unlock()
 				return p
 			}
 			pipeNodeRPC(t, h, "box", func(_ context.Context, m string, raw json.RawMessage) (any, error) {
@@ -87,9 +88,12 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 				return map[string]any{"session_id": "side-1", "session": map[string]any{"session_id": "side-1"}}, map[bool]error{true: &rpc.Error{Code: "conversation_busy"}}[p["at_item_id"] == "busy" || p["text"] == "busy"]
 			})
 			if forks := (assistantwire.AgentForksResult{Forks: c.manager == "yes", Unsure: c.manager == "unsure"}); c.manager != "" {
-				peer, _ := testRPCPair(t, nil, func(_ context.Context, m string, raw json.RawMessage) (any, error) {
+				peer, _ := testRPCPair(t, nil, func(ctx context.Context, m string, raw json.RawMessage) (any, error) {
 					record(&asked, raw, m == assistantwire.MethodAgentForks)
-					if c.manager == "err" && m == assistantwire.MethodAgentForks {
+					if m == assistantwire.MethodAgentForks && c.manager == "slow" {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					} else if m == assistantwire.MethodAgentForks && c.manager == "err" {
 						return nil, &rpc.Error{Code: "internal", Message: "store briefly unreadable"}
 					}
 					return forks, nil
@@ -98,26 +102,23 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 						ended <- raw
 					}
 				})
-				h.bus.current = map[string]*busConn{assistantwire.AssistantID: {peer: peer, presence: busPresence{ID: assistantwire.AssistantID,
-					Capabilities: []string{map[bool]string{true: assistantwire.CapabilityAgentForks}[c.manager != "old"]}}}}
+				h.bus.current = map[string]*busConn{assistantwire.AssistantID: {peer: peer, presence: busPresence{ID: assistantwire.AssistantID, Capabilities: []string{map[bool]string{true: assistantwire.CapabilityAgentForks}[c.manager != "old"]}}}}
 			}
 			m := h.byID["box"]
 			m.mu.Lock()
 			m.info, m.sessions = c.info, map[bool][]proto.Session{true: {{SessionID: "s1", Agent: "codex", AwaitingFirstMessage: true}}}[waiting]
 			m.mu.Unlock()
+			at := time.Now()
 			code, body := call(t, h.routes(), "POST", "/api/v1/"+cmp.Or(c.route, "sessions/box/s1/fork"), h.cfg.Token, c.body)
-			if want := cmp.Or(map[string]int{"": 200}[c.code], 409); code != want || c.code != "" && body["code"] != c.code {
-				t.Fatalf("code %d %v, want %d %s: %s", code, body["code"], want, c.code, body)
+			if want := cmp.Or(map[string]int{"": 200}[c.code], 409); code != want || c.code != "" && body["code"] != c.code || c.manager == "slow" && time.Since(at) > 3*time.Second {
+				t.Fatalf("code %d %v in %v, want %d %s: %s", code, body["code"], time.Since(at), want, c.code, body)
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if len(got) != c.calls {
-				t.Fatalf("node asked %d times, want %d", len(got), c.calls)
-			}
 			sid, plainSend := map[bool]any{true: "s1", false: ""}[method != "panes.agent"], method == "session.send" && !strings.Contains(c.body, "apply_switch")
-			if c.calls == 1 && (got[0]["session_id"] != map[bool]any{true: sid}[sid != ""] || c.code == "" && body["session_id"] != "side-1" ||
+			if len(got) != c.calls || c.calls == 1 && (got[0]["session_id"] != map[bool]any{true: sid}[sid != ""] || c.code == "" && body["session_id"] != "side-1" ||
 				strings.Contains(c.body, "why?") && got[0]["text"] != "why?" || plainSend && (got[0]["visitor"] == true) != (c.manager == "no")) {
-				t.Fatalf("node params %v: %v", got[0], body)
+				t.Fatalf("node asked %d (want %d) params %v: %v", len(got), c.calls, got, body)
 			}
 			starting := method != "session.side_promote" && method != "session.modes" && (!plainSend || first)
 			if (c.manager == "yes" || c.manager == "no") && c.code != "side_unsupported" && (len(asked) != 1 || asked[0]["machine_id"] != "box" ||
@@ -127,10 +128,9 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			if c.manager != "yes" || c.calls != 1 || !starting || method == "session.send" && c.code == "" && !first {
 				return
 			}
-			raw := receiveWithin(t, ended, time.Minute, "start_ended")
 			var e assistantwire.StartEnded
 			var named map[string]any
-			if json.Unmarshal(raw, &e) != nil || json.Unmarshal(raw, &named) != nil || named["start"] != asked[0]["start"] || e.Result == nil ||
+			if raw := receiveWithin(t, ended, time.Minute, "start_ended"); json.Unmarshal(raw, &e) != nil || json.Unmarshal(raw, &named) != nil || named["start"] != asked[0]["start"] || e.Result == nil ||
 				e.Result.ID != "" || e.OK != (c.code == "") || string(e.Result.SessionID) != map[bool]string{true: "side-1"}[c.code == ""] {
 				t.Fatalf("the manager was told %s", raw)
 			}

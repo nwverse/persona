@@ -800,8 +800,10 @@ func (n *Node) sessionsBefore(capture bool) map[string]bool {
 	for id := range n.agents {
 		known[id] = true
 	}
-	for id := range n.codexWaiting {
-		known[id] = true
+	for _, w := range n.codexWaiting {
+		if w != nil && w.id != "" {
+			known[w.id] = true
+		}
 	}
 	n.mu.Unlock()
 	if n.runtimes != nil {

@@ -2020,3 +2020,42 @@ func TestVisitorCodexSpaceToolsExemption(t *testing.T) {
 		})
 	}
 }
+
+// ADV4-13 (node half of MF4-1): preparing a segment with visitor=true is refused, and a visitor=true
+// message sent to an unmarked prepared segment is refused with visitor_session_mismatch so it never
+// runs with the owner's tools.
+func TestVisitorUnmarkedSegmentRefusesVisitorMessageAndMarkedPrepareRefused(t *testing.T) {
+	h := newVisitorNodeHarness(t, "", nil)
+	asst := filepath.Join(h.dir, "assistant")
+	raw, err := h.call("assistant.segment.prepare", map[string]any{
+		"operation_id": "vis-seg-op1", "launcher": "claude", "cwd": asst,
+		"origin": "channel", "origin_known": true, "title": "t",
+	})
+	var prep struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(raw, &prep)
+	if err != nil || prep.SessionID == "" {
+		t.Fatalf("assistant.segment.prepare: raw=%s err=%v\n%s", raw, err, h.logs())
+	}
+	if _, err := h.call("assistant.send", map[string]any{
+		"session_id": prep.SessionID, "launcher": "claude", "text": "hi", "client_msg_id": "vis-seg-m1",
+		"visitor": true, "origin": "channel", "origin_known": true,
+	}); err == nil {
+		t.Fatalf("visitor message ran on an unmarked prepared segment: state=%s", h.state(prep.SessionID))
+	} else {
+		var re *rpc.Error
+		if !errors.As(err, &re) || re.Code != "visitor_session_mismatch" {
+			t.Fatalf("expected visitor_session_mismatch on unmarked segment, got %v", err)
+		}
+	}
+	if strings.Contains(string(h.state(prep.SessionID)), `"visitor":true`) {
+		t.Fatalf("unmarked prepared segment was mutated to visitor=true: %s", h.state(prep.SessionID))
+	}
+	if _, err := h.call("assistant.segment.prepare", map[string]any{
+		"operation_id": "vis-seg-op2", "launcher": "claude", "cwd": asst,
+		"visitor": true, "origin": "channel", "origin_known": true,
+	}); err == nil {
+		t.Fatal("assistant.segment.prepare with visitor=true succeeded, want refusal")
+	}
+}

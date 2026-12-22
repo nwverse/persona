@@ -26,7 +26,11 @@ func chatResult(item ConversationSwitchItem) assistantwire.ChatModelSwitchResult
 	case Switched, Switching, Queued:
 		return assistantwire.ChatModelSwitchResult{Outcome: assistantwire.ChatSwitchOutcome(item.Outcome)}
 	default:
-		return assistantwire.ChatModelSwitchResult{Outcome: assistantwire.ChatRefused, ReasonKey: "assistant-feishu_cards.model_refused"}
+		key := "assistant-feishu_cards.model_refused"
+		if item.Code == ReasonVisitorSession {
+			key = "assistant-conversation_segments." + ReasonVisitorSession
+		}
+		return assistantwire.ChatModelSwitchResult{Outcome: assistantwire.ChatRefused, ReasonKey: key}
 	}
 }
 

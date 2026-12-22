@@ -71,6 +71,8 @@ type Host interface {
 	LimitFallbackStatus(context.Context, ConversationSwitchItem, proto.Session, ConversationSwitchFallback) (valid, held bool)
 	// HistoryWake is Service.historyWake: the history loop looks again (3 uses).
 	HistoryWake()
+	// IsVisitorConversation reports whether conversation id on machine is a confirmed private-DM visitor session.
+	IsVisitorConversation(ctx context.Context, machine string, id string) bool
 	// KnownSpace is Service.knownSpace: the conversation space of the tool's caller (1 uses).
 	KnownSpace(ctx context.Context, self string) (string, error)
 	// LimitRestoreNodeOffline is Service.limitRestoreNodeOffline: the machine is a registered node that cannot be

@@ -67,6 +67,9 @@ func (h convswitchHost) LimitFallbackStatus(ctx context.Context, item convswitch
 }
 
 func (h convswitchHost) HistoryWake() { h.s.historyWake() }
+func (h convswitchHost) IsVisitorConversation(ctx context.Context, machine, id string) bool {
+	return h.s.isConfirmedVisitor(ctx, machine, id)
+}
 
 func (h convswitchHost) KnownSpace(ctx context.Context, self string) (string, error) {
 	return h.s.knownSpace(ctx, self)
