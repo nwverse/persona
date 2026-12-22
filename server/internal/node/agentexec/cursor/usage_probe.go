@@ -41,18 +41,33 @@ const (
 
 // UsageProbe tracks the last local cursor-agent CLI quota probe state.
 type UsageProbe struct {
-	At         time.Time
-	HasWindows bool
-	NextReset  time.Time
-	Seen       bool
+	at         time.Time
+	hasWindows bool
+	nextReset  time.Time
+	seen       bool
 }
 
 // UsageProbeEnv bundles the minimal node-owned callbacks needed by CollectCLIUsage.
 type UsageProbeEnv struct {
-	Home               string
-	BaseEnv            func() []string
-	DirReadable        func(dir string) bool
-	RuntimeActiveSince func(since time.Time) bool
+	home               string
+	baseEnv            func() []string
+	dirReadable        func(dir string) bool
+	runtimeActiveSince func(since time.Time) bool
+}
+
+// NewUsageProbeEnv constructs a UsageProbeEnv from narrow node callbacks.
+func NewUsageProbeEnv(
+	home string,
+	baseEnv func() []string,
+	dirReadable func(dir string) bool,
+	runtimeActiveSince func(since time.Time) bool,
+) UsageProbeEnv {
+	return UsageProbeEnv{
+		home:               home,
+		baseEnv:            baseEnv,
+		dirReadable:        dirReadable,
+		runtimeActiveSince: runtimeActiveSince,
+	}
 }
 
 var (
@@ -215,11 +230,11 @@ func dirTreeModifiedAfter(root string, since time.Time, maxDepth, maxEntries int
 }
 
 func cursorConfigPresent(env UsageProbeEnv) (string, bool) {
-	root := cursorUsageRoot(env.Home)
+	root := cursorUsageRoot(env.home)
 	if root == "" {
 		return "", false
 	}
-	if env.DirReadable != nil && !env.DirReadable(root) {
+	if env.dirReadable != nil && !env.dirReadable(root) {
 		return "", false
 	}
 	st, err := os.Stat(root)
@@ -230,7 +245,7 @@ func cursorConfigPresent(env UsageProbeEnv) (string, bool) {
 }
 
 func cursorActiveSince(env UsageProbeEnv, root string, since time.Time) bool {
-	if env.RuntimeActiveSince != nil && env.RuntimeActiveSince(since) {
+	if env.runtimeActiveSince != nil && env.runtimeActiveSince(since) {
 		return true
 	}
 	if root == "" {
@@ -278,12 +293,12 @@ func CollectCLIUsage(
 		return prev, false
 	}
 	now := cursorUsageNow().UTC()
-	active := prev.Seen && cursorActiveSince(env, root, prev.At)
-	if !usagequota.ShouldProbeCursor(now, prev.At, prev.HasWindows, prev.NextReset, prev.Seen, active, manual) {
+	active := prev.seen && cursorActiveSince(env, root, prev.at)
+	if !usagequota.ShouldProbeCursor(now, prev.at, prev.hasWindows, prev.nextReset, prev.seen, active, manual) {
 		return prev, false
 	}
 
-	childEnv := cursorUsageEnv(env.BaseEnv)
+	childEnv := cursorUsageEnv(env.baseEnv)
 	var about usagequota.CursorAbout
 	if aboutRaw, err := cursorUsageAboutRun(ctx, bin, childEnv); err == nil {
 		if parsed, ok := usagequota.ParseCursorAbout(aboutRaw); ok {
@@ -302,7 +317,7 @@ func CollectCLIUsage(
 	// Record finishedAt after the CLI exits so any file timestamps touched by the probe itself
 	// never look like new user activity on the next polling round.
 	finishedAt := cursorUsageNow().UTC()
-	nextProbe := UsageProbe{At: finishedAt, Seen: true}
+	nextProbe := UsageProbe{at: finishedAt, seen: true}
 	if err != nil {
 		return nextProbe, true
 	}
@@ -311,7 +326,7 @@ func CollectCLIUsage(
 	if !ok || len(acct.Windows) == 0 {
 		return nextProbe, true
 	}
-	acctKey := usagequota.CursorAccountKey(about.Email)
+	acctKey := usagequota.CursorAccountKey(about.Email())
 	sourceSuffix := "default"
 	if acctKey != "" {
 		sourceSuffix = acctKey[:16]
@@ -322,7 +337,7 @@ func CollectCLIUsage(
 		AccountKey:   acctKey,
 		SourceKey:    source,
 	}
-	nextProbe.HasWindows = true
-	nextProbe.NextReset = earliestCursorWindowReset(acct.Windows)
+	nextProbe.hasWindows = true
+	nextProbe.nextReset = earliestCursorWindowReset(acct.Windows)
 	return nextProbe, true
 }

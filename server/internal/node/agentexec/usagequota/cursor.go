@@ -39,10 +39,19 @@ var (
 
 // CursorAbout holds non-secret identity and plan metadata returned by `cursor-agent about`.
 type CursorAbout struct {
-	Tier       string
-	Email      string
-	CLIVersion string
+	tier       string
+	email      string
+	cliVersion string
 }
+
+// Tier returns the parsed Cursor subscription tier.
+func (a CursorAbout) Tier() string { return a.tier }
+
+// Email returns the parsed signed-in user email.
+func (a CursorAbout) Email() string { return a.email }
+
+// CLIVersion returns the parsed cursor-agent CLI version.
+func (a CursorAbout) CLIVersion() string { return a.cliVersion }
 
 // CleanCursorTerminalOutput strips ANSI/OSC escape sequences and non-printable control characters
 // while preserving line breaks so parsers see deterministic text.
@@ -81,11 +90,11 @@ func ParseCursorAbout(data []byte) (CursorAbout, bool) {
 			}
 			if json.Unmarshal([]byte(cleaned[start:end+1]), &doc) == nil {
 				out := CursorAbout{
-					Tier:       CleanText(doc.SubscriptionTier, 64),
-					Email:      CleanText(doc.UserEmail, 128),
-					CLIVersion: CleanText(doc.CLIVersion, 64),
+					tier:       CleanText(doc.SubscriptionTier, 64),
+					email:      CleanText(doc.UserEmail, 128),
+					cliVersion: CleanText(doc.CLIVersion, 64),
 				}
-				if out.Tier != "" || out.Email != "" || out.CLIVersion != "" {
+				if out.tier != "" || out.email != "" || out.cliVersion != "" {
 					return out, true
 				}
 			}
@@ -102,16 +111,16 @@ func ParseCursorAbout(data []byte) (CursorAbout, bool) {
 		switch {
 		case strings.HasPrefix(lower, "subscription tier"):
 			val := strings.TrimSpace(strings.TrimPrefix(trimmed[len("subscription tier"):], ":"))
-			out.Tier = CleanText(val, 64)
+			out.tier = CleanText(val, 64)
 		case strings.HasPrefix(lower, "user email"):
 			val := strings.TrimSpace(strings.TrimPrefix(trimmed[len("user email"):], ":"))
-			out.Email = CleanText(val, 128)
+			out.email = CleanText(val, 128)
 		case strings.HasPrefix(lower, "cli version"):
 			val := strings.TrimSpace(strings.TrimPrefix(trimmed[len("cli version"):], ":"))
-			out.CLIVersion = CleanText(val, 64)
+			out.cliVersion = CleanText(val, 64)
 		}
 	}
-	if out.Tier == "" && out.Email == "" && out.CLIVersion == "" {
+	if out.tier == "" && out.email == "" && out.cliVersion == "" {
 		return CursorAbout{}, false
 	}
 	return out, true
@@ -211,7 +220,7 @@ func ParseCursorUsagePanel(raw []byte, about CursorAbout, now time.Time) (proto.
 		return proto.UsageAccount{}, false
 	}
 
-	plan := CleanText(about.Tier, 64)
+	plan := CleanText(about.tier, 64)
 	if plan == "" {
 		if m := cursorPanelHeaderRE.FindStringSubmatch(cleaned); m != nil {
 			plan = CleanText(m[1], 64)
@@ -291,7 +300,7 @@ func ParseCursorUsagePanel(raw []byte, about CursorAbout, now time.Time) (proto.
 		Provider:     "cursor",
 		Name:         CursorAccountName(plan),
 		Plan:         plan,
-		AccountLabel: CleanText(about.Email, 128),
+		AccountLabel: CleanText(about.email, 128),
 		Windows:      wins,
 		SampledAt:    now.UTC(),
 	}, true

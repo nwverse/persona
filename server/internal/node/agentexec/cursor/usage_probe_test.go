@@ -59,12 +59,12 @@ func TestCollectCLIUsageDebounceBackoffAndManual(t *testing.T) {
 		return panelOut, nil
 	}
 
-	env := UsageProbeEnv{Home: home}
+	env := UsageProbeEnv{home: home}
 
 	// 1. First poll runs once and populates Cursor Ultra + opaque SHA-256 AccountKey.
 	found := map[string]proto.UsageNodeAccount{}
 	probe, ran := CollectCLIUsage(context.Background(), env, UsageProbe{}, found, false)
-	if !ran || !probe.Seen || !probe.HasWindows || aboutCalls != 1 || ptyCalls != 1 {
+	if !ran || !probe.seen || !probe.hasWindows || aboutCalls != 1 || ptyCalls != 1 {
 		t.Fatalf("first poll: ran=%v probe=%+v about=%d pty=%d", ran, probe, aboutCalls, ptyCalls)
 	}
 	wantKey := usagequota.CursorAccountKey("me@example.com")
@@ -97,7 +97,7 @@ func TestCollectCLIUsageDebounceBackoffAndManual(t *testing.T) {
 	if err := os.WriteFile(walFile, []byte("wal"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	oldTime := probe.At.Add(-2 * time.Hour)
+	oldTime := probe.at.Add(-2 * time.Hour)
 	activeTime := now.Add(-1 * time.Minute)
 	_ = os.Chtimes(walFile, activeTime, activeTime)
 	_ = os.Chtimes(nestedSession, oldTime, oldTime)
@@ -106,7 +106,7 @@ func TestCollectCLIUsageDebounceBackoffAndManual(t *testing.T) {
 
 	found3 := map[string]proto.UsageNodeAccount{}
 	probe3, ran := CollectCLIUsage(context.Background(), env, probe, found3, false)
-	if !ran || ptyCalls != 2 || !probe3.HasWindows {
+	if !ran || ptyCalls != 2 || !probe3.hasWindows {
 		t.Fatalf("active machine with nested WAL write should re-probe: ran=%v pty=%d probe=%+v", ran, ptyCalls, probe3)
 	}
 
@@ -117,7 +117,7 @@ func TestCollectCLIUsageDebounceBackoffAndManual(t *testing.T) {
 	ptyErr = errors.New("pty timeout")
 	found4 := map[string]proto.UsageNodeAccount{}
 	probe4, ran := CollectCLIUsage(context.Background(), env, probe3, found4, false)
-	if !ran || probe4.HasWindows || ptyCalls != 3 || len(found4) != 0 {
+	if !ran || probe4.hasWindows || ptyCalls != 3 || len(found4) != 0 {
 		t.Fatalf("failed probe: ran=%v probe=%+v pty=%d found=%+v", ran, probe4, ptyCalls, found4)
 	}
 
@@ -133,7 +133,7 @@ func TestCollectCLIUsageDebounceBackoffAndManual(t *testing.T) {
 	ptyErr = nil
 	found5 := map[string]proto.UsageNodeAccount{}
 	probe5, ran := CollectCLIUsage(context.Background(), env, probe4, found5, true)
-	if !ran || !probe5.HasWindows || ptyCalls != 4 || len(found5) != 1 {
+	if !ran || !probe5.hasWindows || ptyCalls != 4 || len(found5) != 1 {
 		t.Fatalf("manual refresh should bypass backoff: ran=%v probe=%+v pty=%d", ran, probe5, ptyCalls)
 	}
 }
@@ -171,14 +171,14 @@ func TestCollectCLIUsageHonorsPersonaCursorHomeAndNestedActivity(t *testing.T) {
 	}
 
 	// homeWithoutCursor has no ~/.cursor, yet PERSONA_CURSOR_HOME enables probing.
-	env := UsageProbeEnv{Home: homeWithoutCursor}
+	env := UsageProbeEnv{home: homeWithoutCursor}
 	probe, ran := CollectCLIUsage(context.Background(), env, UsageProbe{}, map[string]proto.UsageNodeAccount{}, false)
-	if !ran || !probe.HasWindows || calls != 1 {
+	if !ran || !probe.hasWindows || calls != 1 {
 		t.Fatalf("expected PERSONA_CURSOR_HOME to enable probe: ran=%v probe=%+v calls=%d", ran, probe, calls)
 	}
 
 	// Verify nested projects/<slug>/agent-transcripts/<uuid>.jsonl triggers activity even when
-	// parent directory mtimes remain older than probe.At.
+	// parent directory mtimes remain older than probe.at.
 	now = now.Add(6 * time.Minute)
 	transcriptsDir := filepath.Join(customCursorHome, "projects", "demo-slug", "agent-transcripts")
 	if err := os.MkdirAll(transcriptsDir, 0o700); err != nil {
@@ -188,7 +188,7 @@ func TestCollectCLIUsageHonorsPersonaCursorHomeAndNestedActivity(t *testing.T) {
 	if err := os.WriteFile(transcriptFile, []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	oldTime := probe.At.Add(-1 * time.Hour)
+	oldTime := probe.at.Add(-1 * time.Hour)
 	activeTime := now.Add(-30 * time.Second)
 	_ = os.Chtimes(transcriptFile, activeTime, activeTime)
 	_ = os.Chtimes(transcriptsDir, oldTime, oldTime)

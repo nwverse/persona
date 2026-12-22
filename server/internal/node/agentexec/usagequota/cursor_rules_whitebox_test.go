@@ -12,13 +12,13 @@ func TestParseCursorAboutJSONAndText(t *testing.T) {
   "userEmail": "me@example.com"
 }`)
 	got, ok := ParseCursorAbout(jsonRaw)
-	if !ok || got.Tier != "Ultra" || got.Email != "me@example.com" || got.CLIVersion != "2026.11.17-f532c45" {
+	if !ok || got.Tier() != "Ultra" || got.Email() != "me@example.com" || got.CLIVersion() != "2026.11.17-f532c45" {
 		t.Fatalf("ParseCursorAbout(json) = %+v, %v", got, ok)
 	}
 
 	textRaw := []byte("\x1b[1mAbout Cursor CLI\x1b[0m\n\nCLI Version         2026.11.17-f532c45\nSubscription Tier   Pro\nUser Email          dev@example.com\n")
 	got, ok = ParseCursorAbout(textRaw)
-	if !ok || got.Tier != "Pro" || got.Email != "dev@example.com" || got.CLIVersion != "2026.11.17-f532c45" {
+	if !ok || got.Tier() != "Pro" || got.Email() != "dev@example.com" || got.CLIVersion() != "2026.11.17-f532c45" {
 		t.Fatalf("ParseCursorAbout(text) = %+v, %v", got, ok)
 	}
 
@@ -103,7 +103,7 @@ func TestParseCursorUsagePanel(t *testing.T) {
 		t.Fatal("expected HasCursorUsagePanelOutput to return true")
 	}
 
-	acct, ok := ParseCursorUsagePanel(panel, CursorAbout{Tier: "Ultra", Email: "me@example.com"}, now)
+	acct, ok := ParseCursorUsagePanel(panel, CursorAbout{tier: "Ultra", email: "me@example.com"}, now)
 	if !ok {
 		t.Fatal("expected ParseCursorUsagePanel to succeed")
 	}
@@ -151,7 +151,7 @@ func TestParseCursorUsagePanelInkTUICursorPositioningBordersAndCompactColon(t *t
 	if !HasCursorUsagePanelOutput(inkRaw) {
 		t.Fatal("expected HasCursorUsagePanelOutput to match Ink CSI cursor-positioned panel")
 	}
-	acct, ok := ParseCursorUsagePanel(inkRaw, CursorAbout{Tier: "Pro", Email: "me@example.com"}, now)
+	acct, ok := ParseCursorUsagePanel(inkRaw, CursorAbout{tier: "Pro", email: "me@example.com"}, now)
 	if !ok {
 		t.Fatal("expected ParseCursorUsagePanel to parse Ink CSI cursor-positioned panel")
 	}
