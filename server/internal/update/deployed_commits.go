@@ -267,6 +267,15 @@ func (c *DeploymentFiles) For(hub string, paths []string) *DeploymentHistory {
 	return nil
 }
 
+// ForBuild returns the manifest that names the running build from paths, falling back to the history embedded in
+// this binary when no disk manifest matches.
+func (c *DeploymentFiles) ForBuild(head, commit string, paths []string) *DeploymentHistory {
+	if history := c.For(head, paths); history != nil {
+		return history
+	}
+	return PackagedDeploymentHistory(commit)
+}
+
 // PruneStaleDeployedCommits removes regular deployed-commits manifests in paths whose header matches
 // DeployedCommitsHeader and whose first commit does not match head. Unrecognized files, symlinks, matching manifests,
 // and calls with an empty or too-short head are left untouched.

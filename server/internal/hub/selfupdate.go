@@ -324,7 +324,7 @@ func (u *updater) start(ctx context.Context) {
 		u.pruneDownloads(p.ToBuild)
 		go finish(ctx, p)
 	} else {
-		u.installReleaseHistory(update.Pending{})
+		updateprogram.InstallDeployedHistory(u.h.cfg.dir, u.dir, u.stagedDir(0), u.h.build.Commit, nil, u.h.logf)
 		u.pruneDownloads(0)
 		if !ok && u.edgeRefresh != nil && u.h.slot != nil && u.h.slot.Serving() && (loadErr != nil || u.hasRefreshProof()) {
 			go u.refreshEdgeWhenIdle(ctx, true)
@@ -532,7 +532,7 @@ func (u *updater) confirm(ctx context.Context, p update.Pending) {
 // finishConfirmation can run again after boot. The adoption receipt stays until publication,
 // history and Web cleanup have finished.
 func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
-	u.installReleaseHistory(p)
+	updateprogram.InstallDeployedHistory(u.h.cfg.dir, u.dir, u.stagedDir(p.ToBuild), u.h.build.Commit, p.DeployedCommits, u.h.logf)
 	if u.edgeConfirmed != nil {
 		u.edgeConfirmed()
 	}
@@ -569,7 +569,7 @@ func (u *updater) finishConfirmation(ctx context.Context, p update.Pending) {
 		}
 	}
 	update.ClearAdoption(u.dir, p)
-	u.pruneStaleDeployedCommits(p)
+	updateprogram.PruneDeployedCommits(u.h.cfg.dir, u.dir, u.h.version, u.h.build.Commit, p.Target, u.h.logf)
 	u.set("updated", "", why)
 	u.h.logf("update: %s -> %s confirmed", p.FromVersion, p.ToVersion)
 	if p.Auto { // one the user started is watched in the app
@@ -624,23 +624,6 @@ func (u *updater) refreshEdgeWhenIdle(ctx context.Context, resume bool) {
 	if err := updateprogram.WaitForRefresh(ctx, u.idleEvery, resume, u.load, u.reserveEdgeRefresh, attempt); err != nil && ctx.Err() == nil {
 		u.h.logf("update: edge refresh: %v", err)
 	}
-}
-
-func (u *updater) installReleaseHistory(p update.Pending) {
-	update.InstallReleaseHistory(u.deploymentHistoryDir(), u.stagedDir(p.ToBuild), u.h.build.Commit, p.DeployedCommits, u.h.logf)
-}
-
-func (u *updater) deploymentHistoryDir() string {
-	if u.h.cfg.dir != "" {
-		return u.h.cfg.dir
-	}
-	return filepath.Dir(u.dir)
-}
-
-// pruneStaleDeployedCommits drops deployed-commits.txt manifests left over from an earlier direct deploy whose head
-// no longer matches the newly confirmed Hub build, so deploy checks fall back cleanly instead of keeping stale files.
-func (u *updater) pruneStaleDeployedCommits(p update.Pending) {
-	updateprogram.PruneDeployedCommits(u.h.cfg.dir, u.dir, u.h.version, u.h.build.Commit, p.Target, u.h.logf)
 }
 
 // offline lists which of ids are not connected.
