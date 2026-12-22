@@ -2391,7 +2391,7 @@ test('P2-R19-01 & P2-R19-02: filtered search never writes archive and filtered d
     });
     mArch.selected = oldK;
     const searchTask = mArch.searchKnowledge('Old');
-    await mArch.refreshUnfilteredKnowledgeCache(mArch.generation, mArch.scope(), mArch.target(), mArch.knowledgeKind);
+    await mArch.resources.refreshUnfilteredKnowledgeCache(mArch.generation, mArch.scope(), mArch.target(), mArch.knowledgeKind);
     assert.deepEqual(archiveCalls, [['New']], 'P2-R19-01: unfiltered refresh writes [New] to archive');
     resolveFiltered([oldK]);
     await searchTask;

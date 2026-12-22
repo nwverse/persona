@@ -484,6 +484,9 @@ test('UI source guards: zero hex literals, zero JSON.stringify ForEach keys, D4 
     'components/AssistantTaskBoard.ets',
     'components/AssistantBriefCard.ets',
     'models/AssistantFeed.ets',
+    'models/AssistantFeedActions.ets',
+    'models/AssistantPlanController.ets',
+    'models/AssistantTodoController.ets',
     'components/ShellNeedsYou.ets',
     'components/VerifyDrawerSheet.ets'
   ];

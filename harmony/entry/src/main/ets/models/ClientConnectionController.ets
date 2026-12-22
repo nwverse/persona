@@ -1468,6 +1468,10 @@ export class ClientConnectionController {
           this.helloVersion = Wire.text(data, 'server_version'); this.helloFeatures = Wire.strings(data, 'features');
         }
       }
+      if (type === 'interaction_resolved' || type === 'interaction_reanswered') {
+        const owner = Wire.text(data, 'manager') || Wire.text(Wire.object(data, 'interaction'), 'manager');
+        if (owner && owner !== (this.model.profile.manager || this.model.rosterDefaultId)) return;
+      }
       if (type === 'assistant_settings' && Wire.has(data, 'sidebar')) {
         this.sessions.acceptPushedChatTotal(data);
         // A sidebar broadcast carries inventory only. Settings observers would trigger unrelated reads.
@@ -1498,7 +1502,7 @@ export class ClientConnectionController {
         const parsedRe = parseInteractionReansweredEvent(data);
         if (parsedRe) {
           this.host.sideViews().forEach((sv: ClientModel): void => {
-            if (!this.host.retired(sv)) sv.noteReanswered(parsedRe.id, parsedRe.answers);
+            if (!this.host.retired(sv) && sv.scope() === this.model.scope()) sv.noteReanswered(parsedRe.id, parsedRe.answers);
           });
         }
       }
