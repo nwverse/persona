@@ -29,6 +29,7 @@ import {
   registerNativeCoreProjections
 } from '../platform/NativeCore';
 import { registerNativeScreenVideoDecoder } from '../platform/NativeScreenVideoAdapter';
+import * as perf from '../platform/HarmonyPerfMonitor';
 import { nativeMemoryOptimizer } from '../platform/NativeMemoryOptimizer';
 import { KnowledgeRecording } from '../models/KnowledgeRecording';
 import { activeRecordingsStore } from '../models/ActiveRecordingsStore';
@@ -162,12 +163,16 @@ export default class EntryAbility extends UIAbility {
         if (this.destroyed || model !== this.mockWindow) return;
         if (error.code) { (model || client).error = 'failed'; return; }
         if (model) this.applyAppearance(model);
+        try {
+          perf.harmonyPerfMonitor.onContentLoaded(stage.getMainWindowSync().getUIContext(), !!model || client.ready);
+        } catch (_) {}
       });
     } catch (_) { (model || client).error = 'failed'; }
   }
 
   coldStartElapsedMs(): number { return this.lastColdStartMs; }
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
+    try { perf.harmonyPerfMonitor.markAbilityCreate(); } catch (_) {}
     // Sessions from an older manager get their five-phase view from the shared core (#15397).
     AgentViewCore.fallback = nativeAgentViews;
     registerNativeCoreProjections();
@@ -297,9 +302,15 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       this.activateNormalWindow();
-    }).catch(() => { client.error = 'failed'; client.ready = true; });
+    }).catch(() => {
+      client.error = 'failed'; client.ready = true;
+      if (!this.destroyed) {
+        try { perf.harmonyPerfMonitor.onModelReady(this.stage); } catch (_) {}
+      }
+    });
   }
   private activateNormalWindow(): void {
+    try { perf.harmonyPerfMonitor.onModelReady(this.stage); } catch (_) {}
     // Closing a mock window has already restored the normal color mode.
     if (this.visible && !this.normalActivationDeferred) this.applyAppearance(client);
     this.normalActivationDeferred = false;
@@ -521,6 +532,7 @@ export default class EntryAbility extends UIAbility {
     return AbilityConstant.OnContinueResult.AGREE;
   }
   onWindowStageRestore(stage: window.WindowStage): void {
+    try { perf.harmonyPerfMonitor.markWindowStageCreate(); } catch (_) {}
     nativeEnvironment.bindWindow(stage.getMainWindowSync());
     nativeFloatWindow.bindWindowStage(stage, this.context);
     this.loadIndex(stage);
@@ -641,6 +653,7 @@ export default class EntryAbility extends UIAbility {
     });
   }
   onWindowStageCreate(stage: window.WindowStage): void {
+    try { perf.harmonyPerfMonitor.markWindowStageCreate(); } catch (_) {}
     nativeEnvironment.bindWindow(stage.getMainWindowSync());
     nativeFloatWindow.bindWindowStage(stage, this.context);
     this.loadIndex(stage);
@@ -852,6 +865,7 @@ export default class EntryAbility extends UIAbility {
     }
   }
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    try { perf.harmonyPerfMonitor.onMemoryLevel(level); } catch (_) {}
     // client.trimMemory(level) invokes the registered memory trim hook (clearAgentListSortCaches + clearNativeCoreCaches).
     client.trimMemory(level);
     nativeMemoryOptimizer.handleMemoryLevel(
@@ -884,6 +898,7 @@ export default class EntryAbility extends UIAbility {
     nativeHarmonyShare.resume();
   }
   onBackground(): void {
+    try { perf.harmonyPerfMonitor.onBackground(); } catch (_) {}
     nativeEnvironment.foreground = false;
     if (this.mockWindow) return;
     this.suspendNormalInputs();
@@ -910,6 +925,7 @@ export default class EntryAbility extends UIAbility {
     }).catch(() => {});
   }
   onForeground(): void {
+    try { perf.harmonyPerfMonitor.onForeground(this.stage); } catch (_) {}
     nativeEnvironment.foreground = true;
     if (this.mockWindow) return;
     this.resumeNormalInputs();
@@ -933,6 +949,7 @@ export default class EntryAbility extends UIAbility {
     deviceFeatures.foreground().catch(() => {});
   }
   onDestroy(): void {
+    try { perf.harmonyPerfMonitor.dispose(); } catch (_) {}
     this.destroyed = true;
     if (this.mockWindow) this.closeMockWindow();
     this.shareGeneration++;
