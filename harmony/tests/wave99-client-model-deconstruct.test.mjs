@@ -523,3 +523,64 @@ test('Wave 99 R2: hello retries failed paged hydration even when a cached list i
   await hello();
   assert.deepEqual(reads, [true, true]);
 });
+
+test('Wave 99 R3: stale computer-status rejection resolves undefined while current rejection propagates', async () => {
+  const { model, repo } = directoryFixture();
+  const machine = ResourceRow.from({ id: 'm1', name: 'Studio', online: true }, 'machine');
+  const first = Promise.withResolvers();
+  repo.call = () => first.promise;
+  const stale = model.prefetchComputerStatus(machine, true);
+  model.profile.manager = 'other';
+  first.reject(new Error('network_reset'));
+  assert.equal(await stale, undefined);
+
+  const second = Promise.withResolvers();
+  repo.call = () => second.promise;
+  const current = model.prefetchComputerStatus(machine, true);
+  second.reject(new Error('still_current'));
+  await assert.rejects(current, /still_current/);
+});
+
+test('Wave 99 R3: absence or missing assistant list never retires an optimistic unarchive', async () => {
+  const { model, repo, wire } = directoryFixture();
+  model.setConversationArchived('first', 'chat', false);
+  // Missing assistant conversations array skips retirement even if session is absent.
+  const call = repo.call;
+  repo.call = async (path, ...args) => path === '/api/v1/assistant' ? {} : call(path, ...args);
+  wire.sessions = [];
+  await model.refresh();
+  repo.call = call;
+  // Empty active rosters also cannot confirm an unarchive.
+  wire.sessions = [];
+  wire.conversations = [];
+  await model.refresh();
+  // A later stale row with archived: true must still be overridden to false.
+  wire.sessions = [session('chat', 'first', { archived: true })];
+  wire.conversations = [{ id: 'chat', machine_id: 'first', archived: true }];
+  await model.refresh();
+  assert.equal(model.sessions[0].data().archived, false);
+  assert.equal(model.conversations[0].data().archived, false);
+  // Once a live row confirms archived: false across both lists, the overlay retires.
+  wire.sessions = [session('chat', 'first', { archived: false })];
+  wire.conversations = [{ id: 'chat', machine_id: 'first', archived: false }];
+  await model.refresh();
+  wire.sessions = [session('chat', 'first', { archived: true })];
+  wire.conversations = [{ id: 'chat', machine_id: 'first', archived: true }];
+  await model.refresh();
+  assert.equal(model.sessions[0].data().archived, true);
+});
+
+test('Wave 99 R3: stale detail with empty withdrawn_queued_ids cannot erase a withdrawal made during the GET', async () => {
+  const { model, repo } = directoryFixture();
+  const pending = Promise.withResolvers();
+  repo.call = () => pending.promise;
+  model.selected = session('chat');
+  model.sessions = [model.selected];
+  const detail = model.refreshSessionDetail();
+  model.sessions = [session('chat', 'first', { withdrawn_queued_ids: ['q'] })];
+  pending.resolve({ session: { title: 'Stale', withdrawn_queued_ids: [] } });
+  assert.equal(await detail, true);
+  for (const row of [model.sessions[0], model.selected, model.directorySessions[0]]) {
+    assert.deepEqual(row.data().withdrawn_queued_ids, ['q']);
+  }
+});

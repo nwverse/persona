@@ -1130,8 +1130,8 @@ export class ClientSessionStore {
       }
       const rawConversations = this.landAssistantSnapshot(assistant, false,
         this.host.assistantSettingsReadRev() === startAssistantRev, membership, deleted);
-      this.reconcileOptimisticArchiveSnapshot(startArchiveEpoch, rawSessions, rawConversations);
       if (Array.isArray(assistant['conversations'])) {
+        this.reconcileOptimisticArchiveSnapshot(startArchiveEpoch, rawSessions, rawConversations);
         this.reconcileDeletedConversations(startDeletionEpoch, rawSessions, rawConversations);
       }
       this.host.reconcileHeldReceipts(owner, scope, 'conversation');
@@ -2742,6 +2742,7 @@ export class ClientSessionStore {
     const archiveKey = this.optimisticArchiveKey(row.machine, sid);
     const pendingAtStart = this.optimisticArchivedSessions.has(archiveKey);
     const archivedAtStart = Wire.bool(this.sessionRow(row).readData(), 'archived');
+    const withdrawnAtStart = withdrawnQueuedIdSet(this.sessionRow(row).readData());
     this.detailRefreshPending.add(key);
     try {
       const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid);
@@ -2757,7 +2758,17 @@ export class ClientSessionStore {
         const previous = item.readData(), merged: Record<string, Object> = {};
         for (const field of Object.keys(detail)) merged[field] = detail[field];
         const withdrawn = mergeWithdrawnQueuedIdsIntoSummary(previous, detail);
-        if (withdrawn && !Array.isArray(detail['withdrawn_queued_ids'])) merged['withdrawn_queued_ids'] = withdrawn;
+        if (Array.isArray(detail['withdrawn_queued_ids'])) {
+          const nextIds = Wire.strings(detail, 'withdrawn_queued_ids');
+          const nextLower = new Set<string>(nextIds.map((id: string): string => id.toLowerCase()));
+          const addedDuringRead = Wire.strings(previous, 'withdrawn_queued_ids').filter((id: string): boolean => {
+            const lower = id.toLowerCase();
+            return !withdrawnAtStart.has(lower) && !nextLower.has(lower);
+          });
+          if (addedDuringRead.length > 0) merged['withdrawn_queued_ids'] = nextIds.concat(addedDuringRead);
+        } else if (withdrawn) {
+          merged['withdrawn_queued_ids'] = withdrawn;
+        }
         // Both rosters may already have confirmed the edit and retired the overlay during this GET.
         const pending = this.optimisticArchivedSessions.get(archiveKey);
         const archived = Wire.bool(previous, 'archived');
@@ -2884,16 +2895,22 @@ export class ClientSessionStore {
   ): void {
     if (!this.optimisticArchivedSessions.size) return;
     // An early assistant publication or a detail read cannot confirm the other snapshot.
+    const seen = new Set<string>();
     const conflicts = new Set<string>();
     const check = (row: ResourceRow): void => {
       const key = this.optimisticArchiveKey(row.machine, row.session || row.id);
       const pending = this.optimisticArchivedSessions.get(key);
-      if (pending && Wire.bool(row.readData(), 'archived') !== pending.archived) conflicts.add(key);
+      if (!pending) return;
+      seen.add(key);
+      if (Wire.bool(row.readData(), 'archived') !== pending.archived) conflicts.add(key);
     };
     sessions.forEach(check);
     conversations.forEach(check);
     this.optimisticArchivedSessions.forEach((state: OptimisticArchiveState, key: string): void => {
-      if (state.epoch <= startEpoch && !conflicts.has(key)) this.optimisticArchivedSessions.delete(key);
+      if (state.epoch > startEpoch || conflicts.has(key)) return;
+      // Absence from active rosters never confirms an unarchive; require a matching live row.
+      if (!state.archived && !seen.has(key)) return;
+      this.optimisticArchivedSessions.delete(key);
     });
   }
 
@@ -3027,6 +3044,9 @@ export class ClientSessionStore {
       if (!this.model.owns(generation, scope) || this.repository !== repo) return undefined;
       this.host.computerStatusCache().set(cacheKey, { data: res, fetchedAt: Date.now(), generation, scope });
       return res;
+    }, (error: Object): Promise<Record<string, Object> | undefined> => {
+      if (!this.model.owns(generation, scope) || this.repository !== repo) return Promise.resolve(undefined);
+      return Promise.reject(error);
     }).finally((): void => {
       if (this.computerStatusPending.get(key)?.work === work) this.computerStatusPending.delete(key);
     });
