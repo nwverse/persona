@@ -125,6 +125,8 @@ type runtimeHello struct {
 		AssistantWriteProfiles bool `json:"assistant_write_profiles,omitempty"`
 		// EnforceReadonly reports whether a local Antigravity runtime enforces OS-sandboxed read-only sessions.
 		EnforceReadonly bool `json:"enforce_readonly,omitempty"`
+		// ChannelScope reports whether the runtime isolates ACP pools by channel.scope without superseding peers.
+		ChannelScope bool `json:"channel_scope,omitempty"`
 		// Execution reports the actual per-session execution environment via session.execution.
 		Execution bool `json:"execution"`
 		// Modes: the phone's permission mode and effort for its sessions go to it (session.modes).
@@ -614,6 +616,15 @@ func (n *Node) runtimeSupportsEnforcedReadonly(h *runtimeConn) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.supportsEnforcedReadonlyLocked()
+}
+
+func (h *runtimeConn) supportsChannelScope() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.ChannelScope
 }
 
 func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, launcher string, params map[string]any, forceRO, setChannel bool) error {

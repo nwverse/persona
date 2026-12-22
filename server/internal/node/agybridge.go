@@ -168,8 +168,8 @@ func (n *Node) agyChannelForRuntime(ctx context.Context, h *runtimeConn, launche
 	if err != nil || ch == nil {
 		return ch, err
 	}
-	if src := agyModelSourceFrom(ctx); src.Role != "" {
-		return n.applyAgyChannelSource(ch, src), nil
+	if src := agyModelSourceFrom(ctx); src.Role != "" && h.supportsChannelScope() {
+		return panebind.ApplyChannelSource(n.sourceProxyLazy(), ch, src), nil
 	}
 	return ch, nil
 }

@@ -28,28 +28,26 @@ func agyPaneSourceEnv(cmd, raw string, shells ...string) string {
 func sourceSession(source modelhttp.Source, id string) modelhttp.Source {
 	return modelswitch.SourceSession(source, id)
 }
+func safeModelSource(src modelhttp.Source) modelhttp.Source { return sourceproxy.SafeIfSet(src) }
 
 func (n *Node) sourceProxyLazy() *sourceproxy.Lazy {
 	if n == nil {
 		return nil
 	}
-	if k := n.keeper(); k != nil {
-		return sourceproxy.ForOwner(k)
-	}
-	return sourceproxy.ForOwner(n)
+	return &n.gates().sp
 }
 
-func (n *Node) applyAgyChannelSource(ch *agyChannelSpec, source modelhttp.Source) *agyChannelSpec {
-	if ch == nil {
-		return nil
+func (n *Node) existingSourceProxy() *sourceproxy.Lazy {
+	if gp := n.existingGates(); gp != nil {
+		return &gp.sp
 	}
-	env, scope, ok := sourceproxy.ApplyLazyMap(n.sourceProxyLazy(), ch.Env, source)
-	if !ok {
-		return ch
+	return nil
+}
+
+func (n *Node) closeSourceProxy() {
+	if n != nil && n.keeper() == nil {
+		n.existingSourceProxy().Close()
 	}
-	out := *ch
-	out.Env, out.Scope = env, scope
-	return &out
 }
 
 func (n *Node) applyAgyEnvSource(env []string, source modelhttp.Source) ([]string, bool) {
@@ -57,10 +55,7 @@ func (n *Node) applyAgyEnvSource(env []string, source modelhttp.Source) ([]strin
 }
 
 func assistantModelSource(e modelExecution) modelhttp.Source {
-	if e.Source.Role != "" {
-		return e.Source.Safe()
-	}
-	return modelswitch.AssistantModelSource(e.IsMain, e.Strict, e.Origin)
+	return modelswitch.ResolveAssistantModelSource(e.Source, e.IsMain, e.Strict, e.Origin)
 }
 
 // sourceClaudeSettings writes only Persona's generated settings. The effective launcher's
@@ -120,7 +115,11 @@ func (n *Node) sourceClaudeSettingsFor(ctx context.Context, launcher, cwd, setti
 	} else {
 		merged = mergeClaudeSettings(own, mine)
 	}
-	bundle, _ := json.Marshal(struct{ Merged, Own, Mine map[string]any }{merged, own, mine})
+	bundle, _ := json.Marshal(struct {
+		Merged map[string]any `json:"merged"`
+		Own    map[string]any `json:"own"`
+		Mine   map[string]any `json:"mine"`
+	}{Merged: merged, Own: own, Mine: mine})
 	layers, shell := claudeEnvLayers(probe, settingsArg(probe.Args), profile, cwd, n.home)
 	// Persona's final settings precede the launcher's; administrator policy still precedes ours.
 	raw, applied, err := modelswitch.BuildClaudeSourceSettings(bundle, guest, layers, shell, len(claudeManagedEnvLayers()), source)

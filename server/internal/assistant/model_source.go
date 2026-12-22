@@ -10,10 +10,6 @@ import (
 
 type modelSourceKey struct{}
 
-func planModelSource(task PlanTask) modelhttp.Source {
-	return models.PlanModelSource(task.TodoID, task.Schedule)
-}
-
 func (s *Service) startModelSource(ctx context.Context, p StartParams, main bool) modelhttp.Source {
 	if source, ok := ctx.Value(modelSourceKey{}).(modelhttp.Source); ok {
 		return source.Safe()

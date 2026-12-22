@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
+import { AgyAcpClient } from '../lib/acp.js'
 import { toAgyId } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
@@ -1659,6 +1660,7 @@ test('assistant checks the target channel without prompting or losing the source
 
 test('scoped channels isolate concurrent tasks without superseding each other and still respect base rev updates', async (t) => {
   const { home, node, events } = await poolFixture(t, { sharedAcpIdleMs: 50, sharedAcpMax: 4, coldStartGateMs: 0 })
+  assert.equal(node.hello.caps.channel_scope, true, 'hello must advertise caps.channel_scope')
   const chScopeA = {
     id: 'gw-scoped',
     auth_mode: 'gemini-api-key',
@@ -1731,3 +1733,31 @@ test('scoped channels isolate concurrent tasks without superseding each other an
     return doneR2 && ex.has(doneA.pid) && ex.has(doneB.pid)
   }, 8_000)
 })
+
+test('AgyAcpClient._childEnv merges host NO_PROXY with channel NO_PROXY instead of overwriting', (t) => {
+  const prevUpper = process.env.NO_PROXY
+  const prevLower = process.env.no_proxy
+  t.after(() => {
+    if (prevUpper === undefined) delete process.env.NO_PROXY
+    else process.env.NO_PROXY = prevUpper
+    if (prevLower === undefined) delete process.env.no_proxy
+    else process.env.no_proxy = prevLower
+  })
+  process.env.NO_PROXY = 'corp.internal,10.0.0.0/8'
+  process.env.no_proxy = 'extra.internal'
+
+  const client = new AgyAcpClient({
+    bin: 'agy',
+    env: {
+      GOOGLE_GEMINI_BASE_URL: 'http://127.0.0.1:41001/p/aaaa',
+      NO_PROXY: '127.0.0.1,localhost,::1',
+      no_proxy: '127.0.0.1,localhost,::1',
+    },
+  })
+  const child = client._childEnv()
+  for (const want of ['corp.internal', '10.0.0.0/8', 'extra.internal', '127.0.0.1', 'localhost', '::1']) {
+    assert.ok(child.NO_PROXY.split(',').includes(want), `NO_PROXY missing ${want}: ${child.NO_PROXY}`)
+    assert.ok(child.no_proxy.split(',').includes(want), `no_proxy missing ${want}: ${child.no_proxy}`)
+  }
+})
+

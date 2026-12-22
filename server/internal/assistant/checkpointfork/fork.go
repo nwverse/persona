@@ -179,13 +179,8 @@ func (c *Component) Fork(ctx context.Context, machine, session string, in assist
 	parentTodo := strings.TrimSpace(string(in.ParentTodoID))
 	src := modelhttp.Source{Role: "task_agent", Todo: parentTodo}.Safe()
 	if src.Todo == "" {
-		if ms, ok := c.host.(interface {
-			ConversationModelSource(context.Context, string, string) modelhttp.Source
-		}); ok {
-			inherited := ms.ConversationModelSource(cctx, mid, sid)
-			if inherited.Todo != "" || inherited.Routine != "" {
-				src = modelhttp.Source{Role: "task_agent", Todo: inherited.Todo, Routine: inherited.Routine}.Safe()
-			}
+		if inherited := c.host.ConversationModelSource(cctx, mid, sid); inherited.Todo != "" || inherited.Routine != "" {
+			src = modelhttp.Source{Role: "task_agent", Todo: inherited.Todo, Routine: inherited.Routine}.Safe()
 		}
 	}
 	startParams := checkpointStartParams{

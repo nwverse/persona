@@ -392,7 +392,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	}
 	cmd := withHerdrAgent(typedHerdrAgent(launch, herdrName, shells...), rawCmd)
 	if kind == agyAgent {
-		if src := agyModelSourceFrom(ctx).Safe(); src.Role != "" && os.Getenv(modelhttp.SourceHostsEnv) != "" {
+		if src := safeModelSource(agyModelSourceFrom(ctx)); src.Role != "" && os.Getenv(modelhttp.SourceHostsEnv) != "" {
 			if raw, err := json.Marshal(src); err == nil {
 				cmd = agyPaneSourceEnv(cmd, string(raw), shells...)
 			}
@@ -530,7 +530,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	if len(startTitle) > 0 {
 		title = startTitle[0]
 	}
-	st := sessionState{ModelSource: agyModelSourceFrom(ctx).Safe(), Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, AppMode: mode, StartTitle: title, StartedAt: time.Now().UTC()}
+	st := sessionState{ModelSource: safeModelSource(agyModelSourceFrom(ctx)), Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, AppMode: mode, StartTitle: title, StartedAt: time.Now().UTC()}
 	if legs, ok := engineHistoryOf(ctx); ok {
 		st.EngineHistory = legs
 	}

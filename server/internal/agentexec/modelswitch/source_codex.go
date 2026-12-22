@@ -54,6 +54,14 @@ func SourceSession(source modelhttp.Source, id string) modelhttp.Source {
 	return source.Safe()
 }
 
+// ResolveAssistantModelSource returns explicit.Safe() when Role is set, or falls back to AssistantModelSource.
+func ResolveAssistantModelSource(explicit modelhttp.Source, isMain, strict bool, origin string) modelhttp.Source {
+	if explicit.Role != "" {
+		return explicit.Safe()
+	}
+	return AssistantModelSource(isMain, strict, origin)
+}
+
 // AssistantModelSource resolves the attribution source for an execution that did not carry one explicitly.
 func AssistantModelSource(isMain, strict bool, origin string) modelhttp.Source {
 	role := "main"

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentexec"
 	"github.com/nwverse/persona/server/internal/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/agentexec/agy/agygeminidir"
+	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/modelrunreg"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
@@ -377,7 +378,7 @@ func (n *Node) agyModelRunSettings(provider string, orch *proto.OrchestratorConf
 }
 
 func agySettingsPorts() modelpool.AgySettingsPorts {
-	return modelpool.NewAgySettingsPorts(agyOrchestratorSettingsMap, func(path string) (json.RawMessage, error) {
+	return modelpool.NewAgySettingsPorts(panebind.AgyOrchestratorSettingsMap, func(path string) (json.RawMessage, error) {
 		return os.ReadFile(path)
 	})
 }

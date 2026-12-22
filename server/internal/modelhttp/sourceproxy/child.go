@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -52,9 +53,14 @@ func RunLaunchChild(exe string, argv, env []string) (bool, error) {
 // RunChild starts an in-process loopback attribution proxy and runs exe as a
 // direct child with stdio inherited and OS signals forwarded, closing the proxy
 // as soon as the child exits. When upstream is not permitted by
-// modelhttp.SourceAllowed or source has no role, it does nothing and returns
-// handled == false so the caller can exec directly.
+// modelhttp.SourceAllowed, source has no role, or the loopback listener cannot
+// bind, it degrades cleanly and returns handled == false so the caller can exec
+// directly.
 func RunChild(ctx context.Context, exe string, argv, env []string, source modelhttp.Source) (exitCode int, handled bool, err error) {
+	return runChildWith(ctx, exe, argv, env, source, New)
+}
+
+func runChildWith(ctx context.Context, exe string, argv, env []string, source modelhttp.Source, newProxy func() (*Proxy, error)) (exitCode int, handled bool, err error) {
 	if source.Role == "" {
 		return 0, false, nil
 	}
@@ -62,9 +68,10 @@ func RunChild(ctx context.Context, exe string, argv, env []string, source modelh
 	if upstream == "" || !modelhttp.SourceAllowed(upstream) {
 		return 0, false, nil
 	}
-	p, err := New()
+	p, err := newProxy()
 	if err != nil {
-		return 0, true, err
+		log.Printf("sourceproxy: loopback listener unavailable, degrading child launch without attribution proxy: %v", err)
+		return 0, false, nil
 	}
 	defer func() { _ = p.Close() }()
 
@@ -72,6 +79,7 @@ func RunChild(ctx context.Context, exe string, argv, env []string, source modelh
 	if !applied {
 		return 0, false, nil
 	}
+	proxiedEnv = stripEnvKey(proxiedEnv, ModelSourceEnv)
 
 	var cmd *exec.Cmd
 	if len(argv) > 1 {
@@ -121,7 +129,19 @@ func RunChild(ctx context.Context, exe string, argv, env []string, source modelh
 	}
 	var exitErr *exec.ExitError
 	if errors.As(waitErr, &exitErr) {
-		return exitErr.ExitCode(), true, nil
+		return exitCodeFromState(exitErr.ProcessState), true, nil
 	}
 	return 1, true, waitErr
+}
+
+func stripEnvKey(env []string, key string) []string {
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && k == key {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return out
 }

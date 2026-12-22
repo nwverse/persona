@@ -6,8 +6,25 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// ApplyChannelSource rewrites ch's GOOGLE_GEMINI_BASE_URL through l when allowlisted,
+// returning a shallow copy with the rewritten env and worker scope.
+func ApplyChannelSource(l *sourceproxy.Lazy, ch *ChannelSpec, source modelhttp.Source) *ChannelSpec {
+	if ch == nil {
+		return nil
+	}
+	env, scope, ok := sourceproxy.ApplyLazyMap(l, ch.Env, source)
+	if !ok {
+		return ch
+	}
+	out := *ch
+	out.Env, out.Scope = env, scope
+	return &out
+}
 
 // ResolveAgyPaneStartModel resolves a requested Antigravity model and effort against catalog rows.
 func ResolveAgyPaneStartModel(model, effort, managedModel string, cachedRows []proto.AgentModel, fetchCatalog func() ([]proto.AgentModel, error)) (string, error) {
@@ -115,4 +132,34 @@ func AgyLaunchSettingsJSON(provider string, orch *proto.OrchestratorConfig, cata
 	}
 	b, _ := json.Marshal(agyLaunchSettings{ModelProvider: provider, Orchestrator: om})
 	return string(b)
+}
+
+type agyOrchestratorFile struct {
+	Orchestrator struct {
+		Planner  string `json:"planner"`
+		Executor string `json:"executor"`
+	} `json:"orchestrator"`
+}
+
+// ParseAgyOrchestratorJSON resolves orchestrator planner/executor ids from an Antigravity settings.json payload.
+func ParseAgyOrchestratorJSON(data []byte, models []proto.AgentModel) *proto.OrchestratorConfig {
+	var parsed agyOrchestratorFile
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil
+	}
+	resolve := func(raw string) string {
+		s := strings.TrimSpace(raw)
+		if s == "" || AgyCatalogIsOrchestrator(s, models) {
+			return ""
+		}
+		id := AgyResolveRoleID(s, models)
+		if AgyCatalogIsOrchestrator(id, models) {
+			return ""
+		}
+		return id
+	}
+	return (&proto.OrchestratorConfig{
+		Planner:  resolve(parsed.Orchestrator.Planner),
+		Executor: resolve(parsed.Orchestrator.Executor),
+	}).Normalized()
 }

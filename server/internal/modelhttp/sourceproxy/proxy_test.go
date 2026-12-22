@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/modelhttp"
@@ -171,34 +173,345 @@ func TestProxyInjectsHeadersStreamsSSEAndReusesLease(t *testing.T) {
 	}
 }
 
-func TestProxyCrossOriginRedirectStripsSourceHeaders(t *testing.T) {
+func TestProxyModifyResponseBlocksCrossOriginRedirect(t *testing.T) {
 	t.Setenv(modelhttp.SourceHostsEnv, "*.example.com")
-	prev, _ := http.NewRequest(http.MethodPost, "https://gw.example.com/v1beta/models", nil)
-	next, _ := http.NewRequest(http.MethodGet, "https://other.example.com/redirected", nil)
-	modelhttp.Source{Role: "task_agent", Todo: "todo_1", Purpose: "models.probe"}.Apply(next.Header)
-	if err := sourceproxy.CheckRedirect("https://gw.example.com")(next, []*http.Request{prev}); err == nil {
-		t.Fatal("expected cross-origin redirect to be blocked")
-	}
-	for name := range next.Header {
-		if modelhttp.SourceHeader(name) {
-			t.Fatalf("source header %q leaked across origins", name)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/cross":
+			w.Header().Set("Location", "https://other.example.net/steal")
+			w.WriteHeader(http.StatusFound)
+		case "/v1/userinfo":
+			w.Header().Set("Location", "https://user:pass@gw.example.com/v1/ok")
+			w.WriteHeader(http.StatusFound)
+		case "/v1/same":
+			w.Header().Set("Location", "https://gw.example.com/v1/next")
+			w.WriteHeader(http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusOK)
 		}
+	}))
+	defer upstream.Close()
+	upstreamURL, _ := url.Parse(upstream.URL)
+
+	p, err := sourceproxy.NewWithTransport(rewriteHostTransport{target: upstreamURL, base: http.DefaultTransport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	base, _, ok := p.Acquire("https://gw.example.com/v1", modelhttp.Source{Role: "task_agent", Todo: "todo_redir"})
+	if !ok {
+		t.Fatal("Acquire failed")
+	}
+
+	noFollow := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// Cross-origin 302 is blocked by ModifyResponse -> 502 Bad Gateway without Location.
+	resp, err := noFollow.Get(base + "/cross")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("cross-origin 302 status = %d, want 502", resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		t.Fatalf("cross-origin 302 leaked Location header %q", loc)
+	}
+
+	// Redirect with embedded userinfo is also blocked.
+	respUser, err := noFollow.Get(base + "/userinfo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respUser.Body.Close()
+	if respUser.StatusCode != http.StatusBadGateway {
+		t.Fatalf("userinfo 302 status = %d, want 502", respUser.StatusCode)
+	}
+
+	// Same-origin 302 passes cleanly.
+	respSame, err := noFollow.Get(base + "/same")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respSame.Body.Close()
+	if respSame.StatusCode != http.StatusFound || respSame.Header.Get("Location") != "https://gw.example.com/v1/next" {
+		t.Fatalf("same-origin 302 = (%d, %q), want (302, https://gw.example.com/v1/next)", respSame.StatusCode, respSame.Header.Get("Location"))
+	}
+}
+
+func TestProxyRejectsPathTraversalWith400(t *testing.T) {
+	t.Setenv(modelhttp.SourceHostsEnv, "*.example.com")
+
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(r.URL.Path))
+	}))
+	defer upstream.Close()
+	upstreamURL, _ := url.Parse(upstream.URL)
+
+	p, err := sourceproxy.NewWithTransport(rewriteHostTransport{target: upstreamURL, base: http.DefaultTransport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	base, _, ok := p.Acquire("https://gw.example.com/api/v1", modelhttp.Source{Role: "task_agent", Todo: "todo_trav"})
+	if !ok {
+		t.Fatal("Acquire failed")
+	}
+	parsedBase, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := parsedBase.Path
+
+	badTargets := []string{
+		prefix + "/../admin",
+		prefix + "/v1beta/../../admin",
+		prefix + "/%2e%2e/admin",
+		prefix + "/%2E%2e/admin",
+		prefix + "/.%2e/admin",
+		prefix + "/%2e./admin",
+		prefix + "/a%2f..%2fadmin",
+		prefix + "/a%5cb",
+		prefix + `/a\b`,
+	}
+	for _, rawTarget := range badTargets {
+		conn, err := net.Dial("tcp", p.Addr())
+		if err != nil {
+			t.Fatalf("dial %s: %v", p.Addr(), err)
+		}
+		_, err = fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", rawTarget, p.Addr())
+		if err != nil {
+			_ = conn.Close()
+			t.Fatalf("write raw request %q: %v", rawTarget, err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+		_ = conn.Close()
+		if err != nil {
+			t.Fatalf("read response for %q: %v", rawTarget, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("raw target %q status = %d, want 400", rawTarget, resp.StatusCode)
+		}
+	}
+	if hits := upstreamHits.Load(); hits != 0 {
+		t.Fatalf("traversal requests reached upstream %d times, want 0", hits)
+	}
+
+	// Normal subpath still works and stays under /api/v1.
+	resp, err := http.Get(base + "/models/gemini:streamGenerateContent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "/api/v1/models/gemini:streamGenerateContent" {
+		t.Fatalf("normal request = (%d, %q)", resp.StatusCode, string(body))
+	}
+}
+
+func TestProxyConcurrentAcquireServeRebindReleaseClose(t *testing.T) {
+	t.Setenv(modelhttp.SourceHostsEnv, "*.example.com")
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(r.Header.Get(modelhttp.SessionHeader)))
+	}))
+	defer upstream.Close()
+	upstreamURL, _ := url.Parse(upstream.URL)
+
+	p, err := sourceproxy.NewWithTransport(rewriteHostTransport{target: upstreamURL, base: http.DefaultTransport})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	client := &http.Client{}
+	var wg sync.WaitGroup
+	for i := range 12 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 10 {
+				sid := fmt.Sprintf("sess_%d_%d", idx, j)
+				src := modelhttp.Source{Role: "task_agent", Todo: fmt.Sprintf("todo_%d", idx), Session: sid}
+				base, scope, ok := p.Acquire("https://gw.example.com/v1", src)
+				if !ok {
+					return
+				}
+				if j%2 == 0 {
+					p.RebindSession(scope, sid+"_rebound")
+				}
+				resp, err := client.Get(base + "/ping")
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+				}
+				if j%3 == 0 {
+					p.ReleaseSession(sid + "_rebound")
+				}
+			}
+		}(i)
+	}
+
+	// Concurrently close the proxy midway to verify no races or panics.
+	doneClose := make(chan struct{})
+	go func() {
+		defer close(doneClose)
+		_ = p.Close()
+	}()
+	wg.Wait()
+	<-doneClose
+	if err := p.Close(); err != nil {
+		t.Fatalf("second Close returned %v", err)
+	}
+}
+
+func TestProxyApplyMapPreservesHostNoProxyAndSharesTransport(t *testing.T) {
+	t.Setenv(modelhttp.SourceHostsEnv, "*.example.com")
+	t.Setenv("NO_PROXY", "corp.internal,10.0.0.0/8")
+	t.Setenv("no_proxy", "extra.internal")
+
+	p, err := sourceproxy.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	env := map[string]string{
+		"GOOGLE_GEMINI_BASE_URL": "https://gw.example.com/v1",
+		"GEMINI_API_KEY":         "example-key",
+	}
+	out1, _, ok := sourceproxy.ApplyMap(p, env, modelhttp.Source{Role: "task_agent", Todo: "todo_1"})
+	if !ok {
+		t.Fatal("ApplyMap 1 failed")
+	}
+	for _, want := range []string{"corp.internal", "10.0.0.0/8", "extra.internal", "127.0.0.1", "localhost", "::1"} {
+		if !strings.Contains(out1["NO_PROXY"], want) || !strings.Contains(out1["no_proxy"], want) {
+			t.Fatalf("ApplyMap lost NO_PROXY entry %q: NO_PROXY=%q no_proxy=%q", want, out1["NO_PROXY"], out1["no_proxy"])
+		}
+	}
+
+	// Acquiring 20 distinct sources with the same proxy env must share a single *http.Transport.
+	for i := range 20 {
+		if _, _, ok := sourceproxy.ApplyMap(p, env, modelhttp.Source{Role: "task_agent", Todo: fmt.Sprintf("todo_%d", i)}); !ok {
+			t.Fatalf("ApplyMap %d failed", i)
+		}
+	}
+	if trCount := p.TransportCount(); trCount != 1 {
+		t.Fatalf("TransportCount() = %d, want 1 shared transport", trCount)
+	}
+}
+
+func TestProxyRebindSessionAndReleaseSession(t *testing.T) {
+	t.Setenv(modelhttp.SourceHostsEnv, "*.example.com")
+
+	var mu sync.Mutex
+	var gotSession string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotSession = r.Header.Get(modelhttp.SessionHeader)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+	upstreamURL, _ := url.Parse(upstream.URL)
+
+	p, err := sourceproxy.NewWithTransport(rewriteHostTransport{target: upstreamURL, base: http.DefaultTransport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	base1, scope1, ok := p.Acquire("https://gw.example.com/v1", modelhttp.Source{Role: "task_agent", Todo: "todo_1", Session: "provisional-1"})
+	if !ok {
+		t.Fatal("Acquire failed")
+	}
+	if !p.RebindSession(scope1, "agy-final-1") {
+		t.Fatal("RebindSession returned false")
+	}
+
+	// Follow-up Acquire with the final Session ID must reuse the exact same URL and scope.
+	base2, scope2, ok := p.Acquire("https://gw.example.com/v1", modelhttp.Source{Role: "task_agent", Todo: "todo_1", Session: "agy-final-1"})
+	if !ok || base2 != base1 || scope2 != scope1 {
+		t.Fatalf("post-rebind Acquire = (%q, %q, %v), want (%q, %q, true)", base2, scope2, ok, base1, scope1)
+	}
+
+	resp, err := http.Get(base1 + "/v1beta/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	mu.Lock()
+	sess := gotSession
+	mu.Unlock()
+	if sess != "agy-final-1" {
+		t.Fatalf("upstream X-Persona-Session = %q, want agy-final-1", sess)
+	}
+
+	// Releasing the session revokes the token (404).
+	p.ReleaseSession("agy-final-1")
+	respAfter, err := http.Get(base1 + "/v1beta/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = respAfter.Body.Close()
+	if respAfter.StatusCode != http.StatusNotFound {
+		t.Fatalf("post-release status = %d, want 404", respAfter.StatusCode)
 	}
 }
 
 func TestProxyMergeNoProxyIdempotent(t *testing.T) {
-	merged := sourceproxy.MergeNoProxy("internal.example,localhost")
+	merged := sourceproxy.MergeNoProxy("internal.example,localhost,internal.example")
 	for _, want := range []string{"internal.example", "localhost", "127.0.0.1", "::1"} {
 		if !strings.Contains(merged, want) {
 			t.Fatalf("MergeNoProxy missing %q in %q", want, merged)
 		}
+	}
+	if strings.Count(merged, "internal.example") != 1 {
+		t.Fatalf("MergeNoProxy did not deduplicate: %q", merged)
 	}
 	if again := sourceproxy.MergeNoProxy(merged); again != merged {
 		t.Fatalf("MergeNoProxy not idempotent: %q vs %q", again, merged)
 	}
 }
 
-func TestRunChildLifecycleAndHeaders(t *testing.T) {
+func TestPaneCommandEnvFishHasNoEnvPrefix(t *testing.T) {
+	quote := func(s string) string { return "'" + s + "'" }
+	localEnv := func(k, v, cmd string) string { return k + "=" + quote(v) + " " + cmd }
+
+	gotFish := sourceproxy.PaneCommandEnv("HERDR_AGENT=agy agy", `{"role":"task_agent"}`, quote, localEnv, "/opt/homebrew/bin/fish")
+	wantFish := `PERSONA_MODEL_SOURCE='{"role":"task_agent"}' HERDR_AGENT=agy agy`
+	if gotFish != wantFish {
+		t.Fatalf("fish PaneCommandEnv = %q, want %q", gotFish, wantFish)
+	}
+
+	gotZsh := sourceproxy.PaneCommandEnv("agy", `{"role":"task_agent"}`, quote, localEnv, "/bin/zsh")
+	wantZsh := `PERSONA_MODEL_SOURCE='{"role":"task_agent"}' agy`
+	if gotZsh != wantZsh {
+		t.Fatalf("zsh PaneCommandEnv = %q, want %q", gotZsh, wantZsh)
+	}
+}
+
+func TestSafeIfSetPreservesZeroSource(t *testing.T) {
+	if got := sourceproxy.SafeIfSet(modelhttp.Source{}); got != (modelhttp.Source{}) {
+		t.Fatalf("SafeIfSet(zero) = %+v, want zero", got)
+	}
+	if got := sourceproxy.SafeIfSet(modelhttp.Source{Role: "task_agent", Todo: "todo_1"}); got.Role != "task_agent" || got.Todo != "todo_1" {
+		t.Fatalf("SafeIfSet(task_agent) = %+v", got)
+	}
+}
+
+func TestRunChildLifecycleStripsSourceEnvAndSignalExitCode(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell test script uses POSIX sh")
 	}
@@ -224,21 +537,27 @@ func TestRunChildLifecycleAndHeaders(t *testing.T) {
 		t.Fatalf("non-allowlisted RunChild = (handled=%v, err=%v), want (false, nil)", handled, err)
 	}
 
-	// Allowlisted upstream runs child against in-process loopback proxy and propagates exit code.
+	// Allowlisted upstream runs child against in-process loopback proxy, strips PERSONA_MODEL_SOURCE, and propagates exit code.
 	t.Setenv(modelhttp.SourceHostsEnv, "127.0.0.1")
 	helperBin, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("sh not found")
 	}
-	scriptPath := filepath.Join(t.TempDir(), "fake-agy.sh")
-	// Use a small Go or curl-free check? Check if curl or python3 exists to hit $GOOGLE_GEMINI_BASE_URL.
 	pyBin, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 not found")
 	}
+	scriptPath := filepath.Join(t.TempDir(), "fake-agy.sh")
 	script := fmt.Sprintf(`#!/bin/sh
 set -e
+if [ -n "${PERSONA_MODEL_SOURCE:-}" ]; then
+  echo "PERSONA_MODEL_SOURCE was not stripped" >&2
+  exit 99
+fi
 %s -I -c "import os, urllib.request; u = os.environ['GOOGLE_GEMINI_BASE_URL']; assert u.startswith('http://127.0.0.1:'), u; assert '127.0.0.1' in os.environ.get('NO_PROXY', ''); urllib.request.urlopen(u + '/v1beta/models:streamGenerateContent').read()"
+if [ "${FAKE_SIGNAL:-}" = "TERM" ]; then
+  kill -TERM $$
+fi
 exit "$FAKE_EXIT_CODE"
 `, pyBin)
 	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
@@ -247,6 +566,7 @@ exit "$FAKE_EXIT_CODE"
 
 	env := append(os.Environ(),
 		"GOOGLE_GEMINI_BASE_URL="+gw.URL,
+		sourceproxy.ModelSourceEnv+`={"role":"task_agent","todo":"todo_child_1"}`,
 		"FAKE_EXIT_CODE=0",
 	)
 	code, handled, err := sourceproxy.RunChild(context.Background(), helperBin, []string{helperBin, scriptPath}, env, modelhttp.Source{
@@ -268,5 +588,12 @@ exit "$FAKE_EXIT_CODE"
 	code, handled, err = sourceproxy.RunChild(context.Background(), helperBin, []string{helperBin, scriptPath}, envNonZero, modelhttp.Source{Role: "background", Purpose: "launcher.check"})
 	if err != nil || !handled || code != 7 {
 		t.Fatalf("RunChild(exit 7) = (code=%d, handled=%v, err=%v)", code, handled, err)
+	}
+
+	// Signal termination reports 128 + SIGTERM (143).
+	envSig := append(os.Environ(), "GOOGLE_GEMINI_BASE_URL="+gw.URL, "FAKE_EXIT_CODE=0", "FAKE_SIGNAL=TERM")
+	code, handled, err = sourceproxy.RunChild(context.Background(), helperBin, []string{helperBin, scriptPath}, envSig, modelhttp.Source{Role: "background", Purpose: "launcher.check"})
+	if err != nil || !handled || code != 143 {
+		t.Fatalf("RunChild(SIGTERM) = (code=%d, handled=%v, err=%v), want (143, true, nil)", code, handled, err)
 	}
 }

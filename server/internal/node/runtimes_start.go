@@ -171,6 +171,11 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	if p.DeferMCP {
 		params["defer_mcp"] = true
 	}
+	inputSession := p.SessionID
+	if p.Resume == "" && h.reportsInput() && inputSession == "" {
+		inputSession = newUUID()
+	}
+	var startSID, startScope string
 	if h.agent() == agyAgent {
 		if err := runtimeextras.ValidateRuntimeOrchestratorModel(p.Model, p.Orchestrator, refusal); err != nil {
 			return nil, nil, err
@@ -178,12 +183,19 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		if orch := p.Orchestrator.Normalized(); orch != nil {
 			params["orchestrator"] = orch
 		}
+		startSID = cmp.Or(inputSession, p.Resume)
 		agyCtx := ctx
 		if p.ModelSource.Role != "" {
-			agyCtx = withAgyModelSource(ctx, sourceSession(p.ModelSource, p.SessionID))
+			if startSID == "" {
+				startSID = newUUID()
+			}
+			agyCtx = withAgyModelSource(ctx, sourceSession(p.ModelSource, startSID))
 		}
-		if err := n.applyAgySessionParams(agyCtx, h, "", p.Launcher, params, p.EnforceReadonly, true); err != nil {
+		if err := n.applyAgySessionParams(agyCtx, h, startSID, p.Launcher, params, p.EnforceReadonly, true); err != nil {
 			return nil, nil, err
+		}
+		if ch, ok := params["channel"].(*agyChannelSpec); ok && ch != nil {
+			startScope = ch.Scope
 		}
 	} else if !p.Orchestrator.Empty() {
 		return nil, nil, errRuntimeUnsupported(h.label(), "Orchestrator")
@@ -209,11 +221,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	// The ordinary runtime inventory is self-reported. Authorize protected
 	// input only for a fresh session ID chosen here or supplied by the manager.
 	var binding *runtimeInputBinding
-	inputSession := p.SessionID
 	if p.Resume == "" && h.reportsInput() {
-		if inputSession == "" {
-			inputSession = newUUID()
-		}
 		if runtimeIDRe.MatchString(inputSession) && !n.hasOwnSession(inputSession) && !n.isAssistantSession(inputSession) {
 			binding = n.runtimes.beginInputStart(h, inputSession)
 			if binding != nil {
@@ -234,6 +242,9 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	// briefly after cancellation so a crossed success or refusal can settle it.
 	grace := runtimeextras.BackendStartGrace(localws.LaunchFrom(ctx) != nil)
 	if err := h.peer.CallWithCancelGrace(ctx, "session.start", params, &res, grace); err != nil {
+		if startScope != "" && startSID != p.SessionID && startSID != p.Resume {
+			n.existingSourceProxy().ReleaseScope(startScope)
+		}
 		if grace > 0 && (errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)) {
 			return nil, nil, refusal("backend_workspace_start_refused", err.Error(), nil)
 		}
@@ -252,6 +263,9 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			return nil, nil, fmt.Errorf("%s: the started session: %w", h.label(), err)
 		}
 		_ = json.Unmarshal(res.Session, &row)
+	}
+	if startScope != "" && s.SessionID != "" && s.SessionID != startSID {
+		n.existingSourceProxy().RebindSession(startScope, s.SessionID)
 	}
 	if p.Resume == "" && runtimeIDRe.MatchString(s.SessionID) {
 		if strings.HasPrefix(p.Launcher, agyProfilePrefix) {
@@ -303,7 +317,10 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 		return
 	}
 	managedAgy := p.Launcher != "" && p.Launcher != agyAgent
-	src := p.ModelSource.Safe()
+	src := safeModelSource(p.ModelSource)
+	if src.Role != "" {
+		src = sourceSession(src, s.SessionID)
+	}
 	if p.PermissionMode == "" && !managedAgy && !p.EnforceReadonly && src.Role == "" {
 		return
 	}

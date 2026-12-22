@@ -10,6 +10,13 @@ func PlanModelSource(todoID, scheduleID string) modelhttp.Source {
 	return modelhttp.Source{Role: "task_agent", Todo: todoID, Routine: scheduleID}.Safe()
 }
 
+// EnsurePlanModelSource sets a trusted task_agent model_source on params when missing or untrusted.
+func EnsurePlanModelSource(params map[string]any, todoID, scheduleID string) {
+	if src, trusted := params["model_source"].(modelhttp.Source); !trusted || src.Role == "" {
+		params["model_source"] = PlanModelSource(todoID, scheduleID)
+	}
+}
+
 // StartModelSource resolves attribution for a new assistant conversation start.
 func StartModelSource(main bool, origin, originRef, purpose string, scheduledTodo func(string) string) modelhttp.Source {
 	source := modelhttp.Source{Role: "main"}
@@ -43,9 +50,12 @@ func SessionStartModelSource(p map[string]any, lookupResume func(sessionID strin
 	if src, trusted := p["model_source"].(modelhttp.Source); trusted && src.Role != "" {
 		return
 	}
+	delete(p, "model_source")
 	if resumeID, _ := p["resume_session_id"].(string); resumeID != "" {
 		if lookupResume != nil {
-			p["model_source"] = lookupResume(resumeID)
+			if src := lookupResume(resumeID); src.Role != "" {
+				p["model_source"] = src
+			}
 		}
 		return
 	}

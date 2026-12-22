@@ -46,6 +46,30 @@ func TestSessionStartModelSourceBackfillAndPrecedence(t *testing.T) {
 	if got := p4["model_source"].(modelhttp.Source); got.Role != "task_agent" || got.Todo != "todo_resumed" || got.Session != "sess_resume_1" {
 		t.Fatalf("resume backfill = %+v", got)
 	}
+
+	// 5. Untrusted wire map or zero modelhttp.Source is deleted so callers cannot forge attribution.
+	p5 := map[string]any{"model_source": map[string]any{"role": "main", "todo": "todo_forged"}}
+	SessionStartModelSource(p5, nil)
+	if _, exists := p5["model_source"]; exists {
+		t.Fatalf("untrusted model_source map was not deleted: %#v", p5["model_source"])
+	}
+	p6 := map[string]any{"model_source": modelhttp.Source{}}
+	SessionStartModelSource(p6, nil)
+	if _, exists := p6["model_source"]; exists {
+		t.Fatalf("empty model_source struct was not deleted: %#v", p6["model_source"])
+	}
+}
+
+func TestPlanAndStartModelSourceRoles(t *testing.T) {
+	if got := PlanModelSource("todo_123", "routine_456"); got != (modelhttp.Source{Role: "task_agent", Todo: "todo_123", Routine: "routine_456"}) {
+		t.Fatalf("PlanModelSource = %+v", got)
+	}
+	if got := StartModelSource(false, "inbox", "", "", nil); got.Role != "background" {
+		t.Fatalf("StartModelSource(inbox) = %+v, want background", got)
+	}
+	if got := StartModelSource(false, "", "", PurposeSupervise, nil); got.Role != "background" {
+		t.Fatalf("StartModelSource(supervise) = %+v, want background", got)
+	}
 }
 
 func TestResumeModelSourceAndClassifyConversationSource(t *testing.T) {

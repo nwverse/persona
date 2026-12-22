@@ -11,40 +11,6 @@ import (
 
 type ctxSourceKey struct{}
 
-var (
-	ownerProxiesMu sync.Mutex
-	ownerProxies   = map[any]*Lazy{}
-)
-
-// ForOwner returns the shared Lazy proxy handle bound to owner, creating one on first use.
-func ForOwner(owner any) *Lazy {
-	if owner == nil {
-		return nil
-	}
-	ownerProxiesMu.Lock()
-	defer ownerProxiesMu.Unlock()
-	l := ownerProxies[owner]
-	if l == nil {
-		l = &Lazy{}
-		ownerProxies[owner] = l
-	}
-	return l
-}
-
-// CloseOwner closes and unregisters the Lazy proxy handle bound to owner, if any.
-func CloseOwner(owner any) {
-	if owner == nil {
-		return
-	}
-	ownerProxiesMu.Lock()
-	l := ownerProxies[owner]
-	delete(ownerProxies, owner)
-	ownerProxiesMu.Unlock()
-	if l != nil {
-		l.Close()
-	}
-}
-
 // Lazy owns a single loopback attribution proxy created on first use.
 type Lazy struct {
 	mu sync.Mutex
@@ -66,6 +32,38 @@ func (l *Lazy) Get() (*Proxy, error) {
 		l.p = p
 	}
 	return l.p, nil
+}
+
+// Existing returns the started proxy without initializing one.
+func (l *Lazy) Existing() *Proxy {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.p
+}
+
+// RebindSession updates the Session ID bound to scope when the proxy is started.
+func (l *Lazy) RebindSession(scope, sessionID string) bool {
+	if p := l.Existing(); p != nil {
+		return p.RebindSession(scope, sessionID)
+	}
+	return false
+}
+
+// ReleaseScope revokes scope when the proxy is started.
+func (l *Lazy) ReleaseScope(scope string) {
+	if p := l.Existing(); p != nil {
+		p.ReleaseScope(scope)
+	}
+}
+
+// ReleaseSessions revokes any leases bound to sessions when the proxy is started.
+func (l *Lazy) ReleaseSessions(sessions []string) {
+	if p := l.Existing(); p != nil {
+		p.ReleaseSessions(sessions)
+	}
 }
 
 // Close stops the proxy if one was started.
@@ -91,6 +89,15 @@ func WithSource(ctx context.Context, src modelhttp.Source) context.Context {
 func SourceFrom(ctx context.Context) modelhttp.Source {
 	src, _ := ctx.Value(ctxSourceKey{}).(modelhttp.Source)
 	return src
+}
+
+// SafeIfSet sanitizes src when Role is non-empty and preserves a zero Source
+// as empty rather than coercing it to "background".
+func SafeIfSet(src modelhttp.Source) modelhttp.Source {
+	if src.Role == "" {
+		return modelhttp.Source{}
+	}
+	return src.Safe()
 }
 
 // BackgroundSource returns a sanitized background attribution source with the normalized purpose.
@@ -135,7 +142,7 @@ func ApplyLazyEnv(l *Lazy, env []string, source modelhttp.Source) ([]string, boo
 func PaneCommandEnv(cmd, raw string, quote func(string) string, localEnv func(string, string, string) string, shells ...string) string {
 	for _, sh := range shells {
 		if strings.TrimPrefix(filepath.Base(sh), "-") == "fish" {
-			return "env " + ModelSourceEnv + "=" + quote(raw) + " " + cmd
+			return ModelSourceEnv + "=" + quote(raw) + " " + cmd
 		}
 	}
 	return localEnv(ModelSourceEnv, raw, cmd)

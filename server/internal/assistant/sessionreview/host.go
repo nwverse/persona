@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -36,6 +37,8 @@ type Host interface {
 	CodeReviewCoord() *codereview.Coordinator
 	// CodeReviewHost is what the reviewers' runs ask of the assistant.
 	CodeReviewHost() codereview.RunnerHost
+	// ConversationModelSource resolves the attribution source of session sid on machine for review-triggered resumes.
+	ConversationModelSource(ctx context.Context, machine, sid string) modelhttp.Source
 	// FleetMachine is the id of the fleet's machine id names; false when the fleet has none.
 	FleetMachine(id string) (string, bool)
 	// HasPendingSessionInteraction says whether session sid on machine has a card waiting for an answer.

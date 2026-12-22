@@ -30,22 +30,6 @@ func agyProviderSettings(provider string) string {
 	return string(b)
 }
 
-func agyCatalogIsOrchestrator(val string, catalog []proto.AgentModel) bool {
-	return panebind.AgyCatalogIsOrchestrator(val, catalog)
-}
-
-func agyResolveRoleName(val string, catalog []proto.AgentModel) string {
-	return panebind.AgyResolveRoleName(val, catalog)
-}
-
-func agyResolveRoleID(val string, catalog []proto.AgentModel) string {
-	return panebind.AgyResolveRoleID(val, catalog)
-}
-
-func agyOrchestratorSettingsMap(orch *proto.OrchestratorConfig, catalog []proto.AgentModel) map[string]string {
-	return panebind.AgyOrchestratorSettingsMap(orch, catalog)
-}
-
 // agyLaunchSettingsJSON encodes an inline `--settings` JSON payload combining modelProvider and orchestrator roles.
 func agyLaunchSettingsJSON(provider string, orch *proto.OrchestratorConfig, catalog []proto.AgentModel) string {
 	return panebind.AgyLaunchSettingsJSON(provider, orch, catalog)
