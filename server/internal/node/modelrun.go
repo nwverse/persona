@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/agentexec/agy/agygeminidir"
 	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/modelrunreg"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -306,7 +307,7 @@ func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args [
 		if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(launch.File), ".ps1") {
 			cmd := loginShell(ctx, localInvocation(launch.File, localShellQuote)+localShellArgs(args))
 			cmd.Dir, cmd.Stdin = dir, input
-			cmd.Env = append(cmd.Environ(), modelSourceEnvironment(codexModelRunSource(ctx), n.bin)...)
+			cmd.Env = append(cmd.Environ(), modelSourceEnvironment(sourceproxy.SourceOrBackground(ctx), n.bin)...)
 			return cmd, nil
 		}
 		if err == nil && (launch.Agent != "codex" || launch.envUnknown) {
@@ -523,7 +524,7 @@ func (n *Node) modelRunAgyCold(ctx context.Context, p proto.ModelRunParams, buil
 		if srcEnv := modelSourceEnvironment(src, n.bin); len(srcEnv) > 0 {
 			cmd.Env = append(cmd.Environ(), srcEnv...)
 		}
-		if env, ok := n.applyAgyEnvSource(cmd.Environ(), src); ok {
+		if env, ok := sourceproxy.ApplyLazyEnv(n.sourceProxyLazy(), cmd.Environ(), src); ok {
 			cmd.Env = env
 		}
 		killGroupOnCancel(cmd)

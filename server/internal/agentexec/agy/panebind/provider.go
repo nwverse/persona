@@ -26,6 +26,17 @@ func ApplyChannelSource(l *sourceproxy.Lazy, ch *ChannelSpec, source modelhttp.S
 	return &out
 }
 
+// NewChannelSpecFromEnvList builds a ChannelSpec from a KEY=VALUE environment slice.
+func NewChannelSpecFromEnvList(id, rev string, rawEnv []string) *ChannelSpec {
+	envMap := make(map[string]string, len(rawEnv)+1)
+	for _, kv := range rawEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && k != "" {
+			envMap[k] = v
+		}
+	}
+	return NewChannelSpec(id, rev, envMap)
+}
+
 // ResolveAgyPaneStartModel resolves a requested Antigravity model and effort against catalog rows.
 func ResolveAgyPaneStartModel(model, effort, managedModel string, cachedRows []proto.AgentModel, fetchCatalog func() ([]proto.AgentModel, error)) (string, error) {
 	model, effort = strings.TrimSpace(model), strings.TrimSpace(effort)

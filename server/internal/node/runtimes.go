@@ -635,11 +635,7 @@ func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, l
 	if enforceRO && !n.runtimeSupportsEnforcedReadonly(h) {
 		return readonlyStartUnsupported()
 	}
-	if agyModelSourceFrom(ctx).Role == "" && sid != "" && n.state != nil {
-		if st, ok := n.state.get(sid); ok && st.ModelSource.Role != "" {
-			ctx = withAgyModelSource(ctx, sourceSession(st.ModelSource, sid))
-		}
-	}
+	ctx = n.withSessionAgySource(ctx, sid)
 	var ch *agyChannelSpec
 	if launcher != "" && (setChannel || enforceRO) {
 		var err error

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -392,9 +393,9 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	}
 	cmd := withHerdrAgent(typedHerdrAgent(launch, herdrName, shells...), rawCmd)
 	if kind == agyAgent {
-		if src := safeModelSource(agyModelSourceFrom(ctx)); src.Role != "" && os.Getenv(modelhttp.SourceHostsEnv) != "" {
+		if src := sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)); src.Role != "" && os.Getenv(modelhttp.SourceHostsEnv) != "" {
 			if raw, err := json.Marshal(src); err == nil {
-				cmd = agyPaneSourceEnv(cmd, string(raw), shells...)
+				cmd = sourceproxy.PaneCommandEnv(cmd, string(raw), localShellQuote, localEnvironment, shells...)
 			}
 		}
 	}
@@ -530,7 +531,7 @@ func (n *Node) noteWorkAgent(ctx context.Context, launch host.Launcher, pane, id
 	if len(startTitle) > 0 {
 		title = startTitle[0]
 	}
-	st := sessionState{ModelSource: safeModelSource(agyModelSourceFrom(ctx)), Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, AppMode: mode, StartTitle: title, StartedAt: time.Now().UTC()}
+	st := sessionState{ModelSource: sourceproxy.SafeIfSet(sourceproxy.SourceFrom(ctx)), Pane: pane, Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, AppMode: mode, StartTitle: title, StartedAt: time.Now().UTC()}
 	if legs, ok := engineHistoryOf(ctx); ok {
 		st.EngineHistory = legs
 	}

@@ -2,7 +2,6 @@ package node
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -17,43 +16,30 @@ const modelSourceEnv = sourceproxy.ModelSourceEnv
 func withAgyModelSource(ctx context.Context, src modelhttp.Source) context.Context {
 	return sourceproxy.WithSource(ctx, src)
 }
-func agyModelSourceFrom(ctx context.Context) modelhttp.Source { return sourceproxy.SourceFrom(ctx) }
-func modelRunSource(purpose string) modelhttp.Source          { return sourceproxy.BackgroundSource(purpose) }
-func codexModelRunSource(ctx context.Context) modelhttp.Source {
-	return sourceproxy.SourceOrBackground(ctx)
-}
-func agyPaneSourceEnv(cmd, raw string, shells ...string) string {
-	return sourceproxy.PaneCommandEnv(cmd, raw, localShellQuote, localEnvironment, shells...)
-}
+func modelRunSource(purpose string) modelhttp.Source { return sourceproxy.BackgroundSource(purpose) }
 func sourceSession(source modelhttp.Source, id string) modelhttp.Source {
 	return modelswitch.SourceSession(source, id)
 }
-func safeModelSource(src modelhttp.Source) modelhttp.Source { return sourceproxy.SafeIfSet(src) }
-
 func (n *Node) sourceProxyLazy() *sourceproxy.Lazy {
 	if n == nil {
 		return nil
 	}
 	return &n.gates().sp
 }
-
 func (n *Node) existingSourceProxy() *sourceproxy.Lazy {
 	if gp := n.existingGates(); gp != nil {
 		return &gp.sp
 	}
 	return nil
 }
-
-func (n *Node) closeSourceProxy() {
-	if n != nil && n.keeper() == nil {
-		n.existingSourceProxy().Close()
+func (n *Node) withSessionAgySource(ctx context.Context, id string) context.Context {
+	if sourceproxy.SourceFrom(ctx).Role == "" && id != "" && n.state != nil {
+		if st, ok := n.state.get(id); ok && st.ModelSource.Role != "" {
+			return sourceproxy.WithSource(ctx, sourceSession(st.ModelSource, id))
+		}
 	}
+	return ctx
 }
-
-func (n *Node) applyAgyEnvSource(env []string, source modelhttp.Source) ([]string, bool) {
-	return sourceproxy.ApplyLazyEnv(n.sourceProxyLazy(), env, source)
-}
-
 func assistantModelSource(e modelExecution) modelhttp.Source {
 	return modelswitch.ResolveAssistantModelSource(e.Source, e.IsMain, e.Strict, e.Origin)
 }
@@ -115,11 +101,7 @@ func (n *Node) sourceClaudeSettingsFor(ctx context.Context, launcher, cwd, setti
 	} else {
 		merged = mergeClaudeSettings(own, mine)
 	}
-	bundle, _ := json.Marshal(struct {
-		Merged map[string]any `json:"merged"`
-		Own    map[string]any `json:"own"`
-		Mine   map[string]any `json:"mine"`
-	}{Merged: merged, Own: own, Mine: mine})
+	bundle := modelswitch.EncodeClaudeBundle(merged, own, mine)
 	layers, shell := claudeEnvLayers(probe, settingsArg(probe.Args), profile, cwd, n.home)
 	// Persona's final settings precede the launcher's; administrator policy still precedes ours.
 	raw, applied, err := modelswitch.BuildClaudeSourceSettings(bundle, guest, layers, shell, len(claudeManagedEnvLayers()), source)

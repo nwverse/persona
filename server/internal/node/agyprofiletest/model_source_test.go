@@ -2,6 +2,7 @@ package agyprofiletest_test
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -249,6 +250,280 @@ func TestAgyModelSourceSessionStartSendReuseAndEmptyAndLegacyCaps(t *testing.T) 
 		if startCap.Channel.Scope != "" || startCap.Channel.Env["GOOGLE_GEMINI_BASE_URL"] != gw.URL {
 			t.Fatalf("legacy companion without channel_scope was rewritten: scope=%q url=%q",
 				startCap.Channel.Scope, startCap.Channel.Env["GOOGLE_GEMINI_BASE_URL"])
+		}
+	})
+
+	t.Run("assistant_new_session_rebinds_reuses_worker_releases_on_fail_and_check_resume_keeps_scope", func(t *testing.T) {
+		hub, sock, cleanup := startResidentAgyPeer(t, nil)
+		defer cleanup()
+
+		workDir := filepath.Join(t.TempDir(), "work-assistant")
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hubCallRaw(t, hub, "launchers.managed", map[string]any{
+			"launchers": []proto.ManagedLauncher{
+				{Name: "managed-agy-gw", Agent: "agy", BaseURL: gw.URL, APIKey: "fixture-key", Rev: "r1"},
+			},
+		}); err != nil {
+			t.Fatalf("launchers.managed: %v", err)
+		}
+
+		const realSID = "agy-44444444-4444-4444-4444-444444444444"
+		var failStart bool
+		var mu sync.Mutex
+		var checkResumeRaw []json.RawMessage
+		fr := dialFakeAgy(t, sock, map[string]any{"channel_scope": true, "assistant": true, "input": true})
+		fr.answer = func(method string, params json.RawMessage) (any, error) {
+			switch method {
+			case "session.start":
+				mu.Lock()
+				shouldFail := failStart
+				mu.Unlock()
+				if shouldFail {
+					return nil, errors.New("simulated assistant start failure")
+				}
+				sess := proto.Session{
+					SessionID: realSID,
+					Agent:     "agy",
+					Launcher:  "managed-agy-gw",
+					Cwd:       workDir,
+					Status:    proto.StatusIdle,
+					Assistant: true,
+				}
+				_ = fr.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{sess}})
+				return map[string]any{"session": sess}, nil
+			case "session.check_resume":
+				mu.Lock()
+				checkResumeRaw = append(checkResumeRaw, append(json.RawMessage(nil), params...))
+				mu.Unlock()
+				return map[string]any{"loaded_session": realSID}, nil
+			default:
+				return map[string]any{"ok": true}, nil
+			}
+		}
+
+		// Turn 1: new Assistant AGY conversation with empty session_id.
+		if _, err := hubCallRaw(t, hub, "assistant.send", map[string]any{
+			"cwd":          workDir,
+			"launcher":     "managed-agy-gw",
+			"text":         "assistant turn 1",
+			"model_source": modelhttp.Source{Role: "main"},
+		}); err != nil {
+			t.Fatalf("assistant.send turn 1: %v", err)
+		}
+		starts := fr.got("session.start")
+		sends := fr.got("session.send")
+		if len(starts) != 1 || len(sends) != 1 {
+			t.Fatalf("after turn 1: starts=%d sends=%d, want 1 and 1", len(starts), len(sends))
+		}
+		var startCap, send1Cap capturedAgyChannel
+		if err := json.Unmarshal(starts[0], &startCap); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(sends[0], &send1Cap); err != nil {
+			t.Fatal(err)
+		}
+		startURL := startCap.Channel.Env["GOOGLE_GEMINI_BASE_URL"]
+		if startCap.Channel.Scope == "" || !strings.HasPrefix(startURL, "http://127.0.0.1:") || !strings.Contains(startURL, "/p/") {
+			t.Fatalf("assistant session.start not proxied: scope=%q url=%q", startCap.Channel.Scope, startURL)
+		}
+		if send1Cap.Channel.Scope != startCap.Channel.Scope || send1Cap.Channel.Env["GOOGLE_GEMINI_BASE_URL"] != startURL {
+			t.Fatalf("assistant turn 1 send drifted scope/url: start=(%q,%q) send1=(%q,%q)",
+				startCap.Channel.Scope, startURL, send1Cap.Channel.Scope, send1Cap.Channel.Env["GOOGLE_GEMINI_BASE_URL"])
+		}
+
+		// Proxy request immediately after turn 1 must carry the rebound real session ID.
+		resp, err := http.Get(startURL + "/v1beta/models")
+		if err != nil {
+			t.Fatalf("GET assistant proxy url: %v", err)
+		}
+		_ = resp.Body.Close()
+		hdrMu.Lock()
+		rRole, rSess := gotRole, gotSession
+		hdrMu.Unlock()
+		if rRole != "main" || rSess != realSID {
+			t.Fatalf("assistant turn 1 headers = (%q, %q), want (main, %s)", rRole, rSess, realSID)
+		}
+
+		// Turn 2 (omitting model_source): must reuse the exact same scope & proxy URL (same ACP worker).
+		if _, err := hubCallRaw(t, hub, "assistant.send", map[string]any{
+			"session_id": realSID,
+			"cwd":        workDir,
+			"launcher":   "managed-agy-gw",
+			"text":       "assistant turn 2",
+		}); err != nil {
+			t.Fatalf("assistant.send turn 2: %v", err)
+		}
+		sends = fr.got("session.send")
+		if len(sends) != 2 {
+			t.Fatalf("after turn 2: sends=%d, want 2", len(sends))
+		}
+		var send2Cap capturedAgyChannel
+		if err := json.Unmarshal(sends[1], &send2Cap); err != nil {
+			t.Fatal(err)
+		}
+		if send2Cap.Channel.Scope != startCap.Channel.Scope || send2Cap.Channel.Env["GOOGLE_GEMINI_BASE_URL"] != startURL {
+			t.Fatalf("assistant turn 2 drifted scope/url (would spawn 2nd worker): turn1=(%q,%q) turn2=(%q,%q)",
+				startCap.Channel.Scope, startURL, send2Cap.Channel.Scope, send2Cap.Channel.Env["GOOGLE_GEMINI_BASE_URL"])
+		}
+
+		// assistant.segment.check invokes canResumeAgy -> session.check_resume must carry the same scoped channel.
+		segRaw, err := hubCallRaw(t, hub, "assistant.segment.check", map[string]any{
+			"launcher":       "managed-agy-gw",
+			"resume_session": realSID,
+		})
+		if err != nil {
+			t.Fatalf("assistant.segment.check: %v", err)
+		}
+		var segRes struct {
+			ResumeSession string `json:"resume_session"`
+		}
+		if err := json.Unmarshal(segRaw, &segRes); err != nil || segRes.ResumeSession != realSID {
+			t.Fatalf("assistant.segment.check = %s (err=%v), want resume_session=%s", segRaw, err, realSID)
+		}
+		mu.Lock()
+		checks := append([]json.RawMessage(nil), checkResumeRaw...)
+		mu.Unlock()
+		if len(checks) != 1 {
+			t.Fatalf("expected 1 session.check_resume, got %d", len(checks))
+		}
+		var checkCap capturedAgyChannel
+		if err := json.Unmarshal(checks[0], &checkCap); err != nil {
+			t.Fatal(err)
+		}
+		if checkCap.Channel.Scope != startCap.Channel.Scope || checkCap.Channel.Env["GOOGLE_GEMINI_BASE_URL"] != startURL {
+			t.Fatalf("session.check_resume drifted scope/url: want=(%q,%q) got=(%q,%q)",
+				startCap.Channel.Scope, startURL, checkCap.Channel.Scope, checkCap.Channel.Env["GOOGLE_GEMINI_BASE_URL"])
+		}
+
+		// Failed assistant new-session start must release its provisional proxy scope.
+		mu.Lock()
+		failStart = true
+		mu.Unlock()
+		if _, err := hubCallRaw(t, hub, "assistant.send", map[string]any{
+			"cwd":          workDir,
+			"launcher":     "managed-agy-gw",
+			"text":         "will fail",
+			"model_source": modelhttp.Source{Role: "main"},
+		}); err == nil {
+			t.Fatal("expected assistant.send failure, got nil")
+		}
+		starts = fr.got("session.start")
+		if len(starts) != 2 {
+			t.Fatalf("expected 2 session.start calls, got %d", len(starts))
+		}
+		var failedCap capturedAgyChannel
+		if err := json.Unmarshal(starts[1], &failedCap); err != nil {
+			t.Fatal(err)
+		}
+		failedURL := failedCap.Channel.Env["GOOGLE_GEMINI_BASE_URL"]
+		if failedCap.Channel.Scope == "" || failedURL == "" {
+			t.Fatalf("failed start had no provisional scope: %+v", failedCap)
+		}
+		failResp, err := http.Get(failedURL + "/v1beta/models")
+		if err != nil {
+			t.Fatalf("GET released proxy url: %v", err)
+		}
+		_ = failResp.Body.Close()
+		if failResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("released provisional scope status = %d, want 404", failResp.StatusCode)
+		}
+	})
+
+	t.Run("resume_persists_updated_model_source_for_followup_calls", func(t *testing.T) {
+		hub, sock, cleanup := startResidentAgyPeer(t, nil)
+		defer cleanup()
+
+		workDir := filepath.Join(t.TempDir(), "work-resume")
+		if err := os.MkdirAll(workDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hubCallRaw(t, hub, "launchers.managed", map[string]any{
+			"launchers": []proto.ManagedLauncher{
+				{Name: "managed-agy-gw", Agent: "agy", BaseURL: gw.URL, APIKey: "fixture-key", Rev: "r1"},
+			},
+		}); err != nil {
+			t.Fatalf("launchers.managed: %v", err)
+		}
+
+		const realSID = "agy-55555555-5555-5555-5555-555555555555"
+		fr := dialFakeAgy(t, sock, map[string]any{"channel_scope": true, "input": true})
+		fr.answer = func(method string, _ json.RawMessage) (any, error) {
+			if method == "session.start" {
+				sess := proto.Session{
+					SessionID: realSID,
+					Agent:     "agy",
+					Launcher:  "managed-agy-gw",
+					Cwd:       workDir,
+					Status:    proto.StatusIdle,
+				}
+				_ = fr.peer.Notify("runtime.sessions", map[string]any{"sessions": []proto.Session{sess}})
+				return map[string]any{"session": sess}, nil
+			}
+			return map[string]any{"ok": true}, nil
+		}
+
+		// Initial start with todo_v1.
+		if _, err := hubCallRaw(t, hub, "session.start", map[string]any{
+			"cwd":          workDir,
+			"launcher":     "managed-agy-gw",
+			"host":         proto.HostAgy,
+			"prompt":       "initial",
+			"model_source": modelhttp.Source{Role: "task_agent", Todo: "todo_v1"},
+		}); err != nil {
+			t.Fatalf("initial session.start: %v", err)
+		}
+
+		// Resume with updated todo_v2 must persist todo_v2 to node state.
+		if _, err := hubCallRaw(t, hub, "session.start", map[string]any{
+			"cwd":               workDir,
+			"launcher":          "managed-agy-gw",
+			"host":              proto.HostAgy,
+			"resume_session_id": realSID,
+			"model_source":      modelhttp.Source{Role: "task_agent", Todo: "todo_v2"},
+		}); err != nil {
+			t.Fatalf("resume session.start: %v", err)
+		}
+		starts := fr.got("session.start")
+		if len(starts) != 2 {
+			t.Fatalf("expected 2 session.start calls, got %d", len(starts))
+		}
+		var resumeCap capturedAgyChannel
+		if err := json.Unmarshal(starts[1], &resumeCap); err != nil {
+			t.Fatal(err)
+		}
+		resumeURL := resumeCap.Channel.Env["GOOGLE_GEMINI_BASE_URL"]
+
+		// Follow-up session.send without model_source must use the persisted todo_v2 scope.
+		if _, err := hubCallRaw(t, hub, "session.send", map[string]any{
+			"session_id": realSID,
+			"text":       "after resume",
+		}); err != nil {
+			t.Fatalf("session.send after resume: %v", err)
+		}
+		sends := fr.got("session.send")
+		if len(sends) != 1 {
+			t.Fatalf("expected 1 session.send, got %d", len(sends))
+		}
+		var sendCap capturedAgyChannel
+		if err := json.Unmarshal(sends[0], &sendCap); err != nil {
+			t.Fatal(err)
+		}
+		if sendCap.Channel.Scope != resumeCap.Channel.Scope || sendCap.Channel.Env["GOOGLE_GEMINI_BASE_URL"] != resumeURL {
+			t.Fatalf("follow-up send after resume drifted: resume=(%q,%q) send=(%q,%q)",
+				resumeCap.Channel.Scope, resumeURL, sendCap.Channel.Scope, sendCap.Channel.Env["GOOGLE_GEMINI_BASE_URL"])
+		}
+		resp, err := http.Get(resumeURL + "/v1beta/models")
+		if err != nil {
+			t.Fatalf("GET resumed proxy url: %v", err)
+		}
+		_ = resp.Body.Close()
+		hdrMu.Lock()
+		rRole, rTodo, rSess := gotRole, gotTodo, gotSession
+		hdrMu.Unlock()
+		if rRole != "task_agent" || rTodo != "todo_v2" || rSess != realSID {
+			t.Fatalf("resumed headers = (%q, %q, %q), want (task_agent, todo_v2, %s)", rRole, rTodo, rSess, realSID)
 		}
 	})
 }

@@ -27,6 +27,17 @@ func decodeEnvRaw(doc map[string]json.RawMessage, dst map[string]json.RawMessage
 	}
 }
 
+// EncodeClaudeBundle encodes merged, own, and mine Claude settings maps into
+// the JSON bundle consumed by BuildClaudeSourceSettings.
+func EncodeClaudeBundle(merged, own, mine map[string]any) []byte {
+	b, _ := json.Marshal(struct {
+		Merged map[string]any `json:"merged"`
+		Own    map[string]any `json:"own"`
+		Mine   map[string]any `json:"mine"`
+	}{Merged: merged, Own: own, Mine: mine})
+	return b
+}
+
 // BuildClaudeSourceSettings merges Persona's generated Claude settings with the
 // effective launcher environment layers, injecting X-Persona-* attribution
 // headers into ANTHROPIC_CUSTOM_HEADERS only when ANTHROPIC_BASE_URL is allowed

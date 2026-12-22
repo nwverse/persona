@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -183,14 +184,8 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		if orch := p.Orchestrator.Normalized(); orch != nil {
 			params["orchestrator"] = orch
 		}
-		startSID = cmp.Or(inputSession, p.Resume)
-		agyCtx := ctx
-		if p.ModelSource.Role != "" {
-			if startSID == "" {
-				startSID = newUUID()
-			}
-			agyCtx = withAgyModelSource(ctx, sourceSession(p.ModelSource, startSID))
-		}
+		var agyCtx context.Context
+		agyCtx, startSID = sourceproxy.WithSessionSource(ctx, p.ModelSource, cmp.Or(inputSession, p.Resume), newUUID)
 		if err := n.applyAgySessionParams(agyCtx, h, startSID, p.Launcher, params, p.EnforceReadonly, true); err != nil {
 			return nil, nil, err
 		}
@@ -279,14 +274,14 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 		}
 	}
 	started, err := n.listStartedAtGenWith(h, startGen, s, row.Transcript, func(accepted *proto.Session) {
-		if p.Resume != "" || !runtimeIDRe.MatchString(accepted.SessionID) {
+		if !runtimeIDRe.MatchString(accepted.SessionID) {
 			return
 		}
 		if _, gerr := n.runtimes.checkPeerGen(h, isAgyDesktopSessionID(accepted.SessionID), startGen, true); gerr != nil {
 			return
 		}
 		n.recordAgyRuntimeStart(h, accepted, p)
-		if !h.isDaemon() && accepted.StartError == "" {
+		if p.Resume == "" && !h.isDaemon() && accepted.StartError == "" {
 			transcript := row.Transcript
 			if !namesTranscript(accepted.SessionID, transcript) || n.transcriptPath(transcript) == "" {
 				transcript = ""
@@ -317,9 +312,22 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 		return
 	}
 	managedAgy := p.Launcher != "" && p.Launcher != agyAgent
-	src := safeModelSource(p.ModelSource)
+	src := sourceproxy.SafeIfSet(p.ModelSource)
 	if src.Role != "" {
 		src = sourceSession(src, s.SessionID)
+	}
+	launcher := cmp.Or(p.Launcher, s.Launcher, agyAgent)
+	if p.Resume != "" {
+		if src.Role != "" {
+			n.state.updateOrCreate(s.SessionID, sessionState{ModelSource: src, Launcher: launcher, Cwd: cmp.Or(s.Cwd, p.Cwd), StartedAt: time.Now().UTC()}, func(st *sessionState) bool {
+				if st.ModelSource == src {
+					return false
+				}
+				st.ModelSource = src
+				return true
+			})
+		}
+		return
 	}
 	if p.PermissionMode == "" && !managedAgy && !p.EnforceReadonly && src.Role == "" {
 		return
@@ -337,7 +345,6 @@ func (n *Node) recordAgyRuntimeStart(h *runtimeConn, s *proto.Session, p runtime
 	} else if p.PermissionMode != "" {
 		n.setAutoDegraded(s.SessionID, false)
 	}
-	launcher := cmp.Or(p.Launcher, s.Launcher, agyAgent)
 	if n.state.update(s.SessionID, func(st *sessionState) bool {
 		changed := false
 		if mode != "" && st.AppMode != mode {

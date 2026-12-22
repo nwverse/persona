@@ -100,6 +100,20 @@ func SafeIfSet(src modelhttp.Source) modelhttp.Source {
 	return src.Safe()
 }
 
+// WithSessionSource attaches src bound to sid onto ctx, minting a provisional id
+// via newID when sid is empty so a new session lease can be rebound after start.
+func WithSessionSource(ctx context.Context, src modelhttp.Source, sid string, newID func() string) (context.Context, string) {
+	src = SafeIfSet(src)
+	if src.Role == "" {
+		return ctx, sid
+	}
+	if sid == "" && newID != nil {
+		sid = newID()
+	}
+	src.Session = sid
+	return WithSource(ctx, src.Safe()), sid
+}
+
 // BackgroundSource returns a sanitized background attribution source with the normalized purpose.
 func BackgroundSource(purpose string) modelhttp.Source {
 	return modelhttp.Source{Role: "background", Purpose: modelhttp.NormalizePurpose(purpose)}.Safe()
