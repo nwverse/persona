@@ -594,12 +594,12 @@ func topicItems(e *kb.Engine, list []kb.Entry, hidden func(string, string) bool)
 
 // kbEventRecording is a compact recording reference attached to an event row of GET /api/v1/kb/events.
 type kbEventRecording struct {
-	ID             kbwire.EntryRefID `json:"id"`
-	Name           string            `json:"name"`
-	RecordingKind  string            `json:"recording_kind,omitempty"`
-	StartAt        time.Time         `json:"start_at,omitzero"`
-	EndAt          time.Time         `json:"end_at,omitzero"`
-	Duration       float64           `json:"duration,omitempty"`
+	ID             kbwire.EntryRefID   `json:"id"`
+	Name           string              `json:"name"`
+	RecordingKind  string              `json:"recording_kind,omitempty"`
+	StartAt        time.Time           `json:"start_at,omitzero"`
+	EndAt          time.Time           `json:"end_at,omitzero"`
+	Duration       float64             `json:"duration,omitempty"`
 	MinutesVersion int                 `json:"minutes_version,omitempty"`
 	MinutesState   kbwire.MinutesState `json:"minutes_state,omitempty"`
 }
