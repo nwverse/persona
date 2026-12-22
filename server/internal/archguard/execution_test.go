@@ -273,8 +273,8 @@ func TestExecutionSharedDependenciesCheckedForEveryRoot(t *testing.T) {
 // home moves under internal/node; the node prefix alone must not make that edge illegal.
 func TestExecutionLegacyDomainAllowsMovedExecutionHome(t *testing.T) {
 	files := []goFile{{
-		pkg:     "internal/agentexec/usagequota",
-		imports: []string{modulePath + "internal/node/agentexec/agy/quota"},
+		pkg:     "internal/agentexec/modelswitch",
+		imports: []string{modulePath + "internal/node/agentexec/claude"},
 	}}
 	if got := executionImportProblems(files); len(got) != 0 {
 		t.Fatalf("legacy domain to moved node home = %v, want none", got)
