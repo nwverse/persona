@@ -363,7 +363,7 @@ export class PhoneChatForward {
     try {
       if (!ready.images.length) return; // Text-only forwards were submitted inline.
       if (!ownsConnection()) return;
-      if (this.newDraft !== ready) {
+      if (!visible()) {
         await this.deliverDetached(owner, row, ready, note, valid);
         return;
       }

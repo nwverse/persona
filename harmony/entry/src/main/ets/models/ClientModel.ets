@@ -3659,10 +3659,20 @@ export class ClientModel {
       if(!current() || v.target()!==key || v.retired)continue;
       v.draft=merged.text;v.sourceContext=merged.context;v.draftRevision=merged.revision;
     }
-    // A detached first send bypasses the outbox. Retire only its unedited, unmerged draft on success.
-    if (merged.text || this.draftContexts(merged.context).some((ref: Record<string, Object>): boolean =>
-      Wire.text(ref, 'local_transfer') !== transfer)) return undefined;
-    return (): Promise<boolean> => store.acknowledge(key, transfer);
+    // A detached first send bypasses the outbox. Remove only this transfer on success, preserving unrelated draft text or forwards.
+    return async (): Promise<boolean> => {
+      const updated = await store.removeForwardTransfer(key, transfer);
+      if (!updated) return false;
+      const live: ClientModel[] = [root, ...Array.from(root.views.values())];
+      for (const v of live) {
+        if (v.target() !== key || v.retired || v.draftLoading) continue;
+        const remaining = v.draftContexts(v.sourceContext).filter((ref: Record<string, Object>): boolean =>
+          Wire.text(ref, 'local_transfer') !== transfer);
+        v.sourceContext = remaining.length ? JSON.stringify(Wire.payload(['contexts'], [remaining])) : '';
+        if (v.draftRevision === transfer) v.draftRevision = updated.revision;
+      }
+      return true;
+    };
   }
   async removeForward(item:string,url:string):Promise<void> {
     const before=this.sourceContext,key=this.target(),old=this.draftRevision;

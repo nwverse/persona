@@ -527,36 +527,71 @@ test('the submitted forward goes to its accepted row even when the sheet is repl
 });
 
 test('navigation during receiveForward sends once without selecting or editing the new destination', async () => {
-  const { form, owner, host, events, forward } = forwardFixture();
-  const entered = Promise.withResolvers(), resume = Promise.withResolvers(), acknowledged = [];
-  const client = read('models/ClientModel');
-  const methods = instance(method(client, 'async receiveForward') + '\n' + method(client, 'draftContexts'), {
-    Wire, scopeKey: () => owner.scope(), ChatDraftStore: class {
-      async appendForwards(key, _refs, _images, transfer, admit) {
-        entered.resolve(admit);
-        await resume.promise;
-        return { context: JSON.stringify({ contexts: [{ local_transfer: transfer }] }), revision: transfer };
+  for (const preExistingDraft of [false, true]) {
+    const { form, owner, host, events, forward } = forwardFixture();
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers(), removed = [];
+    const client = read('models/ClientModel');
+    const existingRef = { kind: 'forward', msg: 'other', local_transfer: 'older-transfer' };
+    const methods = instance(method(client, 'async receiveForward') + '\n' + method(client, 'draftContexts'), {
+      Wire, scopeKey: () => owner.scope(), ChatDraftStore: class {
+        async appendForwards(key, _refs, _images, transfer, admit) {
+          entered.resolve(admit);
+          await resume.promise;
+          const contexts = preExistingDraft ? [existingRef, { local_transfer: transfer }] : [{ local_transfer: transfer }];
+          return { text: preExistingDraft ? 'keep draft' : '', context: JSON.stringify({ contexts }), revision: transfer };
+        }
+        async removeForwardTransfer(key, transfer) {
+          removed.push([JSON.parse(key), transfer]);
+          return {
+            text: preExistingDraft ? 'keep draft' : '',
+            context: preExistingDraft ? JSON.stringify({ contexts: [existingRef] }) : '',
+            revision: preExistingDraft ? transfer + ':settled' : ''
+          };
+        }
       }
-      async acknowledge(key, revision) { acknowledged.push([JSON.parse(key), revision]); return true; }
-    }
-  });
-  Object.assign(owner, { selected: {}, views: new Map(), receiveForward: methods.receiveForward, draftContexts: methods.draftContexts });
-  owner.createAgent = async () => ({ id: 'accepted', machine: 'a', kind: 'session' });
-  owner.select = async row => { events.push('select'); owner.selected = row; };
-  owner.updateDraft = () => events.push('edit');
-  owner.send = async () => events.push('send from selection');
-  const pending = form.createAgent();
-  const admit = await entered.promise;
-  host.intent++;
-  owner.selected = { id: 'elsewhere' };
-  resume.resolve();
-  await pending;
-  assert.equal(admit(), true);
+    });
+    const targetKey = JSON.stringify([owner.scope(), 'session', 'a', 'accepted']);
+    const liveView = {
+      selected: { id: 'accepted' }, draftTimer: -1,
+      target: () => targetKey, retired: false, draftLoading: false,
+      draft: preExistingDraft ? 'keep draft' : '',
+      sourceContext: '', draftRevision: '',
+      draftContexts: methods.draftContexts
+    };
+    Object.assign(owner, { selected: {}, target: () => '', views: new Map([['v', liveView]]), receiveForward: methods.receiveForward, draftContexts: methods.draftContexts });
+    owner.createAgent = async () => ({ id: 'accepted', machine: 'a', kind: 'session' });
+    owner.select = async row => { events.push('select'); owner.selected = row; };
+    owner.updateDraft = () => events.push('edit');
+    owner.send = async () => events.push('send from selection');
+    const pending = form.createAgent();
+    const admit = await entered.promise;
+    host.intent++;
+    owner.selected = { id: 'elsewhere' };
+    resume.resolve();
+    await pending;
+    assert.equal(admit(), true);
+    assert.deepEqual(events, [['accepted', 'original:first', 'first', true]]);
+    assert.deepEqual(removed, [[[owner.scope(), 'session', 'a', 'accepted'], 'transfer']]);
+    assert.equal(owner.selected.id, 'elsewhere');
+    assert.equal(forward.newDraft, undefined);
+    assert.deepEqual(owner.errors, []);
+    assert.equal(liveView.draft, preExistingDraft ? 'keep draft' : '');
+    assert.equal(liveView.sourceContext, preExistingDraft ? JSON.stringify({ contexts: [existingRef] }) : '');
+  }
+});
+
+test('stale navigation before afterNew skips receiveForward staging completely and delivers detached once', async () => {
+  const { form, owner, host, events, forward } = forwardFixture();
+  let staged = 0;
+  owner.receiveForward = async () => { staged++; return async () => true; };
+  owner.createAgent = async () => {
+    host.intent++;
+    return { id: 'accepted', machine: 'a', kind: 'session' };
+  };
+  await form.createAgent();
+  assert.equal(staged, 0);
   assert.deepEqual(events, [['accepted', 'original:first', 'first', true]]);
-  assert.deepEqual(acknowledged, [[[owner.scope(), 'session', 'a', 'accepted'], 'transfer']]);
-  assert.equal(owner.selected.id, 'elsewhere');
   assert.equal(forward.newDraft, undefined);
-  assert.deepEqual(owner.errors, []);
 });
 
 test('opening a different sheet while the agent draft loads supersedes the pending form', async () => {
