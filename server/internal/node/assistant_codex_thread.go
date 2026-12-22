@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -24,6 +25,17 @@ type codexThreadOptions struct {
 	mode          string
 	compactLimit  int
 	compactPrompt string
+}
+
+// Thread config is fixed for the lifetime of the app-server. Changes of
+// scope use the same idle-only restart path as other tool-set changes.
+func codexRoutineScope(mode string, execution modelExecution) string {
+	// A manual follow-up can keep the routine's attribution. Only the
+	// scheduler's task_execution flag requests its execution privileges.
+	if execution.Strict && codexModeIsReadOnly(mode) && execution.Source.Role == "routine" {
+		return execution.Source.Routine
+	}
+	return ""
 }
 
 func (c *codexConn) assistantMCPNames() []string {
@@ -87,6 +99,17 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	writeBoundary := mainCodex && n.codexBoundaryApplies(ctx, c.p.writeLaunchPolicy)
 	if c.p.agent == "codex" {
 		config := n.codexAssistantConfig(c.key, c.assistantMCPNames(), opts)
+		// Codex rejects unannotated tools under read-only + never before it
+		// can ask decide(). Keep that policy for everything except the named
+		// operations of the built-in routine server. Never trust a prompt tag.
+		if c.p.codexRoutine != "" {
+			env := assistantMCPEnv(c.key, n.dir)
+			env[assistantwire.CodexReadonlyRoutineEnv] = "1"
+			config["mcp_servers.persona.env"] = env
+			for _, name := range assistantwire.CodexReadonlyRoutineTools() {
+				config["mcp_servers.persona.tools."+name+".approval_mode"] = "approve"
+			}
+		}
 		if writeBoundary {
 			if err := c.trustBoundaryHook(ctx, cwd, config); err != nil {
 				return err
@@ -313,6 +336,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	}
 	c.p.mu.Lock()
 	sessionID := c.p.id
+	execution := c.p.model
 	model := c.p.model.Model
 	isMain := c.p.model.IsMain
 	useEffort, modelEffort := c.p.model.UseEffort, c.p.model.Effort
@@ -321,6 +345,10 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	thread, turn := c.threadID, c.turnID
 	waiting := len(c.asks) != 0
 	c.mu.Unlock()
+	mode := n.codexPermissionMode(sessionID)
+	if c.p.agent == "codex" && c.p.codexRoutine != codexRoutineScope(mode, execution) {
+		return errAssistantOriginBusy
+	}
 	_, main := n.writeBoundaryMain(sessionID)
 	writeBoundary := c.p.agent == "codex" && (main || isMain) && c.p.origin != originInbox && n.codexBoundaryApplies(ctx, c.p.writeLaunchPolicy)
 	if writeBoundary {
@@ -345,7 +373,6 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		}
 	}
 	_, effort := n.modesOf(sessionID)
-	mode := n.codexPermissionMode(sessionID)
 	if useEffort {
 		effort = modelEffort
 	}
