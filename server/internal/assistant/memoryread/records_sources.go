@@ -154,11 +154,29 @@ func (p recordView) readLedger(ctx context.Context, q recordQuery, c *recordColl
 		if err != nil {
 			return err
 		}
+		var refs [][2]string
+		for _, e := range page.Entries {
+			if e.OriginSpace == q.space && e.Source.Machine != "" && e.Source.Session != "" {
+				refs = append(refs, [2]string{e.Source.Machine, e.Source.Session})
+			}
+		}
+		spaces, err := p.SourceConversationSpaces(ctx, refs)
+		if err != nil {
+			return err
+		}
 		for _, e := range page.Entries {
 			// The storage query filters before pagination. Recheck the
 			// partition here before accepting a row from any adapter.
 			if e.OriginSpace != q.space || id != "" && id != string(e.ID) {
 				continue
+			}
+			// A conversation can be assigned to a private space after a
+			// ledger entry was recorded. Its text and quote follow that
+			// boundary, including when the conversation cannot be resolved.
+			if e.Source.Session != "" {
+				if space, known := spaces[[2]string{e.Source.Machine, e.Source.Session}]; !known || space != q.space {
+					continue
+				}
 			}
 			row := projectLedgerEntry(e)
 			if q.key != nil && e.Source.Machine != "" && e.Source.Session != "" &&
