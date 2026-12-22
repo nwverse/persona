@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -108,12 +107,20 @@ func memoryExtensionMerge(reads []extmgr.MemorySourceRead) (memoryExtensionBatch
 
 // memoryExtensionMergeReported also returns source-prefixed semantic drops for the summary log; wire JSON drops were logged by extmgr.
 func memoryExtensionMergeReported(reads []extmgr.MemorySourceRead) (memoryExtensionBatch, bool, map[string]int) {
+	merged := memoryapp.MergeSources(memorySourceReads(reads))
+	return memoryExtensionBatchFromMerged(merged), merged.Failed(), merged.SemanticDrops()
+}
+
+func memorySourceReads(reads []extmgr.MemorySourceRead) []memoryapp.SourceRead {
 	sources := make([]memoryapp.SourceRead, 0, len(reads))
 	for _, r := range reads {
 		sources = append(sources, memoryapp.ReadSource(r.Extension, r.Contribution, r.Dataset, r.Name, r.Pages, r.Drops, r.SceneMatched, r.Err != nil))
 	}
-	merged := memoryapp.MergeSources(sources)
-	return memoryExtensionBatch{Entries: merged.Entries(), Tagged: merged.Tagged(), Names: merged.Names(), StandingBytes: merged.Budget(), Drops: merged.Drops()}, merged.Failed(), merged.SemanticDrops()
+	return sources
+}
+
+func memoryExtensionBatchFromMerged(merged memoryapp.Merged) memoryExtensionBatch {
+	return memoryExtensionBatch{Entries: merged.Entries(), Tagged: merged.Tagged(), Names: merged.Names(), StandingBytes: merged.Budget(), Drops: merged.Drops()}
 }
 
 // standingOnly is b with its standing entries only: only those are meant for a standing channel; the others come in by relevance in a recall, a hand-off or the Inbox.
@@ -182,26 +189,12 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	if gen != c.r.MemorySourcesGeneration() {
 		return memoryExtensionBatch{}
 	}
-	if configured {
-		pool = memoryExtensionBatch{}
-	}
-	if !slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool { return r.Err == nil && len(r.Pages) > 0 }) {
-		return pool
-	}
-	b, _ := memoryExtensionMerge(reads)
-	b.sourceGeneration = &gen
-	// A cold cache has no trust decision yet.
-	if pool.Entries == nil && pool.Names == nil && pool.Drops == nil && pool.StandingBytes == 0 {
-		return b
-	}
-	b.Tagged = b.Tagged && pool.Tagged
-	b.Entries = memoryapp.Combine(b.Entries, pool.Entries)
-	b.StandingBytes = max(b.StandingBytes, pool.StandingBytes)
-	b.Drops = memoryapp.MergeDrops(b.Drops, pool.Drops)
-	for _, name := range pool.Names {
-		if !slices.Contains(b.Names, name) {
-			b.Names = append(b.Names, name)
-		}
+	merged, received := memoryapp.CachedPool(pool.Entries, pool.Tagged, pool.Names, pool.StandingBytes, pool.Drops).MergeScene(memorySourceReads(reads), configured)
+	b := memoryExtensionBatchFromMerged(merged)
+	if received {
+		b.sourceGeneration = &gen
+	} else if !configured {
+		b.sourceGeneration = pool.sourceGeneration
 	}
 	return b
 }
