@@ -472,20 +472,76 @@ test('queued path loss and socket drops cannot count suspension as recovery time
   ]);
 });
 
-test('a visible idle probe and retained observers cannot repopulate diagnostics after stop', (t) => {
+test('a visible idle probe and retained observers cannot repopulate diagnostics after stop or restart', (t) => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   const source = new NativeNetResilience();
   t.after(() => source.stop());
   source.start();
   const request = HubTransport.requestObserver, socket = HubTransport.socketObserver;
+  let queuedProbe;
+  bridge.scheduleLayoutProbe((deliver) => { queuedProbe = deliver; });
+  assert.equal(typeof queuedProbe, 'function');
   source.stop();
   bridge.onForeground();
   t.mock.timers.tick(60000);
-  bridge.recordLayoutProbe(layout);
+  queuedProbe(layout);
   request({ ...input, fetchMs: input.startMs });
   socket('drop', false, 7);
   socket('hello', false, 7);
   assert.deepEqual(bridge.exportDiagnostics(), { pendingCount: 0, droppedCount: 0, transactions: [], breadcrumbs: [], probes: [] });
+
+  // Restart into a new foreground collection: queued probe and stale observers from prior epoch stay ignored.
+  source.start();
+  bridge.onForeground();
+  const baselineBreadcrumbs = bridge.exportDiagnostics().breadcrumbs.length;
+  t.mock.timers.tick(60000);
+  queuedProbe(layout);
+  request({ ...input, fetchMs: input.startMs });
+  socket('drop', false, 7);
+  socket('hello', false, 7);
+  const afterStale = bridge.exportDiagnostics();
+  assert.equal(afterStale.pendingCount, 0);
+  assert.equal(afterStale.droppedCount, 0);
+  assert.deepEqual(afterStale.transactions, []);
+  assert.deepEqual(afterStale.probes, []);
+  assert.equal(afterStale.breadcrumbs.length, baselineBreadcrumbs);
+
+  // Fresh scheduled probe and fresh observers for the current epoch still record cleanly.
+  let freshProbe;
+  bridge.scheduleLayoutProbe((deliver) => { freshProbe = deliver; });
+  const freshRequest = HubTransport.requestObserver, freshSocket = HubTransport.socketObserver;
+  freshProbe(layout);
+  freshRequest({ ...input, fetchMs: input.startMs });
+  freshSocket('drop', false, 8);
+  freshSocket('hello', false, 8);
+  const after = bridge.exportDiagnostics();
+  assert.equal(after.pendingCount, 1);
+  assert.equal(after.probes.length, 1);
+  assert.equal(after.transactions.length, 1);
+  assert.equal(after.transactions[0].name, 'ws.drop');
+});
+
+test('replacing the resilience source fences stale source A callbacks while preserving active transport observers', (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const sourceA = new NativeNetResilience(), sourceB = new NativeNetResilience();
+  t.after(() => { sourceB.stop(); sourceA.stop(); });
+  sourceA.start();
+  const staleListenerA = Array.from(sourceA.listeners)[0];
+  bridge.attachNetResilience(sourceB);
+  const baselineBreadcrumbs = bridge.exportDiagnostics().breadcrumbs.length;
+  // Delivering a stale callback captured from source A must not mutate link state.
+  sourceA.handleNetLost();
+  staleListenerA?.({ kind: 'lost', online: false, bearer: 'none', previousBearer: 'wifi', shouldReconnect: false, shouldProbeDirect: false, pathTypeChanged: true, scene: 'normal', preferredPath: 'auto' });
+  t.mock.timers.tick(200);
+  assert.equal(bridge.exportDiagnostics().breadcrumbs.length, baselineBreadcrumbs);
+  // Active transport observers installed before the A -> B replacement must continue recording.
+  HubTransport.requestObserver({ ...input, fetchMs: input.startMs });
+  HubTransport.socketObserver('drop', false, 9);
+  HubTransport.socketObserver('hello', false, 9);
+  const after = bridge.exportDiagnostics();
+  assert.equal(after.pendingCount, 1);
+  assert.equal(after.transactions.length, 1);
+  assert.equal(after.transactions[0].name, 'ws.drop');
 });
 
 function connectEvents(client, connectionKey) {

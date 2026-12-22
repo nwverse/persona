@@ -48,6 +48,8 @@ export class HarmonyNetworkTelemetry {
   private batcher: HttpRequestBatcher = this.newBatcher();
   private active: boolean = false;
   private foreground: boolean = true;
+  private collectionEpoch: number = 0;
+  private sourceEpoch: number = 0;
   private source?: NativeNetResilience;
   private unsubscribe?: () => void;
   private requestObserver?: HubRequestTelemetryObserver;
@@ -68,9 +70,13 @@ export class HarmonyNetworkTelemetry {
 
   private get collecting(): boolean { return this.active && this.foreground; }
 
-  private samplePath(): void {
+  collectionGeneration(): number { return this.collectionEpoch; }
+
+  private samplePath(expectedCollection?: number, expectedSource?: number): void {
     const source = this.source;
     if (!this.collecting || !source) return;
+    if (expectedCollection !== undefined && expectedCollection !== this.collectionEpoch) return;
+    if (expectedSource !== undefined && expectedSource !== this.sourceEpoch) return;
     // Read one live snapshot, not a queued event paired with newer cost flags.
     this.link.pathChanged({ online: source.online, bearer: source.bearer,
       expensive: source.online && (source.isExpensive ?? source.bearer === 'cellular'),
@@ -79,17 +85,21 @@ export class HarmonyNetworkTelemetry {
 
   attachNetResilience(source: NativeNetResilience): void {
     this.unsubscribe?.();
+    this.sourceEpoch++;
     this.source = source;
     this.active = true;
-    this.unsubscribe = source.subscribe((): void => this.samplePath());
-    if (source.bearer !== 'none' || !source.online) this.samplePath();
+    const collection = this.collectionEpoch;
+    const sourceGen = this.sourceEpoch;
+    this.unsubscribe = source.subscribe((): void => this.samplePath(collection, sourceGen));
+    if (source.bearer !== 'none' || !source.online) this.samplePath(collection, sourceGen);
   }
 
   attachTransportObservers(): void {
     if (this.requestObserver) return;
     this.active = true;
+    const epoch = this.collectionEpoch;
     this.requestObserver = (metrics: HubRequestMetrics): void => {
-      if (!this.collecting) return;
+      if (!this.collecting || epoch !== this.collectionEpoch) return;
       metrics.timings = metrics.timeInfo ? rcpTimings(metrics.fetchMs, metrics.timeInfo) : { fetchStart: metrics.fetchMs };
       const state = this.link.state;
       if (state) {
@@ -102,18 +112,31 @@ export class HarmonyNetworkTelemetry {
     };
     this.socketObserver = (event: SocketLifecycle, restart: boolean, connectionKey: number): void => {
       // An HTTP upgrade alone does not prove admission.
-      if (this.collecting && event !== 'ready') this.link.socket(connectionKey, event, restart);
+      if (this.collecting && epoch === this.collectionEpoch && event !== 'ready') this.link.socket(connectionKey, event, restart);
     };
     HubTransport.setRequestTelemetryObserver(this.requestObserver);
     HubTransport.setSocketLifecycleObserver(this.socketObserver);
   }
 
-  recordLayoutProbe(input: LayoutProbeInput): void {
+  /** Capture a generation-fenced probe callback at scheduling time so queued probes cannot cross disposal/restart. */
+  scheduleLayoutProbe(schedule: (deliver: (input: LayoutProbeInput) => void) => void): void {
     if (!this.collecting) return;
+    const epoch = this.collectionEpoch;
+    schedule((input: LayoutProbeInput): void => {
+      this.recordLayoutProbeForEpoch(input, epoch);
+    });
+  }
+
+  private recordLayoutProbeForEpoch(input: LayoutProbeInput, expectedEpoch: number): void {
+    if (!this.collecting || expectedEpoch !== this.collectionEpoch) return;
     const span = this.layout.record(input);
     if (!span) return;
     this.probes.push(span);
     if (this.probes.length > 20) this.probes.shift();
+  }
+
+  recordLayoutProbe(input: LayoutProbeInput, expectedEpoch: number = this.collectionEpoch): void {
+    this.recordLayoutProbeForEpoch(input, expectedEpoch);
   }
 
   onForeground(): void {
@@ -135,6 +158,8 @@ export class HarmonyNetworkTelemetry {
 
   dispose(owner?: NativeNetResilience): void {
     if (owner && owner !== this.source) return;
+    this.collectionEpoch++;
+    this.sourceEpoch++;
     this.active = false;
     this.source = undefined;
     if (this.requestObserver && this.socketObserver) {
