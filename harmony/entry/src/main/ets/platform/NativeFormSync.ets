@@ -195,6 +195,7 @@ async function pruneStaleForms(context: common.Context, staleIds: string[], isCu
         },
         WIDGET_PREFS_NAME,
         undefined,
+        false,
         isCurrent
       );
     }
