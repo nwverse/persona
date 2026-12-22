@@ -84,9 +84,9 @@ class NativeHarmonyShareController {
   }
 
   validateFiles(uris: string[], bundle: string): boolean {
-    const local = uris.filter((uri: string): boolean => /^file:\/\/[^/]*\/data\/storage\//.test(uri));
-    if (!local.length) return true;
-    return bundle === this.appBundleName && validHandoffFiles(local, bundle, this.roots);
+    if (!uris.length) return true;
+    const roots = bundle === this.appBundleName ? this.roots : [];
+    return validHandoffFiles(uris, bundle, roots, true);
   }
 
   resolveWindowId(uiContext: UIContext | undefined): number {

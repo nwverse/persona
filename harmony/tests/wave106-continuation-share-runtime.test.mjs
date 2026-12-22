@@ -37,6 +37,9 @@ const runtime = {
     OpenMode: { READ_ONLY: 0, NOFOLLOW: 1 },
     lstatSync(path) { return { isSymbolicLink: () => path === runtime.link, isDirectory: () => !path.endsWith('.png'),
       isFile: () => path.endsWith('.png'), size: runtime.size }; },
+    openSync(uri, mode) { assert.equal(mode, 1); return { fd: uri }; },
+    statSync(fd) { return { isFile: () => true, size: runtime.size }; },
+    closeSync() { runtime.closed++; },
     async open(uri, mode) { assert.equal(mode, 1); return { fd: uri }; },
     async stat() { return { isFile: () => true, size: runtime.size }; },
     async close() { runtime.closed++; }
@@ -46,6 +49,7 @@ const runtime = {
     getSharedData: () => { throw new Error('service unavailable'); } }
 };
 const stubs = new Map([
+  ['@kit.ArkTS', 'export const util = { generateRandomUUID: () => crypto.randomUUID() };'],
   ['@kit.AbilityKit', 'export const common = {}; export class Want {}'],
   ['@kit.ArkUI', 'export class UIContext {} export const window = { findWindow: () => ({ getWindowProperties: () => ({ id: 7 }) }) };'],
   ['@kit.ArkData', 'export const preferences = {}; export const relationalStore = { SecurityLevel: { S2: 2 }, getRdbStore: async () => globalThis.__wave106.db };'],
@@ -54,6 +58,8 @@ const stubs = new Map([
   ['../models/Wire', 'export const Wire = { record: value => value || {} };'],
   ['../core/Domain', 'export const scopeKey = () => "";'],
   ['../core/SessionSnapshot', 'export const decodeSessionSnapshot = () => undefined;'],
+  ['./Wire', 'export class ResourceRow {} export const Wire = {};'],
+  ['../platform/SessionSnapshotWorker', 'export const packSessionSnapshot = () => undefined;'],
   ['./LocalStore', 'export class LocalStore {}'],
   ['../core/WidgetCards', 'export const WIDGET_STORE_NAME = "test";']
 ]);
@@ -72,6 +78,7 @@ const hooks = registerHooks({
   }
 });
 const store = await import('../entry/src/main/ets/platform/ShareHandoffStore.ets');
+const { ChatDraft, ChatDraftStore } = await import('../entry/src/main/ets/models/ChatDraftStore.ets');
 const native = await import('../entry/src/main/ets/platform/NativeHarmonyShare.ets');
 const { ShareReceiver } = await import('../entry/src/main/ets/xiaoyi/ShareReceiver.ets');
 const access = await import('../entry/src/main/ets/platform/ShareFileAccess.ets');
@@ -97,6 +104,25 @@ test('v2 round trip keeps only the scoped navigation, reading anchor and preview
   }
   const cycle = {}; cycle.self = cycle;
   for (const malformed of [null, [], cycle, '{', 'false', 42]) assert.equal(decode(malformed), undefined);
+});
+
+test('continuation tolerates bounded sender skew without relaxing expiry or TTL', t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const ttl = continuation.CONTINUATION_TTL_MS;
+  const at = (delta, life = ttl) => decode({ ...snapshot, version: 2, createdAtMs: now + delta, expiresAtMs: now + delta + life }, scope);
+  for (const skew of [1, 5000]) assert.equal(at(skew).createdAtMs, now + skew);
+  for (const skew of [5001, 60000, -ttl]) assert.equal(at(skew), undefined);
+  assert.equal(at(5000, ttl + 1), undefined);
+  assert.equal(at(5000, 0), undefined);
+  assert.equal(at(-5000, 5000), undefined);
+});
+
+test('HTTP path components are not local paths; adjacent private paths and URL credentials still redact', () => {
+  const preview = draftPreview => decode(encode({ ...snapshot, draftPreview }), scope).draftPreview;
+  for (const line of ['Check https://example.com/users/alice', 'http://example.com/home/page']) assert.equal(preview(line), line);
+  for (const line of ['/Users/alice/secret', 'Note：/Users/alice/secret', 'Read "/Users/alice/secret"', 'https://example.com/users/alice /data/storage/el2/base/file',
+    'file:///Users/alice/secret', 'https://example.com/users/alice?token=example']) assert.equal(preview(line), '');
 });
 
 test('Want budget counts UTF-8, JSON escaping and padding, and never splits a scalar', () => {
@@ -143,10 +169,32 @@ test('only the matched reader can contribute or consume a pending position, once
   assert.equal(decode(encode(target)).scroll, undefined);
 });
 
+test('a matching but unready reader cannot discard an anchor, or replay it after success or expiry', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const state = decode(encode(snapshot), scope);
+  const restored = [];
+  let ready = false;
+  const reader = { target, read: () => undefined, restore: value => { restored.push(value); return ready; } };
+  continuation.restoreContinuationScroll(state);
+  continuation.bindContinuationReader(reader)();
+  continuation.bindContinuationReader({ ...reader, target: { ...target, managerId: 'other' } })();
+  continuation.bindContinuationReader(reader);
+  ready = true;
+  continuation.retryContinuationScroll();
+  continuation.retryContinuationScroll();
+  continuation.bindContinuationReader(reader)();
+  assert.deepEqual(restored, [scroll, scroll, scroll]);
+  continuation.restoreContinuationScroll(state);
+  t.mock.timers.tick(continuation.CONTINUATION_TTL_MS);
+  continuation.bindContinuationReader(reader)();
+  assert.equal(restored.length, 3);
+  continuation.resetContinuationReader();
+});
+
 test('live reader restores the message offset, retires pagination and ignores a late local lease', async () => {
   const source = readFileSync(new URL('../entry/src/main/ets/models/ConversationTranscriptReading.ets', import.meta.url), 'utf8');
   const deps = { FrameCallback: class {}, Scroller: class {}, Tokens: { page: 12 }, ScrollAlign: { START: 1 },
-    LengthMetrics: { vp: x => x }, ...reading, bindContinuationReader: continuation.bindContinuationReader };
+    LengthMetrics: { vp: x => x }, ...reading, ...continuation };
   const Reader = new Function(...Object.keys(deps), stripTypeScriptTypes(source.replace(/^import .*$/gm, '')
     .replace(/^export /gm, '').replace(/@ObservedV2|@Trace /g, '')) + '\nreturn ConversationTranscriptReading;')(...Object.values(deps));
   const lease = Promise.withResolvers();
@@ -155,14 +203,17 @@ test('live reader restores the message offset, retires pagination and ignores a 
     captureView: () => ({ valid: () => true, read: () => lease.promise, write: async () => {} }),
     scope: () => 'hub-a::mgr-1', transcriptHistory: () => 'current' };
   const frames = [], calls = [];
-  const reader = new Reader({ model: () => model, active: () => true, mounted: () => true, lines: () => [{ readingId: scroll.id }],
+  let mounted = false;
+  const reader = new Reader({ model: () => model, active: () => true, mounted: () => mounted, lines: () => [{ readingId: scroll.id }],
     takeReturnAnchor() {}, resetReadingUI() {}, decisionTool() {}, searchHitId: () => '', feedKey: () => '', showWelcome: () => false,
     getUIContext: () => ({ postFrameCallback: frame => frames.push(frame) }) });
   reader.scroller.scrollToIndex = (...args) => calls.push(args);
   reader.scroller.getItemRect = () => ({ y: scroll.offset, height: 50 });
+  continuation.restoreContinuationScroll(decode(encode(snapshot), scope));
   reader.syncReading();
   reader.readingLoading = true;
-  continuation.restoreContinuationScroll(decode(encode(snapshot), scope));
+  mounted = true;
+  reader.syncReading();
   lease.resolve(JSON.stringify({ id: 'local', atEnd: false, offset: 0 }));
   await lease.promise;
   for (const frame of frames) frame.onFrame(0);
@@ -179,6 +230,36 @@ const mixed = [
   { utd: ' TEXT/PLAIN ', content: 'Read this' }, { utd: 'general.hyperlink', content: 'https://example.org/read' },
   { utd: 'IMAGE/PNG', uri: photo }, { utd: 'application/pdf', uri: pdf }
 ];
+
+test('astral title and body stay within code-point limits through the complete WAL round trip', () => {
+  const payload = flow.normalizeIncomingShare([{ title: '📝'.repeat(500), content: '📝'.repeat(12000) }]);
+  assert.equal(payload.title, '📝'.repeat(flow.MAX_SHARE_EXT_TITLE));
+  assert.equal(payload.text, '📝'.repeat(flow.MAX_SHARE_EXT_TEXT));
+  const handoff = flow.buildShareHandoffEnvelope(flow.createInitialShareExtensionState(payload), 'astral');
+  const raw = flow.serializeShareHandoffEnvelope(handoff);
+  assert.ok(raw.length <= 65536 && raw.isWellFormed());
+  assert.deepEqual(flow.parseShareHandoffEnvelope(raw), handoff);
+  assert.equal(flow.normalizeIncomingShare([{ content: 'ok\ud83d' }]).text, 'ok');
+});
+
+test('every incoming rejection path serializes only opaque markers, including unrecognized types and fallback text', () => {
+  const path = 'file:///data/storage/el2/base/files/private-note';
+  const payload = flow.normalizeIncomingShare([{ utd: 'unknown.type', uri: path }, { content: path },
+    { utd: 'general.hyperlink', content: path }, { uri: path }, { content: 'Review' }], path, { text: path });
+  assert.deepEqual(payload.rejectedUris, Array.from({ length: 6 }, (_, i) => `unsupported:${i}`));
+  assert.ok(!JSON.stringify(payload).includes('private-note'));
+  assert.equal(payload.text, 'Review');
+});
+
+test('SDK, legacy and MIME WebP all round trip as the SDK UTD', () => {
+  for (const utd of ['com.google.webp', 'general.webp', 'image/webp']) {
+    const file = { uri: photo.replace('.png', '.webp'), utd };
+    const [item] = flow.normalizeIncomingShare([file]).mediaItems;
+    assert.equal(item.isImage, true);
+    assert.equal(item.utd, 'com.google.webp');
+    assert.equal(share.buildMultiRecordShareBundle(false, 'Image', '', '', [file]).records[0].utd, 'com.google.webp');
+  }
+});
 
 test('typed mixed batch normalizes MIME aliases and collapses duplicate URI spellings', () => {
   const incoming = flow.normalizeIncomingShare([...mixed, { uri: photo.replace('page', '%70age') + '?preview=1' }]);
@@ -217,15 +298,150 @@ test('SQLite serializes competing writers and consumers; failed commit leaves th
   assert.deepEqual(await Promise.all([first, envelope('second')].map(e => store.stageShareHandoff(ctx, e))), [true, false]);
   assert.equal(JSON.parse(wal()).autoSend, false);
   assert.equal(JSON.parse(wal()).mode, 'draft');
-  for (const key of ['other', ' ', 'first ']) assert.equal(await store.consumePendingShareHandoff(ctx, key), undefined);
+  for (const key of ['other', ' ', 'first ']) assert.equal(await store.claimPendingShareHandoff(ctx, key), undefined);
+  const results = await Promise.all(Array.from({ length: 5 }, () => store.claimPendingShareHandoff(ctx, 'first')));
+  assert.deepEqual(results.filter(Boolean).map(c => c.envelope.token), ['first']);
+  const claim = results.find(Boolean);
+  assert.equal(await store.cancelShareHandoff(ctx, 'first'), 'retry');
   runtime.failKey = flow.SHARE_HANDOFF_CONSUMED_KEY;
-  assert.equal(await store.consumePendingShareHandoff(ctx, 'first'), undefined);
+  assert.equal(await claim.acknowledge(), false);
   assert.equal(JSON.parse(wal()).token, 'first');
   runtime.failKey = '';
-  const results = await Promise.all(Array.from({ length: 5 }, () => store.consumePendingShareHandoff(ctx, 'first')));
-  assert.deepEqual(results.filter(Boolean).map(e => e.token), ['first']);
+  assert.equal(await claim.acknowledge(), true);
+  assert.equal(await claim.acknowledge(), false);
+  assert.equal(await store.cancelShareHandoff(ctx, 'first'), 'delivered');
   assert.equal(wal(), '');
   assert.equal(await store.stageShareHandoff(ctx, first), false);
+});
+
+test('an unscoped handoff keeps the original destination across a release and hub change', async () => {
+  const review = envelope('pin-owner');
+  const owner = { profileId: 'hub-a', managerId: 'work', retryAt() {} };
+  assert.equal(await store.stageShareHandoff(ctx, review), true);
+  const first = await store.claimPendingShareHandoff(ctx, review.token, owner);
+  assert.equal(await first.release(), true);
+  const retry = await store.claimPendingShareHandoff(ctx, review.token, { ...owner, profileId: 'hub-b', managerId: 'other' });
+  assert.equal(retry.envelope.targetProfileId, owner.profileId);
+  assert.equal(retry.envelope.targetManagerId, owner.managerId);
+  assert.equal(await retry.acknowledge(), true);
+});
+
+test('a crashed reader can be replaced; neither its release nor its acknowledgement can finish the new claim', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const review = envelope('crash');
+  assert.equal(await store.stageShareHandoff(ctx, review), true);
+  const stale = await store.claimPendingShareHandoff(ctx, review.token);
+  const retryAt = [];
+  const busy = await store.claimPendingShareHandoff(ctx, review.token, { retryAt: deadline => retryAt.push(deadline) });
+  assert.equal(busy, undefined);
+  assert.deepEqual(retryAt, [stale.until]);
+  t.mock.timers.tick(stale.until - Date.now());
+  const next = await store.claimPendingShareHandoff(ctx, review.token);
+  assert.deepEqual(next.envelope, review);
+  assert.equal(await stale.release(), false);
+  assert.equal(await stale.acknowledge(), false);
+  assert.equal(await store.claimPendingShareHandoff(ctx, review.token), undefined);
+  assert.equal(await next.acknowledge(), true);
+});
+
+// Load the actual route and model methods without booting ArkUI or the rest of the app.
+function etsSection(file, start, end) {
+  const source = readFileSync(new URL(`../entry/src/main/ets/${file}.ets`, import.meta.url), 'utf8');
+  const from = source.indexOf(start);
+  const to = end ? source.indexOf(end, from) : source.length;
+  assert.ok(from >= 0 && to > from);
+  return source.slice(from, to).replace(/^export /gm, '');
+}
+
+test('failed target preparation and failed persistence both permit retry; only a durable save consumes the WAL', async () => {
+  const code = etsSection('models/ClientBootstrap', 'export class PendingContinuationDraft', 'export type WidgetTodoToggleResult') +
+    'class Client { ' + etsSection('models/ClientModel', '  receiveShareHandoff(', '  setPendingShareTodo(') + ' }' +
+    etsSection('pages/IndexRouteHelpers', 'export async function runIndexApplyShareHandoff');
+  const { Client, apply } = new Function('ChatDraft', 'ChatDraftStore', 'utf8Bytes', 'util', stripTypeScriptTypes(code) +
+    '\nreturn { Client, apply: runIndexApplyShareHandoff };')(ChatDraft, ChatDraftStore, Buffer.byteLength, { generateRandomUUID: () => crypto.randomUUID() });
+  const saved = Promise.withResolvers();
+  const records = new Map();
+  const localStore = {
+    revision: () => 0, accepts: () => true, get: async key => records.get(key),
+    async updateRecords() { throw new Error('disk full'); }
+  };
+  const model = Object.assign(new Client(), {
+    profile: { id: 'hub-a', manager: 'mgr-1' }, mainId: 'main', selected: { id: 'main', kind: 'conversation' },
+    pendingShareHandoffRevision: 0, draft: 'Earlier', section: 0, scope: () => 'hub-a', connectionGeneration: () => 1,
+    prepareShareHandoffTarget: async () => { throw new Error('temporarily offline'); },
+    local: localStore, target: () => 'main'
+  });
+  const host = { currentModel: () => model, closeDrawerOverlays() {}, clearStackAndSave() {} };
+  const review = { ...envelope('prepare'), targetProfileId: 'hub-a', targetManagerId: 'mgr-1', draftText: 'Review me' };
+  assert.equal(await store.stageShareHandoff(ctx, review), true);
+  const attempt = async () => {
+    const claim = await store.claimPendingShareHandoff(ctx, review.token);
+    assert.ok(claim);
+    assert.equal(model.receiveShareHandoff(claim), true);
+    await apply(host, model.consumePendingShareHandoff());
+  };
+  await attempt();
+  assert.equal(model.draft, 'Earlier');
+  assert.equal(JSON.parse(wal()).token, review.token);
+  model.prepareShareHandoffTarget = async () => true;
+  await attempt();
+  await new Promise(setImmediate);
+  assert.equal(model.error, 'cache_unavailable');
+  assert.equal(JSON.parse(wal()).token, review.token);
+  localStore.updateRecords = async (key, epoch, values, deletions, current) => {
+    await saved.promise;
+    assert.ok(current());
+    for (const [k, v] of values) records.set(k, v);
+  };
+  await attempt();
+  assert.equal(model.draft, 'Earlier\n\nReview me');
+  assert.equal(JSON.parse(wal()).token, review.token);
+  assert.equal(await store.claimPendingShareHandoff(ctx, review.token), undefined);
+  runtime.failKey = flow.SHARE_HANDOFF_CONSUMED_KEY;
+  saved.resolve();
+  await new Promise(setImmediate);
+  assert.equal(JSON.parse(records.get('draft:main')).text, model.draft);
+  assert.equal(JSON.parse(wal()).token, review.token);
+  // After a successful save and failed acknowledgement, a cleared composer must stay clear.
+  runtime.failKey = '';
+  model.draft = '';
+  records.delete('draft:main');
+  await attempt();
+  assert.equal(model.draft, '');
+  assert.equal(records.has('draft:main'), false);
+  assert.equal(wal(), '');
+  assert.equal(await store.stageShareHandoff(ctx, review), false);
+});
+
+test('failed launch withdrawal must be confirmed before the sheet can mint a new token', async () => {
+  const source = 'class Sheet { ' + etsSection('pages/ShareSheetPage', '  private async withdrawLaunch(',
+    '  private async handlePrimaryAction(') + ' }';
+  const launches = [];
+  let minted = 0;
+  const deps = { ...store, buildShareHandoffEnvelope: flow.buildShareHandoffEnvelope, tr: key => key,
+    util: { generateRandomUUID: () => `launch-${++minted}` } };
+  const Sheet = new Function(...Object.keys(deps), stripTypeScriptTypes(source) + '\nreturn Sheet;')(...Object.values(deps));
+  const sheet = Object.assign(new Sheet(), {
+    alive: true, draftInput: 'First', shareState: flow.createInitialShareExtensionState(flow.normalizeIncomingShare(mixed)),
+    terminateSession(ok) { assert.equal(ok, true); },
+    hostContext: { ...ctx, async startAbility(want) {
+      launches.push(want.parameters.personaShareHandoffToken);
+      if (launches.length === 1) {
+        runtime.failKey = flow.SHARE_HANDOFF_WAL_KEY;
+        throw new Error('launch failed');
+      }
+    } }
+  });
+  await sheet.openPersonaWithStagedHandoff();
+  sheet.draftInput = 'Edited';
+  await sheet.openPersonaWithStagedHandoff();
+  assert.equal(minted, 1);
+  assert.equal(JSON.parse(wal()).token, 'launch-1');
+  runtime.failKey = '';
+  await sheet.openPersonaWithStagedHandoff();
+  assert.deepEqual(launches, ['launch-1', 'launch-2']);
+  assert.equal(JSON.parse(wal()).draftText, 'Edited');
+  assert.equal(await store.cancelShareHandoff(ctx, 'launch-2'), 'withdrawn');
 });
 
 test('failed launches release their own slot but cannot cancel a newer review', async () => {
@@ -234,7 +450,9 @@ test('failed launches release their own slot but cannot cancel a newer review', 
   assert.equal(wal(), '');
   assert.equal(await store.stageShareHandoff(ctx, envelope('retry')), true);
   await store.cancelShareHandoff(ctx, 'launch');
-  assert.equal((await store.consumePendingShareHandoff(ctx, 'retry')).token, 'retry');
+  const retry = await store.claimPendingShareHandoff(ctx, 'retry');
+  assert.equal(retry.envelope.token, 'retry');
+  assert.equal(await retry.acknowledge(), true);
 });
 
 test('expired WAL and old consume markers are evicted, forged timestamps and unsafe arrays never stage', async () => {
@@ -243,7 +461,7 @@ test('expired WAL and old consume markers are evicted, forged timestamps and uns
   const put = db.prepare('INSERT OR REPLACE INTO widget_kv(k,v) VALUES (?, ?)');
   put.run(flow.SHARE_HANDOFF_WAL_KEY, JSON.stringify(expired));
   put.run(flow.SHARE_HANDOFF_CONSUMED_KEY, JSON.stringify([{ token: 'old', consumedAtMs: now - flow.SHARE_HANDOFF_CONSUMED_TTL_MS }]));
-  assert.equal(await store.consumePendingShareHandoff(ctx), undefined);
+  assert.equal(await store.claimPendingShareHandoff(ctx), undefined);
   assert.equal(wal(), '');
   assert.equal(db.prepare('SELECT v FROM widget_kv WHERE k=?').get(flow.SHARE_HANDOFF_CONSUMED_KEY).v, '[]');
   for (const change of [expired, { expiresAtMs: now + 86400000 }, { mediaUris: [pdf, pdf] }, { mediaUris: [photo, 'fd://7'] },
@@ -265,7 +483,7 @@ test('sandbox checks cover intermediate and leaf symlinks, oversize, foreign roo
   assert.equal(await store.stageShareHandoff(ctx, { ...file, mediaUris: [local.replace('/files/', '/preferences/')] }), false);
   assert.equal(await store.stageShareHandoff(ctx, file), true);
   runtime.link = ctx.filesDir + '/review';
-  assert.equal(await store.consumePendingShareHandoff(ctx, file.token), undefined);
+  assert.equal(await store.claimPendingShareHandoff(ctx, file.token), undefined);
   assert.equal(wal(), '');
   runtime.link = '';
 });
@@ -284,6 +502,35 @@ test('receiver catches synchronous SDK errors and closes every grant including t
   runtime.size = 128;
   runtime.system.getSharedData = async () => ({ getRecords: () => Array(17).fill(mixed[0]) });
   assert.equal((await ShareReceiver.readPayload(want)).hasContent, false);
+});
+
+test('mixed-case app authority and authority-free sandbox spellings denote a single file', () => {
+  const bundle = 'org.Example.App';
+  const qualified = local.replace(ctx.applicationInfo.name, bundle);
+  const bare = local.replace(ctx.applicationInfo.name, '');
+  for (const uri of [qualified, bare]) assert.ok(access.validHandoffFiles([uri], bundle, [ctx.filesDir]));
+  assert.equal(access.validHandoffFiles([qualified, bare], bundle, [ctx.filesDir]), false);
+});
+
+test('outgoing provider and sandbox descriptors share one budget before any SharedData is created', t => {
+  native.nativeHarmonyShare.resolveWindowId({ getHostContext: () => ctx, getWindowName: () => 'main' });
+  const created = t.mock.method(runtime.system, 'SharedData');
+  const closed = t.mock.method(runtime.files, 'closeSync');
+  const build = uris => native.buildMultiRecordSharedData(share.buildMultiRecordShareBundle(false, 'Review', '', '',
+    uris.map(uri => ({ uri, utd: 'general.file' })), ctx.applicationInfo.name));
+  runtime.size = access.MAX_SHARE_FILE_BYTES + 1;
+  assert.equal(native.buildFileSharedData('image/png', photo, 'Review'), undefined);
+  runtime.size = access.MAX_SHARE_FILE_BYTES;
+  assert.equal(build([photo, pdf, photo.replace('/1/', '/2/')]), undefined);
+  assert.equal(build([local, photo, pdf]), undefined);
+  assert.equal(closed.mock.callCount(), 6);
+  assert.equal(created.mock.callCount(), 0);
+  assert.equal(build([photo, local]).records.length, 2);
+  t.mock.method(runtime.files, 'statSync', () => { throw new Error('grant lost'); });
+  assert.equal(native.buildFileSharedData('image/png', photo, 'Review'), undefined);
+  assert.equal(closed.mock.callCount(), 8);
+  assert.equal(created.mock.callCount(), 1);
+  runtime.size = 128;
 });
 
 test('stale callbacks cannot invoke providers in the background or after resume; pending results are fenced', async () => {

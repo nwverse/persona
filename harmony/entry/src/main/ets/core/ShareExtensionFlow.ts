@@ -120,6 +120,14 @@ export interface ShareHandoffEnvelope {
   emails: string[];
 }
 
+/** A process-local handle. Only the envelope and lease identity live in the WAL. */
+export interface ShareHandoffClaim {
+  envelope: ShareHandoffEnvelope;
+  until: number;
+  acknowledge: () => Promise<boolean>;
+  release: () => Promise<boolean>;
+}
+
 export interface ConsumedHandoffToken {
   token: string;
   consumedAtMs: number;
@@ -143,8 +151,10 @@ function cleanBoundedText(raw: string, maxChars: number): string {
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
     .trim();
   if (!stripped) return '';
-  const chars = Array.from(stripped.slice(0, maxChars * 2));
-  return chars.length > maxChars ? chars.slice(0, maxChars).join('') : stripped;
+  // A full prefix of surrogate pairs can fill both budgets with more input still to come.
+  const bounded = stripped.length <= maxChars ? stripped :
+    Array.from(stripped.slice(0, maxChars * 2)).slice(0, maxChars).join('');
+  return bounded.replace(/[\ud800-\udbff]$/, '');
 }
 
 function cleanSingleLineId(raw: string): string {
@@ -369,7 +379,7 @@ export function extractUriFileName(uri: string): string {
 }
 
 const IMAGE_UTDS: readonly string[] = ['general.image', 'general.png', 'general.jpeg', 'general.heic',
-  'general.heif', 'general.webp', 'general.gif', 'general.tiff', 'com.microsoft.bmp'];
+  'general.heif', 'com.google.webp', 'general.gif', 'general.tiff', 'com.microsoft.bmp'];
 
 /** Normalize the SDK identifiers and the MIME aliases supplied by older senders. */
 export function normalizeShareUtd(raw: string): string {
@@ -377,6 +387,7 @@ export function normalizeShareUtd(raw: string): string {
   const type = raw.trim().toLowerCase();
   if (type === 'image/*') return 'general.image';
   if (type === 'image/jpg' || type === 'general.jpg') return 'general.jpeg';
+  if (type === 'image/webp' || type === 'general.webp') return 'com.google.webp';
   if (type === 'image/bmp') return 'com.microsoft.bmp';
   if (type === 'application/pdf' || type === 'general.pdf' || type === 'com.adobe.pdf') return 'com.adobe.pdf';
   if (type === 'general.text' || type === 'general.plain-text' || /^text\/plain(?:;\s*charset=utf-8)?$/.test(type)) return 'general.plain-text';
@@ -440,7 +451,7 @@ export function normalizeShareExtensionPayload(
   let scannedCount = 0;
 
   const recordRejectedUri = (raw: string): void => {
-    const clipped = cleanBoundedText(raw, MAX_SHARE_EXT_URI);
+    const clipped = providerOnly ? 'unsupported:' + String(rejectedUris.length) : cleanBoundedText(raw, MAX_SHARE_EXT_URI);
     if (clipped && !rejectedUris.includes(clipped) && rejectedUris.length < MAX_SHARE_EXT_RECORDS) {
       rejectedUris.push(clipped);
     }
@@ -454,8 +465,7 @@ export function normalizeShareExtensionPayload(
       return;
     }
     if (providerOnly && !isSharedProviderUri(trimmed)) {
-      // Record only an opaque rejection marker, never the sender's private path.
-      recordRejectedUri('unsupported:' + String(rejectedUris.length));
+      recordRejectedUri(trimmed);
       return;
     }
     if (isSafeSharedMediaUri(trimmed) && rawUtd !== 'general.hyperlink') {

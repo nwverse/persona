@@ -29,18 +29,34 @@ export function sandboxShareSize(uri: string, bundle: string, roots: string[]): 
 export const MAX_SHARE_FILE_BYTES: number = 32 * 1024 * 1024;
 export const MAX_SHARE_BATCH_BYTES: number = 64 * 1024 * 1024;
 
-export function validHandoffFiles(uris: string[], bundle: string, roots: string[]): boolean {
+// Outgoing SharedData is built synchronously. Inspect the granted descriptor, never a decoded path.
+function providerShareSize(uri: string): number {
+  try {
+    if (!canIUse('SystemCapability.FileManagement.File.FileIO')) return -1;
+    const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY | fileIo.OpenMode.NOFOLLOW);
+    try {
+      const stat = fileIo.statSync(file.fd);
+      return stat.isFile() ? stat.size : -1;
+    } finally {
+      fileIo.closeSync(file);
+    }
+  } catch (_) {
+    return -1;
+  }
+}
+
+export function validHandoffFiles(uris: string[], bundle: string, roots: string[], outgoing: boolean = false): boolean {
   if (uris.length > MAX_SHARE_EXT_MEDIA_URIS) return false;
   const seen = new Set<string>();
   let total = 0;
   for (const uri of uris) {
     const provider = isSharedProviderUri(uri);
-    const key = canonicalSharedMediaKey(uri).replace('file://' + bundle + '/', 'file:///');
+    const key = canonicalSharedMediaKey(uri).replace('file://' + bundle.toLowerCase() + '/', 'file:///');
     if (!key || seen.has(key)) return false;
     seen.add(key);
-    // Provider grants are opaque. Never reopen them as paths in the receiving process.
-    if (provider) continue;
-    const size = sandboxShareSize(uri, bundle, roots);
+    // Incoming grants were checked by the extension and may no longer be live here.
+    if (provider && !outgoing) continue;
+    const size = provider ? providerShareSize(uri) : sandboxShareSize(uri, bundle, roots);
     if (!Number.isSafeInteger(size) || size < 0 || size > MAX_SHARE_FILE_BYTES) return false;
     total += size;
     if (total > MAX_SHARE_BATCH_BYTES) return false;

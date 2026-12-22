@@ -84,7 +84,7 @@ const PERCENT_BYTES_RE: RegExp = /(?:%[0-9A-Fa-f]{2})+/g;
 const SHARE_AUTHORITY_AT_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@/i;
 const SHARE_FORBIDDEN_SYS_PATH_RE = /(?:^|\/)(?:etc|proc|sys|dev|root|system|vendor)(?:\/|$)|\/data\/(?:local|system)(?:\/|$)/i;
 const FILE_UTDS: readonly string[] = ['general.file', 'general.image', 'general.png', 'general.jpeg', 'general.gif',
-  'general.heic', 'general.heif', 'general.webp', 'general.tiff', 'com.microsoft.bmp', 'com.adobe.pdf', 'general.plain-text'];
+  'general.heic', 'general.heif', 'com.google.webp', 'general.tiff', 'com.microsoft.bmp', 'com.adobe.pdf', 'general.plain-text'];
 const SHARE_HTTP_URL_RE = /^https?:\/\/[a-z0-9.-]+(?::\d{1,5})?(?:[/?#][^\s]*)?$/i;
 const SHARE_DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
 const SHARE_PERSONA_URL_RE = /^persona:\/\/open(?:[/?#][^\s]*)?$/i;
@@ -284,6 +284,7 @@ export function sanitizeShareUtd(raw: string, fallback: string = ''): string {
   const type = (raw || fallback).trim().toLowerCase();
   if (type === 'image/*') return 'general.image';
   if (type === 'image/jpg' || type === 'general.jpg') return 'general.jpeg';
+  if (type === 'image/webp' || type === 'general.webp') return 'com.google.webp';
   if (type === 'image/bmp') return 'com.microsoft.bmp';
   if (type === 'general.pdf' || type === 'application/pdf') return 'com.adobe.pdf';
   if (type === 'general.text' || /^text\/plain(?:;\s*charset=utf-8)?$/.test(type)) return 'general.plain-text';

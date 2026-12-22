@@ -1,5 +1,5 @@
 import { UIContext, FrameCallback, LengthMetrics } from '@kit.ArkUI';
-import { bindContinuationReader } from '../core/ContinuationState';
+import { bindContinuationReader, retryContinuationScroll } from '../core/ContinuationState';
 import type { AgentReadingHeader } from './AgentReadingHeader';
 import { isQuestionAnswerUnread, questionEntryKey } from '../core/QuestionReads';
 import { NativeEnvironment } from '../platform/NativeEnvironment';
@@ -323,7 +323,11 @@ export class ConversationTranscriptReading {
   }
   syncReading(): void {
     const key = JSON.stringify([this.model.scope(), this.model.target()]);
-    if (!this.active || this.readingKey === key) return;
+    if (!this.active) return;
+    if (this.readingKey === key) {
+      if (this.mounted && this.releaseContinuation) retryContinuationScroll();
+      return;
+    }
     this.saveReading();
     this.manuallyReading = false; this.selectedReadingLine = ''; this.lastManualAnchor = undefined;
     if (this.resumeHistory) this.releaseHistoryRendering();

@@ -1,6 +1,6 @@
 /**
  * Pure-TS cross-device UI continuation state (`EntryAbility.onContinue` / `onWindowStageRestore`).
- * Strictly whitelists non-secret navigation state and drops any credentials, tokens, or URLs.
+ * Strictly whitelists non-secret navigation state and drops credentials, tokens and private paths.
  * Self-contained (zero relative imports) for Node test isolation.
  */
 
@@ -14,6 +14,7 @@ export const CONTINUATION_MAX_WORKBENCH_TAB: number = 2;
 
 // Reserve headroom for the other Want parameters, including JSON escaping.
 export const CONTINUATION_MAX_BYTES: number = 4096;
+export const CONTINUATION_MAX_CLOCK_SKEW_MS: number = 5000;
 export const CONTINUATION_TTL_MS: number = 5 * 60 * 1000;
 
 export interface ContinuationScope {
@@ -84,8 +85,9 @@ const ALLOWED_ROUTE_KINDS: readonly string[] = [
   'swarm'
 ];
 
+const PRIVATE_PATH = /\/(?:data\/(?:storage|app|user|data|service)|storage|private\/var|Users|home|sandbox)(?:\/|$)/i;
 const CONTINUATION_SENSITIVE_PATTERNS: readonly RegExp[] = [
-  /(?:file|fd|datashare|content):\/\/|\/(?:data\/(?:storage|app|user|data|service)|storage|private\/var|Users|home|sandbox)(?:\/|$)/i,
+  /(?:file|fd|datashare|content):\/\//i,
   /\b(?:credential[s]?|auth|session[-_]?id|database[-_]?url)["']?\s*[:=]\s*\S+/i,
   /\beyJ[\w-]+\.[\w-]+\.[\w-]+/,
   /\b[a-z][a-z0-9+.-]{0,31}:\/\/[^/\s]+@/i,
@@ -143,6 +145,8 @@ function decodePercentSafe(raw: string): string {
 }
 
 function matchesAnySensitivePattern(candidate: string): boolean {
+  // Only the path check exempts web links. Still scan the complete URL for credentials.
+  if (PRIVATE_PATH.test(candidate.replace(/\bhttps?:\/\/[a-z0-9.-]+(?::\d+)?\/[^\s<>"'`,;\uff0c\uff1b\uff1a\u3002]*/gi, ' '))) return true;
   for (let i = 0; i < CONTINUATION_SENSITIVE_PATTERNS.length; i++) {
     if (CONTINUATION_SENSITIVE_PATTERNS[i].test(candidate)) return true;
   }
@@ -251,10 +255,10 @@ export function buildContinuationState(input: ContinuationStateInput | Record<st
   const timestamp = rec['createdAtMs'];
   const created = timestamp === undefined ? now : timestamp;
   if (typeof created !== 'number' || !Number.isSafeInteger(created) || created <= 0 ||
-    created > now || now - created >= CONTINUATION_TTL_MS) return undefined;
+    created > now + CONTINUATION_MAX_CLOCK_SKEW_MS || now - created >= CONTINUATION_TTL_MS) return undefined;
   const deadline = rec['expiresAtMs'];
   const expires = deadline === undefined ? created + CONTINUATION_TTL_MS : deadline;
-  if (typeof expires !== 'number' || !Number.isSafeInteger(expires) || expires <= now ||
+  if (typeof expires !== 'number' || !Number.isSafeInteger(expires) || expires <= now || expires <= created ||
     expires > created + CONTINUATION_TTL_MS) return undefined;
   const demoMode = rec['demoMode'] === true;
   let profileScope = 'demo';
@@ -334,14 +338,17 @@ export function resetContinuationReader(): void {
   pendingTarget = undefined;
 }
 
+export function retryContinuationScroll(): void {
+  if (!pendingScroll || !pendingTarget) return;
+  if (Date.now() < pendingUntil &&
+    (!reader || !sameTarget(reader.target, pendingTarget) || !reader.restore(pendingScroll))) return;
+  pendingScroll = undefined;
+  pendingTarget = undefined;
+}
+
 export function bindContinuationReader(next: ContinuationReader): () => void {
   reader = next;
-  if (pendingScroll && pendingTarget && sameTarget(next.target, pendingTarget) && Date.now() < pendingUntil) {
-    const scroll = pendingScroll;
-    pendingScroll = undefined;
-    pendingTarget = undefined;
-    next.restore(scroll);
-  }
+  retryContinuationScroll();
   return (): void => { if (reader === next) reader = undefined; };
 }
 
@@ -350,11 +357,11 @@ export function restoreContinuationScroll(state?: ContinuationState): void {
   pendingScroll = undefined;
   pendingTarget = undefined;
   if (!state?.scroll || state.version !== CONTINUATION_STATE_VERSION || !isChat(state) || Date.now() >= state.expiresAtMs) return;
-  if (reader && sameTarget(reader.target, state) && reader.restore(state.scroll)) return;
   pendingScroll = state.scroll;
   pendingTarget = { profileScope: state.profileScope, managerId: state.managerId, demoMode: state.demoMode,
     machineId: state.machineId, sessionId: state.sessionId, routeKind: state.routeKind };
   pendingUntil = state.expiresAtMs;
+  retryContinuationScroll();
 }
 
 function utf8Bytes(text: string): number {

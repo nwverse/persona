@@ -23,7 +23,7 @@ import { Haptics } from '../platform/Haptics';
 import { tr, trError } from '../design/Strings';
 import { CONTINUATION_STATE_VERSION, decodeContinuationState, restoreContinuationScroll } from '../core/ContinuationState';
 import { formatSharedDraftText } from '../core/XiaoYiRoutes';
-import type { ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
+import type { ShareHandoffClaim, ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
 import { formatSharedMediaUrisSummary } from '../core/ShareExtensionFlow';
 import type { StarredSnapshot } from '../core/StarredMessages';
 import type { ExtensionUINavigationEffect } from '../models/ExtensionUI';
@@ -785,29 +785,49 @@ export interface IndexShareHandoffHost {
 
 export async function runIndexApplyShareHandoff(
   host: IndexShareHandoffHost,
-  handoff: ShareHandoffEnvelope
+  claim: ShareHandoffClaim
 ): Promise<void> {
-  if (!handoff || handoff.autoSend !== false || handoff.mode !== 'draft' || handoff.expiresAtMs <= Date.now()) return;
-  if (handoff.targetManagerId && !handoff.targetProfileId) return;
-  const initialOwner = host.currentModel();
-  if (handoff.targetProfileId) {
-    const switched = await initialOwner.prepareShareHandoffTarget(handoff.targetProfileId, handoff.targetManagerId).catch(() => false);
-    if (!switched) return;
+  const handoff = claim.envelope;
+  let transferred = false;
+  try {
+    if (handoff.autoSend !== false || handoff.mode !== 'draft' || claim.until <= Date.now()) return;
+    if (!handoff.targetProfileId) return;
+    const initialOwner = host.currentModel();
+    if (!await initialOwner.prepareShareHandoffTarget(
+      handoff.targetProfileId, handoff.targetManagerId).catch(() => false)) return;
+    const targetOwner = host.currentModel();
+    if (claim.until <= Date.now() || targetOwner !== initialOwner) return;
+    if (targetOwner.demo || targetOwner.profile.id !== handoff.targetProfileId) return;
+    if (targetOwner.profile.manager !== handoff.targetManagerId) return;
+    const stagedText = handoff.draftText ||
+      formatSharedDraftText(handoff.title, handoff.text, handoff.url) ||
+      formatSharedMediaUrisSummary(handoff.mediaUris);
+    if (!stagedText) return;
+    const result = await targetOwner.setPendingShareDraft(claim, stagedText);
+    if (result === 'delivered') {
+      transferred = await claim.acknowledge();
+      return;
+    }
+    if (result !== 'staged') return;
+    transferred = true;
+    if (host.currentModel() !== targetOwner || targetOwner.profile.id !== handoff.targetProfileId ||
+      targetOwner.profile.manager !== handoff.targetManagerId || targetOwner.demo) {
+      targetOwner.clearPendingShareDraft();
+      return;
+    }
+    host.closeDrawerOverlays();
+    await openShareDestination(host, targetOwner, handoff);
+  } catch (_) {
+    host.currentModel().error = transferred ? 'request_updated' : 'cache_unavailable';
+  } finally {
+    // Once staged, the model owns the claim until the matching chat saves the draft.
+    if (!transferred) await claim.release();
   }
-  if (handoff.expiresAtMs <= Date.now()) return;
-  const targetOwner = host.currentModel();
-  if (handoff.targetProfileId && (targetOwner.demo || targetOwner.profile.id !== handoff.targetProfileId)) return;
-  if (handoff.targetManagerId && (targetOwner.demo || targetOwner.profile.manager !== handoff.targetManagerId)) return;
+}
+
+async function openShareDestination(host: IndexShareHandoffHost, targetOwner: ClientModel, handoff: ShareHandoffEnvelope): Promise<void> {
   const scope = targetOwner.scope();
   const generation = targetOwner.connectionGeneration();
-  const profileScope = targetOwner.demo ? 'demo' : targetOwner.profile.id;
-  const currentManager = targetOwner.demo ? '' : targetOwner.profile.manager;
-  host.closeDrawerOverlays();
-  const stagedText = handoff.draftText ||
-    formatSharedDraftText(handoff.title, handoff.text, handoff.url) ||
-    formatSharedMediaUrisSummary(handoff.mediaUris);
-  if (!stagedText) return;
-  targetOwner.setPendingShareDraft(profileScope, handoff.targetMachineId, handoff.targetSessionId, stagedText, currentManager);
   if (handoff.targetMachineId && handoff.targetSessionId) {
     const targetProfile = handoff.targetProfileId || targetOwner.profile.id;
     const targetManager = handoff.targetManagerId || targetOwner.profile.manager;

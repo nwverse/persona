@@ -44,7 +44,7 @@ registerHooks({
    export const nativeReadAloud={async shutdown(){s.readAloudShutdowns=(s.readAloudShutdowns||0)+1;}};
    export const nativeHarmonyShare={suspend(){s.harmonyShareSuspended=(s.harmonyShareSuspended||0)+1;},resume(){s.harmonyShareResumed=(s.harmonyShareResumed||0)+1;},unregisterAll(){s.harmonyShareUnregistered=(s.harmonyShareUnregistered||0)+1;}};
    export const refreshWidgetFromModelNow=async()=>{s.widgetRefreshes=(s.widgetRefreshes||0)+1;};export const drainPendingWidgetTodoToggles=async()=>0;export const prunePendingWidgetTogglesForHub=async()=>{};
-   export const consumePendingShareHandoff=async()=>undefined;
+   export const claimPendingShareHandoff=async(...args)=>s.claimHandoff?.(...args);
    export const purgeShareHandoffsForHub=async()=>{};
    export const clipboardOfferWatcher={onBackground(){s.clipboardStops++;},async onForeground(){s.clipboardStarts++;}};
    export const documentScanBridge={cancelActive(){s.scanStops++;}};
@@ -322,6 +322,29 @@ test('a pairing link still routes to pairing and never enters the XiaoYi deep-li
  const ability = new EntryAbility();
  ability.onNewWant({ uri: 'persona://pair?host=example.com&code=123456' }, {});
  assert.equal(state.xiaoYiRoutes.length, 0);
+});
+
+test('a foreground reader waits for a crashed handoff lease, and backgrounding cancels the recheck', async t => {
+ reset();
+ t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+ t.after(() => { delete state.claimHandoff; });
+ const ability = new EntryAbility();
+ let attempts = 0;
+ state.claimHandoff = (_context, _token, reader) => {
+  attempts++;
+  reader.retryAt(Date.now() + 500);
+ };
+ ability.consumeShareHandoffOnResume();
+ await new Promise(setImmediate);
+ t.mock.timers.tick(499);
+ assert.equal(attempts, 1);
+ t.mock.timers.tick(1);
+ await new Promise(setImmediate);
+ assert.equal(attempts, 2);
+ ability.onBackground();
+ t.mock.timers.tick(1000);
+ assert.equal(attempts, 2);
+ assert.equal(ability.shareLeaseTimer, -1);
 });
 
 test('an incoming system share Want survives cold onCreate -> onForeground transition without being dropped', async () => {

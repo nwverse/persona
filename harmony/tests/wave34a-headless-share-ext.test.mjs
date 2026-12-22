@@ -100,6 +100,7 @@ registerHooks({
     return next(specifier, context);
   },
   load(url, context, next) {
+    if (url === 'w34a-kit:@kit.ArkTS') return { format: 'module', shortCircuit: true, source: 'export const util = { generateRandomUUID: () => crypto.randomUUID() };' };
     if (url === 'w34a-kit:@kit.AbilityKit') {
       return {
         format: 'module',
@@ -265,7 +266,7 @@ globalThis.LocalStorage = class LocalStorage {
 const flow = await import('../entry/src/main/ets/core/ShareExtensionFlow.ts');
 const { ShareExtensionPreFill } = await import('../entry/src/main/ets/platform/ShareExtensionPreFill.ets');
 const {
-  consumePendingShareHandoff,
+  claimPendingShareHandoff,
   loadShareTargetsFromLocalStore,
   purgeShareHandoffsForHub,
   stageShareHandoff
@@ -477,8 +478,8 @@ test('4. Cold WAL handoff envelope serialize/consume enforces strict idempotency
   const staged = await stageShareHandoff(ctx, env);
   assert.equal(staged, true);
 
-  // First consume succeeds
-  const first = await consumePendingShareHandoff(ctx, 'tok-wal-100');
+  const claim = await claimPendingShareHandoff(ctx, 'tok-wal-100');
+  const first = claim.envelope;
   assert.ok(first);
   assert.equal(first.token, 'tok-wal-100');
   assert.equal(first.mode, 'draft');
@@ -488,13 +489,14 @@ test('4. Cold WAL handoff envelope serialize/consume enforces strict idempotency
   assert.equal(first.todoDueDate, '2026-12-06');
   assert.equal(first.todoLocation, 'Studio');
 
-  // Second consume returns undefined (WAL cleared)
-  const second = await consumePendingShareHandoff(ctx, 'tok-wal-100');
+  assert.equal(await claim.acknowledge(), true);
+  // Acknowledged reviews cannot be reclaimed.
+  const second = await claimPendingShareHandoff(ctx, 'tok-wal-100');
   assert.equal(second, undefined);
 
   // Re-staging the same token is rejected by consumed-token ledger (no duplicate replay!)
   await stageShareHandoff(ctx, env);
-  const replay = await consumePendingShareHandoff(ctx, 'tok-wal-100');
+  const replay = await claimPendingShareHandoff(ctx, 'tok-wal-100');
   assert.equal(replay, undefined);
 
   // Expired envelope is rejected & cleaned up cleanly
@@ -573,7 +575,7 @@ test('6. Manifest, main_pages, EntryAbility, ClientModel, Index, ShareSheetPage,
   assert.match(sheetSrc, /terminateSelfWithResult|terminateSelf/);
 
   const entrySrc = readEts('entryability/EntryAbility.ets');
-  assert.match(entrySrc, /consumePendingShareHandoff\(/);
+  assert.match(entrySrc, /claimPendingShareHandoff\(/);
   assert.match(entrySrc, /extractShareHandoffTokenFromWant\(/);
   assert.match(entrySrc, /receiveShareHandoff\(/);
 
@@ -649,22 +651,23 @@ test('7. Review regressions: authority-@ / double-encoded traversal / host-file 
 
   // Purging hub-a preserves hub-b WAL envelope
   await purgeShareHandoffsForHub(ctx, 'hub-a', false);
-  const stillThere = await consumePendingShareHandoff(ctx, 'tok-hub-b');
+  const stillThere = await claimPendingShareHandoff(ctx, 'tok-hub-b');
   assert.ok(stillThere);
-  assert.equal(stillThere.targetProfileId, 'hub-b');
+  assert.equal(stillThere.envelope.targetProfileId, 'hub-b');
+  assert.equal(await stillThere.acknowledge(), true);
 
   // Re-stage with fresh token and purge hub-b -> envelope is immediately purged
   const envHubB2 = flow.buildShareHandoffEnvelope(stateHubB, 'tok-hub-b-2', Date.now());
   await stageShareHandoff(ctx, envHubB2);
   await purgeShareHandoffsForHub(ctx, 'hub-b', false);
-  assert.equal(await consumePendingShareHandoff(ctx, 'tok-hub-b-2'), undefined);
+  assert.equal(await claimPendingShareHandoff(ctx, 'tok-hub-b-2'), undefined);
 
   // Unscoped envelope purged when clearUnscoped=true (last Hub deleted)
   const unscopedState = flow.createInitialShareExtensionState(payload, flow.buildDefaultShareTargets());
   const unscopedEnv = flow.buildShareHandoffEnvelope(unscopedState, 'tok-unscoped', Date.now());
   await stageShareHandoff(ctx, unscopedEnv);
   await purgeShareHandoffsForHub(ctx, 'hub-b', true);
-  assert.equal(await consumePendingShareHandoff(ctx, 'tok-unscoped'), undefined);
+  assert.equal(await claimPendingShareHandoff(ctx, 'tok-unscoped'), undefined);
 
   // Findings 1, 2, 3, 5 structural guarantees in ClientModel, Index, EntryAbility, and ShareSheetPage
   const readEts = (rel) => readFileSync(resolve(etsRoot, rel), 'utf8');
@@ -674,17 +677,18 @@ test('7. Review regressions: authority-@ / double-encoded traversal / host-file 
   assert.match(clientSrc, /setPendingShareTodo\(/);
   assert.match(clientSrc, /flushPendingShareTodo\(/);
   assert.match(clientSrc, /prepareShareHandoffTarget\(/);
-  // Atomic application inside select() right after ChatDraftStore.read()
-  assert.match(clientSrc, /if \(this\.pendingShareDraft\)\s*\{[\s\S]*this\.pendingShareDraft = undefined;[\s\S]*continuationApplied = true;/);
+  // Both an already open chat and a newly loaded selection persist before acknowledgement.
+  assert.match(clientSrc, /const shareClaim = this\.applyPendingShareDraft\(\);\s*if \(shareClaim\) \{\s*await this\.persistShareDraft\(shareClaim\)/);
+  assert.match(clientSrc, /await new ChatDraftStore\(this\.local\)\.saveShare\(.*\);\s*if \(await claim\.acknowledge\(\)\)/);
   // forgetProfile clears share handoff state
   const connectionSrc = readEts('models/ClientConnectionController.ets');
   const forgetProfile = connectionSrc.match(/  async forgetProfile\([\s\S]*?\n  \}/)[0];
   assert.match(forgetProfile, /this\.host\.forgetShareTargets\(id\)[\s\S]*this\.host\.publishDirectory\(\)/);
   const forgetBlock = clientSrc.match(/  private forgetShareTargets\([\s\S]*?\n  \}/)[0];
   assert.match(forgetBlock, /this\.pendingShareHandoff = undefined/);
-  assert.match(forgetBlock, /this\.pendingShareDraft = undefined/);
+  assert.match(forgetBlock, /this\.clearPendingShareDraft\(\)/);
   assert.match(forgetBlock, /this\.pendingShareTodo = undefined/);
-  assert.match(forgetBlock, /this\.consumedShareHandoffTokens\.clear\(\)/);
+  assert.doesNotMatch(clientSrc, /consumedShareHandoffTokens/);
 
   const indexSrc = readEts('pages/Index.ets') + '\n' + readEts('pages/IndexRouteHelpers.ets');
   assert.match(indexSrc, /prepareShareHandoffTarget\(/);

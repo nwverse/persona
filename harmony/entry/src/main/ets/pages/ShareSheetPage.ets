@@ -58,6 +58,7 @@ struct ShareSheetPage {
   private alive: boolean = true;
   private preFillSeq: number = 0;
   private userEditedDraft: boolean = false;
+  private withdrawalToken: string = '';
   private lastProgrammaticDraft: string = '';
 
   aboutToAppear(): void {
@@ -291,12 +292,29 @@ struct ShareSheetPage {
     }
   }
 
+  private async withdrawLaunch(host: common.UIExtensionContext, token: string): Promise<boolean> {
+    const outcome = await cancelShareHandoff(host, token);
+    this.withdrawalToken = outcome === 'retry' ? token : '';
+    if (!this.alive) return false;
+    if (outcome === 'delivered') {
+      this.terminateSession(true);
+      return false;
+    }
+    if (outcome === 'retry') {
+      this.statusMessage = tr('share_ext_stage_failed');
+      this.statusIsWarning = true;
+      return false;
+    }
+    return true;
+  }
+
   private async openPersonaWithStagedHandoff(): Promise<void> {
     const host = this.hostContext;
     if (!host) {
       this.terminateSession(false);
       return;
     }
+    if (this.withdrawalToken && !await this.withdrawLaunch(host, this.withdrawalToken)) return;
     const token = util.generateRandomUUID().toLowerCase();
     const stateToStage: ShareExtensionState = {
       payload: this.shareState.payload,
@@ -319,7 +337,7 @@ struct ShareSheetPage {
     const envelope = buildShareHandoffEnvelope(stateToStage, token, Date.now());
     const staged = await stageShareHandoff(host, envelope);
     if (!this.alive) {
-      if (staged) await cancelShareHandoff(host, token);
+      if (staged) await this.withdrawLaunch(host, token);
       return;
     }
     if (!staged) {
@@ -340,8 +358,7 @@ struct ShareSheetPage {
         }
       });
     } catch (_) {
-      await cancelShareHandoff(host, token);
-      if (this.alive) {
+      if (await this.withdrawLaunch(host, token)) {
         this.statusMessage = tr('share_ext_stage_failed');
         this.statusIsWarning = true;
       }

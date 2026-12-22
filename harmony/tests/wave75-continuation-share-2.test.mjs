@@ -268,7 +268,7 @@ test('3. Runtime EntryAbility.onContinue and IndexRouteHelpers enforce isolation
             export const refreshWidgetFromModelNow=async()=>{}; export const cancelWorkSchedulerOnForget=async()=>{};
             export const nativeWorkScheduler={}; export const clipboardOfferWatcher={}; export const documentScanBridge={};
             export const nativeDesktopStatusBar={}; export const nativeFloatWindow={};
-            export const consumePendingShareHandoff=async()=>undefined; export const purgeShareHandoffsForHub=async()=>{};
+            export const claimPendingShareHandoff=async()=>undefined; export const purgeShareHandoffsForHub=async()=>{};
             export const nativeMeetingServices={};
           `
         };
@@ -442,14 +442,16 @@ test('3. Runtime EntryAbility.onContinue and IndexRouteHelpers enforce isolation
     ]);
 
     // 3e. runIndexApplyShareHandoff rejects autoSend:true and owner replacement during async prepare
+    const released = [];
+    const claim = envelope => ({ envelope, until: envelope.expiresAtMs, release: async () => released.push(envelope.token) });
     const autoSendHandoff = makeHost();
-    await runIndexApplyShareHandoff(autoSendHandoff.host, {
+    await runIndexApplyShareHandoff(autoSendHandoff.host, claim({
       version: 1, token: 't-auto', createdAtMs: 1, expiresAtMs: 9999999999999,
       mode: 'send', autoSend: true, targetProfileId: 'hub-a', targetManagerId: 'mgr-1',
       targetMachineId: '', targetSessionId: '', title: '', text: 'hello', url: '',
       mediaUris: [], ocrText: '', draftText: 'hello', todoTitle: '', todoDueDate: '',
       todoDueAt: '', todoLocation: '', urls: [], emails: []
-    });
+    }));
     assert.deepEqual(autoSendHandoff.events, []);
 
     const swappedEvents = [];
@@ -476,13 +478,14 @@ test('3. Runtime EntryAbility.onContinue and IndexRouteHelpers enforce isolation
       openRow: () => {},
       clearStackAndSave: () => {},
       pushChat: () => {}
-    }, {
+    }, claim({
       version: 1, token: 't-swap', createdAtMs: 1, expiresAtMs: 9999999999999,
       mode: 'draft', autoSend: false, targetProfileId: 'hub-a', targetManagerId: 'mgr-1',
       targetMachineId: '', targetSessionId: '', title: '', text: 'hello', url: '',
       mediaUris: [], ocrText: '', draftText: 'hello', todoTitle: '', todoDueDate: '',
       todoDueAt: '', todoLocation: '', urls: [], emails: []
-    });
+    }));
+    assert.deepEqual(released, ['t-auto', 't-swap']);
     assert.deepEqual(swappedEvents, []);
   } finally {
     hooks.deregister();
@@ -615,7 +618,7 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
       return next(specifier, context);
     },
     load(url, context, next) {
-      if (url === 'share-file-stub:local') return { format: 'module', shortCircuit: true, source: 'export const validHandoffFiles = () => false;' };
+      if (url === 'share-file-stub:local') return { format: 'module', shortCircuit: true, source: 'export const validHandoffFiles = (uris, bundle, roots, outgoing) => outgoing && uris.length === 1;' };
       if (url === 'w75-hs:@kit.ShareKit') {
         return {
           format: 'module',

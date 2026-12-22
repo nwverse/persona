@@ -11,7 +11,7 @@ import { buildMultiRecordShareBundle } from '../../../main/ets/core/HarmonyShare
 import type { ShareRecordInput } from '../../../main/ets/core/SharePayload';
 import { buildShareHandoffEnvelope, createInitialShareExtensionState, normalizeIncomingShare,
   normalizeShareExtensionPayload } from '../../../main/ets/core/ShareExtensionFlow';
-import { cancelShareHandoff, consumePendingShareHandoff, stageShareHandoff } from '../../../main/ets/platform/ShareHandoffStore';
+import { cancelShareHandoff, claimPendingShareHandoff, stageShareHandoff } from '../../../main/ets/platform/ShareHandoffStore';
 import { nativeTestContext } from './NativeContext';
 
 function saveFixture(path: string, bytes: ArrayBuffer): void {
@@ -57,11 +57,12 @@ export default function nativePreviewTests(): void {
         expect(payload.mediaUris.length).assertEqual(1);
         const envelope = buildShareHandoffEnvelope(createInitialShareExtensionState(payload), token);
         expect(await stageShareHandoff(context, envelope)).assertTrue();
-        const first = await consumePendingShareHandoff(context, token);
-        expect(first?.mediaUris[0]).assertEqual(uri);
-        expect(first?.mode).assertEqual('draft');
-        expect(first?.autoSend).assertEqual(false);
-        expect((await consumePendingShareHandoff(context, token)) === undefined).assertTrue();
+        const first = await claimPendingShareHandoff(context, token);
+        expect(first?.envelope.mediaUris[0]).assertEqual(uri);
+        expect(first?.envelope.mode).assertEqual('draft');
+        expect(first?.envelope.autoSend).assertEqual(false);
+        expect((await claimPendingShareHandoff(context, token)) === undefined).assertTrue();
+        expect(await first?.acknowledge()).assertTrue();
         expect(await stageShareHandoff(context, envelope)).assertEqual(false);
         expect(fileIo.accessSync(path)).assertTrue();
       } finally {
