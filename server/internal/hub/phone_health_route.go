@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -15,6 +16,23 @@ func isPhoneHealthTool(name string) bool {
 	return strings.HasPrefix(name, "phone_health_") ||
 		strings.HasPrefix(name, "phone_workouts_") ||
 		strings.HasPrefix(name, "phone_workout_")
+}
+
+// healthModuleDisabled reports whether phone health tools must be held off.
+// Strictly requires a live connected default manager that explicitly announces BOTH "modules" and "module.health".
+// Fail-closed before handshake, during disconnect/restart/switch, and on older managers without "modules".
+func (h *Hub) healthModuleDisabled() bool {
+	id := h.defaultOwner(context.Background())
+	for _, manager := range h.busRoster() {
+		if manager.ID != id {
+			continue
+		}
+		if !slices.Contains(manager.Features, managerModulesMarker) {
+			return true
+		}
+		return !slices.Contains(h.managerModuleFeatures(manager), "module.health")
+	}
+	return true
 }
 
 func isIPadOSName(osName string) bool {

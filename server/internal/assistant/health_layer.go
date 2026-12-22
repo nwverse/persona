@@ -46,6 +46,35 @@ func (s *Service) healthRoutes(catalogDir string) {
 // healthOn says whether the module is loaded.
 func (s *Service) healthOn() bool { return s.healthMod != nil }
 
+// errHealthDisabled is returned when a caller attempts to start or write to a Health conversation while the Health
+// module is disabled.
+var errHealthDisabled = errors.New("health module is disabled")
+
+// isHealthConversation reports whether (machine, sid) belongs to the Health space via live session, caller space, or
+// noted conversation space metadata.
+func (s *Service) isHealthConversation(ctx context.Context, machine, sid string) bool {
+	if sid == "" {
+		return false
+	}
+	if machine != "" {
+		if c, ok := s.session(ctx, machine, sid); ok {
+			return runSpace(c) == SpaceHealth
+		}
+	}
+	if space, known := s.selfSpace(ctx, sid); known && space == SpaceHealth {
+		return true
+	}
+	if noted, err := s.readNotedSpaces(ctx, []string{sid}); err == nil && noted[sid] == SpaceHealth {
+		return true
+	}
+	return false
+}
+
+// healthWriteDisabled reports whether writes/sends/resumes into (machine, sid) are blocked because the Health module is off.
+func (s *Service) healthWriteDisabled(ctx context.Context, machine, sid string) bool {
+	return !s.healthOn() && s.isHealthConversation(ctx, machine, sid)
+}
+
 // healthReminders runs the module's water reminders until ctx ends (none without the module).
 func (s *Service) healthReminders(ctx context.Context) {
 	if s.healthMod != nil {
@@ -90,8 +119,8 @@ func (s *Service) healthWorkoutReport(ctx context.Context, id, language string) 
 	return s.healthMod.WorkoutReport(ctx, id, language)
 }
 
-// withHealth removes the intake and items capabilities when svc has no Health layer (or, before construction,
-// when the build has no Health module), so the hub announces neither feature.
+// withHealth removes the health capabilities when svc has no Health layer (or, before construction,
+// when the build has no Health module), so the hub announces none of them.
 func withHealth(caps []string, svc *Service) []string {
 	on := healthhost.InBuild(moduleswitch.Set{})
 	if svc != nil {
@@ -101,7 +130,7 @@ func withHealth(caps []string, svc *Service) []string {
 		return caps
 	}
 	return slices.DeleteFunc(caps, func(c string) bool {
-		return c == assistantwire.CapabilityHealthIntake || c == assistantwire.CapabilityHealthItems || c == assistantwire.CapabilityHealthStrength
+		return c == assistantwire.CapabilityHealthTell || c == assistantwire.CapabilityHealthIntake || c == assistantwire.CapabilityHealthItems || c == assistantwire.CapabilityHealthStrength
 	})
 }
 

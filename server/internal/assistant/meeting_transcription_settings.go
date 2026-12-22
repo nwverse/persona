@@ -309,7 +309,9 @@ func (s *Service) transcriptionReadyLoop(ctx context.Context) {
 	c.mu.Unlock()
 	ticker := time.NewTicker(transcriptionReadyInterval)
 	defer ticker.Stop()
-	s.refreshTranscriptionReady(ctx)
+	if s.recordingOn() {
+		s.refreshTranscriptionReady(ctx)
+	}
 	s.dictationReadyNow(s.settings(ctx))
 	for {
 		select {
@@ -322,7 +324,9 @@ func (s *Service) transcriptionReadyLoop(ctx context.Context) {
 			c.mu.Unlock()
 		case <-wake:
 		}
-		s.refreshTranscriptionReady(ctx)
+		if s.recordingOn() {
+			s.refreshTranscriptionReady(ctx)
+		}
 		s.dictationReadyNow(s.settings(ctx))
 	}
 }
