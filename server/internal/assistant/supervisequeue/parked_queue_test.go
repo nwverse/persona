@@ -42,6 +42,37 @@ func TestIdleParkedRuntimeQueue(t *testing.T) {
 	}
 }
 
+// An entry whose delivery is unconfirmed is never sent again, so it never drains: relays must not wait behind it
+// (#38466).
+func TestIdleParkedRuntimeQueueSkipsUnconfirmedEntries(t *testing.T) {
+	yes := true
+	session := func(queued []string, relayed uint16, unconfirmed ...int) proto.Session {
+		return proto.Session{
+			Status: proto.StatusIdle, Queued: queued, QueuedRelayed: relayed,
+			Capabilities: &proto.SessionCapabilities{QueueSendNow: &yes},
+			Hierarchy:    &proto.SessionHierarchy{QueuedUnconfirmed: unconfirmed},
+		}
+	}
+	if IdleParkedRuntimeQueue(session([]string{"in doubt"}, 0, 0)) {
+		t.Fatal("only an unconfirmed entry: not parked")
+	}
+	if IdleParkedRuntimeQueue(session([]string{"in doubt", "relay a", "relay b"}, 2, 0)) {
+		t.Fatal("an unconfirmed entry and relayed ones: not parked")
+	}
+	if !IdleParkedRuntimeQueue(session([]string{"in doubt", "owner msg"}, 0, 0)) {
+		t.Fatal("a sendable entry besides the unconfirmed one: still parked")
+	}
+	if !IdleParkedRuntimeQueue(session([]string{"owner msg", "relay"}, 1, 1)) {
+		t.Fatal("an index among the relayed entries is not a runtime entry: still parked")
+	}
+	if IdleParkedRuntimeQueue(session([]string{"in doubt"}, 0, 0, 0)) {
+		t.Fatal("a repeated index counts once")
+	}
+	if !IdleParkedRuntimeQueue(session([]string{"owner msg"}, 0, -1, 5)) {
+		t.Fatal("out-of-range indexes are ignored")
+	}
+}
+
 func TestSelectForParkedRuntimeQueue(t *testing.T) {
 	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
 	type row struct {

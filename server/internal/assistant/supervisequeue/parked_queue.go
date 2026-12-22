@@ -8,11 +8,31 @@ import (
 
 // IdleParkedRuntimeQueue reports whether c has positively reported idle or done while still holding
 // non-relayed messages parked in its own runtime queue (for example, a runtime that advertises
-// QueueSendNow and has queued inputs waiting to drain).
+// QueueSendNow and has queued inputs waiting to drain). An entry whose delivery is unconfirmed
+// (QueuedUnconfirmed) is never sent again, so it never drains: it does not count (#38466).
 func IdleParkedRuntimeQueue(c proto.Session) bool {
 	return (c.Status == proto.StatusIdle || c.Status == proto.StatusDone) && !c.Starting &&
-		len(c.Queued) > int(c.QueuedRelayed) &&
+		parkedRuntimeEntries(c) > 0 &&
 		c.Capabilities != nil && c.Capabilities.QueueSendNow != nil && *c.Capabilities.QueueSendNow
+}
+
+// parkedRuntimeEntries counts c's own runtime queue entries (Queued before the relayed ones) that
+// can still drain: those not listed in QueuedUnconfirmed.
+func parkedRuntimeEntries(c proto.Session) int {
+	n := len(c.Queued) - int(c.QueuedRelayed)
+	if n <= 0 {
+		return 0
+	}
+	if c.Hierarchy == nil {
+		return n
+	}
+	inDoubt := map[int]bool{}
+	for _, i := range c.Hierarchy.QueuedUnconfirmed {
+		if i >= 0 && i < n {
+			inDoubt[i] = true
+		}
+	}
+	return n - len(inDoubt)
 }
 
 // SelectForParkedRuntimeQueue chooses whether an already-picked index may proceed against
