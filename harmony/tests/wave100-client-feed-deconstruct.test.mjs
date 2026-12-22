@@ -1245,6 +1245,72 @@ test('Wave 100: withdrawal arriving during draft loading replays once on load co
   assert.equal(client.draft, 'recover after load');
 });
 
+test('Wave 100: late draftLoading rollback before commit and multiple deferred withdrawals replay on flush', async () => {
+  // 1. Late draftLoading toggle right before commitAdmit rolls back and defers image restore for flush.
+  {
+    const client = queueClient();
+    const scope = client.scope();
+    const target = client.target();
+    await client.messaging.restoreOwnSendsForScope(scope, staged => {
+      staged.noteSend(target, 'late-img', '', 1, ['image/png\nLATEIMG'], '', 10);
+      return { publish: () => client.messaging.ownSends.noteSend(target, 'late-img', '', 1, ['image/png\nLATEIMG'], '', 10) };
+    });
+    const putStarted = Promise.withResolvers();
+    const releasePut = Promise.withResolvers();
+    const origPut = client.local.put.bind(client.local);
+    let held = false;
+    client.local.put = async (key, value, epoch) => {
+      if (!held && key === 'own-sends:' + scope) {
+        held = true;
+        putStarted.resolve();
+        await releasePut.promise;
+      }
+      return origPut(key, value, epoch);
+    };
+    client.messaging.scheduleWithdrawnRestore(scope, target, [{ client_msg_id: 'late-img', withdrawn: true }], ['late-img']);
+    await putStarted.promise;
+    client.draftLoading = true;
+    releasePut.resolve();
+    await client.messaging.restoreOwnSendsForScope(scope);
+    assert.deepEqual(client.withdrawnRestoreImages, []);
+    assert.equal(client.messaging.ownSends.hasHandled(target, 'late-img'), false);
+    client.draftLoading = false;
+    client.messaging.flushDeferredWithdrawnRestore();
+    await client.messaging.restoreOwnSendsForScope(scope);
+    assert.deepEqual(client.withdrawnRestoreImages, ['image/png\nLATEIMG']);
+    assert.equal(client.withdrawnNoticeId, 'late-img');
+  }
+
+  // 2. Two disjoint non-cumulative withdrawals during draftLoading are both preserved and replayed on a single flush.
+  {
+    const client = queueClient();
+    const scope = client.scope();
+    const target = client.target();
+    await client.messaging.restoreOwnSendsForScope(scope, staged => {
+      staged.noteSend(target, 'w-1', 'first withdrawn', 0, [], '', 10);
+      staged.noteSend(target, 'w-2', 'second withdrawn', 0, [], '', 20);
+      return {
+        publish: () => {
+          client.messaging.ownSends.noteSend(target, 'w-1', 'first withdrawn', 0, [], '', 10);
+          client.messaging.ownSends.noteSend(target, 'w-2', 'second withdrawn', 0, [], '', 20);
+        }
+      };
+    });
+    client.draft = '';
+    client.draftRevision = '';
+    client.draftLoading = true;
+    client.messaging.scheduleWithdrawnRestore(scope, target, [{ client_msg_id: 'w-1', withdrawn: true }], ['w-1']);
+    client.messaging.scheduleWithdrawnRestore(scope, target, [{ client_msg_id: 'w-2', withdrawn: true }], ['w-2']);
+    client.draftLoading = false;
+    client.messaging.flushDeferredWithdrawnRestore();
+    await client.messaging.restoreOwnSendsForScope(scope);
+    assert.equal(client.messaging.ownSends.hasHandled(target, 'w-1'), true);
+    assert.equal(client.messaging.ownSends.hasHandled(target, 'w-2'), true);
+    assert.ok(client.draft.includes('first withdrawn'));
+    assert.ok(client.draft.includes('second withdrawn'));
+  }
+});
+
 test('Wave 100: capped pending history still searches older pages before reporting error', async () => {
   for (const matchOlder of [true, false]) {
     let pendingPages = 0;

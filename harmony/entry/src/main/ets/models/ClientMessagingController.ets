@@ -69,6 +69,7 @@ interface OwnSendsCommitPlan {
   extraValues?: Map<string, string>;
   expected?: Map<string, string>;
   commitAdmit?: () => boolean;
+  onLoadingRollback?: () => void;
 }
 
 interface DeferredWithdrawnRestore {
@@ -89,7 +90,7 @@ export class ClientMessagingController {
   private drainingRepository: HubRepository | undefined;
   private offlineOperation: number = 0;
   private readonly stagingDrafts: Set<string> = new Set<string>();
-  private deferredWithdrawnRestore: DeferredWithdrawnRestore | undefined;
+  private deferredWithdrawnRestores: DeferredWithdrawnRestore[] = [];
 
   constructor(model: ClientModel, host: ClientMessagingHost) {
     this.model = model;
@@ -922,13 +923,24 @@ export class ClientMessagingController {
       const commit = await prepare(staged, local, current);
       if (!commit || !current()) return;
       const admitCommit = (): boolean => current() && (!commit.commitAdmit || commit.commitAdmit());
-      if (!admitCommit()) return;
+      if (!admitCommit()) {
+        if (commit.onLoadingRollback) commit.onLoadingRollback();
+        return;
+      }
       const serialized = staged.exportJson();
       if (commit.extraValues && commit.extraValues.size > 0) {
         const values = new Map<string, string>();
         values.set(key, serialized);
         commit.extraValues.forEach((value: string, recordKey: string): void => { values.set(recordKey, value); });
-        await local.updateRecords(key, epoch, values, [], admitCommit, commit.expected);
+        try {
+          await local.updateRecords(key, epoch, values, [], admitCommit, commit.expected);
+        } catch (error) {
+          if (commit.onLoadingRollback && this.model.draftLoading) {
+            commit.onLoadingRollback();
+            return;
+          }
+          throw error as Error;
+        }
       } else {
         await local.put(key, serialized, epoch);
       }
@@ -941,13 +953,23 @@ export class ClientMessagingController {
     await lane.tail;
   }
 
+  private enqueueDeferredWithdrawnRestore(scope: string, target: string, rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): void {
+    const kept = this.deferredWithdrawnRestores.filter((entry: DeferredWithdrawnRestore): boolean =>
+      entry.scope === scope && entry.target === target);
+    kept.push({ scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() });
+    this.deferredWithdrawnRestores = kept.length > 16 ? kept.slice(kept.length - 16) : kept;
+  }
+
   flushDeferredWithdrawnRestore(): void {
-    const pending = this.deferredWithdrawnRestore;
-    if (!pending) return;
-    if (this.model.draftLoading) return;
-    this.deferredWithdrawnRestore = undefined;
-    if (pending.scope !== this.model.scope() || pending.target !== this.model.target()) return;
-    this.scheduleWithdrawnRestore(pending.scope, pending.target, pending.rawItems, pending.withdrawnIds);
+    if (!this.deferredWithdrawnRestores.length || this.model.draftLoading) return;
+    const queued = this.deferredWithdrawnRestores;
+    this.deferredWithdrawnRestores = [];
+    const scope = this.model.scope(), target = this.model.target();
+    for (let i = 0; i < queued.length; i++) {
+      const entry = queued[i];
+      if (entry.scope !== scope || entry.target !== target) continue;
+      this.scheduleWithdrawnRestore(entry.scope, entry.target, entry.rawItems, entry.withdrawnIds);
+    }
   }
 
   private agentLabelForWithdrawn(): string {
@@ -977,7 +999,7 @@ export class ClientMessagingController {
 
   scheduleWithdrawnRestore(scope: string, target: string, rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): void {
     if (this.model.draftLoading && scope === this.model.scope() && target === this.model.target()) {
-      this.deferredWithdrawnRestore = { scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() };
+      this.enqueueDeferredWithdrawnRestore(scope, target, rawItems, withdrawnIds);
       return;
     }
     void this.restoreOwnSendsForScope(scope, (staged: OwnSendsBook, local: LocalStore, current: () => boolean): Promise<OwnSendsCommitPlan | undefined> =>
@@ -988,7 +1010,7 @@ export class ClientMessagingController {
     rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): Promise<OwnSendsCommitPlan | undefined> {
     if (target !== this.model.target()) return undefined;
     if (this.model.draftLoading) {
-      this.deferredWithdrawnRestore = { scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() };
+      this.enqueueDeferredWithdrawnRestore(scope, target, rawItems, withdrawnIds);
       return undefined;
     }
     const pending: WithdrawnPendingRef[] = this.localMessages
@@ -1004,7 +1026,7 @@ export class ClientMessagingController {
     );
     if (target !== this.model.target() || !plan.handledIds.length) return undefined;
     if (this.model.draftLoading) {
-      this.deferredWithdrawnRestore = { scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() };
+      this.enqueueDeferredWithdrawnRestore(scope, target, rawItems, withdrawnIds);
       return undefined;
     }
     staged.commitRestoreClaim(target, plan.handledIds);
@@ -1020,7 +1042,7 @@ export class ClientMessagingController {
     const prevDraftRaw = await local.get(draftKey);
     if (!current() || target !== this.model.target()) return undefined;
     if (this.model.draftLoading) {
-      this.deferredWithdrawnRestore = { scope, target, rawItems: rawItems.slice(), withdrawnIds: withdrawnIds.slice() };
+      this.enqueueDeferredWithdrawnRestore(scope, target, rawItems, withdrawnIds);
       return undefined;
     }
     const baseText = this.model.draft;
@@ -1044,6 +1066,13 @@ export class ClientMessagingController {
       expected,
       commitAdmit: hasMemoryImages
         ? (): boolean => target === this.model.target() && !this.model.draftLoading
+        : undefined,
+      onLoadingRollback: hasMemoryImages
+        ? (): void => {
+          if (this.model.draftLoading && scope === this.model.scope() && target === this.model.target()) {
+            this.enqueueDeferredWithdrawnRestore(scope, target, rawItems, withdrawnIds);
+          }
+        }
         : undefined,
       publish: (): void => {
         this.ownSends.commitRestoreClaim(target, plan.handledIds);
