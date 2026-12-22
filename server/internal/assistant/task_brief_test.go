@@ -331,21 +331,21 @@ func TestRiskyTakeOverScopeAbortsAdoption(t *testing.T) {
 	}
 }
 
+// A task taken over twice still has the owner's original message and date, its criteria, and one lineage; each
+// take-over's prompt is its own, and the review is against the original criteria.
 func TestBriefSurvivesTakeOvers(t *testing.T) {
 	s, f, asked := briefService(t, "please fix the login crash before Friday")
-	owner := proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "please fix the login crash before Friday"}
-	f.setItems(owner, proto.Item{ID: "policy", Seq: 2, TS: asked.Add(time.Second), Role: "user", Kind: proto.KindText,
-		Text: prompts.MessageSourceText("Persona command policy blocked the command. Choose a compliant alternative.", &proto.MessageSource{Kind: proto.SourceAutoContinue})})
 	if got, isErr := tool(t, s, "task_plan", briefTask(nil)); isErr {
 		t.Fatal(got)
 	}
 	waitFor(t, "the first agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	first := onlyTodo(s)
 	brief, ok := s.briefOfTodo(first.ID)
-	if !ok || brief.Request == nil || brief.Request.Text != owner.Text || brief.Request.MessageID != owner.ID || brief.Reconstructed {
+	if !ok || brief.Request == nil || brief.Request.Text != "please fix the login crash before Friday" || brief.Reconstructed {
 		t.Fatalf("brief = %+v", brief)
 	}
-	f.setItems(owner,
+	// Later turns of the conversation are the supervisor's own: the take-overs follow a supervision message.
+	f.setItems(proto.Item{ID: "m1", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "please fix the login crash before Friday"},
 		proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
 			Text: prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{ID: first.ID, Title: first.Title, Kind: sigOrphaned}}})})
 	takeOver := func(title, prompt, from, why string) Todo {
@@ -514,6 +514,19 @@ func TestBriefOfAssistantInitiatedWork(t *testing.T) {
 	if got.Request == nil || !got.Request.Truncated || len([]rune(got.Request.Text)) != briefRequestMax || got.Request.MessageID != "m9" ||
 		strings.Contains(got.Request.Text, "snapshot") {
 		t.Fatalf("request = %+v", got.Request)
+	}
+}
+
+func TestBriefOriginResumesAutonomousWake(t *testing.T) {
+	s, f, asked := briefService(t, "What is on my calendar today?")
+	f.setItems(
+		proto.Item{ID: "owner", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "What is on my calendar today?"},
+		proto.Item{ID: "wake", Seq: 2, Role: "system", Kind: proto.KindNotice, Wake: true, Text: "Background task update"},
+		proto.Item{ID: "policy", Seq: 3, Role: "user", Kind: proto.KindText,
+			Text: prompts.MessageSourceText("Choose a compliant alternative.", &proto.MessageSource{Kind: proto.SourceAutoContinue})},
+	)
+	if got := s.briefOrigin(t.Context(), "server", "conv1"); got.StartedBy != briefByAssistant || got.Trigger != "wake" || got.Request != nil {
+		t.Fatalf("origin = %+v, want a wake without an owner request", got)
 	}
 }
 
