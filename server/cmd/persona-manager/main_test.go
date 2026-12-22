@@ -43,7 +43,7 @@ var controlPlaneRoots = []string{
 func TestPersonaManagerDoesNotLinkTheNodeAgentExecRoot(t *testing.T) {
 	for _, target := range depguard.Platforms {
 		goos, goarch, _ := strings.Cut(target, "/")
-		deps := depguard.PatternDeps(t, controlPlaneRoots, goos, goarch)
+		deps := depguard.PatternDeps(t, ".", controlPlaneRoots, goos, goarch)
 		var linksSharedDesc bool
 		for _, dep := range deps {
 			if depguard.ManagerForbiddenDeviceDep(dep) {

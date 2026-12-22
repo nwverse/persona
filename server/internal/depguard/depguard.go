@@ -5,8 +5,6 @@ package depguard
 import (
 	"os"
 	"os/exec"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -105,21 +103,16 @@ func Deps(t *testing.T, dir, goos, goarch string) []string {
 }
 
 // PatternDeps are the module's packages the packages matching patterns link on goos/goarch, relative to the module.
-// The patterns are module-relative import path patterns ("internal/assistant/..."); go list runs from the module root
-// so callers guard whole package trees without depending on their own working directory. It skips the test without a
-// go tool.
-func PatternDeps(t *testing.T, patterns []string, goos, goarch string) []string {
+// The patterns are module-relative import path patterns ("internal/assistant/..."), expanded to module import paths so
+// go list resolves them from dir inside the module; it does not derive a directory from source paths, which are
+// module-relative under -trimpath. It skips the test without a go tool.
+func PatternDeps(t *testing.T, dir string, patterns []string, goos, goarch string) []string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("depguard: cannot locate the module root")
-	}
-	root := filepath.Dir(filepath.Dir(filepath.Dir(file)))
 	full := make([]string, len(patterns))
 	for i, pattern := range patterns {
 		full[i] = Module + pattern
 	}
-	return listDeps(t, root, full, goos, goarch)
+	return listDeps(t, dir, full, goos, goarch)
 }
 
 func listDeps(t *testing.T, dir string, patterns []string, goos, goarch string) []string {
