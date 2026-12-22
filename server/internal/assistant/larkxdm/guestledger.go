@@ -8,9 +8,13 @@ import (
 	"context"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/meetingsessionwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// Channel is the visitor-DM channel contribution id, shared with the extension-manager port.
+const Channel = guestdm.Channel
 
 // GuestLedger is the narrow guest-record surface the DM component needs; the assistant root adapts its
 // meetingsession service to it.
@@ -21,18 +25,17 @@ type GuestLedger interface {
 }
 
 // RegisterGuest records an isolated private-DM visitor before the node discovers its tools. An empty tool list gets
-// the single reply tool; it returns the normalized tools so the caller starts the runtime with the same list.
-func RegisterGuest(ctx context.Context, ledger GuestLedger, machine, id, key string, tools []string) ([]string, error) {
+// the single reply tool.
+func RegisterGuest(ctx context.Context, ledger GuestLedger, machine, id, key string, tools []string) error {
 	if len(tools) == 0 {
 		tools = []string{ReplyTool}
 	}
-	err := ledger.PutGuest(ctx, id, meetingsessionwire.GuestRecord{
+	return ledger.PutGuest(ctx, id, meetingsessionwire.GuestRecord{
 		MachineID: wireids.MachineID(machine),
 		Tools:     slices.Clone(tools),
 		Kind:      meetingsessionwire.GuestKindLarkXDM,
 		LarkxDM:   key,
 	})
-	return tools, err
 }
 
 // GuestKey returns the visitor sender/chat key for a session recorded as a larkx DM guest.

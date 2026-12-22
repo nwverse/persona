@@ -30,15 +30,14 @@ func (f *fakeGuestLedger) GuestRecord(_ context.Context, _ string) (meetingsessi
 
 func TestRegisterGuestDefaultsReplyToolAndRecordsKey(t *testing.T) {
 	l := &fakeGuestLedger{}
-	tools, err := RegisterGuest(context.Background(), l, "mac", "sid", "u/oc", nil)
-	if err != nil {
+	if err := RegisterGuest(context.Background(), l, "mac", "sid", "u/oc", nil); err != nil {
 		t.Fatal(err)
-	}
-	if len(tools) != 1 || tools[0] != ReplyTool {
-		t.Fatalf("normalized tools=%v want [%s]", tools, ReplyTool)
 	}
 	if l.putID != "sid" || l.put.Kind != meetingsessionwire.GuestKindLarkXDM || l.put.LarkxDM != "u/oc" {
 		t.Fatalf("recorded wrong: id=%s rec=%+v", l.putID, l.put)
+	}
+	if len(l.put.Tools) != 1 || l.put.Tools[0] != ReplyTool {
+		t.Fatalf("tools=%v want [%s]", l.put.Tools, ReplyTool)
 	}
 	if l.put.MachineID != "mac" {
 		t.Fatalf("machine=%q want mac", l.put.MachineID)
@@ -47,9 +46,8 @@ func TestRegisterGuestDefaultsReplyToolAndRecordsKey(t *testing.T) {
 
 func TestRegisterGuestKeepsGivenTools(t *testing.T) {
 	l := &fakeGuestLedger{}
-	tools, err := RegisterGuest(context.Background(), l, "mac", "sid", "k", []string{"read", "write"})
-	if err != nil || len(tools) != 2 {
-		t.Fatalf("tools=%v err=%v", tools, err)
+	if err := RegisterGuest(context.Background(), l, "mac", "sid", "k", []string{"read", "write"}); err != nil {
+		t.Fatal(err)
 	}
 	if len(l.put.Tools) != 2 || l.put.Tools[0] != "read" {
 		t.Fatalf("recorded tools=%v", l.put.Tools)
