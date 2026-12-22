@@ -64,6 +64,12 @@ class OwnSendsLane {
   constructor(pairing: number) { this.pairing = pairing; }
 }
 
+interface OwnSendsCommitPlan {
+  publish: () => void;
+  extraValues?: Map<string, string>;
+  expected?: Map<string, string>;
+}
+
 export class ClientMessagingController {
   private readonly model: ClientModel;
   private readonly host: ClientMessagingHost;
@@ -75,7 +81,6 @@ export class ClientMessagingController {
   private drainingRepository: HubRepository | undefined;
   private offlineOperation: number = 0;
   private readonly stagingDrafts: Set<string> = new Set<string>();
-  private readonly appliedPendingRestores: Set<string> = new Set<string>();
 
   constructor(model: ClientModel, host: ClientMessagingHost) {
     this.model = model;
@@ -441,11 +446,11 @@ export class ClientMessagingController {
         ClientMessagingController.withdrawnStandInNotes()
       );
       if (!owns()) throw new Error('request_updated');
-      await this.restoreOwnSendsForScope(scope, (staged: OwnSendsBook): (() => void) | undefined => {
+      await this.restoreOwnSendsForScope(scope, (staged: OwnSendsBook): OwnSendsCommitPlan | undefined => {
         if (!current() || !paired() || !draftCurrent() || (admit && !admit())) return undefined;
         const note = (book: OwnSendsBook): void => book.noteSend(target, entry.id, ownSendText, images.length, ownImageData, context, entry.at);
         note(staged);
-        return (): void => note(this.ownSends);
+        return { publish: (): void => note(this.ownSends) };
       });
       if (!current() || !paired() || !draftCurrent() || (admit && !admit()) || this.model.decisionBlocksMessage() ||
         !this.model.canSend()) throw new Error('request_updated');
@@ -880,7 +885,7 @@ export class ClientMessagingController {
 
   // Hydration, noteSend and withdrawal claims are one read/modify/write sequence per pairing.
   private async restoreOwnSendsForScope(scope: string,
-    prepare?: (staged: OwnSendsBook) => (() => void) | undefined): Promise<void> {
+    prepare?: (staged: OwnSendsBook, local: LocalStore, current: () => boolean) => Promise<OwnSendsCommitPlan | undefined> | OwnSendsCommitPlan | undefined): Promise<void> {
     if (!scope || this.model.scope() !== scope) return;
     const local = this.local, generation = this.model.connectionGeneration(), key = 'own-sends:' + scope;
     const lane = this.laneFor(local, scope, this.model.pairingRevision());
@@ -899,75 +904,30 @@ export class ClientMessagingController {
         this.ownSendsLane = lane;
         this.ownSendsVersion = lane.version;
       }
-      if (!prepare) {
-        const activeTarget = this.model.target();
-        if (activeTarget && this.ownSends.peekPendingRestore(activeTarget)) {
-          this.applyPendingWithdrawnRestore(scope, activeTarget);
-        }
-        return;
-      }
+      if (!prepare) return;
       // Stage only the durable projection. The live book also holds memory-only images,
       // which must survive both a rejected write and unrelated successful claims.
       const staged = new OwnSendsBook(), snapshot = this.ownSends.exportJson();
       staged.adoptJson(snapshot);
       if (staged.exportJson() !== snapshot) throw new Error('cache_unavailable');
-      const publish = prepare(staged);
-      if (!publish || !current()) return;
-      await local.put(key, staged.exportJson(), epoch);
+      const commit = await prepare(staged, local, current);
+      if (!commit || !current()) return;
+      const serialized = staged.exportJson();
+      if (commit.extraValues && commit.extraValues.size > 0) {
+        const values = new Map<string, string>();
+        values.set(key, serialized);
+        commit.extraValues.forEach((value: string, recordKey: string): void => { values.set(recordKey, value); });
+        await local.updateRecords(key, epoch, values, [], current, commit.expected);
+      } else {
+        await local.put(key, serialized, epoch);
+      }
       lane.version++;
       if (!current() || this.ownSendsLane !== lane) return;
-      publish();
+      commit.publish();
       this.ownSendsVersion = lane.version;
     });
     lane.tail = task.catch(failed);
     await lane.tail;
-  }
-
-  clearAppliedPendingRestores(): void {
-    this.appliedPendingRestores.clear();
-  }
-
-  async replayPendingWithdrawnRestore(scope: string, target: string): Promise<void> {
-    if (!scope || !target || this.model.scope() !== scope) return;
-    await this.restoreOwnSendsForScope(scope);
-    this.applyPendingWithdrawnRestore(scope, target);
-  }
-
-  private applyPendingWithdrawnRestore(scope: string, target: string): void {
-    if (!scope || !target || this.model.scope() !== scope || target !== this.model.target() || this.model.draftLoading) return;
-    const restored = this.ownSends.peekPendingRestore(target);
-    if (!restored) return;
-    const applyKey = scope + '\n' + target + '\n' + restored.id.trim().toLowerCase();
-    if (this.appliedPendingRestores.has(applyKey)) return;
-    this.appliedPendingRestores.add(applyKey);
-    if (restored.text.trim()) {
-      this.model.updateDraft(ClientMessagingController.mergeWithdrawnDraft(this.model.draft, restored.text));
-    }
-    if (restored.context) {
-      this.model.sourceContext = this.model.sourceContext.trim()
-        ? this.host.appendContextEntries(this.model.sourceContext, restored.context)
-        : restored.context;
-    }
-    this.model.withdrawnRestoreImages = restored.images.slice();
-    const agent = this.agentLabelForWithdrawn();
-    this.model.withdrawnNoticeId = restored.id;
-    this.model.withdrawnNoticeText = tr('chat_withdrawn_restored').replace('{agent}', agent);
-    const generation = this.model.connectionGeneration();
-    if (!this.model.profile.id || !this.model.selected.id) {
-      this.appliedPendingRestores.delete(applyKey);
-      return;
-    }
-    void this.model.persistDraft().then((): Promise<void> => {
-      if (!this.model.owns(generation, scope)) return Promise.resolve();
-      return this.restoreOwnSendsForScope(scope, (staged: OwnSendsBook): (() => void) | undefined => {
-        if (!staged.clearPendingRestore(target, restored.id)) return undefined;
-        return (): void => {
-          this.ownSends.clearPendingRestore(target, restored.id);
-        };
-      });
-    }).catch((): void => {
-      // Keep the durable pending restore intact so reopening the conversation can retry.
-    });
   }
 
   private agentLabelForWithdrawn(): string {
@@ -996,21 +956,13 @@ export class ClientMessagingController {
   }
 
   scheduleWithdrawnRestore(scope: string, target: string, rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): void {
-    let replayAfterHydrate = false;
-    void this.restoreOwnSendsForScope(scope, (staged: OwnSendsBook): (() => void) | undefined => {
-      const publish = this.processWithdrawnMessages(scope, staged, target, rawItems, withdrawnIds);
-      if (!publish && target === this.model.target() && staged.peekPendingRestore(target)) {
-        replayAfterHydrate = true;
-      }
-      return publish;
-    }).then((): void => {
-      if (replayAfterHydrate) this.applyPendingWithdrawnRestore(scope, target);
-    });
+    void this.restoreOwnSendsForScope(scope, (staged: OwnSendsBook, local: LocalStore, current: () => boolean): Promise<OwnSendsCommitPlan | undefined> =>
+      this.processWithdrawnMessages(staged, local, current, target, rawItems, withdrawnIds));
   }
 
-  private processWithdrawnMessages(scope: string, staged: OwnSendsBook, target: string, rawItems: readonly TranscriptItem[],
-    withdrawnIds: readonly string[]): (() => void) | undefined {
-    if (target !== this.model.target()) return undefined;
+  private async processWithdrawnMessages(staged: OwnSendsBook, local: LocalStore, current: () => boolean, target: string,
+    rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): Promise<OwnSendsCommitPlan | undefined> {
+    if (target !== this.model.target() || this.model.draftLoading) return undefined;
     const pending: WithdrawnPendingRef[] = this.localMessages
       .filter((entry: ChatOutboxEntry): boolean => entry.target === target && entry.state !== 'done')
       .map((entry: ChatOutboxEntry): WithdrawnPendingRef => ({ id: entry.id, createdAt: entry.at }));
@@ -1022,13 +974,61 @@ export class ClientMessagingController {
       (item: TranscriptItem): boolean => isAgentInput(item),
       ClientMessagingController.withdrawnStandInNotes()
     );
-    if (target !== this.model.target() || !plan.handledIds.length) return undefined;
+    if (target !== this.model.target() || this.model.draftLoading || !plan.handledIds.length) return undefined;
     staged.commitRestoreClaim(target, plan.handledIds);
-    if (plan.candidate) staged.stagePendingRestore(target, plan.candidate);
-    return (): void => {
-      this.ownSends.commitRestoreClaim(target, plan.handledIds);
-      if (plan.candidate) this.ownSends.stagePendingRestore(target, plan.candidate);
-      this.applyPendingWithdrawnRestore(scope, target);
+    const restored = plan.candidate;
+    if (!restored) {
+      return {
+        publish: (): void => {
+          this.ownSends.commitRestoreClaim(target, plan.handledIds);
+        }
+      };
+    }
+    const draftKey = 'draft:' + target;
+    const prevDraftRaw = await local.get(draftKey);
+    if (!current() || target !== this.model.target() || this.model.draftLoading) return undefined;
+    const baseText = this.model.draft;
+    const baseContext = this.model.sourceContext;
+    const baseRevision = this.model.draftRevision;
+    const nextDraft = new ChatDraft();
+    nextDraft.text = restored.text.trim()
+      ? ClientMessagingController.mergeWithdrawnDraft(baseText, restored.text)
+      : baseText;
+    nextDraft.context = restored.context
+      ? (baseContext.trim() ? this.host.appendContextEntries(baseContext, restored.context) : restored.context)
+      : baseContext;
+    nextDraft.revision = this.newId();
+    const extraValues = new Map<string, string>();
+    extraValues.set(draftKey, JSON.stringify(nextDraft));
+    const expected = new Map<string, string>();
+    expected.set(draftKey, prevDraftRaw);
+    return {
+      extraValues,
+      expected,
+      publish: (): void => {
+        this.ownSends.commitRestoreClaim(target, plan.handledIds);
+        if (target !== this.model.target() || this.model.draftLoading) return;
+        if (this.model.draftRevision === baseRevision) {
+          this.host.cancelDraftTimer();
+          this.model.draft = nextDraft.text;
+          this.model.sourceContext = nextDraft.context;
+          this.model.draftRevision = nextDraft.revision;
+        } else {
+          if (restored.text.trim()) {
+            this.model.updateDraft(ClientMessagingController.mergeWithdrawnDraft(this.model.draft, restored.text));
+          }
+          if (restored.context) {
+            this.model.sourceContext = this.model.sourceContext.trim()
+              ? this.host.appendContextEntries(this.model.sourceContext, restored.context)
+              : restored.context;
+          }
+          void this.model.persistDraft().catch((): void => {});
+        }
+        this.model.withdrawnRestoreImages = restored.images.slice();
+        const agent = this.agentLabelForWithdrawn();
+        this.model.withdrawnNoticeId = restored.id;
+        this.model.withdrawnNoticeText = tr('chat_withdrawn_restored').replace('{agent}', agent);
+      }
     };
   }
 

@@ -2716,9 +2716,6 @@ export class ClientModel {
       await this.loadOfflineQueueForCurrentChat(generation, scope, this.target());
     } finally { if (this.owns(generation, scope) && selection === this.selectionGeneration) this.draftLoading = false; }
     if (!this.owns(generation, scope) || selection !== this.selectionGeneration) return;
-    this.messaging.clearAppliedPendingRestores();
-    await this.messaging.replayPendingWithdrawnRestore(scope, this.target());
-    if (!this.owns(generation, scope) || selection !== this.selectionGeneration) return;
     if (admit && !admit()) return;
     if (continuationApplied) {
       await this.persistDraft().catch((): void => {});

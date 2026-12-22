@@ -1000,18 +1000,13 @@ test('Wave 100: failed withdrawal journal writes leave claims and the draft retr
   assert.equal(client.messaging.ownSends.hasHandled(target, 'message'), false);
   assert.equal(await client.local.get(key), raw);
   await retry();
-  // Wait for the chained persistDraft -> clearPendingRestore journal cleanup to finish.
-  await new Promise(resolve => setImmediate(resolve));
-  await client.messaging.restoreOwnSendsForScope(scope);
-  const settledWrites = writes;
   await retry();
-  assert.equal(settledWrites, 3);
-  assert.equal(writes, settledWrites);
+  assert.equal(writes, 2);
   assert.equal(client.draft, 'restore\nexisting');
   assert.equal(client.withdrawnNoticeId, 'message');
   assert.equal(client.messaging.ownSends.hasHandled(target, 'message'), true);
   assert.deepEqual(JSON.parse(await client.local.get(key)).handled, [target + '\nmessage']);
-  assert.equal(JSON.parse(await client.local.get(key)).pending, undefined);
+  assert.equal(JSON.parse(await client.local.get('draft:' + target)).text, 'restore\nexisting');
 });
 
 test('Wave 100: superseded legacy, tail, pending and older pages cannot publish items or cursors', async () => {
@@ -1151,27 +1146,28 @@ test('Wave 100: switching conversations during a pending withdrawal write recove
   releasePut.resolve();
   await client.messaging.restoreOwnSendsForScope(scope);
 
-  // Conversation B must remain untouched while A's pending restore stays durable.
+  // Conversation B must remain untouched while A's claim and restored draft committed atomically.
   assert.equal(client.draft, 'chat b draft');
   assert.equal(client.withdrawnNoticeId, '');
+  assert.equal(JSON.parse(await client.local.get('draft:' + targetA)).text, 'recover me after switch');
+  assert.equal(client.messaging.ownSends.hasHandled(targetA, id), true);
 
-  // Reopen A: A recovers its withdrawn text exactly once and clears the pending restore after persisting.
+  // Reopen A: A reads its atomically persisted draft exactly once; subsequent restore or clearing never reinserts it.
+  const reopenedDraft = JSON.parse(await client.local.get('draft:' + targetA));
   client.selected = rowA;
-  client.draft = '';
-  client.messaging.clearAppliedPendingRestores();
-  await client.messaging.replayPendingWithdrawnRestore(scope, targetA);
-  // Allow the chained persistDraft -> clearPendingRestore write to settle.
-  await new Promise(resolve => setTimeout(resolve, 20));
+  client.draft = reopenedDraft.text;
+  client.draftRevision = reopenedDraft.revision;
+  client.messaging.scheduleWithdrawnRestore(scope, targetA, [{ client_msg_id: id, withdrawn: true }], [id]);
   await client.messaging.restoreOwnSendsForScope(scope);
   assert.equal(client.draft, 'recover me after switch');
-  assert.equal(client.withdrawnNoticeId, id);
 
-  // Reopening A again must not duplicate the recovered text.
-  client.messaging.clearAppliedPendingRestores();
-  await client.messaging.replayPendingWithdrawnRestore(scope, targetA);
-  assert.equal(client.draft, 'recover me after switch');
-  const persisted = JSON.parse(await client.local.get('own-sends:' + scope));
-  assert.equal(persisted.pending, undefined);
+  // If the user clears A's restored draft and saves, reopening A must NOT reinsert the deleted text.
+  client.updateDraft('');
+  await client.persistDraft();
+  client.messaging.scheduleWithdrawnRestore(scope, targetA, [{ client_msg_id: id, withdrawn: true }], [id]);
+  await client.messaging.restoreOwnSendsForScope(scope);
+  assert.equal(client.draft, '');
+  assert.equal(JSON.parse(await client.local.get('draft:' + targetA)).text, '');
 });
 
 test('Wave 100: capped pending history still searches older pages before reporting error', async () => {

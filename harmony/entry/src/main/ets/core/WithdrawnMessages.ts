@@ -364,18 +364,9 @@ interface StoredOwnSend {
   at: number;
 }
 
-interface StoredPendingRestore {
-  target: string;
-  id: string;
-  text: string;
-  imageCount: number;
-  context: string;
-}
-
 interface PersistedOwnSends {
   entries?: StoredOwnSend[];
   handled?: string[];
-  pending?: StoredPendingRestore[];
 }
 
 /** Per-device recent-send book so only the sending device restores withdrawn messages into its composer, once. */
@@ -384,8 +375,6 @@ export class OwnSendsBook {
   private memoryImages: Map<string, string[]> = new Map<string, string[]>();
   private handledOrder: string[] = [];
   private handledSet: Set<string> = new Set<string>();
-  private pendingRestores: StoredPendingRestore[] = [];
-  private pendingRestoreImages: Map<string, string[]> = new Map<string, string[]>();
 
   private keyFor(target: string, id: string): string {
     return target + '\n' + id.trim().toLowerCase();
@@ -504,65 +493,6 @@ export class OwnSendsBook {
     }
   }
 
-  stagePendingRestore(target: string, candidate: WithdrawnRestoreCandidate): void {
-    const cleanId = candidate.id.trim();
-    if (!target || !cleanId) return;
-    const key = this.keyFor(target, cleanId);
-    const entry: StoredPendingRestore = {
-      target,
-      id: cleanId,
-      text: candidate.text,
-      imageCount: Math.max(candidate.imageCount, candidate.images.length),
-      context: candidate.context
-    };
-    this.pendingRestores = this.pendingRestores
-      .filter((item: StoredPendingRestore): boolean => this.keyFor(item.target, item.id) !== key)
-      .concat([entry]);
-    if (this.pendingRestores.length > MAX_OWN_SENDS) {
-      const dropped = this.pendingRestores.slice(0, this.pendingRestores.length - MAX_OWN_SENDS);
-      this.pendingRestores = this.pendingRestores.slice(this.pendingRestores.length - MAX_OWN_SENDS);
-      for (let i = 0; i < dropped.length; i++) {
-        this.pendingRestoreImages.delete(this.keyFor(dropped[i].target, dropped[i].id));
-      }
-    }
-    this.pendingRestoreImages.delete(key);
-    if (candidate.images.length > 0) {
-      this.pendingRestoreImages.set(key, candidate.images.slice());
-      while (this.pendingRestoreImages.size > MAX_OWN_SEND_IMAGES) {
-        const oldest = this.pendingRestoreImages.keys().next().value;
-        if (oldest === undefined) break;
-        this.pendingRestoreImages.delete(oldest);
-      }
-    }
-  }
-
-  peekPendingRestore(target: string): WithdrawnRestoreCandidate | undefined {
-    if (!target) return undefined;
-    for (let i = this.pendingRestores.length - 1; i >= 0; i--) {
-      const entry = this.pendingRestores[i];
-      if (entry.target !== target) continue;
-      const key = this.keyFor(entry.target, entry.id);
-      const pics = (this.pendingRestoreImages.get(key) || []).slice();
-      return {
-        id: entry.id,
-        text: entry.text,
-        imageCount: entry.imageCount,
-        images: pics,
-        context: entry.context
-      };
-    }
-    return undefined;
-  }
-
-  clearPendingRestore(target: string, id: string): boolean {
-    if (!target || !id) return false;
-    const key = this.keyFor(target, id);
-    const before = this.pendingRestores.length;
-    this.pendingRestores = this.pendingRestores.filter((item: StoredPendingRestore): boolean => this.keyFor(item.target, item.id) !== key);
-    const hadImages = this.pendingRestoreImages.delete(key);
-    return this.pendingRestores.length !== before || hadImages;
-  }
-
   claimNewestRestore(
     target: string,
     items: readonly TranscriptItem[],
@@ -577,23 +507,9 @@ export class OwnSendsBook {
   }
 
   exportJson(): string {
-    // Keep handled IDs first, then replayable pending restores, then the newest send suffix within budget.
+    // Keep the newest suffix that can be read back, never evicting handled IDs for text.
     const doc: PersistedOwnSends = { entries: [], handled: this.handledOrder };
     let remaining = MAX_BOOK_LENGTH - JSON.stringify(doc).length;
-    if (this.pendingRestores.length > 0) {
-      let pRem = remaining - ',"pending":[]'.length;
-      let pStart = this.pendingRestores.length;
-      while (pStart > 0) {
-        pRem -= JSON.stringify(this.pendingRestores[pStart - 1]).length + (pStart < this.pendingRestores.length ? 1 : 0);
-        if (pRem < 0) break;
-        pStart--;
-      }
-      const pendingSlice = this.pendingRestores.slice(pStart);
-      if (pendingSlice.length > 0) {
-        doc.pending = pendingSlice;
-        remaining = MAX_BOOK_LENGTH - JSON.stringify(doc).length;
-      }
-    }
     let start = this.sends.length;
     while (start > 0) {
       remaining -= JSON.stringify(this.sends[start - 1]).length + (start < this.sends.length ? 1 : 0);
@@ -620,33 +536,6 @@ export class OwnSendsBook {
           const removed = this.handledOrder.shift();
           if (removed !== undefined) this.handledSet.delete(removed);
         }
-      }
-      const nextPending: StoredPendingRestore[] = [];
-      const seenPending = new Set<string>();
-      if (Array.isArray(parsed.pending)) {
-        for (let i = 0; i < parsed.pending.length; i++) {
-          const entry = parsed.pending[i];
-          if (!entry || typeof entry.target !== 'string' || typeof entry.id !== 'string' || typeof entry.text !== 'string') continue;
-          const cleanId = entry.id.trim();
-          if (!entry.target || !cleanId) continue;
-          const key = this.keyFor(entry.target, cleanId);
-          if (seenPending.has(key)) continue;
-          seenPending.add(key);
-          nextPending.push({
-            target: entry.target,
-            id: cleanId,
-            text: entry.text,
-            imageCount: typeof entry.imageCount === 'number' && Number.isFinite(entry.imageCount) ? Math.max(0, Math.floor(entry.imageCount)) : 0,
-            context: typeof entry.context === 'string' ? entry.context : ''
-          });
-        }
-      }
-      this.pendingRestores = nextPending.length > MAX_OWN_SENDS
-        ? nextPending.slice(nextPending.length - MAX_OWN_SENDS)
-        : nextPending;
-      const retainedPending = new Set<string>(this.pendingRestores.map((entry: StoredPendingRestore): string => this.keyFor(entry.target, entry.id)));
-      for (const imageKey of Array.from(this.pendingRestoreImages.keys())) {
-        if (!retainedPending.has(imageKey)) this.pendingRestoreImages.delete(imageKey);
       }
       if (Array.isArray(parsed.entries)) {
         const merged: StoredOwnSend[] = [];
