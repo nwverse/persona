@@ -1906,7 +1906,7 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
   let ownerTurn: Item[] | undefined;
   for (const b of blocks) {
     let turnHasOwner = false;
-    const continuesOwner = b.kind === "turn" && ownerTurn !== undefined && continuesOwnerTurn(ownerTurn, b.turn.ordered, pairedByUseId);
+    const continuesOwner = b.kind === "turn" && ownerTurn !== undefined && continuesOwnerTurn(ownerTurn, b.turn.ordered, pairedByUseId, ambiguousUseIds);
     if (b.kind === "turn" && b.turn.users.length) {
       flush(b.turn.users[0]?.ts);
       turnHasOwner = detachMain && b.turn.users.some((it) => {

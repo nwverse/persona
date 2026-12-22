@@ -38,13 +38,13 @@ type replyMarkRound struct {
 	floor   json.RawMessage // the pushes' clear_floor_seq, nil without one
 	items   []proto.Item
 	idle    bool // the session's row says no turn runs
-	through int  // the last sequence pushed
+	through int  // where the last push ended (its to_seq): an app's cursor is there
 	sent    map[string]bool
 }
 
 // take adds a push's items to the conversation's last round and returns the replies to send marked with it, in order:
-// those of settled rounds not marked before, and those the push itself carries again.
-func (b *replyMarkBook) take(key [2]string, history string, floor json.RawMessage, items []proto.Item) []proto.Item {
+// those of settled rounds not marked before, and those the push itself carries again. to is the push's to_seq.
+func (b *replyMarkBook) take(key [2]string, history string, floor json.RawMessage, to int, items []proto.Item) []proto.Item {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	r := b.rounds[key]
@@ -58,7 +58,7 @@ func (b *replyMarkBook) take(key [2]string, history string, floor json.RawMessag
 		r = &replyMarkRound{history: history, idle: r != nil && r.idle}
 		b.rounds[key] = r
 	}
-	r.floor = floor
+	r.floor, r.through = floor, max(r.through, to)
 	pushed := make(map[string]bool, len(items))
 	at := make(map[string]int, len(r.items))
 	fresh := map[string]bool{}
@@ -91,8 +91,18 @@ func (b *replyMarkBook) take(key [2]string, history string, floor json.RawMessag
 	return out
 }
 
+// advance notes a push that brought nothing to show but still moved the apps' cursor.
+func (b *replyMarkBook) advance(key [2]string, history string, to int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if r := b.rounds[key]; r != nil && r.history == history {
+		r.through = max(r.through, to)
+	}
+}
+
 // rest records whether the session runs a turn and returns the push for the replies its end settled, nil without any.
-// The zero-width span moves no app's cursor.
+// The zero-width span sits where the pushes ended, so it moves no app's cursor: one behind it would make iOS 1.0.1
+// read the whole page again.
 func (b *replyMarkBook) rest(key [2]string, idle bool) map[string]any {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -158,10 +168,17 @@ func (s *Component) marksReplies(id string) bool {
 
 // markLiveReplies returns the push for the apps: params with the marked replies in its items, or params unchanged.
 func (s *Component) markLiveReplies(machine, session, history string, fields map[string]json.RawMessage, items []proto.Item, params json.RawMessage) json.RawMessage {
-	if s.replyMarksOn == nil || len(items) == 0 {
+	if s.replyMarksOn == nil {
 		return params
 	}
-	marked := s.replyMarks.take([2]string{machine, session}, history, fields["clear_floor_seq"], items)
+	key := [2]string{machine, session}
+	var to int
+	_ = json.Unmarshal(fields["to_seq"], &to)
+	if len(items) == 0 {
+		s.replyMarks.advance(key, history, to)
+		return params
+	}
+	marked := s.replyMarks.take(key, history, fields["clear_floor_seq"], to, items)
 	if len(marked) == 0 || !s.marksReplies(session) {
 		return params
 	}

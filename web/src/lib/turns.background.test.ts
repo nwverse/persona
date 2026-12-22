@@ -261,6 +261,39 @@ describe("background rounds in the main conversation", () => {
         }
       }
     });
+    // An interrupted exchange that went on with a typed message, a supervision message and a queued message (#38608).
+    it.each([
+      ["a supervision message", notice(supervise)],
+      ["a supervision message by its source", notice({ source: { kind: "supervision" } })],
+      ["a queued supervision message", notice({ ...supervise, queued: true })],
+      ["a relay", relayed(8)],
+    ])("%s between two interjections keeps both and the final reply", (_name, mid) => {
+      const edit = call(2, "Edit"), first = call(6, "Read"), second = call(10, "Read");
+      const final = answer(12, "The report now uses the second sample; two lines changed.");
+      const items: Item[] = [
+        mine(1, "Update the sample report."), edit, result(3, edit, "the call was stopped", true),
+        { id: "s4#0", seq: 4, role: "system", kind: "notice", text: "Interrupted" },
+        mine(5, "Use the second sample instead."), first, result(7, first), mid,
+        mine(9, "Also list what changed.", { queued: true }), second, result(11, second), final,
+      ];
+      for (const opts of [{ ...on, main: true }, { ...on, main: true, pushGrading: true }, { ...on, main: false }]) {
+        for (const live of [true, false]) {
+          const lines = chatLines(items, { ...opts, live });
+          const shown = lines.flatMap((l) => l.kind === "segment" ? [l.seg] : []);
+          for (const id of ["c5", "c9"]) expect(shown.filter((s) => s.user?.client_msg_id === id), id).toHaveLength(1);
+          expect(shown.filter((s) => s.answer?.id === final.id)).toHaveLength(1);
+          const folded = lines.flatMap((l) => l.kind === "supervision" ? users([l]) : []);
+          expect(folded.some((u) => u?.client_msg_id)).toBe(false);
+        }
+      }
+    });
+    it("still folds a scheduled run that ends quietly inside that turn", () => {
+      const quiet = call(9, "mcp__persona__schedule_run_quiet");
+      const items = [...turn(notice({ source: { kind: "scheduled_task", title: "Morning brief" } }), []).slice(0, 6), quiet, result(10, quiet, '{"quiet":true}')];
+      expect(kinds(chatLines(items, { ...on, main: true }))).toContain("supervision");
+      const lines = chatLines([...items, reply], { ...on, main: true });
+      expect(lines.filter((l) => l.kind === "segment" && l.seg.answer?.id === reply.id)).toHaveLength(1);
+    });
     it("still folds a round that finishes silently inside that turn", () => {
       const finish = call(9, "mcp__persona__supervision_finish", { visibility: "silent" });
       const lines = chatLines([...turn(notice(supervise), []).slice(0, 6), finish, result(10, finish, '{"visibility":"silent"}')], { ...on, main: true });

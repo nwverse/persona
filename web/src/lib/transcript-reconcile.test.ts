@@ -449,6 +449,15 @@ describe("reconcileHistoryTail with background placeholders", () => {
     expect(ids(read([...owner, folded, reply], [...owner, ...round, reply]))).toEqual(["u1#0", "a2#0", "n3#0", "p4#0", "q5#0", "a8#0"]);
   });
 
+  it("keeps a queued interjection in place while the round before it changes form", () => {
+    const queued: Item = { ...item("m8#0", 8, "also list the changes", "user"), queued: true, client_msg_id: "client-queued" };
+    const after = item("a9#0", 9, "formal reply");
+    for (const [held, page] of [[[...round], [folded]], [[folded], [...round]]]) {
+      const res = read([...owner, ...held!, queued, after], [...owner, ...page!, queued, after]);
+      expect(res.reconciled && res.items.filter((i) => i.client_msg_id === "client-queued")).toEqual([queued]);
+    }
+  });
+
   it("keeps earlier pages when the newest page overlaps in the other form", () => {
     const older = item("u0#0", 0, "older", "user");
     const res = read([older, ...owner, ...round, reply], [...owner, folded, reply]);

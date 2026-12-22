@@ -221,6 +221,30 @@ func TestSessionAtRestSettlesTheLastReply(t *testing.T) {
 	}
 }
 
+// The settling push starts where the pushes ended: iOS 1.0.1 reads the whole page again for one behind its cursor.
+func TestSettlingPushStaysAtTheAppsCursor(t *testing.T) {
+	for name, trailing := range map[string]bool{"reply last": false, "a push without items after it": true} {
+		t.Run(name, func(t *testing.T) {
+			lab := newMarkLab(t, true)
+			lab.push(markInput("u1", proto.SourceConversation), markText("a1", "Done without a closing record."))
+			if trailing {
+				lab.next += 3 // lines that show nothing
+				lab.push()
+			}
+			var covered markedPush
+			for _, ev := range lab.hub.events {
+				if err := json.Unmarshal(ev.Params, &covered); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lab.c.settleReplyMarks("server", []proto.Session{{SessionID: "main", Status: proto.StatusIdle}})
+			if p := lab.wantMarks("Done without a closing record."); p.From != covered.To || p.To != covered.To {
+				t.Fatalf("settling push spans %d..%d, the apps are at %d", p.From, p.To, covered.To)
+			}
+		})
+	}
+}
+
 // The row can lag behind the push that opens the next round, whose first words may be progress of a silent round.
 func TestARestingRowDoesNotSettleTheNextRound(t *testing.T) {
 	lab := newMarkLab(t, true)

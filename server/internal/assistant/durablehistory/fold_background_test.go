@@ -2,6 +2,7 @@ package durablehistory
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -179,6 +180,36 @@ func TestFinalizeItemsMarksFormalRepliesForFoldingApps(t *testing.T) {
 	}
 	if ids := marked(items); ids != nil {
 		t.Fatalf("the source items were marked: %v", ids)
+	}
+}
+
+// TestFinalizeItemsLeavesAnUnsettledTailUnmarked: a supervision round still running, or cut off by the page's end, may
+// yet finish silently, and an app never takes the mark back (#38608).
+func TestFinalizeItemsLeavesAnUnsettledTailUnmarked(t *testing.T) {
+	before := 30
+	relay := []proto.Item{bgSourceUser(10, "relay", proto.SourceConversation), bgText(11, "The delegated comparison is ready."), bgClose(12)}
+	running := append(relay, bgSourceUser(20, "check the task", proto.SourceSupervision), bgText(21, "Checking the task."))
+	for name, tc := range map[string]struct {
+		items []proto.Item
+		p     Params
+		want  []string
+	}{
+		"running":          {running, Params{FoldBackground: true}, []string{"a11"}},
+		"cut by before":    {running, Params{FoldBackground: true, Before: &before}, []string{"a11"}},
+		"closed":           {append(running[:len(running):len(running)], bgClose(22)), Params{FoldBackground: true}, []string{"a11", "a21"}},
+		"closed by before": {append(running[:len(running):len(running)], bgClose(22)), Params{FoldBackground: true, Before: &before}, []string{"a11", "a21"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var ids []string
+			for _, it := range FinalizeItems(tc.items, tc.p) {
+				if it.SupervisionUser {
+					ids = append(ids, it.ID)
+				}
+			}
+			if !slices.Equal(ids, tc.want) {
+				t.Fatalf("marked %v, want %v", ids, tc.want)
+			}
+		})
 	}
 }
 

@@ -1,10 +1,13 @@
 package transcript
 
 import (
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Synthetic rounds of #38608: which formal replies stay on the main timeline.
@@ -165,5 +168,121 @@ func TestFormalRepliesWaitForAnUnsettledRound(t *testing.T) {
 	}
 	if got := FormalReplies([]proto.Item{bgUser(1, "Question", nil), bgAssistantText(2, "Answer")}, true); got != nil {
 		t.Fatalf("an owner's own round needs no mark: %v", got)
+	}
+}
+
+// interjectedTurn is an owner's exchange that was interrupted, went on with a message typed while it worked, took in a
+// supervision message, then a queued message of the owner's, and ended with one formal reply.
+func interjectedTurn(supervision proto.Item) []proto.Item {
+	failed := bgResult(3, "edit-1", "the call was stopped")
+	failed.IsError = true
+	supervision.Seq, supervision.TS = 8, reviewTS(8)
+	typed, queued := bgUser(5, "Use the second sample instead.", nil), bgUser(9, "Also list what changed.", nil)
+	typed.ClientMsgID = "client-typed"
+	queued.ClientMsgID, queued.Queued = "client-queued", true
+	return []proto.Item{
+		bgUser(1, "Update the sample report.", nil),
+		bgCall(2, "edit-1", "Edit", `{}`), failed,
+		reviewItem("stopped", 4, "system", proto.KindNotice, InterruptedNotice),
+		typed,
+		bgCall(6, "read-1", "Read", `{}`), bgResult(7, "read-1", "ok"),
+		supervision,
+		queued,
+		bgCall(10, "read-2", "Read", `{}`), bgResult(11, "read-2", "ok"),
+		bgAssistantText(12, "The report now uses the second sample; two lines changed."),
+	}
+}
+
+func TestInterjectedTurnKeepsEveryOwnerMessageAndTheReply(t *testing.T) {
+	keep := []string{"Update the sample report.", "Use the second sample instead.", "Also list what changed.", "The report now uses the second sample; two lines changed."}
+	for name, mid := range midTurnInputs() {
+		for _, closed := range []bool{false, true} {
+			items := interjectedTurn(mid)
+			if closed {
+				items = append(items, turnClose(13, "u9"))
+			}
+			t.Run(name, func(t *testing.T) {
+				live := TailRoundLive(items)
+				if live == closed {
+					t.Fatalf("live = %v for closed = %v", live, closed)
+				}
+				page := FoldBackground(items, NewBackgroundFoldOptions(nil, live))
+				if countBackgroundFolds(page) != 0 {
+					t.Fatalf("part of the owner's exchange was folded: %+v", page)
+				}
+				page = FoldWorkLatest(MarkFormalReplies(page, !live))
+				var ids []string
+				for _, it := range page {
+					if it.ClientMsgID != "" {
+						ids = append(ids, it.ClientMsgID)
+					}
+				}
+				if !slices.Equal(ids, []string{"client-typed", "client-queued"}) {
+					t.Fatalf("sent messages on the page = %v", ids) // an app takes a missing one for undelivered
+				}
+				// conversation_read pages by the owner's questions and writes the raw window out.
+				start, _, _ := ScanBackgroundTurnWindow(items, 2, 0)
+				read := textfmt.FormatTranscriptRead("head", items[start:], false, 0, 0, "", nil, nil)
+				for _, text := range keep {
+					if !strings.Contains(read, text) {
+						t.Fatalf("conversation_read left out %q:\n%s", text, read)
+					}
+				}
+			})
+		}
+	}
+}
+
+func quietRunCalls(seq int) []proto.Item {
+	id := "quiet-" + itoaSeq(seq)
+	return []proto.Item{bgCall(seq, id, "mcp__persona__schedule_run_quiet", `{}`), bgResult(seq+1, id, `{"quiet":true}`)}
+}
+
+func TestQuietScheduledRunInsideAnUnansweredOwnerTurnStillFolds(t *testing.T) {
+	run := bgUser(8, "Scheduled check.", &proto.MessageSource{Kind: proto.SourceScheduledTask, Title: "routine"})
+	items := append(slices.Clone(interruptedOwnerTurn(run)[:8]), quietRunCalls(9)...)
+	if folds := countBackgroundFolds(FoldBackground(items, BackgroundFoldOptions{})); folds != 1 {
+		t.Fatalf("quiet scheduled run folds = %d, want 1", folds)
+	}
+	items = append(items, bgAssistantText(11, "Both reports agree."))
+	if folds := countBackgroundFolds(FoldBackground(items, BackgroundFoldOptions{})); folds != 0 {
+		t.Fatal("the owner's answer after the quiet run was folded")
+	}
+}
+
+func TestFormalRepliesAfterAPlaceholderJudgeTheRoundAlone(t *testing.T) {
+	fold := proto.Item{ID: "fold", Seq: 1, Role: "assistant", Kind: proto.KindFold, Fold: &proto.Fold{Scope: proto.FoldScopeBackground, Items: 2, ThroughSeq: 2}}
+	silent := append([]proto.Item{fold, supervisionNotice(3), bgAssistantText(4, "Nothing to report.")}, finishCalls(5, `{"visibility":"silent"}`, false)...)
+	if got := FormalReplies(silent, true); got != nil {
+		t.Fatalf("a silent round after a placeholder was marked: %v", got)
+	}
+	if got := FormalReplies([]proto.Item{fold, supervisionNotice(3), bgAssistantText(4, "The sample is ready.")}, true); !slices.Equal(got, []int{2}) {
+		t.Fatalf("marked replies = %v, want the round's own", got)
+	}
+}
+
+// A running supervision round may still finish silently, and a page before a cursor may end inside one.
+func TestFoldNodePageMarksOnlySettledReplies(t *testing.T) {
+	round := []proto.Item{supervisionNotice(3), bgAssistantText(4, "Checking the task.")}
+	closed := append(slices.Clone(round), turnClose(5, "u3"))
+	compacted := append(slices.Clone(round), proto.Item{ID: "c5", Seq: 5, TS: reviewTS(5), Kind: proto.KindNotice, Compact: &proto.Compact{}})
+	for name, tc := range map[string]struct {
+		page   []proto.Item
+		before int
+		want   bool
+	}{
+		"running":                 {round, 0, false},
+		"closed":                  {closed, 0, true},
+		"closed before a cursor":  {closed, 40, true},
+		"cut off by the cursor":   {round, 5, false},
+		"compacted at the cursor": {compacted, 40, false},
+		"compacted":               {compacted, 0, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := FoldNodePage(nil, tc.page, json.RawMessage(`{"fold_background":true,"turns":5}`), false, tc.before, nil)
+			if len(got) != len(tc.page) || got[1].SupervisionUser != tc.want {
+				t.Fatalf("marked = %v, want %v: %+v", got[1].SupervisionUser, tc.want, got)
+			}
+		})
 	}
 }

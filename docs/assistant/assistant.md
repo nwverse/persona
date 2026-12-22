@@ -2319,14 +2319,15 @@ explicit user-facing actions still follow the usual visibility rules.
   `visibility:"silent"` (a refused, no-op or downgraded one does not count), and `schedule_run_quiet` in a scheduled
   run. Progress text is not a formal reply: narration, a heartbeat, a runtime placeholder, a cut-off error, or words
   followed by another work call. An automated input that arrives while the owner's turn is still working (tools called,
-  no closing record, no answer yet) belongs to that turn, so the answer after it is the owner's; a stretch that finishes
-  silently and writes nothing more is still its own round. The rule is `server/internal/transcript/formal_reply.go`, and
+  no closing record, no answer yet) belongs to that turn, so the answer after it is the owner's; a stretch that closes
+  quietly (either receipt) and writes nothing more is still its own round. The rule is `server/internal/transcript/formal_reply.go`, and
   `web/src/lib/main-chat-fold.ts` mirrors it for live items. Moving background activity to Notifications
   (`assistant.main_background_to_notifications`) keeps its own rule.
 - **Reply mark for older apps (#38608)**: iOS 1.0.1 folds automated rounds itself and keeps one open only for an item
   with `supervision_user`. Pages read with `fold_background=1` and live pushes of the folding conversations therefore
   carry that field on each formal reply (`transcript.MarkFormalReplies`, `logicalhistory/reply_marks.go`). A push marks
-  it once the round has settled, by sending the same item again. Only the copy bound for the apps has it: stored items,
+  it once the round has settled, by sending the same item again in a zero-width span at the last `to_seq`. A page leaves
+  its last round unmarked while that round runs or is cut off by the page's end: it may still finish silently. Only the copy bound for the apps has it: stored items,
   attention, badges and notifications never see it, since there the field means an explicit promotion.
 - **Unified background boundary (Plan A, #36137, narrowed by #38608)**: with folding on, every other non-user round
   without an active owner-action demand is background activity, and consecutive such rounds merge into one fold group

@@ -402,8 +402,9 @@ export function hasVisibleFormalReply(items: readonly Item[], results?: Readonly
 
 /** Whether an automated input's round `next` continues the owner's turn `turn` (formal_reply.go continuesOwnerTurn):
  *  the turn has called tools and has neither a closing record nor its final answer, so the answer in `next` is the
- *  owner's. A round that finishes silently and writes nothing after it is a supervision round of its own. */
-export function continuesOwnerTurn(turn: readonly Item[], next: readonly Item[], results?: ReadonlyMap<string, Item>): boolean {
+ *  owner's. A round that closes quietly (a silent finish, or schedule_run_quiet) and writes nothing after it is a round
+ *  of its own. */
+export function continuesOwnerTurn(turn: readonly Item[], next: readonly Item[], results?: ReadonlyMap<string, Item>, ambiguous?: ReadonlySet<string>): boolean {
   if (!turn.some((it) => it.kind === "tool_use") || lastFormalReply(turn) >= 0) return false;
   const ids = new Set(turn.map((it) => it.id));
   const closes = (it: Item) => {
@@ -412,8 +413,10 @@ export function continuesOwnerTurn(turn: readonly Item[], next: readonly Item[],
     return !input || ids.has(input); // an earlier input can close after this one arrived
   };
   if (turn.some((it) => it.kind === "recap" || it.kind === "fold" || it.compact || terminalNotice(it, true) || closes(it))) return false;
-  const silent = silentFinishRecorded(next, results);
-  return silent < 0 || lastFormalReply(next) > silent;
+  const quiet = quietScheduledRun(next, results, true, ambiguous)
+    ? next.findLastIndex((it) => it.kind === "tool_use" && readPersonaToolCall(it).bareName === "schedule_run_quiet") : -1;
+  const closed = Math.max(silentFinishRecorded(next, results), quiet);
+  return closed < 0 || lastFormalReply(next) > closed;
 }
 
 export interface BackgroundRound {

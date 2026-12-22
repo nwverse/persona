@@ -884,7 +884,8 @@ func FoldNodePage(f *File, page []proto.Item, rawParams json.RawMessage, foldWor
 		if pending != nil {
 			ids = pending()
 		}
-		page = MarkFormalReplies(FoldBackground(page, NewBackgroundFoldOptions(ids, TailRoundLive(page))), true)
+		tailLive := TailRoundLive(page)
+		page = MarkFormalReplies(FoldBackground(page, NewBackgroundFoldOptions(ids, tailLive)), !tailLive && beforeSeq == 0)
 	}
 	if foldWork {
 		return f.FoldPage(page, beforeSeq == 0)

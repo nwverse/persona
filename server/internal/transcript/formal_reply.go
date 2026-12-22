@@ -91,8 +91,8 @@ func isUserInputRow(it proto.Item) bool {
 
 // continuesOwnerTurn reports that the automated input at items[i] arrived while the owner's turn opened at
 // items[start] was still running: the turn has called tools, has no closing record and no final answer yet. The turn
-// goes on after the input, and the answer that follows is the owner's. A stretch that explicitly finishes silently and
-// writes nothing after it is a supervision round of its own.
+// goes on after the input, and the answer that follows is the owner's. A stretch that explicitly closes quietly (a silent
+// finish, or schedule_run_quiet) and writes nothing after it is a round of its own.
 func continuesOwnerTurn(items []proto.Item, start, i int) bool {
 	if !isAutomatedRoundInput(items[i]) || isAutomatedRoundInput(items[start]) {
 		return false
@@ -116,8 +116,21 @@ func continuesOwnerTurn(items []proto.Item, start, i int) bool {
 		end++
 	}
 	stretch := items[i:end]
-	silent := silentFinishRecorded(stretch)
-	return silent < 0 || lastFormalReply(stretch) > silent
+	closed := max(silentFinishRecorded(stretch), quietRunRecorded(stretch))
+	return closed < 0 || lastFormalReply(stretch) > closed
+}
+
+// quietRunRecorded returns the index of the last schedule_run_quiet call of a stretch that ended quietly, or -1.
+func quietRunRecorded(round []proto.Item) int {
+	if !quietScheduledRunInTurn(round) {
+		return -1
+	}
+	for i, it := range slices.Backward(round) {
+		if name, _ := PersonaToolCall(it); it.Kind == proto.KindToolUse && name == "schedule_run_quiet" {
+			return i
+		}
+	}
+	return -1
 }
 
 // FormalReplies returns the indexes of the replies an app that still folds every automated round on its own (iOS
@@ -137,6 +150,10 @@ func FormalReplies(items []proto.Item, settled bool) []int {
 		end := len(items)
 		if k+1 < len(starts) {
 			end = starts[k+1]
+		}
+		if items[start].Kind == proto.KindFold {
+			ownerTurn = -1 // a folded round is over, and what follows it is no owner's turn
+			continue
 		}
 		if !isAutomatedRoundInput(items[start]) {
 			ownerTurn = start

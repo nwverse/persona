@@ -15,6 +15,7 @@ the closing answer, a reply was readable while it streamed and vanished with the
 compared the two forms item by item, each refresh looked like a rewrite and replaced the page. Decide visibility from
 the closing reply and explicit receipts, not from what started the round, and compare a placeholder with the range it
 stands for. An app already installed cannot learn a new rule: give it a field it already obeys, on the display copy only.
+Such a field cannot be taken back, so set it only on a round that has ended, and never send it behind the app's cursor.
 
 ## Inline HTML is not one Markdown node (#9420)
 
