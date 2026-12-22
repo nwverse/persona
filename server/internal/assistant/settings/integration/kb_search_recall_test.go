@@ -61,6 +61,16 @@ func (e *kbSearchEngine) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.M
 }
 
 func TestKBSearchPrimaryEngineThroughHTTPAndMCP(t *testing.T) {
+	for _, mode := range []string{"legacy", "unified"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("PERSONA_MEMORY_RECALL_PORT", mode)
+			testKBSearchPrimaryEngine(t, mode == "unified")
+		})
+	}
+}
+
+func testKBSearchPrimaryEngine(t *testing.T, scoped bool) {
+	t.Helper()
 	ctx := t.Context()
 	const machine, main, worker = "server", "owner-chat", "task-worker"
 	const query = "fruit preserving"
@@ -68,7 +78,10 @@ func TestKBSearchPrimaryEngineThroughHTTPAndMCP(t *testing.T) {
 	const published = "topics/kitchen/agent-notes.md"
 	const literal = "topics/preserving/agent-notes.md"
 	const unrelated = "topics/baking/agent-notes.md"
+	const outsideScope = "topics/workshop/agent-notes.md"
 	const memoryText = "Use pectin when making jam."
+	const alwaysShared = "---\nagent_notes:\n  always: true\n---\n"
+	const publishedText = alwaysShared + "Published notes about making jam."
 	dir := t.TempDir()
 	archive, err := kb.NewStore(dir)
 	if err != nil {
@@ -90,9 +103,10 @@ func TestKBSearchPrimaryEngineThroughHTTPAndMCP(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	writeNote(literal, "Published fruit preserving checklist.")
-	writeNote(published, "Published notes about making jam.")
+	writeNote(literal, alwaysShared+"Published fruit preserving checklist.")
+	writeNote(published, publishedText)
 	writeNote(unrelated, "Published notes about baking.")
+	writeNote(outsideScope, "Notes for a different repository.")
 	hub := &kbVisitorHub{trustSettingsTestHub: newTrustSettingsTestHub(assistant.Device{ID: machine, Online: true, Reachable: true})}
 	store := &platformtest.MemStore{}
 	if err := store.PutSetting(ctx, settings.ProfileKey, assistant.Settings{MachineID: machine, Main: main, Timezone: "UTC"}); err != nil {
@@ -121,6 +135,7 @@ func TestKBSearchPrimaryEngineThroughHTTPAndMCP(t *testing.T) {
 		{ID: "sensitive-ref", Text: "Candidate linked to a sensitive document", Status: "active", SourceRef: "docs/sensitive-doc.json"},
 		{ID: "shared", Text: "Internal provider text", SourceRef: published, Status: "active", Where: taskSearchPlace(task)},
 		{ID: "wrong-task", Text: "Different task candidate", SourceRef: unrelated, Status: "active", Where: taskSearchPlace("todo-other")},
+		{ID: "outside-scope", Text: "Unmatched published note", SourceRef: outsideScope, Status: "active", Where: taskSearchPlace(task)},
 		{ID: "unpublished", Text: "Unpublished search candidate", SourceRef: "topics/kitchen/summary.md", Status: "active"},
 	}}
 	s.SetExtensions(engine)
@@ -184,14 +199,32 @@ func TestKBSearchPrimaryEngineThroughHTTPAndMCP(t *testing.T) {
 		Paths []string                        `json:"paths"`
 		Hits  []assistantwire.KBSemanticMatch `json:"semantic_results"`
 	}
-	if got := agent(); json.Unmarshal([]byte(got), &result) != nil || !slices.Equal(result.Paths, []string{literal}) ||
-		len(result.Hits) != 1 || result.Hits[0].Path != published || result.Hits[0].Text != "" || result.Hits[0].Engine != "sample-memory" {
+	wantPaths := []string{published}
+	if !scoped {
+		wantPaths = append(wantPaths, outsideScope)
+	}
+	if got := agent(); json.Unmarshal([]byte(got), &result) != nil || !slices.Equal(result.Paths, []string{literal}) || len(result.Hits) != len(wantPaths) {
 		t.Fatalf("worker scope or payload changed: %s", got)
 	}
+	var hitPaths []string
+	for _, hit := range result.Hits {
+		if hit.Text != "" || hit.ID != "" || hit.Engine != "sample-memory" {
+			t.Fatalf("worker received unapproved provider payload: %+v", hit)
+		}
+		hitPaths = append(hitPaths, hit.Path)
+	}
+	slices.Sort(hitPaths)
+	slices.Sort(wantPaths)
+	if !slices.Equal(hitPaths, wantPaths) {
+		t.Fatalf("worker semantic paths = %v, want %v", hitPaths, wantPaths)
+	}
 	reads := len(engine.reads)
-	if get() != archiveText || toolText(worker, assistantwire.KBAgentRead, `{"path":"topics/kitchen/agent-notes.md"}`, false) != "Published notes about making jam." ||
+	if get() != archiveText || toolText(worker, assistantwire.KBAgentRead, `{"path":"topics/kitchen/agent-notes.md"}`, false) != publishedText ||
 		strings.Contains(httpSearch("", "extension"), "semantic_results") || len(engine.reads) != reads {
 		t.Fatal("raw reads or the extension route called the engine")
+	}
+	if r := call(worker, assistantwire.KBAgentRead, `{"path":"topics/workshop/agent-notes.md"}`, false); r.IsError != scoped || len(engine.reads) != reads {
+		t.Fatalf("worker archive permission changed: %+v", r)
 	}
 	if r := call("unlinked", assistantwire.KBAgentSearch, `{"query":"fruit preserving"}`, false); !r.IsError || len(engine.reads) != reads {
 		t.Fatal("unlinked worker was admitted to search")

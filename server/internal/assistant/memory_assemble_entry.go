@@ -5,6 +5,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -42,20 +43,22 @@ func (s *Service) memoryEntrySrc() memoryEntrySource {
 const entryTrackUnknown = memoryapp.UnknownTrack
 
 func (s *Service) memoryEntryUses(ctx context.Context, entries []proto.AssistantEntry) func(proto.AssistantEntry) infoUse {
-	tagging := s.infoTagging(ctx)
-	sessions, untagged := entrysources.LedgerSessions(entries)
-	var spaces map[string]spaceTold
-	if len(sessions) > 0 {
-		spaces = s.conversationSpaces(ctx, sessions)
-	}
-	store, _ := s.store().(infoCategoryStore)
-	return entrysources.LedgerUses(normalCategories,
-		func(space string) ([]string, bool) { return s.trackFloor(ctx, space) },
-		func(sid string) (string, bool) {
-			told := spaces[sid]
-			return told.space, told.known
-		},
-		entrysources.LedgerCategories(ctx, store, untagged, tagging, s.infoTagWaiting.Has, s.logf))
+	return entrysources.LedgerUses(entries, s.infoTagging(ctx), func(ids []string) func(string) (string, bool) {
+		spaces := s.conversationSpaces(ctx, ids)
+		return func(id string) (string, bool) { v := spaces[id]; return v.space, v.known }
+	}, func(ids []string) (map[string][]db.InfoCategory, bool) {
+		st, ok := s.store().(infoCategoryStore)
+		if !ok || len(ids) == 0 {
+			return nil, true
+		}
+		rctx, cancel := context.WithTimeout(ctx, infoCategoryStoreTimeout)
+		defer cancel()
+		rows, err := st.InfoCategories(rctx, db.InfoCategoryConversation, ids)
+		if err != nil {
+			s.logf("memory: entry categories: %v", err)
+		}
+		return rows, err == nil
+	}, func(space string) ([]string, bool) { return s.trackFloor(ctx, space) }, normalCategories, s.infoTagWaiting.Has)
 }
 
 // The memory extension is the assembler's second source (#13586): memory.entries supplies origin_space, categories, standing/rank and the optional applicability triple; memoryExtensionUses applies the same scene rules as the ledger.

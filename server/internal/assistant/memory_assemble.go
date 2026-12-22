@@ -128,7 +128,7 @@ func (s *Service) memoryHandoffStandingOn(ctx context.Context) bool {
 	return v.MemoryHandoffStanding != nil && *v.MemoryHandoffStanding
 }
 
-func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, session, role, project string, space ...string) error {
+func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, session, role, project string, space ...string) (err error) {
 	check := f.MemoryCheck || s.memoryApplicabilityOn(ctx)
 	task, taskContext, err := s.taskConversationOf(ctx, "", session)
 	if taskContext {
@@ -183,7 +183,7 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 	}
 	f.MemoryLang = answerLanguage(s.hello(ctx).Locale)
 	if !check {
-		return err
+		return
 	}
 	f.MemoryNow = time.Now().In(s.location(ctx))
 	f.MemoryTodoClosed = func(ref string) bool {
