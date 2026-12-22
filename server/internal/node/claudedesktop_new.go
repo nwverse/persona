@@ -12,8 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec/claude/desktop"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 // Claude Desktop new-session orchestration (docs/integrations/claude-integration.md
@@ -151,24 +151,6 @@ func (n *Node) ensureDesktopImport(ctx context.Context, id string) error {
 // resumeDesktopSession recovers an interrupted native creation, including a blank session whose setup needs retrying.
 func (n *Node) resumeDesktopSession(ctx context.Context, p runtimeStartParams) (*proto.Session, error) {
 	return n.desktopNewFlow().ResumeSession(ctx, newDesktopRequest(p))
-}
-
-// The verified resume protocol imports a transcript by id; it has no verified native environment selector.
-// Refuse explicit environment selections before any seed, import, or send instead of silently changing projects.
-func claudeDesktopProjectSelectionError(projectID string) error {
-	code, message := desktop.DesktopNewProjectSelectionIssue(projectID)
-	if code == "" {
-		return nil
-	}
-	return refusal(code, message, nil)
-}
-
-func (n *Node) checkClaudeDesktopProject(projectID, cwd string) error {
-	code, message, bad := desktop.DesktopNewCheckProject(projectID, cwd, n.home, realPath)
-	if !bad {
-		return nil
-	}
-	return refusal(code, message, nil)
 }
 
 // awaitDesktopImport waits for the app's index to list session id.
