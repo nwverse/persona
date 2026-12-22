@@ -91,10 +91,7 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			m.info = c.info
 			m.mu.Unlock()
 			code, body := call(t, h.routes(), "POST", "/api/v1/"+cmp.Or(c.route, "sessions/box/s1/fork"), h.cfg.Token, c.body)
-			want := map[bool]int{true: 200, false: 409}[c.code == ""]
-			if c.code == "visitor_ownership_unavailable" {
-				want = 503
-			}
+			want := cmp.Or(map[string]int{"": 200, "visitor_ownership_unavailable": 503}[c.code], 409)
 			if code != want || c.code != "" && body["code"] != c.code {
 				t.Fatalf("code %d %v, want %d %s: %s", code, body["code"], want, c.code, body)
 			}

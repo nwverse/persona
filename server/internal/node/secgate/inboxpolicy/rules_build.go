@@ -229,3 +229,19 @@ func BuildAgyRoots(dataRoot, home string, expandHome func(string, string) string
 	}
 	return roots
 }
+
+// BuildOwnSteps grants the spilled-steps exception to a read or in-file search asked by an Antigravity conversation.
+func BuildOwnSteps(isAgy bool, toolName string, conversationID func() (string, bool)) OwnSteps {
+	if !isAgy {
+		return OwnSteps{}
+	}
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "read", "view_file", "read_file", "grep", "grep_search":
+	default:
+		return OwnSteps{}
+	}
+	if conversation, ok := conversationID(); ok {
+		return NewOwnSteps(conversation)
+	}
+	return OwnSteps{}
+}

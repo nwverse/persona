@@ -3,7 +3,6 @@ package node
 import (
 	"encoding/json"
 	"errors"
-	"strings"
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
@@ -98,19 +97,7 @@ type inboxOwnSteps = inboxpolicy.OwnSteps
 // conversation itself. Runtime/session parsing stays Node-specific; the path decision is in
 // inboxpolicy.
 func inboxOwnStepsFor(runtimeID, sessionID, toolName string) inboxOwnSteps {
-	if runtimeID != agyRuntimeID {
-		return inboxOwnSteps{}
-	}
-	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "read", "view_file", "read_file", "grep", "grep_search":
-	default:
-		return inboxOwnSteps{}
-	}
-	conversation, ok := agyConversationID(sessionID)
-	if !ok {
-		return inboxOwnSteps{}
-	}
-	return inboxpolicy.NewOwnSteps(conversation)
+	return inboxpolicy.BuildOwnSteps(runtimeID == agyRuntimeID, toolName, func() (string, bool) { return agyConversationID(sessionID) })
 }
 
 // inboxAgyRoots are the Antigravity CLI data directories whose credentials and Persona policy folders are closed to

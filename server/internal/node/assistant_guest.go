@@ -340,8 +340,11 @@ func (n *Node) awaitStateLoaded(ctx context.Context) error {
 // A nil memo uses current filesystem results.
 type guestDirMemo struct {
 	pass *codexListPass
+	seen map[guestDirKey]bool
 	memo assistant.GuestDirMemo
 }
+
+type guestDirKey struct{ name, cwd string }
 
 func (m *guestDirMemo) room(n *Node, cwd string) bool {
 	return m.of(n, "guest-meeting", cwd, meetingRoomCwdIn)
@@ -354,14 +357,22 @@ func (m *guestDirMemo) ext(n *Node, cwd string) bool {
 // of runs the full check only when cwd could be under a guest root, with links resolved on either side.
 func (m *guestDirMemo) of(n *Node, name, cwd string, check func(string, []string, *codexListPass) bool) bool {
 	cwd = proto.ExpandHome(strings.TrimSpace(cwd), n.home)
+	if cwd == "" {
+		return false
+	}
 	var pass *codexListPass
 	var inner *assistant.GuestDirMemo
 	if m != nil {
+		if v, ok := m.seen[guestDirKey{name, cwd}]; ok {
+			return v
+		}
 		pass, inner = m.pass, &m.memo
 	}
-	return inner.Match(name, cwd, pass.ownPersona(n).dirs, guestPathResolver(pass), identity.NodePath, func(c string, bases []string) bool {
-		return check(c, bases, pass)
-	})
+	v := inner.Match(name, cwd, pass.ownPersona(n).dirs, guestPathResolver(pass), identity.NodePath, func(c string, bases []string) bool { return check(c, bases, pass) })
+	if m != nil {
+		m.seen[guestDirKey{name, cwd}] = v
+	}
+	return v
 }
 
 func (n *Node) guestSessionInfoLookup(id, fallbackCwd string, lookDisk bool, pass *codexListPass) (isGuest, isRoom bool, kind string, tools []string, cwd string) {
