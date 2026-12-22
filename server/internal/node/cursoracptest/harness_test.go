@@ -286,8 +286,9 @@ func startStandaloneCursorNode(t *testing.T, opts standaloneOpts) *standaloneHar
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for standalone node state.load")
 	}
-	// Give fetchState a moment to finish post-state.load root restoration before returning.
-	time.Sleep(40 * time.Millisecond)
+	// Barrier on Node.awaitStateLoaded via a read-only probe so fetchState (including
+	// n.cursor.roots.SetAuthorityReady and Restore) has completely returned and closed stateReady.
+	_ = h.call("session.modes", map[string]any{"session_id": "state-ready-barrier"}, nil)
 
 	if cursorACP {
 		// Wait until built-in cursor-acp bridge connects and registers with RuntimeHost.
@@ -364,19 +365,59 @@ func (h *standaloneHarness) sessionItems(sid string) []proto.Item {
 	return res.Items
 }
 
+func (h *standaloneHarness) waitForSessionDelta(sid, substr string) {
+	h.t.Helper()
+	waitUntil(h.t, 5*time.Second, "session.delta containing "+substr, func() bool {
+		for _, ev := range h.snapshotNotifies() {
+			if ev.Method != "session.delta" {
+				continue
+			}
+			var p struct {
+				SessionID string `json:"session_id"`
+				Text      string `json:"text"`
+			}
+			if json.Unmarshal(ev.Params, &p) == nil && p.SessionID == sid && strings.Contains(p.Text, substr) {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func (h *standaloneHarness) waitForSessionTool(sid string) {
+	h.t.Helper()
+	waitUntil(h.t, 5*time.Second, "in-progress tool_use item in session.items", func() bool {
+		for _, it := range h.sessionItems(sid) {
+			if it.Kind == proto.KindToolUse {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
 	if cond() {
 		return
 	}
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-		if cond() {
-			return
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if cond() {
+				return
+			}
+		case <-timer.C:
+			if cond() {
+				return
+			}
+			t.Fatalf("timed out after %s waiting for: %s", timeout, desc)
 		}
 	}
-	t.Fatalf("timed out after %s waiting for: %s", timeout, desc)
 }
 
 func appendTrace(path string, v map[string]any) {
@@ -552,6 +593,8 @@ func runFakeCursorACPServer() {
 	var sessionMu sync.Mutex
 	var curSession *fakeACPState
 	cancelCh := make(chan struct{}, 8)
+	stdinClosed := make(chan struct{})
+	defer close(stdinClosed)
 
 	handleRequest := func(msg cursor.EAcpRPCMessage) {
 		replyOK := func(result any) {
@@ -764,7 +807,12 @@ func runFakeCursorACPServer() {
 				if st != nil {
 					st.History = st.History[:prevHistoryLen]
 				}
-				time.Sleep(30 * time.Second)
+				timer := time.NewTimer(30 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-stdinClosed:
+				case <-timer.C:
+				}
 				return
 
 			case strings.Contains(triggerText, "HOLD_ASK_CARD_CANCEL"):

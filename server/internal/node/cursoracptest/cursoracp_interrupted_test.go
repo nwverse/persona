@@ -58,7 +58,7 @@ func TestCursorACPMultiTurnConsecutiveInterruptsAndReplayConsistency(t *testing.
 		row := h.findSessionRow(sid)
 		return row != nil && row.Status == proto.StatusWorking
 	})
-	time.Sleep(80 * time.Millisecond)
+	h.waitForSessionDelta(sid, "partial-1 breakpoint-end")
 
 	var intrRes struct {
 		Settled bool `json:"settled"`
@@ -78,7 +78,7 @@ func TestCursorACPMultiTurnConsecutiveInterruptsAndReplayConsistency(t *testing.
 		row := h.findSessionRow(sid)
 		return row != nil && row.Status == proto.StatusWorking
 	})
-	time.Sleep(80 * time.Millisecond)
+	h.waitForSessionDelta(sid, "partial-2 breakpoint-end")
 	h.mustCall("session.interrupt", map[string]any{"session_id": sid}, &intrRes)
 	if !intrRes.Settled {
 		t.Fatal("interrupt 2 settled=false, want true")
@@ -146,7 +146,7 @@ func TestCursorACPPureToolCallInterrupted(t *testing.T) {
 		row := h.findSessionRow(sid)
 		return row != nil && row.Status == proto.StatusWorking
 	})
-	time.Sleep(80 * time.Millisecond)
+	h.waitForSessionTool(sid)
 	h.mustCall("session.interrupt", map[string]any{"session_id": sid}, nil)
 	waitUntil(t, 5*time.Second, "tool idle", func() bool {
 		row := h.findSessionRow(sid)
@@ -191,7 +191,7 @@ func TestCursorACPImageMessageInterruptedReplayNoDuplicate(t *testing.T) {
 		row := h.findSessionRow(sid)
 		return row != nil && row.Status == proto.StatusWorking
 	})
-	time.Sleep(80 * time.Millisecond)
+	h.waitForSessionDelta(sid, "partial-1 breakpoint-end")
 	h.mustCall("session.interrupt", map[string]any{"session_id": sid}, nil)
 	waitUntil(t, 5*time.Second, "image turn idle", func() bool {
 		row := h.findSessionRow(sid)
@@ -233,7 +233,7 @@ func TestCursorACPEmptyPartialAndEmptyThinkingInterrupted(t *testing.T) {
 		row := h.findSessionRow(sid)
 		return row != nil && row.Status == proto.StatusWorking
 	})
-	time.Sleep(80 * time.Millisecond)
+	h.waitForSessionDelta(sid, " \t\n ")
 	h.mustCall("session.interrupt", map[string]any{"session_id": sid}, nil)
 	waitUntil(t, 5*time.Second, "empty turn idle", func() bool {
 		row := h.findSessionRow(sid)
@@ -274,7 +274,7 @@ func TestCursorACPCancelTimeoutReclaimsStuckWorkerAndPreservesQueue(t *testing.T
 		row := h.findSessionRow(sid)
 		return row != nil && row.Status == proto.StatusWorking
 	})
-	time.Sleep(80 * time.Millisecond)
+	h.waitForSessionDelta(sid, "stuck-partial-output")
 
 	var sendRes struct {
 		Queued bool `json:"queued"`
@@ -398,7 +398,7 @@ func TestCursorACPMissingStoreDBFirstTurnRecoveryAndIdleSuppression(t *testing.T
 		row := h.findSessionRow(sid)
 		return row != nil && row.Status == proto.StatusWorking
 	})
-	time.Sleep(80 * time.Millisecond)
+	h.waitForSessionDelta(sid, "partial-1 breakpoint-end")
 	h.mustCall("session.interrupt", map[string]any{"session_id": sid}, nil)
 	waitUntil(t, 5*time.Second, "first turn idle", func() bool {
 		row := h.findSessionRow(sid)
@@ -411,7 +411,7 @@ func TestCursorACPMissingStoreDBFirstTurnRecoveryAndIdleSuppression(t *testing.T
 	}
 
 	// Wait > 2.5x idle timeout: worker must NOT be idle-reclaimed while uncheckpointed.
-	time.Sleep(320 * time.Millisecond)
+	time.Sleep(320 * time.Millisecond) // sleep-ok: negative timer assertion verifying 120ms idle reclaim stays suppressed for >2.5x timeout while store.db is uncheckpointed
 	spawnsBefore := len(findTrace(t, traceFile, "spawn"))
 	if spawnsBefore != 1 {
 		t.Fatalf("spawns before cold restart = %d, want 1", spawnsBefore)
