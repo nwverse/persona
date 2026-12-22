@@ -1286,9 +1286,9 @@ func TestVisitorAgyAgentStartSendAndResumeIsolated(t *testing.T) {
 	agyLog := filepath.Join(home, "agy-agent-rpc.jsonl")
 	fakeNodePath := filepath.Join(binDir, "node")
 	for path, body := range map[string]string{
-		filepath.Join(binDir, "agy"):                                                     "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.0.0'; fi\nexit 0\n",
-		fakeNodePath:                                                                     "#!/bin/sh\nif [ \"$1\" = \"-v\" ] || [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-e\" ]; then echo '22.14.0'; exit 0; fi\nPERSONA_FAKE_AGY_COMPANION=1 PERSONA_FAKE_AGY_LOG=" + strconvQuote(agyLog) + " exec " + strconvQuote(exe) + " \"$@\"\n",
-		filepath.Join(pkgDir, "companion.mjs"):                                           "// fixture\n",
+		filepath.Join(binDir, "agy"):           "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.0.0'; fi\nexit 0\n",
+		fakeNodePath:                           "#!/bin/sh\nif [ \"$1\" = \"-v\" ] || [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-e\" ]; then echo '22.14.0'; exit 0; fi\nPERSONA_FAKE_AGY_COMPANION=1 PERSONA_FAKE_AGY_LOG=" + strconvQuote(agyLog) + " exec " + strconvQuote(exe) + " \"$@\"\n",
+		filepath.Join(pkgDir, "companion.mjs"): "// fixture\n",
 		filepath.Join(home, "runtime-pkgs", "persona-antigravity-runtime", "package.json"): `{"name":"persona-antigravity-runtime","version":"1.0.0"}`,
 	} {
 		if err := os.WriteFile(path, []byte(body), 0o700); err != nil {
