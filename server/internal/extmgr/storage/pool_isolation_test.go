@@ -172,7 +172,7 @@ func TestStuckExtensionsLeaveTheForegroundFree(t *testing.T) {
 			t.Error("the extension pool never filled")
 			break
 		}
-		time.Sleep(10 * time.Millisecond)
+		<-time.After(10 * time.Millisecond)
 	}
 	for range 20 {
 		request, cancel := context.WithTimeout(ctx, time.Second)
@@ -242,7 +242,7 @@ func TestSlowWriteDoesNotHoldOtherExtensions(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- c.put(ctx, slow, "state/a") }()
 	deadline := time.Now().Add(30 * time.Second)
-	for blocked := false; !blocked && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+	for blocked := false; !blocked && time.Now().Before(deadline); <-time.After(10 * time.Millisecond) {
 		if err := observer.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND classid=38846 AND NOT granted)`).Scan(&blocked); err != nil {
 			t.Fatal(err)
 		}

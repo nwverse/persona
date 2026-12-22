@@ -65,7 +65,7 @@ func TestStuckReadGoesWithTheLastContext(t *testing.T) {
 		if res, took := ask(t, &b, "mac", "s1", ready("- Tasks: first")); took != 0 || res.Revision != 7 || res.Recovery == "" {
 			t.Fatalf("a ready context was held or changed: %s, %+v", took, res)
 		}
-		time.Sleep(2 * time.Minute)
+		<-time.After(2 * time.Minute)
 		release := make(chan struct{})
 		defer func() { synctest.Wait() }()
 		for i, most := range []time.Duration{nodeWaits / 3, 0, 0} {
@@ -116,7 +116,7 @@ func TestStandInNeedsTheSameAuthorizedCaller(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		"old": {machine: "mac", session: "s1", before: func(t *testing.T, b *contextbudget.Book) { seen(t, b); time.Sleep(6 * time.Minute) }},
+		"old": {machine: "mac", session: "s1", before: func(t *testing.T, b *contextbudget.Book) { seen(t, b); <-time.After(6 * time.Minute) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -154,7 +154,7 @@ func TestLateReadIsCancelled(t *testing.T) {
 			ended = time.Since(start)
 			return nil, true, ctx.Err()
 		})
-		time.Sleep(time.Minute)
+		<-time.After(time.Minute)
 		synctest.Wait()
 		if ended == 0 || ended > 15*time.Second {
 			t.Fatalf("the late read ended after %s", ended)
@@ -246,7 +246,7 @@ func TestStandInTimeInEveryTemplate(t *testing.T) {
 				ask(t, &b, "mac", "s1", func(ctx context.Context) (any, bool, error) {
 					return assistantwire.ContextResult{Text: render(time.Now().In(zone))}, true, nil
 				})
-				time.Sleep(4 * time.Minute)
+				<-time.After(4 * time.Minute)
 				release := make(chan struct{})
 				res, _ := ask(t, &b, "mac", "s1", stuck(release, ready("")))
 				if want := render(time.Now().In(zone)); res.Text != want {

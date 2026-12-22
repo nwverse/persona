@@ -167,6 +167,6 @@ func TestContextAnswersWhileALockIsHeld(t *testing.T) {
 	}
 	s.schedule().SchedState().Mu.Unlock()
 	for fresh, _ := ask(); fresh.Revision == 0; fresh, _ = ask() { // the held read ends, and new ones start again
-		time.Sleep(5 * time.Millisecond)
+		<-time.After(5 * time.Millisecond)
 	}
 }
