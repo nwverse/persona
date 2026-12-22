@@ -1127,10 +1127,14 @@ struct QueuedModelKeep: View {
 
     var body: some View {
         if session?.pendingModel != nil {
-            Button("Keep Current Model") { Task { await model.applyQueuedPick(key, .cancel) } }
+            Button("Keep Current Model", action: cancel)
                 .accessibilityIdentifier("sessionModes.keepCurrentModel")
         }
     }
+
+    /// Cancels the pick that waits (`cancel_queued_model`): an atomic cancellation, not a new entry
+    /// (docs/architecture/core-ui-governance.md "Atomic operation names").
+    private func cancel() { Task { await model.applyQueuedPick(key, .cancel) } }
 }
 
 /// "Other Model…" for a running Claude Code session (#1644): a model ID typed by hand, with the IDs typed before for its
