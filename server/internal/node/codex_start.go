@@ -230,19 +230,17 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		return nil, err
 	}
 	runs := n.codexOwnEffort(ctx, argv, codexPaneEnv(launch), cwd, execution)
-	localReports := n.readonlyReportsReasonOn(runtime.GOOS, launcher, argv, mode) == ""
-	if codexModeIsReadOnly(mode) {
-		if reason := n.readonlyReportsReasonOn(runtime.GOOS, launcher, argv, mode); reason != "" {
-			n.logf("codex %s: local read-only reporting channel unavailable: %s", launcher, reason)
-		}
+	reason := n.readonlyReportsReasonOn(runtime.GOOS, launcher, argv, mode)
+	if reason != "" && codexModeIsReadOnly(mode) {
+		n.logf("codex %s: local read-only reporting channel unavailable: %s", launcher, reason)
 	}
+	localReports := reason == ""
 	keep := false
 	reportKeep := false
 	var reportToken string
 	if localReports {
 		var err error
-		reportToken, err = n.issueReadonlyReports()
-		if err != nil {
+		if reportToken, err = n.issueReadonlyReports(); err != nil {
 			return nil, err
 		}
 		defer func() {
@@ -319,8 +317,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			argv = append(argv, "-C", cwd)
 		}
 	}
-	// A prepared thread carries the token in its thread/start MCP config; the
-	// attached TUI process does not need it in its environment.
+	// A prepared thread carries the token in its thread/start MCP config, not the TUI environment.
 	fileReportToken := reportToken
 	if prepared != nil {
 		fileReportToken = ""
@@ -471,8 +468,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	if waiting && prepared == nil {
 		s := n.openCodexWait(ctx, pane, cwd, launcher, mode, execution, began, reportToken)
-		keep = true
-		reportKeep = true
+		keep, reportKeep = true, true
 		return s, nil
 	}
 	if prepared != nil {
@@ -499,9 +495,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	n.putAgentState(ctx, launch, id, st)
 	n.bindReadonlyReports(reportToken, pane, id)
-	if reportToken != "" && prepared == nil {
-		reportKeep = true
-	}
+	reportKeep = reportToken != "" && prepared == nil
 	_ = n.refreshHosts(ctx)
 	n.joinCodexPanes(ctx)
 	if prepared != nil {
@@ -522,12 +516,8 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 				return nil, err
 			}
 		}
-		// The reporting grant is only committed after every prepared-start
-		// failure point (cwd checks and the first message) has succeeded. The
-		// deferred revoke keeps a failed first send from leaving a usable token.
-		if reportToken != "" {
-			reportKeep = true
-		}
+		// Commit the grant only after every prepared-start check and first send succeeds; failures revoke.
+		reportKeep = reportToken != ""
 	}
 	a := n.codexStartAgent(ctx, id, pane, cwd, proto.StatusWorking)
 	s := n.sessionFor(id, a)

@@ -737,7 +737,7 @@ func (n *Node) attachCodexWait(ctx context.Context, w *codexWait, thread, how st
 	return true
 }
 
-// stageCodexWaitPromotion moves a waiting row's state to its real thread under one state lock.
+// stageCodexWaitPromotion moves a waiting row's state to its real thread under one state lock, preserving an existing target record like state.put.
 func (s *stateFile) stageCodexWaitPromotion(waitID, thread, pane string, manual bool) []func() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -745,9 +745,10 @@ func (s *stateFile) stageCodexWaitPromotion(waitID, thread, pane string, manual 
 	var out []func()
 	old, had := s.Sessions[waitID]
 	if !manual {
-		if _, revoked := s.revokedGuests[thread]; !revoked {
-			next := old
-			next.Pane, next.OrcaTerminal = pane, nil
+		next := old
+		next.Pane, next.OrcaTerminal = pane, nil
+		if next, ok := s.preserveLocked(thread, next); ok {
+			s.indexStartAlias(thread, next.LaunchTranscript)
 			s.storeLocked(thread, next)
 			if persist != nil {
 				out = append(out, func() { persist(thread, next) })

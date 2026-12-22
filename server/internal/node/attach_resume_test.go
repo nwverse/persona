@@ -548,10 +548,8 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	if err := d.Deliveries().Once("accepted", func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	old.panes, old.agents = map[string]string{"w1:p2": sidA}, map[string]host.Agent{sidA: {Agent: "codex", PaneID: "w1:p2"}}
-	tok, err := old.issueReadonlyReports()
-	mustNoErr(t, err)
-	old.bindReadonlyReports(tok, "w1:p2", sidA)
+	tok := bindReadonlyReport(t, old, "w1:p2", sidA)
+	old.agents = map[string]host.Agent{sidA: {Agent: "codex", PaneID: "w1:p2"}}
 	m, c := net.Pipe()
 	defer m.Close()
 	r.extra <- c

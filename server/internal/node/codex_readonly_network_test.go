@@ -424,10 +424,7 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		if len(tok) != 64 || cfg["shell_environment_policy.set."+nodeclient.ReadonlyReportTokenEnv] != "" || slices.Contains(ran, tok) {
 			t.Fatalf("prepared reporting isolation: cfg=%v token=%d ran=%q", cfg, len(tok), ran)
 		}
-		n.mu.Lock()
-		reg := n.readonlyReports
-		n.mu.Unlock()
-		if g, ok := reg.Grant(tok); !ok || g.Session() != s.SessionID || g.Pane() != "w1:p2" {
+		if g, ok := n.readonlyRegistry().Grant(tok); !ok || g.Session() != s.SessionID || g.Pane() != "w1:p2" {
 			t.Fatalf("prepared thread grant = %+v ok=%v", g, ok)
 		}
 	})
@@ -446,11 +443,8 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		if !errors.As(err, &coded) || coded.Code != codeReadonlyReportChannel {
 			t.Fatalf("thread/start rejection = %v", err)
 		}
-		n.mu.Lock()
-		reg := n.readonlyReports
-		n.mu.Unlock()
-		if reg.Len() != 0 {
-			t.Fatalf("rejected start kept %d grants", reg.Len())
+		if n.readonlyRegistry().Len() != 0 {
+			t.Fatalf("rejected start kept %d grants", n.readonlyRegistry().Len())
 		}
 	})
 

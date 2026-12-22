@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -138,14 +137,7 @@ func requireReadonlyReportGrant(t *testing.T, n *Node, token, session, mode stri
 		}
 		return
 	}
-	n.mu.Lock()
-	reg := n.readonlyReports
-	n.mu.Unlock()
-	var grant readonlyreport.GrantView
-	ok := false
-	if reg != nil {
-		grant, ok = reg.Grant(token)
-	}
+	grant, ok := n.readonlyRegistry().Grant(token)
 	if len(token) != 64 || !ok || grant.Session() != session || grant.Pane() == "" || grant.Ready() != nil {
 		t.Fatal("the terminal start did not receive a bound reporting grant")
 	}
@@ -223,14 +215,7 @@ func TestReadonlyReportingWorkerMCP(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "mcp")
-	var childEnv []string
-	for _, kv := range os.Environ() {
-		if name, _, _ := strings.Cut(kv, "="); name == "HOME" || name == "PERSONA_HOME" {
-			continue
-		}
-		childEnv = append(childEnv, kv)
-	}
-	cmd.Env = append(childEnv, "HOME="+home, "PERSONA_HOME="+readonlyHome,
+	cmd.Env = append(withoutEnv(os.Environ(), []string{"HOME", "PERSONA_HOME"}), "HOME="+home, "PERSONA_HOME="+readonlyHome,
 		nodeclient.ReadonlyReportTokenEnv+"="+token,
 		"PERSONA_TOOL_SET="+assistantwire.ReadonlyReportsToolSet, "PERSONA_A2A_TOKEN=", "PERSONA_ASSISTANT=0",
 		"PERSONA_SESSION_ID=forged", "PERSONA_MCP_EXCLUDE_A2A=0", nodeclient.HerdrPaneEnv+"=w9:p9",
