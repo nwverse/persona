@@ -403,6 +403,7 @@ type Contributes struct {
 	LarkTokenProviders     []LarkTokenProviderItem    `json:"lark_token_providers,omitempty"`
 	RepositoryProviders    []RepositoryProviderItem   `json:"repository_providers,omitempty"`
 	DeploymentVerifiers    []DeploymentVerifierItem   `json:"deployment_verifiers,omitempty"`
+	EntrySettings          []EntrySettingsItem        `json:"entry_settings,omitempty"`
 	TextLookup             []TextLookupItem           `json:"text_lookup,omitempty"`
 	MemorySources          []MemorySourceItem         `json:"memory_sources,omitempty"`
 	DiskOffload            []DiskOffloadItem          `json:"disk_offload,omitempty"`
@@ -423,7 +424,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "entry_settings", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -455,7 +456,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging":
+		case "connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "entry_settings", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -1768,6 +1769,17 @@ type WebBundleFile struct {
 // UIGroup: A sidebar group a nav_page names (docs "UI slots"): pages of any extension naming the same id share it.
 type UIGroup struct {
 	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+// EntrySettingsItem: settings the extension keeps per entry (such as one group per paired account), offered to the
+// assistant's persona_settings as extension.<extension>.<entry> and extension.<extension>.<entry>.<field>
+// (entry_settings.list / entry_settings.update; entry_settings.schema.json). Needs the program to speak the protocol.
+// Every change is confirmed by the owner on the phone: no trusted caller, reversible auto-approve or scoped grant
+// skips that card.
+type EntrySettingsItem struct {
+	ID string `json:"id"`
+	// What one entry is, for the model and the card ("Accounts").
 	Title string `json:"title"`
 }
 
@@ -12909,6 +12921,84 @@ type DeployCheckResult struct {
 	TargetURL string `json:"target_url,omitempty"`
 }
 
+// EntrySettingsErrorCode: error.code an entry settings program answers besides the base ErrorCode: not_found (no such
+// entry), stale_revision (the entry changed since the revision given; nothing was saved), invalid (a value was
+// refused: say why in message, in the user's terms).
+const (
+	EntrySettingsErrorCodeNotFound      = "not_found"
+	EntrySettingsErrorCodeStaleRevision = "stale_revision"
+	EntrySettingsErrorCodeInvalid       = "invalid"
+)
+
+// EntrySettingsErrorCodes are the values of EntrySettingsErrorCode, in order.
+var EntrySettingsErrorCodes = []string{"not_found", "stale_revision", "invalid"}
+
+// EntrySetting: one entry and its settings. schema is a configuration schema in the settings-form subset (as the
+// manifest's configuration); the manager exposes only its scalar fields (boolean, integer, number, and string without
+// a format) whose names are not credential-like, and drops the rest. values are the current values by field name.
+// revision changes whenever any of the entry's values changes.
+type EntrySetting struct {
+	ID string `json:"id"`
+	// What the user calls this entry (an account's name).
+	Title string `json:"title"`
+	// Opaque version of the entry's values.
+	Revision string `json:"revision"`
+	// The entry's fields as a configuration schema (type object, properties, in the form's order).
+	Schema map[string]json.RawMessage `json:"schema"`
+	// The current value of each field, by name.
+	Values map[string]json.RawMessage `json:"values"`
+	// The options the owner has to confirm twice, each with its risk. Only for a manager that said second_confirmation
+	// in the list's params.
+	SecondConfirmations []EntrySecondConfirmation `json:"second_confirmations,omitempty"`
+}
+
+// EntrySecondConfirmation: one option of one field that takes two confirmations: a change to it shows two cards one
+// after the other, both with message, and is sent only after the owner allowed both. Changing the field to another
+// value keeps the one card.
+type EntrySecondConfirmation struct {
+	// The field's name in schema.
+	Field string `json:"field"`
+	// The option: a string field's value, or a boolean's or number's JSON text (true, 5).
+	Value string `json:"value"`
+	// What the owner agrees to: the risk and what still guards them, in the owner's language.
+	Message string `json:"message"`
+}
+
+// EntrySettingsListParams: entry_settings.list: every entry of the contribution, with its fields and current values.
+// Read-only.
+type EntrySettingsListParams struct {
+	// The entry_settings item's id.
+	Contribution string `json:"contribution"`
+	// The owner's language (BCP 47, such as zh-Hans, en or ja) for the titles the card shows; absent, the extension's
+	// default.
+	Locale string `json:"locale,omitempty"`
+	// True when this manager keeps second_confirmations. An older one never says it, and sends no second_confirmed.
+	SecondConfirmation bool `json:"second_confirmation,omitempty"`
+}
+
+type EntrySettingsListResult struct {
+	Entries []EntrySetting `json:"entries"`
+}
+
+// EntrySettingsUpdateParams: entry_settings.update: change only the given fields of one entry, if its revision is
+// still the one given. The manager sends it only after the owner approved exactly this change on the phone.
+type EntrySettingsUpdateParams struct {
+	// The entry_settings item's id.
+	Contribution string `json:"contribution"`
+	Entry        string `json:"entry"`
+	Revision     string `json:"revision"`
+	// The fields to change, by name.
+	Values map[string]json.RawMessage `json:"values"`
+	// The fields whose new value the owner confirmed on two cards. The manager fills it, never the assistant. An option
+	// that needs two confirmations and is not named here must be refused (invalid): that is a manager that shows one
+	// card.
+	SecondConfirmed []string `json:"second_confirmed,omitempty"`
+}
+
+type EntrySettingsUpdateResult struct {
+	Entry EntrySetting `json:"entry"`
+}
+
 // MemoryErrorCode: error.code a memory source answers besides the base ErrorCode: not_ready (its entries are not
 // loaded yet; the manager uses none of them this time and asks again at the next assembly), failed (anything else,
 // say why in message).
@@ -16447,6 +16537,7 @@ var newDef = map[string]func() any{
 	"WebBundleActionMetadata":             func() any { return new(WebBundleActionMetadata) },
 	"WebBundleFile":                       func() any { return new(WebBundleFile) },
 	"UIGroup":                             func() any { return new(UIGroup) },
+	"EntrySettingsItem":                   func() any { return new(EntrySettingsItem) },
 	"AgentSourceItem":                     func() any { return new(AgentSourceItem) },
 	"ChannelItem":                         func() any { return new(ChannelItem) },
 	"ChannelCapabilities":                 func() any { return new(ChannelCapabilities) },
@@ -17090,6 +17181,12 @@ var newDef = map[string]func() any{
 	"RepoPRStatusResult":                  func() any { return new(RepoPRStatusResult) },
 	"DeployCheckParams":                   func() any { return new(DeployCheckParams) },
 	"DeployCheckResult":                   func() any { return new(DeployCheckResult) },
+	"EntrySetting":                        func() any { return new(EntrySetting) },
+	"EntrySecondConfirmation":             func() any { return new(EntrySecondConfirmation) },
+	"EntrySettingsListParams":             func() any { return new(EntrySettingsListParams) },
+	"EntrySettingsListResult":             func() any { return new(EntrySettingsListResult) },
+	"EntrySettingsUpdateParams":           func() any { return new(EntrySettingsUpdateParams) },
+	"EntrySettingsUpdateResult":           func() any { return new(EntrySettingsUpdateResult) },
 	"MemoryEntriesParams":                 func() any { return new(MemoryEntriesParams) },
 	"MemoryEntriesResult":                 func() any { return new(MemoryEntriesResult) },
 	"MemoryEntry":                         func() any { return new(MemoryEntry) },
@@ -17375,6 +17472,8 @@ var Calls = map[string]Call{
 	"repo.describe":                    {Name: "repo.describe", From: "hub", Params: "RepoDescribeParams", Result: "RepoDescribeResult"},
 	"repo.pr_status":                   {Name: "repo.pr_status", From: "hub", Params: "RepoPRStatusParams", Result: "RepoPRStatusResult"},
 	"deploy.check":                     {Name: "deploy.check", From: "hub", Params: "DeployCheckParams", Result: "DeployCheckResult"},
+	"entry_settings.list":              {Name: "entry_settings.list", From: "hub", Params: "EntrySettingsListParams", Result: "EntrySettingsListResult"},
+	"entry_settings.update":            {Name: "entry_settings.update", From: "hub", Params: "EntrySettingsUpdateParams", Result: "EntrySettingsUpdateResult"},
 	"memory.entries":                   {Name: "memory.entries", From: "hub", Params: "MemoryEntriesParams", Result: "MemoryEntriesResult"},
 	"offload.inventory":                {Name: "offload.inventory", From: "hub", Params: "OffloadInventoryParams", Result: "OffloadInventory"},
 	"offload.run":                      {Name: "offload.run", From: "hub", Params: "OffloadRunParams", Result: "OffloadRunResult"},
