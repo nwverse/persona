@@ -145,6 +145,7 @@ describe("awayAttributes", () => {
   it("says how long the page was away in a request, on the page's clock", () => {
     const asked: number[][] = [];
     const life = {
+      mark: () => 0,
       away: (from: number, to: number) => (asked.push([from, to]), { hidden_ms: 1200, frozen_ms: 300, slept_ms: 0 }),
       stop() {},
     };

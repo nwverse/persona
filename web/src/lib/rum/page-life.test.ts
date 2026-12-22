@@ -73,10 +73,17 @@ describe("startPageLife", () => {
     h.fire(h.win, "focus"); // the page looks again: the sleep was between 11_000 and 21_000
     expect(h.life.away(5_000, 25_000).slept_ms).toBe(90_000);
     expect(h.life.away(21_000, 30_000).slept_ms).toBe(0);
+    // a span that starts after the wake, before anything looked, is not given the sleep (mark looks first)
+    h.advance(1_000); // 22_000
+    h.sleep(30_000);
+    const start = h.life.mark();
+    h.advance(500);
+    expect(h.life.away(start, h.now()).slept_ms).toBe(0);
+    expect(h.life.away(start - 1, h.now()).slept_ms).toBe(30_000);
     // a wall clock set back is not a sleep, and is the new reference
     h.setWall(-50_000);
     h.advance(1_000);
-    expect(h.life.away(21_000, h.now()).slept_ms).toBe(0);
+    expect(h.life.away(start, h.now()).slept_ms).toBe(0);
   });
 
   it("keeps the last LIFE_KEEP stretches, and stops listening when stopped", () => {

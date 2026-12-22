@@ -20,6 +20,9 @@ export interface Away {
 }
 
 export interface PageLife {
+  /** The page's clock now, after a look at the clocks: a sleep that ended before now is placed before it, so a span
+   *  that starts here is not given a sleep it did not span. */
+  mark(): number;
   /** How much of from..to (the page's clock) the page was hidden or frozen, and the sleeps noticed in it. */
   away(from: number, to: number): Away;
   stop(): void;
@@ -92,6 +95,13 @@ export function startPageLife(deps: PageLifeDeps): PageLife {
   const whole = (ms: number) => Math.round(Math.min(Math.max(0, ms), WEEK_MS));
 
   return {
+    mark() {
+      try {
+        return look();
+      } catch {
+        return deps.now();
+      }
+    },
     away(from, to) {
       try {
         look();

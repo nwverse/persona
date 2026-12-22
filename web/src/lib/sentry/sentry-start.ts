@@ -232,7 +232,7 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
           shouldCreateSpanForRequest: (url) => !OWN_REPORTS.test(url),
           onRequestSpanStart: (span) => {
             span.setAttributes(connectionAttributes());
-            requestStarts.set(span, performance.now());
+            requestStarts.set(span, pageLife()?.mark() ?? performance.now()); // a sleep before it is not the request's
           },
           // and how much of the request the page was hidden or frozen and the computer asleep (net.ts, #38414)
           onRequestSpanEnd: (span, info) =>
