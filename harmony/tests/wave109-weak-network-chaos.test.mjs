@@ -108,7 +108,23 @@ for (const reason of ['route', 'stalled', 'config']) test(`${reason}: only repla
     startMs: 100, endMs: 160, attributes: { reason, down_ms: 60, offline_ms: 40 } }]);
 });
 
-test('background drops require a numeric end code at both transport and observer boundaries', async t => {
+test('an empty peer Close in the background records one drop without a status code', async t => {
+  const bridge = collect(t), client = await admitted(t);
+  bridge.onBackground();
+  client.processControl(8, new Uint8Array());
+  await settle();
+  bridge.onForeground();
+  await admitted(t);
+  const transactions = bridge.exportDiagnostics().transactions;
+  assert.equal(transactions.length, 1);
+  const [drop] = transactions;
+  assert.equal(drop.name, 'ws.drop');
+  assert.equal(drop.attributes.app_state, 'background');
+  assert.equal(drop.attributes.cause, 'other');
+  assert.ok(!('close_code' in drop.attributes) && !('error_code' in drop.attributes));
+});
+
+test('background callbacks without a peer Close or numeric code are ignored', async t => {
   const bridge = collect(t), first = await admitted(t), second = await admitted(t, 9);
   const ends = [];
   HubTransport.setSocketLifecycleObserver((event, restart, key, end) => {
@@ -117,11 +133,11 @@ test('background drops require a numeric end code at both transport and observer
   }, true);
   t.after(() => HubTransport.setSocketLifecycleObserver(undefined));
   bridge.onBackground();
-  first.processControl(8, new Uint8Array());
+  first.processControl(8, Uint8Array.of(3)); // Invalid one-byte payload is not a peer Close.
   second.failSocket(Error('no_code'));
   await settle();
   assert.deepEqual(ends, [undefined, undefined]);
-  bridge.socketObserver('drop', false, 8, { closeCode: undefined });
+  bridge.socketObserver('drop', false, 8, { closeCode: undefined, peerClosed: false });
   bridge.socketObserver('drop', false, 9, { errorCode: undefined });
   bridge.onForeground();
   await admitted(t); await admitted(t, 9);
@@ -336,6 +352,32 @@ for (const mode of ['feed', 'both', 'restore']) test(`${mode}: changing feed cur
     assert.equal(reads, 5, 'one tap plus four follow-ups');
     assert.equal(requests.length, mode === 'both' ? 5 : 0);
   }
+});
+
+test('restore finds an anchor on the next feed page without retrying stalled items', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100 });
+  const { reader, model, requests, jumps, flush } = readerFixture();
+  model.selected.kind = 'conversation';
+  model.loadOlder = async () => { requests.push(model.oldestTranscriptSeq); return true; };
+  const cursors = [];
+  const feed = { hasLoaded: true, nextCursor: 'first', async loadMore() {
+    cursors.push(this.nextCursor);
+    if (this.nextCursor === 'second') reader.host.lines().unshift({ readingId: 'activity' });
+    this.nextCursor = this.nextCursor === 'first' ? 'second' : '';
+    return true;
+  } };
+  reader.host.feedKey = () => 'room';
+  reader.host.feed = () => feed;
+  reader.host.showWelcome = () => false;
+  reader.readingRestoring = reader.readingAnchorReady = true;
+  reader.anchor = { id: 'activity', offset: 0, atEnd: false };
+  await reader.restoreReading();
+  flush(); await settle(); flush();
+  assert.deepEqual(cursors, ['first', 'second']);
+  assert.deepEqual(requests, [10]);
+  assert.deepEqual(jumps, [reader.readingPrefix()]);
+  assert.equal(reader.readingFailed, false);
+  assert.equal(reader.readingRestoring, false);
 });
 
 test('scope, conversation, and history replacement retire previous stalls and pending completions', () => {

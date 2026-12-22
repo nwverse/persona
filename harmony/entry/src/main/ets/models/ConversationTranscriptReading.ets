@@ -405,26 +405,30 @@ export class ConversationTranscriptReading {
       if (this.lines.length > 0) { this.scroller.scrollToIndex(this.readingPrefix(), false, ScrollAlign.START); this.readingRestoring = false; this.atEnd = false; }
       return;
     }
-    if (this.feed.nextCursor) {
-      if (this.readingCursors.has(this.feed.nextCursor)) { this.readingFailed = true; return; }
-      this.readingCursors.add(this.feed.nextCursor);
+    const cursor = this.feed.nextCursor;
+    if (cursor) {
+      if (this.readingCursors.has(cursor)) { this.readingFailed = true; return; }
+      this.readingCursors.add(cursor);
     }
     const epoch = this.readingEpoch, before = this.readingProgress();
     const owner = this.model, history = owner.transcriptHistory(), pages = this.earlierPages;
     const page = pages.begin(JSON.stringify([owner.scope(), owner.target(), history]),
-      owner.hasMoreMessages ? owner.oldestTranscriptSeq : 0, false, !!this.feed.nextCursor);
+      owner.hasMoreMessages ? owner.oldestTranscriptSeq : 0, false, !!cursor);
     if (!page) { this.readingFailed = true; return; }
     const prior = new Set<string>(page.readItems ? owner.messages.map((message: ChatMessage): string => message.itemId) : []);
     const fence = this.readFence, ticket = fence?.capture();
     this.readingFetching = true;
     try {
-      const results = await Promise.all([page.readItems ? owner.loadOlder() : Promise.resolve(true), this.feed.nextCursor ? this.feed.loadMore() : Promise.resolve(true)]);
+      const results = await Promise.all([page.readItems ? owner.loadOlder() : Promise.resolve(true),
+        cursor ? this.feed.loadMore() : Promise.resolve(true)]);
       if (epoch !== this.readingEpoch || !this.active || !this.readingRestoring || (ticket && !fence?.current(ticket))) return;
       if (this.model !== owner || owner.transcriptHistory() !== history) return;
       const after = this.readingProgress();
       const stalled = results[0] && !pages.finish(page, owner.oldestTranscriptSeq,
         page.readItems && this.addedOlderMessage(page.before, prior), owner.hasMoreMessages);
-      if (stalled || before === after || results.some((ok: boolean): boolean => !ok)) this.readingFailed = true;
+      // The guard parks stalled items, but the next feed page may still contain the anchor.
+      const canContinueFeed = !!cursor && !!this.feed.nextCursor && !this.readingCursors.has(this.feed.nextCursor);
+      if ((stalled && !canContinueFeed) || before === after || results.some((ok: boolean): boolean => !ok)) this.readingFailed = true;
     } finally {
       pages.cancel(page);
       if (epoch === this.readingEpoch) {

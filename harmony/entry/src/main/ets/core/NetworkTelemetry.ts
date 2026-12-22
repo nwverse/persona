@@ -246,6 +246,7 @@ export type LinkSwitchReason = 'route' | 'stalled' | 'config';
 export type SocketAppState = 'foreground' | 'background' | 'suspended';
 export interface SocketEnd {
   reason?: LinkSwitchReason;
+  peerClosed?: boolean;
   closeCode?: number;
   errorCode?: number;
   appState?: SocketAppState;

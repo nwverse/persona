@@ -1374,8 +1374,7 @@ export class HubTransport {
         ? new Error(this.closeReason)
         : new Error('server_closed');
       this.closing = true;
-      const end: SocketEnd | undefined = this.closeCode ? { closeCode: this.closeCode } : undefined;
-      this.finishSocketTelemetry('drop', end);
+      this.finishSocketTelemetry('drop', { closeCode: this.closeCode || undefined, peerClosed: true });
       this.withTimeout(this.enqueueFrame(8, payload), 500, 'close_timeout').catch(() => undefined)
         .finally(() => this.failSocket(closeError));
     }
