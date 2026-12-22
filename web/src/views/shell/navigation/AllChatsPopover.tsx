@@ -274,7 +274,7 @@ export function AllChatsPopover({ open, onClose, anchor, main, chats, background
               index++;
               const i = index;
               const id = s.session_id;
-              // the main chat's own row in the sidebar has no tally of what runs under it, so none here either
+              // the main chat says only what waits in it: the tally of what runs under it stays on its own sidebar row
               const own = isMain(s);
               const key = own ? "persona" : `j:${id}`;
               const current = activeKey === key;
@@ -284,7 +284,7 @@ export function AllChatsPopover({ open, onClose, anchor, main, chats, background
               // chat is open itself: an option's contents are read as its text, so the row link's own aria-current is not
               return (
                 <div
-                  key={id}
+                  key={s.session_id}
                   role="option"
                   aria-selected={i === at}
                   aria-current={current ? "page" : undefined}
