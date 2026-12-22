@@ -1,4 +1,4 @@
-{{if .Sota}}Multiple-choice questions. internal=execution; owner needs why_owner/owner_action (+prior_decision/new_context/recommend for decisions). No secrets. End turn if wait=false. Acceptance/visual: task_review(needs_user)+visual_evidence+todo_id.{{else}}Multiple-choice questions. internal=supervisor execution choices; unanswered grants no authority. Owner needs why_owner/owner_action (personal_unlock is in-app); non-action decisions also need prior_decision, new_context, recommend. No credentials. wait=true (default) holds (new input withdraws; queued input may release after 2m); wait=false returns now. Never default outward/spending/personal/irreversible actions. Task acceptance/visual checks: task_review(needs_user)+visual_evidence (output checks refused).{{template "shared/mcp_language" .}}{{end}}
+{{if .Sota}}Multiple-choice only. internal=execution; owner needs why_owner/owner_action (+prior_decision/new_context/recommend for decisions). No secrets/inferred consent. Await receipt; end turn if wait=false. Never default external/spending/personal/irreversible actions. Acceptance/visual: task_review(needs_user)+visual_evidence+todo_id.{{else}}Multiple-choice questions. internal=supervisor execution choices; unanswered grants no authority. Owner needs why_owner/owner_action (personal_unlock is in-app); non-action decisions also need prior_decision, new_context, recommend. No credentials. wait=true (default) holds (new input withdraws; queued input may release after 2m); wait=false returns now. Never default outward/spending/personal/irreversible actions. Task acceptance/visual checks: task_review(needs_user)+visual_evidence (output checks refused).{{template "shared/mcp_language" .}}{{end}}
 
 ```json
 {
@@ -39,8 +39,8 @@
       "description": "1m–30d duration/RFC3339; needs reversible+recommend"{{end}}
     },
     "reversible": {
-      "type": "boolean"{{if not .Sota}},
-      "description": "true allows default; false for delete/external/spend/prod"{{end}}
+      "type": "boolean",
+      "description": "{{if .Sota}}true for defaults; false for external/delete/spend/prod{{else}}true allows default; false for delete/external/spend/prod{{end}}"
     },
     "context_view": {
       "type": "object"{{if not .Sota}},

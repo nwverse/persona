@@ -1,4 +1,4 @@
-{{if .Sota}}Find chats by title/tag/last message; newest IDs first, current marked.{{else}}List chats, newest first with IDs, status and previews. Current chat marked.{{template "shared/mcp_language" .}}{{end}}
+{{if .Sota}}List chats (newest first, current marked).{{else}}List chats, newest first with IDs, status and previews. Current chat marked.{{template "shared/mcp_language" .}}{{end}}
 
 ```json
 {
@@ -35,7 +35,7 @@
     },
     "space": {
       "type": "string",
-      "description": "slug for scope=space (default scope: own)"
+      "description": "{{if .Sota}}slug for scope=space{{else}}slug for scope=space (default scope: own){{end}}"
     }
   }
 }

@@ -103,6 +103,9 @@ func TestSupervisorScreenAllowAndTheUsersDialogs(t *testing.T) {
 	no := commandScreen("scr_no", "worker-1")
 	answered := e.raise(no)
 	e.noticeWith("conv1", "interaction_id="+no.ID)
+	if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "Needs owner.", "recommend": "Deny."}); err == nil || !strings.Contains(err.Error(), "prior_decision") {
+		t.Fatalf("owner escalation without decision context: %v", err)
+	}
 	if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
 		"interaction_id": no.ID, "allow": false, "reason": "not inside the task's directory"}); err != nil {
 		t.Fatal(err)

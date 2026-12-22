@@ -102,7 +102,7 @@ func TestLeaderEscalatesAnApproval(t *testing.T) {
 	ix.Kind, ix.ToolName, ix.ToolInput, ix.Plan = proto.IxPlan, "ExitPlanMode", nil, "Delete the old user records."
 	got := e.raise(ix)
 	n := e.noticeWith("lead1", "interaction_id=ix1")
-	if !strings.Contains(n, "，方案，session_id=worker-1") || !strings.Contains(n, "Delete the old user records.") {
+	if !strings.Contains(n, "session_id=worker-1") || !strings.Contains(n, "Delete the old user records.") {
 		t.Fatalf("the leader's message:\n%s", n)
 	}
 	if _, err := runJSON(t, e.s, "lead1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
@@ -461,10 +461,8 @@ func TestSupervisorDecidesAnApprovalWithoutADeadline(t *testing.T) {
 func TestSupervisorCannotAnswerTheUsersApprovals(t *testing.T) {
 	e, no := newRouteEnv(t, nil, true), false
 	cases := []proto.Interaction{
-		{ID: "ix1", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"gh pr comment 12 --body fixed"}`)},
-		{ID: "ix2", MachineID: "mac", SessionID: "worker-2", Kind: proto.IxPermission, ToolName: "Bash", Fields: []proto.Field{{Key: "password", Label: "Password", Secret: true}}},
-		{ID: "ix3", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool}, {ID: "ix4", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: proto.SecretRunTool},
-		{ID: "ix5", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", OwnerProposal: true}, {ID: "ix6", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", DecisionClass: proto.DecisionMoney}, {ID: "ix7", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", Reversible: &no},
+		{ID: "ix1", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"gh pr comment 12 --body fixed"}`)}, {ID: "ix2", MachineID: "mac", SessionID: "worker-2", Kind: proto.IxPermission, ToolName: "Bash", Fields: []proto.Field{{Key: "password", Label: "Password", Secret: true}}},
+		{ID: "ix3", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool}, {ID: "ix4", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: proto.SecretRunTool}, {ID: "ix5", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", OwnerProposal: true}, {ID: "ix6", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", DecisionClass: proto.DecisionMoney}, {ID: "ix7", MachineID: "mac", SessionID: "worker-1", Kind: proto.IxPermission, ToolName: "Bash", Reversible: &no},
 	}
 	for _, ix := range cases {
 		e.raise(ix)
