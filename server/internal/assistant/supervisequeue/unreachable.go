@@ -3,11 +3,12 @@ package supervisequeue
 import "sync"
 
 // Unreachable is the conversations the server saw refuse every message it sends (#38697): a refusal for good whose
-// code FoldsRefusalNotice names, or a conversation that is gone. A card skips such a conversation on its way up instead
-// of waiting there, and goes to the owner when no conversation it could go to is left. Only what the server saw on its
-// own sends puts a conversation here, never what a conversation or an Agent says about itself; being busy, slow,
-// offline or silent does not either. A message that goes in takes it out again (Clear). It is kept in memory: after a
-// restart the first refused send notes it again.
+// code FoldsRefusalNotice names. A card skips such a conversation on its way up instead of waiting there, and goes to
+// the owner when no conversation it could go to is left. Only what the server saw on its own sends puts a conversation
+// here, never what a conversation or an Agent says about itself; being busy, slow, offline or silent does not either,
+// nor a send that failed as gone: that class also covers a runtime missing on the computer, which a setup fixes, and a
+// card whose conversation is gone already falls back (relay_drain.go). A message that goes in takes it out again
+// (Clear). It is kept in memory: after a restart the first refused send notes it again.
 //
 // Its lock is a leaf: no method calls out while holding it, so it may be used under any other lock. The zero value is
 // empty and ready to use.

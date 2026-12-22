@@ -836,7 +836,6 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			// A deterministic session_not_found is classified Refused (not Gone), so the
 			cardSessionMissing := leaves && err != nil && msg.Card != "" && supervisequeue.CardSessionMissing(err)
 			if leaves && err != nil && (failure == relayFailedGone || cardSessionMissing) {
-				s.relays.setup.Unreachable().Note(id, "gone") // its cards skip it (#38697)
 				// Dropped: a hand-over it carried will not be tried again, marked before the queue without it is saved.
 				s.handoverEnded(msg.Handover, handoverGone)
 				switch {
