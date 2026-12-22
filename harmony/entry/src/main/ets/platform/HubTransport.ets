@@ -948,7 +948,7 @@ export class HubTransport {
     // Newest-page failures use the transcript's bounded retry policy. An
     // obsolete earlier cursor must instead wait for a fresh reader request.
     const retired = (): HttpFailure => new HttpFailure(0,
-      !earlier && path.includes('/items?') ? 'transport_failed' : 'request_updated');
+      !earlier && /\/items(?:\?|$)/.test(path) ? 'transport_failed' : 'request_updated');
     let response: BytesResponse;
     try {
       response = await this.requestData(path, method, body || undefined, 'application/json', responseLimit, opId, false, transferTimeout, extraHeaders, false, undefined, textBytes);
@@ -961,10 +961,8 @@ export class HubTransport {
     catch (_) { throw new HttpFailure(0, 'response_invalid', !['GET', 'HEAD'].includes(verb)); }
     if (paged) {
       let writer: Object | undefined;
-      if (text.includes('"writer_epoch"')) {
-        try { writer = (JSON.parse(text) as Record<string, Object>)['writer_epoch']; }
-        catch (_) { throw new HttpFailure(0, 'response_invalid'); }
-      }
+      try { writer = (JSON.parse(text) as Record<string, Object>)['writer_epoch']; }
+      catch (_) { throw new HttpFailure(0, 'response_invalid'); }
       if (this.closed || this.closing || this.reconnectFence !== fence || !fence.admit(ticket, writer)) {
         throw retired();
       }
@@ -1376,7 +1374,8 @@ export class HubTransport {
         ? new Error(this.closeReason)
         : new Error('server_closed');
       this.closing = true;
-      this.finishSocketTelemetry('drop', { closeCode: this.closeCode || undefined });
+      const end: SocketEnd | undefined = this.closeCode ? { closeCode: this.closeCode } : undefined;
+      this.finishSocketTelemetry('drop', end);
       this.withTimeout(this.enqueueFrame(8, payload), 500, 'close_timeout').catch(() => undefined)
         .finally(() => this.failSocket(closeError));
     }
@@ -1521,7 +1520,8 @@ export class HubTransport {
     try { this.tcpSocket?.close().catch(() => undefined); } catch (_) { }
     this.tlsSocket = undefined; this.tcpSocket = undefined;
     this.rx = new SocketReceiveBuffer(); this.fragmentParts = []; this.fragmentSize = 0;
-    this.finishSocketTelemetry(state === 'closed' ? 'closed' : 'drop', { errorCode: typeof code === 'number' ? code : undefined });
+    const end: SocketEnd | undefined = typeof code === 'number' ? { errorCode: code as number } : undefined;
+    this.finishSocketTelemetry(state === 'closed' ? 'closed' : 'drop', end);
     this.stateCallback?.(state, _error);
   }
 

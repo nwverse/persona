@@ -12,7 +12,7 @@ import { ChatMessage, Decision } from './Wire';
 import type { ModelChangePoint } from '../core/EngineSwitch';
 import { Tokens } from '../design/Tokens';
 import type { ClientViewLease } from './ClientModel';
-import { TranscriptPaginationGuard } from '../core/TranscriptPaginationGuard';
+import { historyRetryMs, TranscriptPaginationGuard } from '../core/TranscriptPaginationGuard';
 import type { ReconnectEpochFence } from '../core/ReconnectEpochFence';
 import { DirectionReadingCoordinator, DirectionReadingMemory, measuredReadingBoundary, readingAnchorIndex, readingSizeClassChanges } from '../core/ConversationReading';
 import type { ReadingAnchor, ReadingBoundary, RelatedReadingPosition } from '../core/ConversationReading';
@@ -51,8 +51,6 @@ interface ReadingFrameOrigin {
   rows: Map<number, MeasuredReadingRow>;
 }
 
-// A failed history page is read again on the next pull at the top, but not more often than this.
-const historyRetryMs: number = 3000;
 export class ConversationLine {
   workBatch?: WorkInspectionStep[];
   continuation: boolean = false;
@@ -413,21 +411,22 @@ export class ConversationTranscriptReading {
     }
     const epoch = this.readingEpoch, before = this.readingProgress();
     const owner = this.model, history = owner.transcriptHistory(), pages = this.earlierPages;
-    const page = owner.hasMoreMessages ? pages.begin(JSON.stringify([owner.scope(), owner.target(), history]), owner.oldestTranscriptSeq) : undefined;
-    if (owner.hasMoreMessages && !page && !this.feed.nextCursor) { this.readingFailed = true; return; }
-    const prior = new Set<string>(owner.messages.map((message: ChatMessage): string => message.itemId));
+    const page = pages.begin(JSON.stringify([owner.scope(), owner.target(), history]),
+      owner.hasMoreMessages ? owner.oldestTranscriptSeq : 0, false, !!this.feed.nextCursor);
+    if (!page) { this.readingFailed = true; return; }
+    const prior = new Set<string>(page.readItems ? owner.messages.map((message: ChatMessage): string => message.itemId) : []);
     const fence = this.readFence, ticket = fence?.capture();
     this.readingFetching = true;
     try {
-      const results = await Promise.all([page ? this.model.loadOlder() : Promise.resolve(true), this.feed.nextCursor ? this.feed.loadMore() : Promise.resolve(true)]);
+      const results = await Promise.all([page.readItems ? owner.loadOlder() : Promise.resolve(true), this.feed.nextCursor ? this.feed.loadMore() : Promise.resolve(true)]);
       if (epoch !== this.readingEpoch || !this.active || !this.readingRestoring || (ticket && !fence?.current(ticket))) return;
       if (this.model !== owner || owner.transcriptHistory() !== history) return;
       const after = this.readingProgress();
-      const stalled = page !== undefined && results[0] && !pages.finish(page, owner.oldestTranscriptSeq,
-        this.addedOlderMessage(page.before, prior), owner.hasMoreMessages);
+      const stalled = results[0] && !pages.finish(page, owner.oldestTranscriptSeq,
+        page.readItems && this.addedOlderMessage(page.before, prior), owner.hasMoreMessages);
       if (stalled || before === after || results.some((ok: boolean): boolean => !ok)) this.readingFailed = true;
     } finally {
-      if (page) pages.cancel(page);
+      pages.cancel(page);
       if (epoch === this.readingEpoch) {
         this.readingFetching = false;
         if (!this.readingFailed && (!ticket || fence?.current(ticket))) this.scheduleReading();
@@ -527,13 +526,13 @@ export class ConversationTranscriptReading {
       do {
         const before = owner.oldestTranscriptSeq, cursor = this.feed.nextCursor;
         const readItems = owner.hasMoreMessages;
-        const page = readItems ? pages?.begin(pageKey, before, explicit) : undefined;
+        const page = pages?.begin(pageKey, readItems ? before : 0, explicit, !!cursor);
         // The visible cursor can be zero when every loaded row was withdrawn.
         // An explicit tap can still ask the reducer for its own cursor once.
-        const fetchItems = readItems && (!pages || !!page || (manual && before === 0));
-        if (!fetchItems && !cursor) return;
+        const fetchItems = readItems && (!pages || !!page?.readItems || (explicit && before === 0));
+        if (!fetchItems && (!cursor || (pages && !page))) break;
         this.earlierFailed = false;
-        const prior = new Set<string>(page ? owner.messages.map((message: ChatMessage): string => message.itemId) : []);
+        const prior = new Set<string>(page?.readItems ? owner.messages.map((message: ChatMessage): string => message.itemId) : []);
         let results: boolean[];
         try {
           results = await Promise.all([fetchItems ? owner.loadOlder() : Promise.resolve(true),
@@ -548,7 +547,7 @@ export class ConversationTranscriptReading {
           return;
         }
         const stalled = page !== undefined && results[0] && !pages.finish(page, owner.oldestTranscriptSeq,
-          this.addedOlderMessage(before, prior), owner.hasMoreMessages);
+          page.readItems && this.addedOlderMessage(before, prior), owner.hasMoreMessages);
         if (page && !results[0]) pages.cancel(page);
         if (!valid()) return;
         // Keep momentum: publish above the reading anchor when the gesture settles.
@@ -986,14 +985,15 @@ export class ConversationTranscriptReading {
   userScroll(offset: number, source: ScrollSource): void {
     if (!offset || ![ScrollSource.DRAG, ScrollSource.FLING, ScrollSource.OTHER_USER_INPUT,
       ScrollSource.SCROLL_BAR, ScrollSource.SCROLL_BAR_FLING].includes(source)) return;
+    const newGesture = !this.scrollingByHand;
     this.trackScrollMotion(offset, source);
     this.userScrolling = true;
     this.relationAnchor = undefined;
     if (offset < 0) this.atEnd = false;
     const direct = source === ScrollSource.DRAG || source === ScrollSource.SCROLL_BAR || source === ScrollSource.OTHER_USER_INPUT;
-    if (direct && !this.readingLoading) {
+    if (direct && newGesture && !this.readingLoading) {
       this.autoEarlierBudget?.observeUserScroll(offset);
-      if (offset < 0) this.autoPageCursor = -1;
+      if (offset < 0 && !this.earlierFailed) this.autoPageCursor = -1;
     }
     if (!this.atEnd && !this.resumeHistory) this.trackHistoryRendering(this.lastVisibleIndex);
   }

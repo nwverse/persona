@@ -7,7 +7,7 @@ import { resolveArkTSImport } from './support/arkts-import.mjs';
 import { stopClientTimers } from './support/test-resources.mjs';
 import { NetworkLinkTelemetryTracker, scrubTelemetryPayload } from '../entry/src/main/ets/core/NetworkTelemetry.ts';
 import { ReconnectEpochFence } from '../entry/src/main/ets/core/ReconnectEpochFence.ts';
-import { MAX_AUTO_EARLIER_FILLS, TranscriptPaginationGuard } from '../entry/src/main/ets/core/TranscriptPaginationGuard.ts';
+import { historyRetryMs, MAX_AUTO_EARLIER_FILLS, TranscriptPaginationGuard } from '../entry/src/main/ets/core/TranscriptPaginationGuard.ts';
 import * as reading from '../entry/src/main/ets/core/ConversationReading.ts';
 
 // Keep the real frame parser, HTTP text boundary, telemetry bridge and connection
@@ -18,7 +18,7 @@ registerHooks({
       if (specifier.startsWith('@kit.') || specifier === './NativeScreenVideo') return { url: 'wave109:kit', shortCircuit: true };
       return resolveArkTSImport(specifier, context.parentURL);
     }
-    if (specifier === '../platform/HubTransport' && context.parentURL?.endsWith('ClientConnectionController.ets')) {
+    if (specifier === '../platform/HubTransport' && /\/(ClientConnectionController|HubRepository)\.ets$/.test(context.parentURL)) {
       return resolveArkTSImport(specifier, context.parentURL);
     }
     return next(specifier, context);
@@ -108,6 +108,63 @@ for (const reason of ['route', 'stalled', 'config']) test(`${reason}: only repla
     startMs: 100, endMs: 160, attributes: { reason, down_ms: 60, offline_ms: 40 } }]);
 });
 
+test('background drops require a numeric end code at both transport and observer boundaries', async t => {
+  const bridge = collect(t), first = await admitted(t), second = await admitted(t, 9);
+  const ends = [];
+  HubTransport.setSocketLifecycleObserver((event, restart, key, end) => {
+    if (event === 'drop') ends.push(end);
+    bridge.socketObserver(event, restart, key, end);
+  }, true);
+  t.after(() => HubTransport.setSocketLifecycleObserver(undefined));
+  bridge.onBackground();
+  first.processControl(8, new Uint8Array());
+  second.failSocket(Error('no_code'));
+  await settle();
+  assert.deepEqual(ends, [undefined, undefined]);
+  bridge.socketObserver('drop', false, 8, { closeCode: undefined });
+  bridge.socketObserver('drop', false, 9, { errorCode: undefined });
+  bridge.onForeground();
+  await admitted(t); await admitted(t, 9);
+  assert.deepEqual(bridge.exportDiagnostics().transactions, []);
+});
+
+test('the native fixture re-probes occupied ports only, with a bounded retry count', async () => {
+  const native = readFileSync(new URL('../entry/src/ohosTest/ets/test/NativeTransport.test.ets', import.meta.url), 'utf8');
+  const helper = native.match(/^async function startLoopbackServer\([\s\S]+?^\}/m)[0];
+  const started = [], closed = [], listenErrors = [];
+  const start = new Function('socket', stripTypeScriptTypes(helper) + '\nreturn startLoopbackServer;')({
+    constructTCPSocketServerInstance() {
+      const port = 41000 + closed.length;
+      return { async listen(address) {
+        assert.equal(address.port, 0);
+        if (listenErrors.length) throw listenErrors.shift();
+      }, async getLocalAddress() { return { port }; }, async close() { closed.push(port); } };
+    }
+  });
+  const occupied = Object.assign(Error('occupied'), { code: 2302007 });
+  const server = { async start({ serverPort }) {
+    started.push(serverPort);
+    assert.equal(closed.at(-1), serverPort);
+    if (started.length === 1) throw occupied;
+    return true;
+  } };
+  assert.equal(await start(server), 41001);
+  assert.deepEqual(started, [41000, 41001]);
+  await assert.rejects(start({ async start() { throw occupied; } }), occupied);
+  assert.equal(closed.length, 6);
+  const denied = Object.assign(Error('denied'), { code: 201 });
+  await assert.rejects(start({ async start() { throw denied; } }), denied);
+  assert.equal(closed.length, 7);
+  await assert.rejects(start({ async start() { return false; } }), /loopback_start_failed/);
+  assert.equal(closed.length, 8);
+  listenErrors.push(Object.assign(Error('address in use'), { code: 2303198 }));
+  assert.equal(await start(server), 41009);
+  assert.deepEqual(closed.slice(-2), [41008, 41009]);
+  listenErrors.push(denied);
+  await assert.rejects(start(server), denied);
+  assert.equal(closed.length, 11);
+});
+
 test('disconnect, background, and Demo Mode never report a replacement or leak it into the next admission', async t => {
   const bridge = collect(t);
   const first = await admitted(t);
@@ -140,7 +197,7 @@ test('schema rejects arbitrary codes, reasons, lifecycle values, identifiers, he
 });
 
 const ScrollSource = { DRAG: 1, FLING: 2, SCROLLER: 3, SCROLLER_ANIMATION: 4, SCROLL_BAR: 5, OTHER_USER_INPUT: 6 };
-const deps = { ...reading, TranscriptPaginationGuard, ScrollSource, Tokens: { page: 12 }, FrameCallback: class {},
+const deps = { ...reading, historyRetryMs, TranscriptPaginationGuard, ScrollSource, Tokens: { page: 12 }, FrameCallback: class {},
   Scroller: class {}, LengthMetrics: { vp: x => x }, ScrollAlign: { START: 1 } };
 const source = readFileSync(new URL('../entry/src/main/ets/models/ConversationTranscriptReading.ets', import.meta.url), 'utf8');
 const Reader = new Function(...Object.keys(deps), stripTypeScriptTypes(source.replace(/^import .*$/gm, '')
@@ -161,9 +218,10 @@ function readerFixture() {
     } };
   const lines = [{ readingId: '10' }];
   const reader = new Reader({ model: () => model, active: () => true, lines: () => lines, feed: () => ({ nextCursor: '' }),
-    searchHitId: () => '', decisionTool: () => undefined, getUIContext: () => ({ postFrameCallback: frame => frames.push(frame) }), environment: () => ({}),
+    photoOpen: () => false, searchHitId: () => '', decisionTool: () => undefined, getUIContext: () => ({ postFrameCallback: frame => frames.push(frame) }), environment: () => ({}),
     lineIndexCache: () => ({ get: () => 1 }), linesPosVersion: () => 1, fieldFocused: () => false, readingHeader: () => undefined,
     syncTimeline() { lines.splice(0, lines.length, ...model.messages.map(m => ({ readingId: m.itemId }))); } });
+  reader.scroller.isAtEnd = () => false;
   reader.scroller.getItemRect = () => ({ y: 3, height: 40 });
   reader.scroller.scrollToIndex = index => jumps.push(index);
   reader.readingRestoring = false;
@@ -202,9 +260,82 @@ test('eight relayout and anchor scrolls cannot buy a fifth fill; a real upward d
   reader.userScroll(-1, ScrollSource.FLING);
   reader.reachedEarliest(); await settle();
   assert.equal(requests.length, 4);
+  reader.finishScroll();
   reader.userScroll(-3, ScrollSource.DRAG);
   reader.pullHistory(-3); await settle();
   assert.deepEqual(requests, [10, 9, 8, 7, 6]);
+});
+
+test('one sustained drag cannot refresh the four-fill cap between ticks', async () => {
+  const { reader, requests } = readerFixture();
+  for (let i = 0; i < 9; i++) {
+    reader.userScroll(-3, ScrollSource.DRAG);
+    reader.reachedEarliest(); await settle();
+  }
+  assert.deepEqual(requests, [10, 9, 8, 7]);
+  reader.finishScroll();
+  reader.userScroll(-3, ScrollSource.DRAG);
+  reader.reachedEarliest(); await settle();
+  assert.deepEqual(requests, [10, 9, 8, 7, 6]);
+});
+
+test('a new gesture resets the budget, not a repeated cursor’s retry delay', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100 });
+  const { reader, model, requests } = readerFixture();
+  model.loadOlder = async () => { requests.push(model.oldestTranscriptSeq); return true; };
+  for (let i = 0; i < 2; i++) {
+    reader.userScroll(-3, ScrollSource.DRAG);
+    reader.pullHistory(-3); await settle();
+    reader.finishScroll();
+    await reader.loadEarlier(false);
+  }
+  t.mock.timers.tick(historyRetryMs - 1);
+  reader.userScroll(-3, ScrollSource.DRAG);
+  reader.reachedEarliest(); await settle();
+  assert.deepEqual(requests, [10]);
+  t.mock.timers.tick(1);
+  reader.reachedEarliest(); await settle();
+  assert.deepEqual(requests, [10, 10]);
+});
+
+test('a tap on a held-only page stops even though its cursor moved; another tap can advance', async () => {
+  const { reader, model, requests } = readerFixture();
+  const ordinary = model.loadOlder;
+  model.loadOlder = async () => { await ordinary(); model.messages[0].held = {}; return true; };
+  reader.host.syncTimeline = () => {}; // Held messages do not produce timeline rows.
+  await reader.loadEarlier(true);
+  assert.equal(reader.earlierFailed, true);
+  reader.userScroll(-2, ScrollSource.DRAG);
+  await reader.loadEarlier(false);
+  assert.deepEqual(requests, [10]);
+  await reader.loadEarlier(true);
+  assert.deepEqual(requests, [10, 9]);
+});
+
+for (const mode of ['feed', 'both', 'restore']) test(`${mode}: changing feed cursors share the four automatic fills`, async () => {
+  const { model, reader, requests } = readerFixture();
+  model.hasMoreMessages = mode === 'both';
+  let reads = 0;
+  const feed = { nextCursor: 'initial', async loadMore() {
+    this.nextCursor = ++reads === 12 ? '' : String(reads);
+    return true;
+  } };
+  reader.host.feed = () => feed;
+  reader.host.syncTimeline = () => {};
+  if (mode === 'restore') {
+    reader.host.showWelcome = () => false;
+    reader.readingRestoring = reader.readingAnchorReady = true;
+    reader.anchor = { id: 'missing', offset: 0, atEnd: false };
+    reader.scheduleReading = () => {};
+    for (let i = 0; i < 8; i++) await reader.restoreReading();
+    assert.equal(reads, 4);
+    assert.equal(reader.readingFailed, true);
+  } else {
+    await reader.loadEarlier(true);
+    await reader.loadEarlier(false);
+    assert.equal(reads, 5, 'one tap plus four follow-ups');
+    assert.equal(requests.length, mode === 'both' ? 5 : 0);
+  }
 });
 
 test('scope, conversation, and history replacement retire previous stalls and pending completions', () => {
@@ -374,10 +505,149 @@ test('a resolved prefetch is retired when its writer or path changes, before a l
   assert.equal(model.connected, true);
 });
 
-test('a bearer transition leaves an initial transcript read eligible for bounded retry', async t => {
+test('a retained socket resumes primary and side transcripts only after both are foreground', async t => {
+  const model = new ClientModel(), side = new ClientModel(), link = socket(t);
+  t.after(() => { stopClientTimers(model); stopClientTimers(side); });
+  model.repository = side.repository = { transport: link };
+  side.detached = true;
+  model.sideViews.add(side);
+  await model.connection.connectHubSocket(link, 'fixture', () => true, undefined, assert.fail);
+  await model.background(true);
+  side.foreground = false;
+  side.connected = true;
+  const resumed = [], closed = [];
+  for (const [name, owner] of [['primary', model], ['side', side]]) {
+    owner.hasMoreMessages = true;
+    owner.transcript = { close() { closed.push(name); } };
+    owner.connection.resumeSocketChat = replaced => {
+      assert.ok(model.foreground && side.foreground && owner.connected && replaced);
+      resumed.push(name);
+    };
+  }
+  link.reconnectFence.noteEarlierPage();
+  model.activateForeground();
+  const ticket = link.reconnectFence.capture();
+  model.activateForeground();
+  assert.ok(link.reconnectFence.current(ticket));
+  assert.deepEqual(closed, ['primary', 'side']);
+  assert.deepEqual(resumed, closed);
+});
+
+test('a delayed SSH route restore needs both the original socket and its fence ticket', async t => {
+  const model = new ClientModel(), controller = model.connection;
+  const profile = new HubProfile('fixture', '', 'https://private.test/');
+  profile.hubId = profile.id; profile.manager = 'work'; profile.pin = 'B'.repeat(43);
+  model.profile = profile; model.profiles = [profile];
+  model.vault = { get: async () => 'synthetic' };
+  let probe, restore;
+  model.ssh.configuration = { enabled: true, routePolicy: 'fallback' };
+  model.ssh.acquire = async () => ({ host: '127.0.0.1', isCurrent: () => true });
+  model.ssh.watchDirect = (check, callback) => { probe = check; restore = callback; };
+  const priorPairing = globalThis.clientPairingAddress;
+  globalThis.clientPairingAddress = async () => { throw Error('unavailable'); };
+  t.after(() => { globalThis.clientPairingAddress = priorPairing; stopClientTimers(model); model.repository?.close(); });
+  t.mock.method(HubTransport.prototype, 'request', async () => '{"default":"work","managers":[{"id":"work"}]}');
+  t.mock.method(HubTransport.prototype, 'connectSecure', async () => {});
+  const calls = [];
+  controller.reconnectNow = reason => calls.push(reason);
+  await model.selectProfile(profile, true);
+  assert.equal(model.connected, true);
+  const original = model.repository.transport;
+  globalThis.clientPairingAddress = async address => address;
+  const ssh = readFileSync(new URL('../entry/src/main/ets/models/SshTunnel.ets', import.meta.url), 'utf8');
+  const Tunnel = new Function(stripTypeScriptTypes(ssh.replace(/^import .*$/gm, '')
+    .replace(/^export /gm, '').replace(/@ObservedV2|@Trace /g, '')) + '\nreturn SshTunnel;')();
+  const tunnel = new Tunnel();
+  tunnel.configuration = model.ssh.configuration;
+  tunnel.lease = await model.ssh.acquire();
+  t.after(() => tunnel.stop());
+  let transition = true;
+  tunnel.watchDirect(async () => {
+    const result = await probe();
+    if (transition) controller.handleNetworkResilienceEvent('bearer_change', true, false, false, 'cellular');
+    return result;
+  }, restore);
+  assert.equal(await tunnel.probeDirectNow(), false);
+  assert.notEqual(tunnel.directRecheck, -1, 'a stale result must not cancel periodic checks');
+  assert.equal(calls.length, 0, 'same transport, retired ticket');
+  transition = false;
+  assert.equal(await tunnel.probeDirectNow(), true);
+  assert.equal(tunnel.directRecheck, -1);
+  assert.deepEqual(calls, ['route'], 'a fresh probe on the retained socket can still restore direct routing');
+  await probe();
+  const next = socket(t);
+  model.repository.activeTransport = next;
+  t.after(() => original.close());
+  await controller.connectHubSocket(next, profile.hubId, () => true, undefined, assert.fail);
+  restore();
+  assert.equal(calls.length, 1, 'same generation and ticket, different transport');
+  await assert.rejects(probe(), /request_updated/);
+});
+
+test('unconfirmed probes cannot poison the admitted writer floor or invalidate its buffer', async t => {
+  const model = new ClientModel(), controller = model.connection, live = socket(t);
+  t.after(() => stopClientTimers(model));
+  controller.host.event = () => {};
+  await controller.connectHubSocket(live, 'fixture', () => true, undefined, assert.fail);
+  live.messageCallback('{"type":"items","writer_epoch":8}');
+  const fence = live.reconnectFence;
+  fence.noteEarlierPage();
+  let invalidations = 0;
+  fence.onInvalidateBuffer = () => invalidations++;
+  for (const accepted of [false, true]) {
+    const probe = socket(t), isolated = probe.reconnectFence;
+    const dial = controller.connectHubSocket(probe, 'fixture', () => true, () => accepted, assert.fail);
+    await settle();
+    assert.equal(probe.reconnectFence, isolated);
+    probe.requestData = async () => rawReply('{"writer_epoch":999}');
+    await probe.request('/api/v1/sessions/m/s/items');
+    assert.equal(invalidations, 0);
+    assert.ok(fence.accepts(fence.capture(), 8));
+    probe.messageCallback('{"type":"hello","hub_id":"fixture","writer_epoch":9}');
+    assert.equal(await dial, accepted);
+    assert.equal(probe.reconnectFence, accepted ? fence : isolated);
+    assert.equal(invalidations, accepted ? 1 : 0);
+  }
+});
+
+function rawReply(text) { return { data: new TextEncoder().encode(text).buffer, status: 200 }; }
+
+test('a socket writer advance retires unversioned in-flight HTTP but admits proven and fresh pages', async t => {
+  const model = new ClientModel(), link = socket(t);
+  t.after(() => stopClientTimers(model));
+  model.connection.host.event = () => {};
+  await model.connection.connectHubSocket(link, 'fixture', () => true, undefined, assert.fail);
+  const path = '/api/v1/sessions/m/s/items?before_seq=10';
+  const unversioned = Promise.withResolvers(), versioned = Promise.withResolvers();
+  link.requestData = async () => rawReply('{}');
+  assert.equal(await link.request(path), '{}');
+  link.messageCallback('{"type":"items","writer_epoch":8}');
+  link.requestData = () => unversioned.promise;
+  const late = link.request(path);
+  link.requestData = () => versioned.promise;
+  const proven = link.request(path);
+  link.messageCallback('{"type":"items","writer_epoch":9}');
+  unversioned.resolve(rawReply('{}')); versioned.resolve(rawReply('{"writer_epoch":9}'));
+  await assert.rejects(late, { code: 'request_updated' });
+  assert.equal(await proven, '{"writer_epoch":9}');
+  link.requestData = async () => rawReply('{}');
+  assert.equal(await link.request(path), '{}');
+});
+
+test('escaped top-level writer keys are checked, nested keys do not raise the floor', async t => {
+  const link = socket(t), path = '/api/v1/assistant/conversations/c/feed?older_cursor=x';
+  link.requestData = async () => rawReply(String.raw`{"writer\u005fepoch":9,"nested":{"writer_epoch":99}}`);
+  await link.request(path);
+  link.requestData = async () => rawReply(String.raw`{"writer\u005fepoch":8}`);
+  await assert.rejects(link.request(path), { code: 'request_updated' });
+  link.requestData = async () => rawReply('{"writer_epoch":9}');
+  await link.request(path);
+});
+
+for (const suffix of ['', '?limit=80']) test(`a bearer transition leaves initial items${suffix} eligible for bounded retry`, async t => {
   const link = socket(t), response = Promise.withResolvers();
   link.requestData = () => response.promise;
-  const pending = link.request('/api/v1/sessions/m/s/items?limit=80');
+  const pending = link.request('/api/v1/sessions/m/s/items' + suffix);
   link.reconnectFence.advance();
   response.resolve({ data: new TextEncoder().encode('{}').buffer });
   await assert.rejects(pending, e => e.status === 0 && e.code === 'transport_failed');

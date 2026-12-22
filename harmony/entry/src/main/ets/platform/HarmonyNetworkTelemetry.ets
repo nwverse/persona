@@ -119,7 +119,8 @@ export class HarmonyNetworkTelemetry {
       }
       // Only a transport-confirmed loss can start a background interval. Queued
       // path notifications and synthetic callbacks cannot turn sleep into a drop.
-      if (!this.foreground && !end && event !== 'hello') return;
+      const hasCode = end?.closeCode !== undefined || end?.errorCode !== undefined;
+      if (!this.foreground && !hasCode && event !== 'hello') return;
       if (event === 'drop') {
         this.link.socket(connectionKey, event, restart, Date.now(), { closeCode: end?.closeCode,
           errorCode: end?.errorCode, appState: this.foreground ? 'foreground' : 'background' });

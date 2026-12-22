@@ -9,6 +9,7 @@ import { Pairing } from '../../../main/ets/platform/Pairing';
 import { afterAll, beforeAll, describe, it, expect } from '@ohos/hypium';
 import { abilityDelegatorRegistry } from '@kit.TestKit';
 import { util } from '@kit.ArkTS';
+import type { BusinessError } from '@kit.BasicServicesKit';
 import { relationalStore } from '@kit.ArkData';
 import { connection, socket, webSocket } from '@kit.NetworkKit';
 import { startIPv6Relay } from './NativeIPv6Relay';
@@ -96,28 +97,47 @@ export function nativeIPv6TransportTests(): void {
   });
 }
 
+// WebSocketServer has no getLocalAddress. Retry only the race between
+// releasing the OS-selected TCP port and starting the WebSocket listener.
+async function startLoopbackServer(server: webSocket.WebSocketServer): Promise<number> {
+  const attempts = 4;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      const probe = socket.constructTCPSocketServerInstance();
+      let port = 0;
+      try {
+        await probe.listen({ address: '127.0.0.1', port: 0, family: 1 });
+        port = (await probe.getLocalAddress()).port || 0;
+      } finally { await probe.close(); }
+      if (port <= 0) throw new Error('invalid_loopback_port');
+      if (await server.start({ serverIP: '127.0.0.1', serverPort: port, maxConnectionsForOneClient: 4,
+        maxConcurrentClientsNumber: 4 })) return port;
+      throw new Error('loopback_start_failed');
+    } catch (error) {
+      // TCP listen and WebSocket start have distinct address-in-use codes.
+      const code = (error as BusinessError).code;
+      if (attempt === attempts || (code !== 2303198 && code !== 2302007)) throw error as Error;
+    }
+  }
+  throw new Error('loopback_start_failed');
+}
+
 export default function nativeTransportTests(): void {
   nativeHubAccessTests(fixtureArgument('fixtureAddress'), fixtureArgument('fixturePin'));
   describe('NativeTransport', (): void => {
     it('distinguishes_a_live_route_switch_from_a_peer_restart_on_loopback', 0, async (): Promise<void> => {
-      // Use an OS-selected port, and never send fixture credentials to this listener.
-      const probe = socket.constructTCPSocketServerInstance();
-      await probe.listen({ address: '127.0.0.1', port: 0, family: 1 });
-      let port = 0;
-      try { port = (await probe.getLocalAddress()).port || 0; } finally { await probe.close(); }
-      expect(port > 0).assertTrue();
+      // Never send fixture credentials to this listener.
       const server = webSocket.createWebSocketServer();
       const peers: webSocket.WebSocketConnection[] = [];
       server.on('connect', (peer: webSocket.WebSocketConnection): void => {
         peers.push(peer);
         server.send('{"type":"hello","hub_id":"loopback"}', peer).catch((): boolean => false);
       });
+      const port = await startLoopbackServer(server);
       const config = new EndpointConfig('http://127.0.0.1:' + port + '/', 'loopback', 'synthetic-loopback', '');
       config.debugLoopbackMock = true;
       const first = new HubTransport(config), second = new HubTransport(config), third = new HubTransport(config);
       const telemetry = new HarmonyNetworkTelemetry();
-      expect(await server.start({ serverIP: '127.0.0.1', serverPort: port, maxConnectionsForOneClient: 4,
-        maxConcurrentClientsNumber: 4 })).assertTrue();
       try {
         telemetry.attachTransportObservers();
         await receiveHello(first, 109);
@@ -166,13 +186,14 @@ export default function nativeTransportTests(): void {
       expect(pages.finish(first, 10, false, true)).assertFalse();
       expect(pages.begin('a', 10) === undefined).assertTrue();
       pages.observeUserScroll(-1);
+      expect(pages.begin('a', 10) === undefined).assertTrue();
       let before = 10;
       for (let round = 0; round < 8; round++) {
-        const page = pages.begin('a', before);
+        const page = pages.begin('b', before);
         if (page) { before--; expect(pages.finish(page, before, true, true)).assertTrue(); }
       }
       expect(10 - before).assertEqual(MAX_AUTO_EARLIER_FILLS);
-      expect(pages.begin('a', before, true) !== undefined).assertTrue();
+      expect(pages.begin('b', before, true) !== undefined).assertTrue();
       const fence = new ReconnectEpochFence();
       const old = fence.advance('a');
       expect(fence.admit(old, 8)).assertTrue();
