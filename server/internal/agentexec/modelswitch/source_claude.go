@@ -7,45 +7,58 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 )
 
+type claudeSettingsBundle struct {
+	Merged map[string]json.RawMessage `json:"merged"`
+	Own    map[string]json.RawMessage `json:"own"`
+	Mine   map[string]json.RawMessage `json:"mine"`
+}
+
+func decodeEnvRaw(doc map[string]json.RawMessage, dst map[string]json.RawMessage) {
+	raw, ok := doc["env"]
+	if !ok || len(raw) == 0 {
+		return
+	}
+	var vars map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &vars); err != nil {
+		return
+	}
+	for k, v := range vars {
+		dst[k] = v
+	}
+}
+
 // BuildClaudeSourceSettings merges Persona's generated Claude settings with the
 // effective launcher environment layers, injecting X-Persona-* attribution
 // headers into ANTHROPIC_CUSTOM_HEADERS only when ANTHROPIC_BASE_URL is allowed
 // by modelhttp.SourceAllowed. It returns applied == false when the destination
 // is not allowlisted.
 func BuildClaudeSourceSettings(
-	own, mine map[string]any,
+	bundleJSON []byte,
 	guest bool,
-	merge func(theirs, mine map[string]any) map[string]any,
 	layers []map[string]string,
 	shell map[string]string,
 	adminCount int,
 	source modelhttp.Source,
 ) (raw []byte, applied bool, err error) {
-	var merged map[string]any
-	env := map[string]any{}
+	var bundle claudeSettingsBundle
+	if err := json.Unmarshal(bundleJSON, &bundle); err != nil {
+		return nil, false, errors.New("cannot decode generated model-source settings")
+	}
+	merged := make(map[string]json.RawMessage, len(bundle.Merged)+1)
+	for k, v := range bundle.Merged {
+		merged[k] = v
+	}
+	env := map[string]json.RawMessage{}
 	if guest {
-		merged = make(map[string]any, len(mine)+1)
-		for k, v := range mine {
-			merged[k] = v
-		}
-		if vars, ok := mine["env"].(map[string]any); ok {
-			for key, value := range vars {
-				env[key] = value
-			}
-		}
+		decodeEnvRaw(bundle.Mine, env)
 	} else {
-		merged = merge(own, mine)
-		for _, settings := range []map[string]any{own, mine} {
-			if vars, ok := settings["env"].(map[string]any); ok {
-				for key, value := range vars {
-					env[key] = value
-				}
-			}
-		}
+		decodeEnvRaw(bundle.Own, env)
+		decodeEnvRaw(bundle.Mine, env)
 	}
 	ours := map[string]string{}
 	for key, value := range env {
-		if text, ok := value.(string); ok {
+		var text string
+		if json.Unmarshal(value, &text) == nil {
 			ours[key] = text
 		}
 	}
@@ -65,9 +78,21 @@ func BuildClaudeSourceSettings(
 	if !modelhttp.SourceAllowed(base) {
 		return nil, false, nil
 	}
-	env["ANTHROPIC_CUSTOM_HEADERS"] = source.MergeClaudeForURL(headers, base)
-	env["ANTHROPIC_BASE_URL"] = base
-	merged["env"] = env
+	headersJSON, err := json.Marshal(source.MergeClaudeForURL(headers, base))
+	if err != nil {
+		return nil, false, errors.New("cannot encode generated model-source settings")
+	}
+	baseJSON, err := json.Marshal(base)
+	if err != nil {
+		return nil, false, errors.New("cannot encode generated model-source settings")
+	}
+	env["ANTHROPIC_CUSTOM_HEADERS"] = headersJSON
+	env["ANTHROPIC_BASE_URL"] = baseJSON
+	envJSON, err := json.Marshal(env)
+	if err != nil {
+		return nil, false, errors.New("cannot encode generated model-source settings")
+	}
+	merged["env"] = envJSON
 	raw, err = json.Marshal(merged)
 	if err != nil {
 		return nil, false, errors.New("cannot encode generated model-source settings")

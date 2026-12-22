@@ -102,19 +102,17 @@ func AgyOrchestratorSettingsMap(orch *proto.OrchestratorConfig, catalog []proto.
 	return out
 }
 
+type agyLaunchSettings struct {
+	ModelProvider string            `json:"modelProvider,omitempty"`
+	Orchestrator  map[string]string `json:"orchestrator,omitempty"`
+}
+
 // AgyLaunchSettingsJSON encodes an inline `--settings` JSON payload combining modelProvider and orchestrator roles.
 func AgyLaunchSettingsJSON(provider string, orch *proto.OrchestratorConfig, catalog []proto.AgentModel) string {
 	om := AgyOrchestratorSettingsMap(orch, catalog)
 	if provider == "" && len(om) == 0 {
 		return ""
 	}
-	cfg := map[string]any{}
-	if provider != "" {
-		cfg["modelProvider"] = provider
-	}
-	if len(om) > 0 {
-		cfg["orchestrator"] = om
-	}
-	b, _ := json.Marshal(cfg)
+	b, _ := json.Marshal(agyLaunchSettings{ModelProvider: provider, Orchestrator: om})
 	return string(b)
 }

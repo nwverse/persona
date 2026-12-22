@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -21,9 +22,11 @@ func modelRunSource(purpose string) modelhttp.Source          { return sourcepro
 func codexModelRunSource(ctx context.Context) modelhttp.Source {
 	return sourceproxy.SourceOrBackground(ctx)
 }
-
 func agyPaneSourceEnv(cmd, raw string, shells ...string) string {
 	return sourceproxy.PaneCommandEnv(cmd, raw, localShellQuote, localEnvironment, shells...)
+}
+func sourceSession(source modelhttp.Source, id string) modelhttp.Source {
+	return modelswitch.SourceSession(source, id)
 }
 
 func (n *Node) sourceProxyLazy() *sourceproxy.Lazy {
@@ -51,10 +54,6 @@ func (n *Node) applyAgyChannelSource(ch *agyChannelSpec, source modelhttp.Source
 
 func (n *Node) applyAgyEnvSource(env []string, source modelhttp.Source) ([]string, bool) {
 	return sourceproxy.ApplyLazyEnv(n.sourceProxyLazy(), env, source)
-}
-
-func sourceSession(source modelhttp.Source, id string) modelhttp.Source {
-	return modelswitch.SourceSession(source, id)
 }
 
 func assistantModelSource(e modelExecution) modelhttp.Source {
@@ -114,13 +113,17 @@ func (n *Node) sourceClaudeSettingsFor(ctx context.Context, launcher, cwd, setti
 			return "", errors.New("cannot read generated model-source settings")
 		}
 	}
+	merged := mine
 	if guest {
 		// Never re-inject unfiltered owner launcher settings (hooks, permissions, plugins, outputStyle, statusLine)
 		// into a guest settings file; keep only Persona's sanitized guest settings and update the source env keys.
+	} else {
+		merged = mergeClaudeSettings(own, mine)
 	}
+	bundle, _ := json.Marshal(struct{ Merged, Own, Mine map[string]any }{merged, own, mine})
 	layers, shell := claudeEnvLayers(probe, settingsArg(probe.Args), profile, cwd, n.home)
 	// Persona's final settings precede the launcher's; administrator policy still precedes ours.
-	raw, applied, err := modelswitch.BuildClaudeSourceSettings(own, mine, guest, mergeClaudeSettings, layers, shell, len(claudeManagedEnvLayers()), source)
+	raw, applied, err := modelswitch.BuildClaudeSourceSettings(bundle, guest, layers, shell, len(claudeManagedEnvLayers()), source)
 	if err != nil || !applied {
 		return settings, err
 	}

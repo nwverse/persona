@@ -66,7 +66,8 @@ func TestBuildClaudeSourceSettingsPurposeAndGuestIsolation(t *testing.T) {
 		return out
 	}
 
-	raw, applied, err := modelswitch.BuildClaudeSourceSettings(own, mine, false, merge, layers, nil, 0, modelhttp.Source{Role: "background", Purpose: "launcher.check"})
+	ownerBundle, _ := json.Marshal(map[string]any{"merged": merge(own, mine), "own": own, "mine": mine})
+	raw, applied, err := modelswitch.BuildClaudeSourceSettings(ownerBundle, false, layers, nil, 0, modelhttp.Source{Role: "background", Purpose: "launcher.check"})
 	if err != nil || !applied {
 		t.Fatalf("BuildClaudeSourceSettings(owner) = (applied=%v, err=%v)", applied, err)
 	}
@@ -81,7 +82,8 @@ func TestBuildClaudeSourceSettingsPurposeAndGuestIsolation(t *testing.T) {
 	}
 
 	// Guest mode never copies owner hooks from own settings.
-	guestRaw, applied, err := modelswitch.BuildClaudeSourceSettings(own, mine, true, merge, layers, nil, 0, modelhttp.Source{Role: "task_agent", Todo: "todo_guest"})
+	guestBundle, _ := json.Marshal(map[string]any{"merged": mine, "own": own, "mine": mine})
+	guestRaw, applied, err := modelswitch.BuildClaudeSourceSettings(guestBundle, true, layers, nil, 0, modelhttp.Source{Role: "task_agent", Todo: "todo_guest"})
 	if err != nil || !applied {
 		t.Fatalf("BuildClaudeSourceSettings(guest) = (applied=%v, err=%v)", applied, err)
 	}
