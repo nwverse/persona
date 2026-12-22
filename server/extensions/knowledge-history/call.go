@@ -203,6 +203,9 @@ func (d *historyDriver) wait(ctx context.Context, pc *historyPacer, dur time.Dur
 		if err := d.gate(ctx); err != nil {
 			return err
 		}
+		if state == "resting" && d.backoffResetPending() {
+			break // an explicit normal resume ends local rests, never paused or quiet waits
+		}
 		if d.pollDeferred != nil && (state != "" || dur >= historyWaitStep) {
 			ready, err := d.pollDeferred(ctx)
 			if err != nil {

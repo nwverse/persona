@@ -113,6 +113,10 @@ type sourceStatus struct {
 	RequeueDeferred bool `json:"requeue_deferred,omitempty"`
 	// RequeueVersion distinguishes a newer request arriving during a checkpoint scan.
 	RequeueVersion uint64 `json:"requeue_version,omitempty"`
+	// BackoffResetVersion counts explicit normal resumes that reset local adaptive pacing. A running writer notices
+	// a newer value before its next pace snapshot, so it cannot overwrite the reset with its in-memory multiplier.
+	// Older readers ignore this optional field; the reset itself is already visible in mult and not_before.
+	BackoffResetVersion uint64 `json:"backoff_reset_version,omitempty"`
 	// Read, Written and Deferred are the totals over Chats. Deferred counts deferred pages; DeferredChats is the
 	// number currently waiting in the deferred state.
 	Read          int `json:"read,omitempty"`
@@ -181,6 +185,75 @@ type statusEvent struct {
 	historyReason
 }
 
+// resetAdaptiveBackoff restores the base interval on one track and clears a local resting deadline. An empty
+// waiting value is how older status documents record a carried-over rest. Source pauses ("paused", including
+// 429 / Retry-After) and scheduled "quiet" periods are deliberately left untouched, as are unknown future values.
+func (ps *historyPaceState) resetAdaptiveBackoff(clearResting bool) {
+	if ps == nil {
+		return
+	}
+	ps.Mult = 1
+	if !clearResting {
+		return
+	}
+	switch ps.Waiting {
+	case "", "resting":
+		ps.NotBefore = time.Time{}
+		ps.Waiting = ""
+	}
+}
+
+// resetAdaptiveBackoff applies an explicit normal resume to both tracks and records the request for a writer that
+// is already running. The version is additive and optional in status.json; the reset fields themselves are what
+// older versions read. A source-level pause conservatively keeps every pace deadline.
+func (st *sourceStatus) resetAdaptiveBackoff() {
+	clearResting := st.State != "paused"
+	st.Pace.resetAdaptiveBackoff(clearResting)
+	st.LocalPace.resetAdaptiveBackoff(clearResting)
+	if st.State == "resting" && !st.hasPacedWait() {
+		st.State, st.Until = "idle", time.Time{}
+	}
+	st.BackoffResetVersion++
+}
+
+func (st *sourceStatus) hasPacedWait() bool {
+	for _, ps := range []*historyPaceState{st.Pace, st.LocalPace} {
+		if ps != nil && ps.Waiting != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// observeBackoffReset lets the single active writer adopt a resume request before its next status snapshot.
+// savePaceStates runs on the writer goroutine, so the pacers need no extra synchronization here.
+func (d *historyDriver) observeBackoffReset(st *sourceStatus) {
+	if st.BackoffResetVersion == d.backoffResetVersion {
+		return
+	}
+	d.backoffResetVersion = st.BackoffResetVersion
+	for _, pc := range []*historyPacer{d.remotePacer, d.localPacer} {
+		if pc == nil {
+			continue
+		}
+		pc.mult = 1
+		pc.nextCall = time.Time{}
+		if st.State == "paused" {
+			continue
+		}
+		switch pc.waiting {
+		case "", "resting":
+			pc.notBefore, pc.waiting, pc.notBeforeLogged = time.Time{}, "", false
+		}
+	}
+}
+
+// backoffResetPending reports a resume request written by a concurrent tool call. It is checked only during a
+// local resting wait: paused and quiet waits must run to their deadlines.
+func (d *historyDriver) backoffResetPending() bool {
+	return d.source != "" && d.status(d.source).BackoffResetVersion != d.backoffResetVersion
+}
+
 // paceStateOf snapshots one pacer with the driver's source-wide pause counter, for status.json.
 func (d *historyDriver) paceStateOf(pc *historyPacer) *historyPaceState {
 	if pc == nil {
@@ -193,6 +266,7 @@ func (d *historyDriver) paceStateOf(pc *historyPacer) *historyPaceState {
 
 // savePaceStates copies the active remote and local pacer snapshots onto st.
 func (d *historyDriver) savePaceStates(st *sourceStatus) {
+	d.observeBackoffReset(st)
 	if d.remotePacer != nil {
 		st.Pace = d.paceStateOf(d.remotePacer)
 	}
