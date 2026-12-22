@@ -67,7 +67,8 @@ function useLiveRows(read: readonly Todo[], conversation: string, direction: str
     for (const todo of live.values()) {
       if (seen.has(todo.id)) continue;
       if (direction && (todo.effective_direction_id || todo.direction_id) !== direction) continue;
-      if (todo.origin === conversation || todo.supervision?.supervisor === conversation) rows.push(todo);
+      // the same ties TodoLinkList keeps for a hub without the related read
+      if (todo.origin === conversation || todo.conversation_id === conversation || todo.supervision?.supervisor === conversation) rows.push(todo);
     }
     return rows;
   }, [read, todos, conversation, direction, manager]);

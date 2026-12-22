@@ -104,9 +104,13 @@ describe("a conversation's All tasks page (#32798)", () => {
   });
 
   it("keeps up with the store: a live copy replaces its read row, and a task the conversation starts later joins", async () => {
-    getState().todos = [{ ...going, done_at: "2026-12-01T04:00:00Z" }, todo("later", "Write the notes")];
+    getState().todos = [
+      { ...going, done_at: "2026-12-01T04:00:00Z" }, todo("later", "Write the notes"),
+      todo("filed", "File the receipts", { origin: "another-chat", conversation_id: conversation }),
+      todo("unrelated", "Plan the trip", { origin: "another-chat" }),
+    ];
     await draw([going]);
-    expect(titles()).toEqual(["later"]);
+    expect(titles()).toEqual(["later", "filed"]);
     expect(filter("done").textContent).toBe(`${t("tasks-core.filter_done")}1`);
   });
 
