@@ -267,16 +267,12 @@ func TestFindRecordingEntryAndHitsStayOnOneRevisionDuringCommits(t *testing.T) {
 
 	stop := make(chan struct{})
 	writeErr := make(chan error, 1)
+	turn := make(chan struct{})
 	var writer sync.WaitGroup
 	writer.Add(1)
 	go func() {
 		defer writer.Done()
 		for n := 1; ; n++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
 			st.recFilesMu.Lock()
 			err := writeRevision(n)
 			st.recFilesMu.Unlock()
@@ -284,7 +280,11 @@ func TestFindRecordingEntryAndHitsStayOnOneRevisionDuringCommits(t *testing.T) {
 				writeErr <- err
 				return
 			}
-			time.Sleep(time.Millisecond)
+			select {
+			case turn <- struct{}{}:
+			case <-stop:
+				return
+			}
 		}
 	}()
 	defer func() {
@@ -294,9 +294,9 @@ func TestFindRecordingEntryAndHitsStayOnOneRevisionDuringCommits(t *testing.T) {
 
 	for range 30 {
 		select {
+		case <-turn: // allow at most one committed revision ahead of the next Find
 		case err := <-writeErr:
 			t.Fatalf("writer: %v", err)
-		default:
 		}
 		results := e.Find("frozenmarker", 10)
 		found := false
