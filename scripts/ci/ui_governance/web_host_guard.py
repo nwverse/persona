@@ -1349,8 +1349,9 @@ def check(change, config, discover=(), owners=None, catalog=None, *, exact=True,
             prior = read(discover)
             rows = catalog.row_hosts.keys() & set(discover)
             banners = catalog.banner_hosts.keys() & set(discover)
-            trusted = slots.Catalog(change.repo.blobs(change.base, [slots.PATH])[slots.PATH])
-            reusable = registered_rows(trusted, read, merged, parse)
+            # Without a registration in the base there is no row to reuse, and every mount counts.
+            trusted = change.repo.blobs(change.base, [slots.PATH]).get(slots.PATH)
+            reusable = registered_rows(slots.Catalog(trusted), read, merged, parse) if trusted else None
             old, filters = page_entries(prior, parse, owners, catalog, locate=prior_locate, reusable=reusable,
                                         banner_ids=banner_placements(read, parse) if banners else None,
                                         row_ids=row_placements(read, parse) if rows else None,
