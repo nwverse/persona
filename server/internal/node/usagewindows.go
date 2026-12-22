@@ -230,9 +230,6 @@ func (n *Node) usageSnapshot() proto.UsageSnapshot {
 func formatUsageSnapshot(view map[string]proto.UsageNodeAccount, at time.Time) proto.UsageSnapshot {
 	return usagequota.FormatSnapshot(view, at, claudeUsageNow().UTC())
 }
-
-// mergeUsage lays this poll over the kept samples. An old rollout does not displace a newer verified Codex
-// snapshot during a failed refresh. A quiet source keeps its last sample for usageWindowsMaxAge.
 func mergeUsage(kept, found map[string]proto.UsageNodeAccount, now time.Time) map[string]proto.UsageNodeAccount {
 	return usagequota.MergeUsage(kept, found, now)
 }
@@ -473,13 +470,8 @@ func (n *Node) usageCodexHomes() []string {
 	return homes
 }
 
-func codexUsageKey(value string) string {
-	return usagequota.HashKey(value)
-}
-
-func containsString(list []string, s string) bool {
-	return usagequota.ContainsString(list, s)
-}
+func codexUsageKey(value string) string           { return usagequota.HashKey(value) }
+func containsString(list []string, s string) bool { return usagequota.ContainsString(list, s) }
 
 func codexUsageAccountIn(home string, now time.Time, pass *codexListPass) (proto.UsageAccount, bool) {
 	list, ok := rolloutsIn(home, pass)
@@ -504,12 +496,7 @@ func codexUsageAccountIn(home string, now time.Time, pass *codexListPass) (proto
 	return proto.UsageAccount{}, false
 }
 
-func codexAccountName(plan string) string {
-	return usagequota.CodexAccountName(plan)
-}
-
-// liveWindows drops the windows that have already reset (their number says nothing about the new one) and orders
-// the rest shortest first.
+func codexAccountName(plan string) string { return usagequota.CodexAccountName(plan) }
 func liveWindows(in []proto.UsageWindow, now time.Time) []proto.UsageWindow {
 	return usagequota.LiveWindows(in, now)
 }
@@ -559,22 +546,10 @@ func lastCodexSample(path string) (codexLimitSample, bool) {
 func appendCodexWindow(windows []proto.UsageWindow, usedPercent *float64, minutes *int, resetsAt *int64) []proto.UsageWindow {
 	return usagequota.AppendCodexWindow(windows, usedPercent, minutes, resetsAt)
 }
-
-func clampPercent(p float64) float64 {
-	return usagequota.ClampPercent(p)
-}
-
-// parseClaudeStatusLimits reads what a status line wrapper dropped: Claude Code's status line JSON (or just its
-// rate_limits field) with five_hour / seven_day {used_percentage, resets_at}. mod is when it was written. The field
-// is described in Claude Code's changelog ("rate_limits … 5-hour and 7-day windows with used_percentage and
-// resets_at"); resets_at is read as epoch seconds (milliseconds and RFC 3339 are accepted too).
+func clampPercent(p float64) float64 { return usagequota.ClampPercent(p) }
 func parseClaudeStatusLimits(data []byte, mod, now time.Time) (proto.UsageAccount, bool) {
 	return usagequota.ParseClaudeStatusLimits(data, mod, now)
 }
-
-// parseClaudeStatusAccount reads the persona_account object a local collector may write beside rate_limits
-// (docs/server/usage-windows.md "Account details"): the email and plan of the account the windows are for. nil when the
-// drop has none, or only empty or oversized values.
 func parseClaudeStatusAccount(data []byte) *proto.UsageAccountDetails {
 	return usagequota.ParseClaudeStatusAccount(data)
 }
