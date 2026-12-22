@@ -315,7 +315,7 @@ describe("the model panel's columns", () => {
     expect(waitingLevel()).toEqual(["xhigh"]);
     expect(document.body.querySelector("[data-row-waiting]")).toBeNull();
     // another model: its row has the clock, the running row keeps its tick
-    const withSonnet: PanelProvider = { ...agy, models: [...agy.models, { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", efforts: [] }] };
+    const withSonnet: PanelProvider = { ...agy, models: [...(agy.models ?? []), { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", efforts: [] }] };
     act(() => root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={[withSonnet]} scope="assistant" onPick={vi.fn(async () => true)}
       state={{ ...state, current: { provider: "agy", model: "gemini-4-neon-high" }, pending: { provider: "agy", model: "claude-sonnet-5-5" } }} />));
     await flush();

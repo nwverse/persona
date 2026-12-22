@@ -8,7 +8,7 @@ import { t } from "../i18n";
 import { ApiError } from "./api";
 import type { LauncherModels } from "./launcher-models";
 import { rowSetup, shownEffort } from "./model-panel";
-import { modelLabel, pendingView, switchRefused, type ModelList } from "./session-models";
+import { pendingView, switchRefused, type ModelList } from "./session-models";
 import { pickPlan, sessionPanel, speedStep, type PanelOptions } from "./session-panel";
 import type { Launcher, Session } from "./types";
 
