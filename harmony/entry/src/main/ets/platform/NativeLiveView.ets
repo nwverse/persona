@@ -2125,6 +2125,23 @@ export class NativeLiveView {
       scope === this.meetingScope(this.inFlightMeetingOwner, this.inFlightMeetingManager) &&
       sameMeetingOccurrence(this.inFlightMeetingState, state);
     if (revokeVisible || revokePending || revokeInFlight) this.recordMeetingRevocation(resolvedOwner, state.meetingId);
+    const targetsPendingIntent = this.meetingIntentKind === 'publish' &&
+      scope === this.meetingScope(this.meetingIntentOwner, this.meetingIntentManager) &&
+      sameMeetingOccurrence(state, this.meetingIntentState);
+    const targetsVisible = this.meetingActive &&
+      scope === this.meetingScope(this.publishedMeetingOwner, this.publishedMeetingManager) &&
+      sameMeetingOccurrence(state, this.meetingState);
+    if (ended && state.meetingId && this.meetingIntentKind !== 'none' && !targetsPendingIntent && !targetsVisible &&
+      this.meetingEvents.isDisplaced(scope, state.meetingId, state.startsAtMs)) {
+      const freshAfterIntent = !this.meetingIntentSource || source.revision > this.meetingIntentSource.revision;
+      if (freshAfterIntent &&
+        this.meetingEvents.endOffscreen(scope, state.meetingId, state.startsAtMs, source.sampledAt, source.revision, false) &&
+        this.meetingScope(this.meetingRolloverOwner, this.meetingRolloverManager) === scope) {
+        this.meetingRolloverSchedule = this.meetingRolloverSchedule.filter((item: MeetingLiveScheduleEntry): boolean =>
+          item.id !== state.meetingId || item.startMs !== state.startsAtMs);
+      }
+      return false;
+    }
     if (!this.canSubmitMeeting(source, state, ended)) {
       if (revokeVisible) await this.enqueueMeetingVoid((): Promise<void> => this.reconcilePublishedMeetingRedaction());
       return false;

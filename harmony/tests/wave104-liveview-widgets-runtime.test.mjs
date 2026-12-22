@@ -238,6 +238,29 @@ test('cancelling pending replacement B fences its delayed schedule without retir
   assert.equal(await sync([meeting('b', base - 500)], 7), true, 'later occurrence of the same series');
 });
 
+test('explicit end for displaced meeting A arriving during an in-flight update to B prevents A from being restored', async t => {
+  const lv = controller(t);
+  const a = meeting('a', base - 30_000), b = meeting('b', base - 5_000);
+  const sync = (entries, rev) => lv.syncMeetingsFromSchedule(entries, base, 'hub', 'mgr', rev);
+  assert.equal(await sync([a], 1), true);
+  assert.equal(await sync([a, b], 2), true);
+  assert.equal(lv.meetingState.meetingId, 'b');
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  t.mock.method(globalThis.__wave104, 'update', () => { entered.resolve(); return gate.promise; }, { times: 1 });
+  const updatingB = lv.startOrUpdateMeeting({ ...live('b', b.startMs), title: 'B updated' }, base, 'hub', 'mgr', 3);
+  await entered.promise;
+  // While B's native update is held pending, displaced A receives an explicit end event.
+  assert.equal(await lv.startOrUpdateMeeting({ ...live('a', a.startMs), phase: 'ended' }, base, 'hub', 'mgr', 4), false);
+  gate.resolve();
+  assert.equal(await updatingB, true);
+  assert.equal(lv.meetingState.meetingId, 'b');
+  assert.equal(lv.meetingState.title, 'B updated');
+  // Even after B ends, a newer authoritative schedule containing A alone must NOT restore ended A!
+  assert.equal(await lv.startOrUpdateMeeting({ ...live('b', b.startMs), phase: 'ended' }, base, 'hub', 'mgr', 5), true);
+  assert.equal(await sync([a], 6), false);
+  assert.equal(lv.meetingActive, false);
+});
+
 test('failed native start, replacement and stop leave the last committed occurrence and revision usable', async t => {
   const lv = controller(t);
   const a = live('a', base - 30_000), b = live('b', base - 3_000);
@@ -694,6 +717,27 @@ test('clear retries survive a failed replacement only on forms still displaying 
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(updates.slice(2).map(row => [row.id, row.data.profileId]), [['replaced', 'new'], ['busy', '']]);
   assert.equal(JSON.parse(rows.get('cards_snapshot')).profileId, 'new');
+});
+
+test('a clear superseded before deliver still retries blanking any form whose replacement update transiently fails', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  rows.clear(); mirror.clear(); updates.length = 0;
+  rows.set('form_ids', '["replaced","busy"]');
+  const sync = owner => syncWidgetSnapshot({}, buildWidgetSnapshot({ workingCount: 1 }), buildWidgetCardsSnapshot({ profileId: owner }));
+  await sync('old');
+  let failBusyNew = true;
+  t.mock.method(globalThis.__wave104, 'updateForm', (id, data) => {
+    if (failBusyNew && data.profileId === 'new' && id === 'busy') throw { code: 16500050 };
+    updates.push({ id, data });
+  });
+  // Fire clear and immediately supersede it with sync('new') before clear's prepareWidgetBatch settles.
+  const clearing = clearWidgetSnapshot({}, 'old');
+  const replacing = sync('new');
+  await Promise.all([clearing, replacing]);
+  failBusyNew = false;
+  t.mock.timers.tick(1000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(updates.slice(2).map(row => [row.id, row.data.profileId]), [['replaced', 'new'], ['busy', '']]);
 });
 
 test('a failed clear suppresses the stale mirror and WAL snapshots until a fresh owner commits', async () => {

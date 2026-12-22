@@ -213,10 +213,19 @@ class NativeFormSyncController {
   private rendered: WidgetFormRegistry | undefined;
   // A new sync is not proof that a particular desktop form has stopped showing the old owner.
   private pendingClears: Map<string, number> = new Map();
+  private clearObligationSeq: number = 0;
+
+  private recordClearObligation(seq: number): void {
+    if (seq > this.clearObligationSeq) this.clearObligationSeq = seq;
+    if (this.rendered) {
+      for (const id of this.rendered.formIds) this.pendingClears.set(id, seq);
+    }
+  }
 
   // A submitted FormKit update cannot be cancelled. Submit the newest batch only after it settles.
   apply(context: common.Context, legacy: WidgetSnapshot, cards: WidgetCardsSnapshot | undefined,
     seq: number, mode: 'sync' | 'refresh' | 'clear' = 'sync'): Promise<boolean> {
+    if (mode === 'clear') this.recordClearObligation(seq);
     const current = (): boolean => seq === this.syncSeq;
     this.applying = this.applying.then(async (): Promise<boolean> => {
       const batch = await prepareWidgetBatch(context, legacy, cards, current, mode !== 'refresh',
@@ -243,14 +252,20 @@ class NativeFormSyncController {
     // The queue serializes all IPC. Check retry ownership here, after any replacement ahead of us settles.
     if (mode !== 'sync') {
       if (retrySeq === undefined) {
+        if (clearSeq >= this.clearObligationSeq) this.clearObligationSeq = 0;
         for (const id of registry.formIds) this.pendingClears.set(id, clearSeq);
       } else {
         registry.formIds = registry.formIds.filter((id: string): boolean => this.pendingClears.get(id) === clearSeq);
       }
+    } else if (this.clearObligationSeq > 0) {
+      const obligationSeq = this.clearObligationSeq;
+      this.clearObligationSeq = 0;
+      for (const id of registry.formIds) this.pendingClears.set(id, obligationSeq);
     }
     const result = await publishWidgetBindings(registry, snapshot, cards, (): boolean => mode !== 'sync' || current(),
       (id: string): void => { this.pendingClears.delete(id); });
     if (result.staleIds.length > 0) {
+      for (const id of result.staleIds) this.pendingClears.delete(id);
       if (this.rendered) {
         this.rendered.formIds = this.rendered.formIds.filter((id: string): boolean => !result.staleIds.includes(id));
       }
@@ -264,6 +279,27 @@ class NativeFormSyncController {
           this.applying = this.applying.then((): Promise<boolean> =>
             this.deliver(context, pending, snapshot, cards, current, mode, Math.min(30000, retryMs * 2), clearSeq));
         }, retryMs);
+      } else {
+        // A superseding sync that hits a transient FormKit failure on a form with an undischarged
+        // clear obligation must still schedule an empty-binding retry so old owner data cannot linger.
+        const grouped: Map<number, string[]> = new Map();
+        for (const id of result.retryIds) {
+          const pendingSeq = this.pendingClears.get(id);
+          if (pendingSeq === undefined) continue;
+          const bucket = grouped.get(pendingSeq) || [];
+          bucket.push(id);
+          grouped.set(pendingSeq, bucket);
+        }
+        grouped.forEach((ids: string[], pendingSeq: number): void => {
+          const pending: WidgetFormRegistry = { formIds: ids, dims: registry.dims, names: registry.names };
+          const blankSnap = defaultWidgetSnapshot();
+          const blankCards = defaultWidgetCardsSnapshot();
+          setTimeout((): void => {
+            this.applying = this.applying.then((): Promise<boolean> =>
+              this.deliver(context, pending, blankSnap, blankCards, (): boolean => false, 'suppressed',
+                Math.min(30000, retryMs * 2), pendingSeq));
+          }, retryMs);
+        });
       }
       return false;
     }
@@ -341,6 +377,7 @@ class NativeFormSyncController {
     this.pendingContext = undefined;
     this.pendingModel = undefined;
     const seq = ++this.syncSeq;
+    this.recordClearObligation(seq);
     const empty = defaultWidgetSnapshot();
     const emptyCards = defaultWidgetCardsSnapshot();
     this.lastSerialized = '';

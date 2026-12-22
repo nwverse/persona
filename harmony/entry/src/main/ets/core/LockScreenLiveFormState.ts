@@ -51,10 +51,11 @@ export class MeetingEventFence {
   }
 
   /** End a cancelled or displaced occurrence without changing ownership of the visible surface. */
-  endOffscreen(owner: string, id: string, start: number, sampledAt: number, revision: number): boolean {
+  endOffscreen(owner: string, id: string, start: number, sampledAt: number, revision: number,
+    advanceRevision: boolean = true): boolean {
     const key = JSON.stringify([owner, id, start]);
     if (!id || key === this.current || !Number.isFinite(start) || !this.isFresh(sampledAt, revision)) return false;
-    this.revision = revision;
+    if (advanceRevision) this.revision = revision;
     this.sampledAt = Math.max(this.sampledAt, sampledAt);
     this.retire(key, start, false);
     return true;
