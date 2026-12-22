@@ -36,7 +36,7 @@ func atTime(text string, now time.Time) (string, bool) {
 	switch {
 	case strings.HasSuffix(part(2), "周"): // i18n-ignore
 		weekday = chineseWeekdays[now.Weekday()]
-	case part(2) == "（":
+	case part(2) == "（": // i18n-ignore
 		weekday = japaneseWeekdays[now.Weekday()]
 	}
 	line := part(1) + now.Format("2006-01-02") + part(2) + weekday + part(4) + now.Format("15:04") + part(5) + part(6) + part(7)
