@@ -69,7 +69,6 @@ const (
 	startDefaultsMaxExpiry         = startdefaults.MaxExpiry
 	startDefaultsBodyLimit         = startdefaults.BodyLimit
 
-	agyModeIgnoredInvalid      = startdefaults.AgyModeIgnoredInvalid
 	agyModeIgnoredNonAgy       = startdefaults.AgyModeIgnoredNonAgy
 	agyModeIgnoredOriginInbox  = startdefaults.AgyModeIgnoredOriginInbox
 	agyModeIgnoredGuestSession = startdefaults.AgyModeIgnoredGuestSession
@@ -461,11 +460,11 @@ func (s *Service) conversationAgyRestriction(ctx context.Context, session string
 	if session == OriginInbox || session == "origin:"+OriginInbox {
 		return OriginInbox, false
 	}
-	gb := &s.guests
-	gb.mu.Lock()
-	gErr := s.guestsLocked(ctx)
-	isGuest := gErr != nil || gb.m[session] != nil
-	gb.mu.Unlock()
+	// A guest-book read failure fails closed (guest=true) so untrusted sessions never get agy_mode during an outage.
+	isGuest, gErr := s.meetingSession().GuestExists(ctx, session)
+	if gErr != nil {
+		isGuest = true
+	}
 	if isGuest {
 		return "", true
 	}

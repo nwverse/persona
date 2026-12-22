@@ -31,7 +31,7 @@ import (
 func BenchmarkSocketFrameMeter(b *testing.B) {
 	h := &Hub{logger: log.New(io.Discard, "", 0)}
 	c := &client{hub: h, device: "sample-device", meta: clientMeta{Platform: "iOS-App"}}
-	c.startSocketTraffic()
+	c.startSocketTraffic(false)
 	b.Cleanup(func() { c.rotateSocketTraffic(time.Now(), true); h.flushTraffic(time.Now(), true) })
 	for b.Loop() {
 		if c.meter != nil {
@@ -160,7 +160,7 @@ func TestHubWSHistoryHeartbeat(t *testing.T) {
 func TestHubWSHistoryMeter(t *testing.T) {
 	h := &Hub{logger: log.New(io.Discard, "", 0)}
 	c := &client{hub: h, device: "fixture"}
-	c.startSocketTraffic()
+	c.startSocketTraffic(false)
 	now := time.Now()
 	var workers sync.WaitGroup
 	for i, d := range []*socketFrameDirection{&c.meter.read, &c.meter.written} {
@@ -185,6 +185,9 @@ func TestHubWSHistoryMeter(t *testing.T) {
 	for k, row := range h.traffic.rows {
 		if k.identity != trafficIdentity(c.device) || row.maxBytes > row.bytes || row.count == 0 {
 			t.Fatalf("invalid bucket %+v: %+v", k, row)
+		}
+		if k.event != "websocket_frame" { // the socket's compression row (startSocketTraffic) is no frame
+			continue
 		}
 		i := 0
 		if k.action == "written" {
@@ -534,7 +537,7 @@ func TestHubWSHistoryResumeBurstAndShutdown(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+h.cfg.Token+"&event_stream="+h.events.stream+"&event_seq=0", nil)
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+h.cfg.Token+"&event_stream="+h.events.stream+"&event_seq=0", &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

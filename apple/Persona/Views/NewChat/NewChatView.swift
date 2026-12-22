@@ -81,6 +81,10 @@ struct NewChatView: View {
     var nameHint: String? = nil
     var onlyGroup: String? = nil
     var exhaustedAccount: AgyAccountChoice? = nil
+    #if os(iOS)
+    /// A hand-off follows the item's assistant even if another one is in front.
+    var inboxMachine: (@MainActor (Machine) -> Bool)? = nil
+    #endif
     /// An inbox hand-off follows the ordinary first message's outbox delivery. The message is nil when the local send
     /// rejected it; Codex keeps its existing start-accepted path and does not use this callback.
     var onFirstMessage: ((Session, PendingMessage?) -> Void)? = nil
@@ -181,7 +185,13 @@ struct NewChatView: View {
 
     /// `machineID` is what is remembered: the machine id, "group|id" for another group of hubs (`MachineRef.path`).
     private var ref: MachineRef { MachineRef(path: machineID) }
-    private var machine: Machine? { model.machine(ref) }
+    private var machine: Machine? {
+        let selected = model.machine(ref)
+        #if os(iOS)
+        if let inboxMachine, let selected, !inboxMachine(selected) { return nil }
+        #endif
+        return selected
+    }
     private var targetPreset: SpacePreset? { SpacePreset.destination(preset: preset, workspace: pickedWorkspace) }
 
     /// The launcher that will run: the one picked, or Model Settings'.
@@ -999,7 +1009,12 @@ struct NewChatView: View {
 
     /// The machines offered: the current assistant's (`AppModel.scopedMachines`), and of them this hub's when a todo is
     /// handed over (`onlyGroup`).
-    private var machinesShown: [Machine] { Self.offered(model.scopedMachines(), onlyGroup: onlyGroup) }
+    private var machinesShown: [Machine] {
+        #if os(iOS)
+        if let inboxMachine { return Self.offered(model.machines.filter { inboxMachine($0) }, onlyGroup: onlyGroup) }
+        #endif
+        return Self.offered(model.scopedMachines(), onlyGroup: onlyGroup)
+    }
 
     /// Not one waiting to be confirmed (the hub refuses it, 409 machine_pending): it is not the user's yet.
     static func offered(_ machines: [Machine], onlyGroup: String?) -> [Machine] {
@@ -1010,7 +1025,12 @@ struct NewChatView: View {
     private var machineOutsideGroup: Bool { onlyGroup.map { machine?.group != $0 } ?? false }
 
     /// The remembered machine is another assistant's than the one whose computers are offered.
-    private var machineOutsideScope: Bool { machine.map { !model.assistantScope.has($0.manager, group: $0.group) } ?? false }
+    private var machineOutsideScope: Bool {
+        #if os(iOS)
+        if inboxMachine != nil { return machine == nil }
+        #endif
+        return machine.map { !model.assistantScope.has($0.manager, group: $0.group) } ?? false
+    }
 
     /// The setups that started an Agent here before (#2134), one store for the app.
     private var recents: RecentSetupsStore { .shared }
@@ -1191,6 +1211,26 @@ struct NewChatView: View {
             recent = dirs.recent ?? []
             let firstLoad = defaultsFor != machineID
             if firstLoad {
+                let folderKey = "cwd.\(id)"
+                let savedFolder = UserDefaults.standard.string(forKey: folderKey)
+                let sessions = model.sessionsByMachine[ref] ?? []
+                var unavailable = Set<String>()
+                var historyUnavailable = false
+                if targetPreset == nil, !cwdPicked, pendingFill == nil {
+                    // The node has already checked the recent directories. A
+                    // saved choice and session history have no such guarantee.
+                    let remembered = NewAgentStart.usableProjectFolder(savedFolder)
+                    let history = NewAgentStart.recentDirFolder(recent) == nil
+                        ? NewAgentStart.recentSessionFolder(sessions, machine: ref) : nil
+                    let candidates = Set([remembered, history].compactMap { $0 }).subtracting(recent.map(\.path))
+                    unavailable = await api.unavailableStartFolders(machine: ref.id, paths: Array(candidates))
+                    guard current(), defaultsFor != id else { return }
+                    if let history { historyUnavailable = unavailable.contains(history) }
+                    if let savedFolder, let remembered, unavailable.contains(remembered),
+                       UserDefaults.standard.string(forKey: folderKey) == savedFolder {
+                        UserDefaults.standard.removeObject(forKey: folderKey)
+                    }
+                }
                 defaultsFor = machineID
                 let saved = UserDefaults.standard.string(forKey: "launcher.\(machineID)")
                 mode = UserDefaults.standard.string(forKey: "mode.\(machineID)") ?? ""
@@ -1199,11 +1239,11 @@ struct NewChatView: View {
                 else { launcher = LauncherChoices.initial(saved: saved, in: ls) }
                 if let preset = targetPreset {
                     cwd = preset.cwd
-                } else if projectFolder?.machine.path != id || !cwdPicked {
+                } else if !cwdPicked {
                     cwd = NewAgentStart.defaultFolder(
-                        saved: UserDefaults.standard.string(forKey: "cwd.\(machineID)"),
+                        saved: savedFolder.flatMap { unavailable.contains($0.trimmingCharacters(in: .whitespacesAndNewlines)) ? nil : $0 },
                         recent: recent,
-                        sessions: model.sessionsByMachine[ref] ?? [],
+                        sessions: historyUnavailable ? [] : sessions,
                         machine: ref,
                         machineHome: machine?.home,
                         dirsPath: dirs.path
@@ -1400,6 +1440,12 @@ struct NewChatView: View {
     }
 
     private func start() async {
+        #if os(iOS)
+        if inboxMachine != nil, machine == nil {
+            error = InboxHandOffRoute.unavailable.message
+            return
+        }
+        #endif
         guard ready, defaultsFor == machineID else { return }
         guard let api = model.api(ref.group) else {
             error = String(localized: "Can't reach this computer's hub. Try again later.")
@@ -1408,6 +1454,7 @@ struct NewChatView: View {
         starting = true
         error = nil
         defer { starting = false }
+        let startMachine = machineID
         let setup = recentSetup(agent: codex ? "codex" : startAgent)
         // In a worktree of its own (#6115): made first; a failure says why, and nothing starts.
         var dir = desktopScratch ? "" : cwd // the desktop app's scratch folder, which the computer picks (#5480)
@@ -1507,6 +1554,21 @@ struct NewChatView: View {
             }
             onStarted(s)
         } catch {
+            // A folder can disappear after the sheet opens. Keep the draft
+            // and require a new choice instead of resubmitting the same path.
+            if (error as? APIError)?.code == "directory_missing", preset == nil,
+               machineID == startMachine, cwd == dir, !dir.isEmpty {
+                let key = "cwd.\(startMachine)"
+                if UserDefaults.standard.string(forKey: key) == dir {
+                    UserDefaults.standard.removeObject(forKey: key)
+                }
+                pickedWorkspace = nil
+                pickedRecent = nil
+                recent.removeAll { $0.path == dir }
+                cwd = ""
+                cwdPicked = true
+                inWorktree = false
+            }
             if sendsUltracode, Ultracode.refused(error) {
                 // The hub won't start it with ultracode here (an old node, a CLI or engine that can't take it): asking
                 // again would get the same answer, so the switch goes off and Start Chat starts it without.

@@ -24,10 +24,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
 
@@ -59,7 +59,6 @@ func (h storageIntegrationHost) MirrorSource(context.Context, string) (repositor
 func (h storageIntegrationHost) WriteRepositoryError(w http.ResponseWriter, err error) {
 	http.Error(w, err.Error(), http.StatusBadRequest)
 }
-
 func TestMachineStoragePostgresAndGit(t *testing.T) {
 	base := os.Getenv(dbtest.Env)
 	if base == "" {

@@ -32,6 +32,10 @@ func TestReadonlyReuseNeedsExplicitScopeChange(t *testing.T) {
 
 func TestOwnerReadonlyApproval(t *testing.T) {
 	at := time.Now().UTC()
+	scoped := db.TodoDecisionRow{Source: db.DecisionCard, CreatedAt: at.Add(time.Minute), ExecutionMode: "default"}
+	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{scoped}, at); ok {
+		t.Fatal("a scoped permission cannot authorize an unrelated writable assignment")
+	}
 	for _, tc := range []struct {
 		name           string
 		source         string
@@ -79,5 +83,21 @@ func TestReadonlyPermissionKeepsExplicitPlan(t *testing.T) {
 	if ReadonlyPermission(true, &plan) != "plan" || ReadonlyPermission(true, &defaultMode) != "default" ||
 		ReadonlyPermission(true, nil) != "default" || ReadonlyPermission(false, nil) != "plan" {
 		t.Fatal("read-only permission did not retain the requested sandbox")
+	}
+}
+
+func TestAdvanceReadonlyFallbackIgnoresAnswerResume(t *testing.T) {
+	start := time.Date(2026, 12, 22, 13, 0, 0, 0, time.UTC)
+	approved := start.Add(10 * time.Minute)
+	resumed := approved.Add(time.Second)
+
+	got := time.Time{}
+	got = AdvanceReadonlyFallback(got, "role_pipeline", start)
+	got = AdvanceReadonlyFallback(got, "answer_resume", resumed)
+	if !got.Equal(start) {
+		t.Fatalf("readonly fallback = %v, want %v (answer_resume must not advance readonlyAt)", got, start)
+	}
+	if _, ok := OwnerReadonlyApproval([]db.TodoDecisionRow{{Source: db.DecisionManual, Choice: "Apply fix", CreatedAt: approved}}, got); !ok {
+		t.Fatal("owner decision after original start must approve writable continuation after answer_resume relink")
 	}
 }

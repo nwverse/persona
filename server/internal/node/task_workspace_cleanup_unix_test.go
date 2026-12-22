@@ -1,4 +1,4 @@
-//go:build unix
+//go:build unix && (!node_shard || node_session)
 
 package node
 
@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	repository "github.com/nwverse/persona/server/internal/repositorywire"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 func TestBackendWorkspacePartialCleanupRetryProtectsRemovedBranch(t *testing.T) {

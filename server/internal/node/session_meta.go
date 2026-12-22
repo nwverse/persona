@@ -13,8 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelretry"
-	"github.com/nwverse/persona/server/internal/node/transcripttail"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -35,8 +35,9 @@ type quickMeta struct {
 	loop           *proto.LoopInfo
 	goalTurn       bool // latest Codex turn was a goal continuation (transcript.Meta.GoalTurn)
 	toolLoop       toolLoopScan
-	goal           *proto.GoalInfo        // from backgroundTasks too: a goal is often set at the start of a long transcript
-	plan           *proto.PlanInfo        // from the same scan (bgPlan): a TodoWrite is often far back in a long turn
+	goal           *proto.GoalInfo // from backgroundTasks too: a goal is often set at the start of a long transcript
+	plan           *proto.PlanInfo // from the same scan (bgPlan): a TodoWrite is often far back in a long turn
+	codexPlanAt    time.Time
 	bg             []proto.BackgroundTask // from backgroundTasks: the tail alone misses tasks started earlier in a long turn
 	bgEnded        []proto.BackgroundTask // recent shell / Monitor outcomes from the same scan
 	bgWait         bool                   // bg and loop are not known yet (a big first read is running)
@@ -87,6 +88,8 @@ type quickMeta struct {
 	sandbox      string // Codex: the turn's sandbox, which with mode (its approval policy) gives the app's mode back
 	// Only the complete scan can distinguish a model change from an effort-only acknowledgment.
 	codexModelSwitchAt time.Time
+	claudeModelSet     string // the latest /model <id> Claude Code confirmed (transcript.Meta.ClaudeModelSet)
+	claudeModelSetAt   time.Time
 	// contextTokens / contextWindow: the latest reply's input tokens and, for Codex, the window its rollout records
 	// (transcript.Meta; Session.ContextTokens / ContextWindow, #2430). Carried over from the last read when the tail
 	// holds no reply (one huge line can fill it).
@@ -215,7 +218,7 @@ func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 			m.wf, m.wfScript = n.bgWorkflows(path)
 			m.bgEnded = n.bgEnded(path)
 			m.ultracode, m.ultracodeAt = n.bgUltracode(path)
-			m.plan = n.bgPlan(path)
+			m.plan, m.codexPlanAt = n.bgPlan(path)
 			n.mergeModelFallback(path, &m)
 			n.mergeNamingMetadata(path, &m)
 			n.mu.Lock()
@@ -247,7 +250,7 @@ func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 		m.wf, m.wfScript = n.bgWorkflows(path)
 		m.bgEnded = n.bgEnded(path)
 		m.ultracode, m.ultracodeAt = n.bgUltracode(path)
-		m.plan = n.bgPlan(path)
+		m.plan, m.codexPlanAt = n.bgPlan(path)
 		n.mergeModelFallback(path, &m)
 		n.mergeNamingMetadata(path, &m)
 	} else {
@@ -326,6 +329,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		// All newly appended rows are in the tail, so it can invalidate the previous fallback itself.
 		tm.ModelFallback = prev.modelFallback
 		tm.Speed = prev.speed
+		tm.ClaudeModelSet, tm.ClaudeModelSetAt = prev.claudeModelSet, prev.claudeModelSetAt
 		if tm.Codex && prev.modelAt.After(tm.ModelAt) {
 			tm.Model, tm.ModelAt = prev.model, prev.modelAt
 		}
@@ -360,6 +364,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 			prevOpen, prevClosed := tm.TurnOpen, tm.TurnClosed
 			quickLine(line, &tm, &tail)
 			tm.ObserveSpeed(line)
+			tm.ObserveClaudeModelSet(line)
 			if tm.Codex {
 				switch {
 				case tm.TurnClosed && !prevClosed:
@@ -532,6 +537,7 @@ func readQuickMetaSince(path string, st os.FileInfo, prev quickMeta) quickMeta {
 		}
 	}
 	m.speed = tm.Speed
+	m.claudeModelSet, m.claudeModelSetAt = tm.ClaudeModelSet, tm.ClaudeModelSetAt
 	m.version, m.versionAt, m.ultracode, m.ultracodeAt = tm.Version, tm.VersionAt, tm.Ultracode, tm.UltracodeAt
 	m.contextTokens, m.contextWindow, m.contextAt, m.cacheTTL = tm.ContextTokens, tm.ContextWindow, tm.ContextAt, tm.CacheTTL
 	m.codexContextTotal = tm.CodexContextTotal
@@ -577,6 +583,9 @@ func (n *Node) mergeNamingMetadata(path string, m *quickMeta) {
 	}
 	if sc.meta.Speed.Supersedes(m.speed) {
 		m.speed = sc.meta.Speed
+	}
+	if sc.meta.ClaudeModelSetAt.After(m.claudeModelSetAt) { // a long tool result can push it out of the tail
+		m.claudeModelSet, m.claudeModelSetAt = sc.meta.ClaudeModelSet, sc.meta.ClaudeModelSetAt
 	}
 	m.outputTokens = sc.meta.OutputTokens
 	m.contextRestartRecommended = sc.meta.ContextRestartRecommended()
@@ -726,7 +735,7 @@ func quickLine(line []byte, tm *transcript.Meta, tail *transcript.Tail) {
 			tm.LastTool = nil // a long prompt: a new turn
 			if !tm.Codex {
 				tm.TurnOpen, tm.TurnClosed = true, false
-				tm.ClaudeTurnStarted(bytes.Contains(line, []byte(`<task-notification>`))) // the last turn's error is over
+				tm.ClaudeTurnStartedFromLine(bytes.Contains(line, []byte(`<task-notification>`)), line) // the last turn's error is over
 			}
 			if !bytes.Contains(line, []byte(`"isMeta":true`)) && ts.After(tm.LastPromptAt) {
 				tm.LastPromptAt = ts

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -335,7 +337,7 @@ func TestGuestSocketGuardsAroundLauncherBootstrap(t *testing.T) {
 		"notify",
 		"direction.create",
 		"direction.progress",
-		"conversation.quiet_send",
+		"conversation.quiet_send", "conversation.daemon_alert",
 		nodeclient.DirectionFileKind,
 		nodeclient.DirectionFilingKind,
 		assistantwire.MethodDecisionRaise,
@@ -505,7 +507,7 @@ func TestSideChatAllowsLaunchAndNetTunnelRefusesWrites(t *testing.T) {
 		"notify",
 		"direction.create",
 		"direction.progress",
-		"conversation.quiet_send",
+		"conversation.quiet_send", "conversation.daemon_alert",
 		nodeclient.DirectionFileKind,
 		nodeclient.DirectionFilingKind,
 		assistantwire.MethodDecisionRaise,

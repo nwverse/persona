@@ -8,13 +8,14 @@ import { announceRolePipelineChange, ROLE_PIPELINE_CHANGED_EVENT } from "../../l
 import { useStore } from "../../lib/store";
 import {
   cancelRolePipeline, dispatchRoleAgent, hotSwapRole, readCollaborationRoles, readRolePipeline, shortHead,
-  type CollaborationRole, type RolePipeline, type RolePipelineStage,
+  type CollaborationRole, type RolePipeline, type RolePipelineEffectiveState, type RolePipelineStage,
 } from "../../lib/role-pipeline";
 import { Button, Loading, Menu, useMenu, toast } from "../../ui/atoms";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
-import { useStoppedStage } from "./role-pipeline-status";
+import { matchingRolePipelineSummary, rolePipelineEffectiveState, rolePipelineStateWord, rolePipelineTone, useStoppedStage, type StoppedStage } from "./role-pipeline-status";
 import { VerifySeatPills } from "./role-pipeline-seats";
+import RolePipelineWorkflow, { WorkflowHeading, type TaskWorkflow } from "./RolePipelineWorkflow";
 
 
 function contractLabels(stage: RolePipelineStage): string[] {
@@ -28,35 +29,26 @@ function contractLabels(stage: RolePipelineStage): string[] {
   return out;
 }
 
-const stateKey: Record<RolePipeline["state"], string> = {
-  ready: "role-pipeline.state_ready",
-  running: "role-pipeline.state_running",
-  rework: "role-pipeline.state_rework",
-  pending_review: "role-pipeline.state_pending_review",
-  completed: "role-pipeline.state_completed",
-  needs_user: "role-pipeline.state_needs_user",
-  cancelled: "role-pipeline.state_cancelled",
-};
-
-function stateLabel(p: RolePipeline): string {
+function stateLabel(p: RolePipeline, state: RolePipelineEffectiveState, stopped?: StoppedStage): string {
+  if (stopped) return stopped.label;
   if (p.personal_turn) {
     if (!p.personal_turn.id) return t("role-pipeline.awaiting_send");
     if (p.personal_turn.waiting) return t("role-pipeline.awaiting_agent");
     if (!p.personal_turn.session_key) return t("role-pipeline.sending");
   }
-  if (p.state === "rework") return t("role-pipeline.rework_count", { count: p.rework_rounds, max: p.max_rework_rounds });
-  return t(stateKey[p.state]);
+  if (state === "rework") return t("role-pipeline.rework_count", { count: p.rework_rounds, max: p.max_rework_rounds });
+  return rolePipelineStateWord(state);
 }
 
 /** The short commit a completed pipeline can name beside its state; shown where there is room, disclosed in Details
  *  on a phone where the single stepper line keeps the stages legible. */
-function stateHead(p: RolePipeline): string {
-  if (p.state !== "pending_review") return "";
+function stateHead(p: RolePipeline, state: RolePipelineEffectiveState): string {
+  if (state !== "pending_review") return "";
   const head = p.stage_heads?.filter(Boolean).at(-1) ?? p.attempts?.findLast((a) => a.accepted)?.head;
   return shortHead(head);
 }
 
-export default function RolePipelineRail({ todoId, manager, title, mid, sid }: { todoId?: string; manager?: string; title?: string; mid?: string; sid?: string }) {
+export default function RolePipelineRail({ todoId, manager, title, mid, sid, workflow }: { workflow?: TaskWorkflow; todoId?: string; manager?: string; title?: string; mid?: string; sid?: string }) {
   const on = useStore((s) => s.assistant?.collaboration_roles === true);
   // On a standalone Agent page the caller names the session, not a to-do: the rail resolves the open task it belongs to.
   // The store's task also tells us it has no pipeline before the read returns, so an ordinary single-Agent task never
@@ -68,7 +60,12 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid }: {
       : undefined);
   const taskId = todoId ?? storeTodo?.id ?? "";
   const taskManager = manager ?? storeTodo?.manager;
-  const knownNoPipeline = storeTodo !== undefined && !storeTodo.role_pipeline;
+  // The Tasks detail can receive approval before the chat store. Re-read once when
+  // its projection changes, including pending_review where polling has stopped.
+  // The detail can receive fresh objects with the same projection. Only a change
+  // to its bounded contents (including a seat or round change) needs a new GET.
+  const summaryKey = JSON.stringify([workflow?.summary, storeTodo?.role_pipeline]);
+  const knownNoPipeline = !workflow && storeTodo !== undefined && !storeTodo.role_pipeline;
   const [pipeline, setPipeline] = useState<RolePipeline | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -76,35 +73,46 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid }: {
   const [roles, setRoles] = useState<CollaborationRole[]>([]);
   const [details, setDetails] = useState(false);
   const swap = useMenu();
-  const alive = useRef(true);
+  const reading = useRef<AbortController | null>(null);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (poll = false) => {
+    // A poll can wait for a slow read. A fresh task projection or a local write
+    // supersedes it, including late responses from transports that ignore abort.
+    if (poll && reading.current) return;
+    reading.current?.abort();
+    const request = new AbortController();
+    reading.current = request;
     try {
-      const p = await readRolePipeline(taskId, taskManager);
-      if (!alive.current) return;
-      setPipeline(p);
+      const p = await readRolePipeline(taskId, taskManager, request.signal);
+      if (request.signal.aborted || (p && p.todo_id !== taskId)) return;
+      setPipeline((previous) => previous?.revision && p?.revision && previous.created_at === p.created_at &&
+        previous.revision > p.revision ? previous : p);
       setLoaded(true);
       setError("");
     } catch (e) {
-      if (alive.current) setError(errorText(e));
+      if (!request.signal.aborted) setError(errorText(e));
+    } finally {
+      if (reading.current === request) reading.current = null;
     }
   }, [taskId, taskManager]);
 
   useEffect(() => {
-    alive.current = true;
-    if (!on || !taskId) { setPipeline(null); setLoaded(false); return () => { alive.current = false; }; }
-    // The store's task says there is no pipeline: paint nothing and ask nothing until one appears.
-    if (knownNoPipeline) { setPipeline(null); setLoaded(true); return () => { alive.current = false; }; }
-    setLoaded(false);
-    void refresh();
-    return () => { alive.current = false; };
+    setPipeline(null);
+    setError("");
+    setLoaded(knownNoPipeline);
+    return () => { reading.current?.abort(); };
   }, [on, refresh, knownNoPipeline]);
+
+  // Preserve the open receipt and keyboard focus during the approval refresh.
+  useEffect(() => {
+    if (on && taskId && !knownNoPipeline) void refresh();
+  }, [on, taskId, knownNoPipeline, refresh, summaryKey]);
 
   // A running pipeline changes on each stage receipt; the task panel polls while it is open (the switch is off for
   // everyone else, so this costs nothing there).
   useEffect(() => {
     if (!on || !pipeline || (pipeline.state !== "running" && pipeline.state !== "rework")) return;
-    const id = window.setInterval(() => void refresh(), 5000);
+    const id = window.setInterval(() => void refresh(true), 5000);
     return () => window.clearInterval(id);
   }, [on, pipeline, refresh]);
 
@@ -155,9 +163,16 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid }: {
 
   const attempts = useMemo(() => pipeline?.attempts ?? [], [pipeline]);
   const lastRework = pipeline?.reworks?.at(-1);
-  // The stage's Agent may have stopped (an error, a usage limit) with no receipt: the capsule then says the task's own
-  // status, as its row and header do, instead of the document's Running (#33033).
-  const stopped = useStoppedStage(taskId, taskManager, pipeline?.state);
+  // The task detail, or the chat store, carries the server's unified projection. Use only a summary matching this
+  // exact document snapshot; older managers without effective_state fall back to the task's own status (#33033).
+  const matchedSummary = useMemo(() => {
+    // The live to-do projection follows WebSocket/push events; a detail cache can lag behind it for the same
+    // document snapshot. Prefer the freshest matching summary, with the store projection first.
+    const candidates = [storeTodo?.role_pipeline, workflow?.summary]
+      .map((summary) => matchingRolePipelineSummary(pipeline, summary));
+    return candidates.find((summary) => summary?.effective_state) ?? candidates.find(Boolean);
+  }, [pipeline, workflow?.summary, storeTodo?.role_pipeline]);
+  const stopped = useStoppedStage(taskId, taskManager, matchedSummary ?? pipeline?.state);
   if (!on || !taskId) return null;
   // Nothing applicable: no pipeline, and the store already says so. Return null before any loading state paints.
   if (knownNoPipeline && !pipeline) { return null; }
@@ -167,15 +182,21 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid }: {
   }
   if (!pipeline) { return null; }
 
-  const active = pipeline.state === "running" || pipeline.state === "rework" || pipeline.state === "ready";
-  const rework = pipeline.state === "rework" || pipeline.state === "needs_user";
+  const state = rolePipelineEffectiveState(matchedSummary ?? pipeline)!;
+  const stoppedState = state === "receipt_missing" || state === "interrupted" || state === "usage_limit" || state === "failed";
+  const active = state === "running" || state === "rework" || state === "ready" || stoppedState;
+  const rework = state === "rework" || state === "needs_user";
+  const blocked = state === "blocked";
+  const attention = rework || blocked;
+  const showStageMarker = active || attention;
   const currentStage = pipeline.stages[pipeline.current];
   const parallelCurrent = (currentStage?.parallel_roles?.length ?? 0) > 1 || (currentStage?.verify_seats?.length ?? 0) > 1;
   const stop = stopped?.stop;
-  const statusTone = stopped ? (stopped.red ? "bg-red-tint text-red" : "bg-orange-tint/70 text-orange") : (pipeline.personal_turn && (!pipeline.personal_turn.id || pipeline.personal_turn.waiting)) || pipeline.state === "rework" || pipeline.state === "needs_user"
-    ? "bg-orange-tint/70 text-orange"
-    : pipeline.state === "pending_review" || pipeline.state === "completed" ? "bg-green-tint text-green"
-      : pipeline.state === "cancelled" ? "bg-field text-ink-3" : "bg-field text-ink-2";
+  const tone = rolePipelineTone(state, stopped);
+  const statusTone = tone === "red" ? "bg-red-tint text-red"
+    : tone === "orange" ? "bg-orange-tint/70 text-orange"
+      : tone === "green" ? "bg-green-tint text-green"
+        : state === "cancelled" || state === "closed" ? "bg-field text-ink-3" : "bg-field text-ink-2";
   const currentAttempt = attempts.findLast((a) => a.stage_index === pipeline.current && (a.accepted || a.kind === "blocked"));
   const assigned = pipeline.stages[pipeline.current]?.personal_agent;
   const turn = pipeline.personal_turn;
@@ -192,19 +213,25 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid }: {
       setBusy(false);
     }
   };
+  const blockedFinding = blocked ? (matchedSummary?.last_finding || currentAttempt?.summary || "") : "";
+  const needsInput = workflow && !stopped && (state === "needs_user" || turn?.waiting ||
+    (state === "pending_review" && workflow.userCheck));
   return (
-    <section data-role-pipeline={pipeline.state} aria-label={title || t("role-pipeline.title")} className="shrink-0 border-b border-line bg-surface">
+    <section data-role-pipeline={state} aria-label={title || t("role-pipeline.title")}
+      className={workflow ? "min-w-0 rounded-control border border-line bg-surface" : "shrink-0 border-b border-line bg-surface"}>
       <div className="flex min-h-12 min-w-0 items-center gap-1.5 px-3 py-1.5 sm:gap-2 sm:px-4">
+        {workflow ? <WorkflowHeading workflow={workflow} pipeline={pipeline} /> : <>
         <Icon name="workflow" size={14} className="hidden shrink-0 text-ink-3 sm:block" />
         <div data-role-pipeline-rail className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto whitespace-nowrap [scrollbar-width:none]">
           {pipeline.stages.map((stage, i) => {
-            const accepted = attempts.some((a) => a.stage_index === i && a.accepted);
-            const current = i === pipeline.current && active;
-            const sentBack = rework && lastRework?.from_stage === i;
+            const projected = matchedSummary?.stages[i];
+            const accepted = !!projected?.done;
+            const current = showStageMarker && (projected?.current === true || (i === pipeline.current && (active || attention || stopped !== undefined)));
+            const sentBack = showStageMarker && (projected ? !!projected.sent_back : rework && lastRework?.from_stage === i);
             const halted = current && stopped !== undefined;
-            const glyph = sentBack || halted ? "!" : accepted ? "✓" : current ? "●" : "○";
+            const glyph = sentBack || (attention && current) || halted ? "!" : accepted ? "✓" : current ? "●" : "○";
             const glyphTone = halted ? (stopped.red ? "text-red" : "text-orange") : sentBack ? "text-orange" : accepted ? "text-green"
-              : current ? (rework ? "text-orange" : "text-accent-ink") : "text-ink-3";
+              : current ? (attention ? "text-orange" : "text-accent-ink") : "text-ink-3";
             return (
               <span key={stage.id} className="flex shrink-0 items-center gap-1">
                 <span data-role-stage={i} data-role-stage-current={current || undefined} data-role-stage-stopped={halted ? stop : undefined}
@@ -217,12 +244,14 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid }: {
             );
           })}
         </div>
-        <span data-role-pipeline-state={pipeline.state} data-role-pipeline-passed={pipeline.state === "pending_review" || undefined}
+        </>}
+        <span data-role-pipeline-state={state} data-role-pipeline-passed={state === "pending_review" || undefined}
           data-role-pipeline-stopped={stop}
-          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs ${statusTone}`}>
-          {!stop && (pipeline.state === "running" || pipeline.state === "pending_review" || pipeline.state === "completed") && <span aria-hidden className={`size-1.5 rounded-full ${pipeline.state === "running" ? "bg-accent-ink" : "bg-green"}`} />}
-          <span role="status" className="truncate">{stopped?.label ?? stateLabel(pipeline)}</span>
-          {stateHead(pipeline) && <span className="hidden sm:inline"> · {stateHead(pipeline)}</span>}
+          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs ${needsInput ? "bg-orange-tint text-attention" : workflow && state === "pending_review" ? "bg-field text-ink-2" : statusTone}`}>
+          {!workflow && !stop && (state === "running" || state === "pending_review" || state === "completed") && <span aria-hidden className={`size-1.5 rounded-full ${state === "running" ? "bg-accent-ink" : "bg-green"}`} />}
+          {needsInput && <Icon name="alertCircle" size={13} />}
+          <span role="status" className="truncate">{needsInput ? t("role-pipeline.awaiting_agent") : stateLabel(pipeline, state, stopped)}</span>
+          {!workflow && stateHead(pipeline, state) && <span className="hidden sm:inline"> · {stateHead(pipeline, state)}</span>}
         </span>
         {active && (
           <button type="button" data-testid="role-pipeline-hotswap" disabled={busy || parallelCurrent || Boolean(assigned && (!turn || (turn.id && !turn.session_key))) || roles.length === 0 || Boolean(swap.anchor)}
@@ -240,13 +269,20 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid }: {
           {!turn.id && <Button size="sm" tone="accent" busy={busy} onClick={send}>{t("role-pipeline.dispatch")}</Button>}
         </div>
       )}
-      {pipeline.stages.map((stage, i) => (stage.verify_seats?.length ?? 0) > 1 ? (
-        <div key={`seats-${stage.id}-${i}`} data-role-pipeline-seats={i}
-          className="flex min-w-0 flex-wrap items-center gap-1 px-3 pb-1.5 text-xs sm:px-4">
-          <span className="shrink-0 text-ink-3">{t("role-pipeline.parallel_label")}</span>
-          <VerifySeatPills seats={stage.verify_seats!} />
-        </div>
-      ) : null)}
+      {workflow ? <RolePipelineWorkflow pipeline={pipeline}
+        workflow={matchedSummary ? { ...workflow, summary: matchedSummary } : workflow} stopped={stopped}
+        currentLabel={state === "running" && !turn ? t("role-pipeline.current_stage") : stateLabel(pipeline, state)} />
+        : pipeline.stages.map((stage, i) => {
+          const seats = matchedSummary?.stages[i]?.verify_seats ?? stage.verify_seats;
+          if ((seats?.length ?? 0) <= 1) return null;
+          return (
+            <div key={`seats-${stage.id}-${i}`} data-role-pipeline-seats={i}
+              className="flex min-w-0 flex-wrap items-center gap-1 px-3 pb-1.5 text-xs sm:px-4">
+              <span className="shrink-0 text-ink-3">{t("role-pipeline.parallel_label")}</span>
+              <VerifySeatPills seats={seats!} live={(state === "running" || state === "rework") && i === pipeline.current} />
+            </div>
+          );
+        })}
       {swap.anchor && (
         <Menu anchor={swap.anchor} onClose={swap.close} width={260} items={roles.map((r) => ({
           key: r.role,
@@ -256,10 +292,12 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid }: {
           onSelect: () => void swapTo(r.role),
         }))} />
       )}
-      {rework && lastRework && (lastRework.findings.length > 0 || lastRework.head) && (
+      {!workflow && ((rework && lastRework && (lastRework.findings.length > 0 || lastRework.head)) || (blocked && blockedFinding)) && (
         <div data-role-pipeline-findings className="flex min-w-0 items-center gap-1.5 px-4 pb-1.5 text-xs text-orange">
-          {lastRework.head && <span className="shrink-0 font-mono text-ink-3">{shortHead(lastRework.head)}</span>}
-          {lastRework.findings[0] && <span className="min-w-0 truncate">{lastRework.findings[0]}</span>}
+          {rework && lastRework?.head && <span className="shrink-0 font-mono text-ink-3">{shortHead(lastRework.head)}</span>}
+          {(blocked ? blockedFinding : lastRework?.findings[0]) && (
+            <span className="min-w-0 truncate">{blocked ? blockedFinding : lastRework?.findings[0]}</span>
+          )}
         </div>
       )}
       {details && (
@@ -274,7 +312,7 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid }: {
               </div>
             ))}
           </div>
-          {currentAttempt && (
+          {!workflow && currentAttempt && (
             <div data-role-pipeline-receipt className="mt-2 min-w-0 text-ink-2">
               <span className="text-ink-3">{t("role-pipeline.receipt")}: </span>
               {currentAttempt.summary && <span className="break-words">{currentAttempt.summary} </span>}

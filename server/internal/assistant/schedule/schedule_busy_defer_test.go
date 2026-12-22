@@ -62,7 +62,8 @@ type busyModelsHost struct {
 	taskID string
 }
 
-func (h *busyModelsHost) Store() platform.Store { return h.store }
+func (h *busyModelsHost) Store() platform.Store                   { return h.store }
+func (h *busyModelsHost) PhysicalDeviceLayer() models.DeviceLayer { return nil }
 func (h *busyModelsHost) Lang(context.Context) i18n.Lang {
 	return i18n.En
 }
@@ -607,7 +608,9 @@ func TestOneOffBusyBudgetExhaustedAlertsExplicitly(t *testing.T) {
 		ID: "fu-budget", Title: "Budget follow-up", Prompt: "follow up", Repeat: RepeatOnce, Enabled: false,
 		At: time.Now().Add(-time.Hour), LastRun: time.Now(), MachineID: "mac", SessionID: "chat-1",
 	}
-	c, h, _ := newBusyScheduleHarness(t, task.ID, proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusWorking})
+	// An idle snapshot lets this case exercise a refusal at the node. The local
+	// still-working case is checked by TestClaimedFollowupStillBusyAfterRestart.
+	c, h, _ := newBusyScheduleHarness(t, task.ID, proto.Session{MachineID: "mac", SessionID: "chat-1", Status: proto.StatusIdle})
 	c.sched.Tasks = []Task{task}
 	h.sendFn = func(busyCallRecord) error { return busyRPCError("runner_still_running") }
 

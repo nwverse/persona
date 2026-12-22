@@ -7,7 +7,7 @@ export function catchUpNewest(
   expires: number,
   resolved: () => boolean,
   paused: () => boolean,
-  read: (signal: AbortSignal) => Promise<void> | undefined,
+  read: (signal: AbortSignal) => Promise<boolean> | undefined,
   onDone?: () => void,
 ): void {
   const left = expires - Date.now();

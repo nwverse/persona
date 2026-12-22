@@ -403,25 +403,44 @@ var gitExecOrOutputFlags = []gitFlagPrefix{
 	{"--exec-path", len("--exec-p")},
 }
 
+var gitGrepLongValueFlags = []gitFlagPrefix{
+	{"--after-context", len("--af")},
+	{"--before-context", len("--be")},
+	{"--context", len("--con")},
+	{"--max-count", len("--max-c")},
+	{"--max-depth", len("--max-d")},
+	{"--parent-basename", len("--pa")},
+	{"--threads", len("--th")},
+}
+
 func gitSubcommandReadOnly(sub string, args []string) bool {
-	for _, arg := range args {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
 		if arg == "--" {
 			break
 		}
-		flag, _, _ := strings.Cut(arg, "=")
+		flag, _, inline := strings.Cut(arg, "=")
 		if strings.HasPrefix(flag, "--") && slices.ContainsFunc(gitExecOrOutputFlags, func(unsafe gitFlagPrefix) bool {
 			return len(flag) >= unsafe.minLen && strings.HasPrefix(unsafe.flag, flag)
 		}) {
 			return false
 		}
-		if sub == "grep" && strings.HasPrefix(flag, "-O") {
-			return false
+		if sub == "grep" {
+			openPager, takesNext := inspectGitGrepShortFlag(arg)
+			if openPager {
+				return false
+			}
+			if takesNext || (!inline && strings.HasPrefix(flag, "--") && slices.ContainsFunc(gitGrepLongValueFlags, func(opt gitFlagPrefix) bool {
+				return len(flag) >= opt.minLen && strings.HasPrefix(opt.flag, flag)
+			})) {
+				i++
+			}
 		}
 	}
 	switch sub {
 	case "version":
 		return len(args) == 0 || (len(args) == 1 && args[0] == "--build-options")
-	case "status", "log", "diff", "diff-tree", "diff-index", "diff-files", "show", "rev-parse", "ls-files", "blame",
+	case "status", "log", "diff", "diff-tree", "diff-index", "diff-files", "range-diff", "show", "rev-parse", "ls-files", "blame",
 		"merge-base", "describe", "ls-tree", "grep", "rev-list", "shortlog", "show-ref", "name-rev", "for-each-ref", "cherry",
 		"count-objects", "show-branch", "check-ignore", "check-attr", "var", "annotate":
 		return true
@@ -449,6 +468,25 @@ func gitSubcommandReadOnly(sub string, args []string) bool {
 		return len(args) > 0 && (args[0] == "list" || args[0] == "show")
 	}
 	return false
+}
+
+// inspectGitGrepShortFlag scans a git grep short-option bundle for -O
+// (--open-files-in-pager) and reports whether the bundle consumes the next
+// argument as a required option value (-e, -f, -A, -B, -C, -m).
+func inspectGitGrepShortFlag(arg string) (openPager, takesNext bool) {
+	if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "--") || len(arg) <= 1 {
+		return false, false
+	}
+	bundle := arg[1:]
+	for i := 0; i < len(bundle); i++ {
+		switch bundle[i] {
+		case 'O':
+			return true, false
+		case 'e', 'f', 'A', 'B', 'C', 'm':
+			return false, i == len(bundle)-1
+		}
+	}
+	return false, false
 }
 
 func gitConfigReadOnly(args []string) bool {
@@ -803,49 +841,23 @@ func readOnlyGH(words []shellWord) bool {
 		return false
 	}
 	args := wordValues(words)
-	if args[0] == "api" {
-		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
-			return true
-		}
-		return shellread.GitHubQuery(args)
-	}
-	if len(args) == 1 && (args[0] == "--version" || args[0] == "version" || args[0] == "--help" || args[0] == "-h") {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		return true
 	}
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
 		switch args[0] {
-		case "pr", "issue", "repo", "run", "workflow", "release", "search", "auth", "label", "gist", "status":
+		case "api", "pr", "issue", "repo", "run", "workflow", "release", "search", "auth", "label", "gist", "status",
+			"project", "ruleset", "cache", "alias", "extension":
 			return true
 		}
 	}
-	isRunList := len(args) >= 2 && args[0] == "run" && args[1] == "list"
-	for _, arg := range args[1:] {
-		flag, _, _ := strings.Cut(arg, "=")
-		if flag == "--web" || (flag == "-w" && !isRunList) {
-			return false
-		}
-	}
-	if args[0] == "status" {
-		return true
-	}
-	if len(args) < 2 {
-		return false
-	}
-	switch args[0] + " " + args[1] {
-	case "pr view", "pr list", "pr status", "pr diff", "pr checks",
-		"issue view", "issue list", "issue status", "repo view", "repo list",
-		"run view", "run list", "workflow view", "workflow list", "release view", "release list",
-		"search issues", "search prs", "search code", "search repos", "search commits",
-		"auth status", "label list", "gist list", "gist view":
-		return true
-	}
-	return false
+	return shellread.GitHubQuery(args)
 }
 
 func readOnlyUtility(command string, args []shellWord) bool {
 	switch command {
 	case "cat", "head", "tail", "ls", "pwd", "wc", "nl", "cut", "tr", "basename", "dirname", "realpath",
-		"stat", "file", "uname", "whoami", "id", "which", "whereis", "type", "readlink", "diff", "cmp",
+		"stat", "uname", "whoami", "id", "which", "whereis", "type", "readlink", "diff", "cmp",
 		"sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum", "shasum", "b2sum", "md5sum", "md5", "cksum",
 		"paste", "hexdump", "od", "nproc", "uptime", "free", "df", "du", "ps", "pgrep",
 		"column", "fold", "expand", "unexpand", "fmt", "rev", "strings", "tac", "comm",
@@ -860,15 +872,12 @@ func readOnlyUtility(command string, args []shellWord) bool {
 	}
 	values := wordValues(args)
 	switch command {
+	case "file":
+		return readOnlyFileArgs(values)
 	case "rg":
 		return readOnlyGrepArgs(values)
 	case "sort":
-		_, ok := fileOperandsWithArgs(args, "bCcdfghiMmnRrsuVz", "ktS", []string{
-			"--reverse", "--unique", "--numeric-sort", "--version-sort", "--human-numeric-sort",
-			"--general-numeric-sort", "--ignore-case", "--ignore-leading-blanks", "--ignore-nonprinting", "--dictionary-order",
-			"--month-sort", "--stable", "--zero-terminated", "--check", "--merge",
-		}, []string{"--key", "--field-separator", "--parallel", "--buffer-size", "--batch-size", "--sort"})
-		return ok
+		return sortReadOnlyArgs(args)
 	case "uniq":
 		paths, ok := uniqReadOnlyOperands(args)
 		return ok && len(paths) <= 1
@@ -879,10 +888,10 @@ func readOnlyUtility(command string, args []shellWord) bool {
 	case "jq":
 		return lacksOptionPrefix(values, "--run-tests")
 	case "tree":
-		_, ok := fileOperandsWithShortArgs(args, "aAcCdDfFhiJlnNpqQrstuUvx", "LIP", []string{
+		_, ok := fileOperandsWithArgs(args, "aAcCdDfFhiJlnNpqQrstuUvx", "LIP", []string{
 			"--dirsfirst", "--filesfirst", "--noreport", "--gitignore", "--prune", "--si", "--du",
-			"--ignore-case", "--matchdirs",
-		})
+			"--ignore-case", "--matchdirs", "--inodes", "--device", "--nolinks",
+		}, []string{"--filelimit", "--sort", "--timefmt", "--charset"})
 		return ok
 	case "awk":
 		return shellread.AwkReads(values)
@@ -894,6 +903,61 @@ func readOnlyUtility(command string, args []shellWord) bool {
 		return shellread.HostnameReads(values)
 	}
 	return false
+}
+
+func sortReadOnlyArgs(args []shellWord) bool {
+	const (
+		sortShortBool = "bCcdfghiMmnRrsuVz"
+		sortShortVal  = "ktS"
+	)
+	sortLongVal := []string{"--key", "--field-separator", "--parallel", "--buffer-size", "--batch-size", "--sort"}
+	normalized := make([]shellWord, 0, len(args))
+	options := true
+	expectVal := false
+	for _, w := range args {
+		if w.dynamic {
+			return false
+		}
+		if expectVal {
+			expectVal = false
+			normalized = append(normalized, w)
+			continue
+		}
+		if options && w.text == "--" {
+			options = false
+		} else if options && strings.HasPrefix(w.text, "--") {
+			flag, val, inline := strings.Cut(w.text, "=")
+			if flag == "--check" && inline {
+				switch val {
+				case "quiet", "silent", "diagnose-first":
+					normalized = append(normalized, shellWord{text: "--check"})
+					continue
+				default:
+					return false
+				}
+			}
+			if !inline && slices.Contains(sortLongVal, flag) {
+				expectVal = true
+			}
+		} else if options && strings.HasPrefix(w.text, "-") && len(w.text) > 1 {
+			flags := w.text[1:]
+			for j := 0; j < len(flags); j++ {
+				if strings.IndexByte(sortShortVal, flags[j]) >= 0 {
+					if j+1 == len(flags) {
+						expectVal = true
+					}
+					break
+				}
+			}
+		}
+		normalized = append(normalized, w)
+	}
+	_, ok := fileOperandsWithArgs(normalized, sortShortBool, sortShortVal, []string{
+		"--reverse", "--unique", "--numeric-sort", "--version-sort", "--human-numeric-sort",
+		"--general-numeric-sort", "--ignore-case", "--ignore-leading-blanks", "--ignore-nonprinting", "--dictionary-order",
+		"--month-sort", "--stable", "--zero-terminated", "--check", "--merge", "--debug", "--random-sort",
+	}, sortLongVal)
+	return ok
 }
 
 func uniqReadOnlyOperands(args []shellWord) ([]shellWord, bool) {
@@ -977,12 +1041,23 @@ var rgLongBool = map[string]bool{
 	"--passthrough": true, "--passthru": true, "--glob-case-insensitive": true, "--include-zero": true,
 	"--byte-offset": true, "--pretty": true, "--max-columns-preview": true,
 	"--no-context-separator": true, "--line-buffered": true, "--block-buffered": true,
-	"--files": true, "--follow": true, "--search-zip": true, "--unrestricted": true,
-	"--no-unicode": true, "--crlf": true, "--mmap": true, "--no-mmap": true,
+	"--files": true, "--follow": true, "--no-follow": true, "--search-zip": true, "--unrestricted": true,
+	"--unicode": true, "--no-unicode": true, "--crlf": true, "--no-crlf": true, "--mmap": true, "--no-mmap": true,
+	"--no-column": true, "--stop-on-nonmatch": true, "--no-stats": true, "--type-list": true,
+	"--no-ignore-messages": true, "--no-ignore-files": true, "--no-ignore-exclude": true,
 }
 
-// rgArgUnconsumed reports whether args[i] cannot have been consumed as the value of args[i-1].
-func rgArgUnconsumed(args []string, i int, shortBool, shortValue string) bool {
+var fileLongBool = map[string]bool{
+	"--brief": true, "--checking-printout": true, "--debug": true, "--dereference": true,
+	"--no-dereference": true, "--mime": true, "--mime-type": true, "--mime-encoding": true,
+	"--keep-going": true, "--list": true, "--no-buffer": true, "--no-pad": true,
+	"--preserve-date": true, "--raw": true, "--special-files": true, "--uncompress": true,
+	"--uncompress-noreport": true, "--uncompress-norestore": true, "--print0": true,
+	"--apple": true, "--extension": true, "--no-sandbox": true, "--version": true, "--help": true,
+}
+
+// argUnconsumed reports whether args[i] cannot have been consumed as the value of args[i-1].
+func argUnconsumed(args []string, i int, shortBool, shortValue string, longBool map[string]bool) bool {
 	if i == 0 {
 		return true
 	}
@@ -991,7 +1066,7 @@ func rgArgUnconsumed(args []string, i int, shortBool, shortValue string) bool {
 		return true
 	}
 	if strings.HasPrefix(prev, "--") {
-		return strings.Contains(prev, "=") || rgLongBool[prev]
+		return strings.Contains(prev, "=") || longBool[prev]
 	}
 	if len(prev) <= 1 {
 		return false
@@ -1008,13 +1083,43 @@ func rgArgUnconsumed(args []string, i int, shortBool, shortValue string) bool {
 	return true
 }
 
+func readOnlyFileArgs(args []string) bool {
+	const fileShortBool = "bcdDEhiIklLnNprsSvzZ0"
+	const fileShortValue = "eFfMmP"
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" && argUnconsumed(args, i, fileShortBool, fileShortValue, fileLongBool) {
+			return true
+		}
+		if strings.HasPrefix(arg, "--") {
+			flag, _, _ := strings.Cut(arg, "=")
+			if len(flag) >= 3 && strings.HasPrefix("--compile", flag) {
+				return false
+			}
+			continue
+		}
+		if len(arg) < 2 || arg[0] != '-' {
+			continue
+		}
+		for j := 1; j < len(arg); j++ {
+			if arg[j] == 'C' {
+				return false
+			}
+			if strings.IndexByte(fileShortValue, arg[j]) >= 0 {
+				break
+			}
+		}
+	}
+	return true
+}
+
 func readOnlyGrepArgs(args []string) bool {
 	const rgShortBool = "nNHIisSFvwxcloqUPua0bp.Lhz"
 	const rgShortValue = "ABCdeEfgjmMrtT"
 	prevConsumed := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		canParse := prevConsumed || rgArgUnconsumed(args, i, rgShortBool, rgShortValue)
+		canParse := prevConsumed || argUnconsumed(args, i, rgShortBool, rgShortValue, rgLongBool)
 		prevConsumed = false
 		if arg == "--" && canParse {
 			return true
@@ -1030,7 +1135,7 @@ func readOnlyGrepArgs(args []string) bool {
 			continue
 		}
 		flag, _, inline := strings.Cut(arg, "=")
-		if flag == "--pre" || flag == "--pre-glob" || (inline && flag == "--engine") {
+		if flag == "--pre" || flag == "--pre-glob" || flag == "--hostname-bin" || (inline && flag == "--engine") {
 			return false
 		}
 	}
@@ -1047,18 +1152,10 @@ func safeDate(args []shellWord) bool {
 			return false
 		}
 		switch {
-		case arg.text == "-u", arg.text == "--utc", arg.text == "--universal",
-			arg.text == "-R", arg.text == "--rfc-email", arg.text == "--rfc-2822",
+		case arg.text == "--utc", arg.text == "--universal",
+			arg.text == "--rfc-email", arg.text == "--rfc-2822",
 			strings.HasPrefix(arg.text, "+"):
 			continue
-		case arg.text == "-j", arg.text == "-ju", arg.text == "-uj":
-			noSet = true
-			continue
-		case strings.HasPrefix(arg.text, "-I"):
-			if validDateISOFormat(strings.TrimPrefix(arg.text, "-I")) {
-				continue
-			}
-			return false
 		case arg.text == "--iso-8601":
 			continue
 		case strings.HasPrefix(arg.text, "--iso-8601="):
@@ -1082,8 +1179,7 @@ func safeDate(args []shellWord) bool {
 				continue
 			}
 			return false
-		case arg.text == "-d", arg.text == "--date", arg.text == "-r", arg.text == "--reference",
-			arg.text == "-v", arg.text == "-z":
+		case arg.text == "--date", arg.text == "--reference":
 			if i+1 >= len(args) || args[i+1].dynamic || args[i+1].text == "" {
 				return false
 			}
@@ -1095,18 +1191,39 @@ func safeDate(args []shellWord) bool {
 				return false
 			}
 			continue
-		case (strings.HasPrefix(arg.text, "-d") || strings.HasPrefix(arg.text, "-r") ||
-			strings.HasPrefix(arg.text, "-v") || strings.HasPrefix(arg.text, "-z")) && len(arg.text) > 2:
-			continue
-		case arg.text == "-f":
-			if i+1 >= len(args) || args[i+1].dynamic || args[i+1].text == "" {
-				return false
+		case strings.HasPrefix(arg.text, "-") && !strings.HasPrefix(arg.text, "--") && len(arg.text) > 1:
+			for j := 1; j < len(arg.text); j++ {
+				switch arg.text[j] {
+				case 'u', 'R':
+				case 'j':
+					noSet = true
+				case 'I':
+					if !validDateISOFormat(arg.text[j+1:]) {
+						return false
+					}
+					j = len(arg.text)
+				case 'd', 'r', 'v', 'z', 'f':
+					var val string
+					if j+1 < len(arg.text) {
+						val = arg.text[j+1:]
+					} else {
+						if i+1 >= len(args) || args[i+1].dynamic {
+							return false
+						}
+						i++
+						val = args[i].text
+					}
+					if val == "" {
+						return false
+					}
+					if arg.text[j] == 'f' {
+						hasInputFormat = true
+					}
+					j = len(arg.text)
+				default:
+					return false
+				}
 			}
-			hasInputFormat = true
-			i++
-			continue
-		case strings.HasPrefix(arg.text, "-f") && len(arg.text) > 2:
-			hasInputFormat = true
 			continue
 		case !strings.HasPrefix(arg.text, "-"):
 			nonFormatPositionals++
@@ -1115,11 +1232,8 @@ func safeDate(args []shellWord) bool {
 			return false
 		}
 	}
-	if nonFormatPositionals > 0 {
+	if hasInputFormat || nonFormatPositionals > 0 {
 		return noSet && nonFormatPositionals == 1
-	}
-	if hasInputFormat {
-		return noSet
 	}
 	return true
 }

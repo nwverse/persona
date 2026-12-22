@@ -43,6 +43,9 @@ type config struct {
 	fullSession      bool
 	review           string
 	reviewError      string
+	reviewPrompt     string
+	guestPrompt      string
+	holdNotice       string
 	hourly           int
 	daily            int
 	questionMax      int

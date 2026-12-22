@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // healthDeepStore is a store that answers the deep-health probe: its pools and its SELECT 1.
@@ -76,3 +77,93 @@ func TestHealthDeepReportTypesRolesAndFailures(t *testing.T) {
 type leaseAge time.Duration
 
 func (a leaseAge) ExtensionLeaseRenewAge() time.Duration { return time.Duration(a) }
+
+type fakeManifestSnapshotter struct {
+	online    map[string]string
+	manifests map[string]proto.MachineCapabilityManifest
+	supported map[string]bool
+}
+
+func (f fakeManifestSnapshotter) CapabilityManifestSnapshot() (map[string]string, map[string]proto.MachineCapabilityManifest, map[string]bool) {
+	return f.online, f.manifests, f.supported
+}
+
+// T2b: Three-node capability drift populates HealthDeepReport.CapabilityDrift as strictly report-only
+// and NEVER flips OK or DBReachable to false.
+func TestHealthDeepCapabilityDriftIsStrictlyReportOnly(t *testing.T) {
+	devs := fakeManifestSnapshotter{
+		online:    map[string]string{"m1": "Mac", "m2": "LinuxA", "m3": "LinuxB"},
+		supported: map[string]bool{"m1": true, "m2": true, "m3": true},
+		manifests: map[string]proto.MachineCapabilityManifest{
+			"m1": {
+				SchemaVersion: 1,
+				CLIs:          []proto.CapabilityCLI{{Name: "go", Found: true, Version: "1.27.1", State: proto.CapabilityCLIReady}},
+				Skills:        proto.CapabilitySkills{Fingerprint: "s1-aaa"},
+				Repos:         []proto.CapabilityRepo{{Origin: "github.com/nwverse/persona"}},
+			},
+			"m2": {
+				SchemaVersion: 1,
+				CLIs:          []proto.CapabilityCLI{{Name: "go", Found: true, Version: "1.26.0", State: proto.CapabilityCLIReady}},
+				Skills:        proto.CapabilitySkills{Fingerprint: "s1-bbb"},
+				Repos:         []proto.CapabilityRepo{{Origin: "github.com/nwverse/persona"}},
+			},
+			"m3": {
+				SchemaVersion: 1,
+				CLIs:          []proto.CapabilityCLI{{Name: "go", Found: true, Version: "1.27.1", State: proto.CapabilityCLIReady}},
+				Skills:        proto.CapabilitySkills{Fingerprint: "s1-aaa"},
+			},
+		},
+	}
+	rep := HealthDeepWithDevices(t.Context(), healthDeepStore{pools: []db.PoolStat{
+		{Role: db.PoolForeground.String(), MaxConns: 12, Acquired: 1},
+		{Role: db.PoolControl.String(), MaxConns: 2},
+	}}, nil, devs)
+	if !rep.OK || !rep.DBReachable {
+		t.Fatalf("report-only capability drift must never flip OK/DBReachable: %+v", rep)
+	}
+	if rep.CapabilityDrift == nil || !rep.CapabilityDrift.Drifted || len(rep.CapabilityDrift.Items) < 3 {
+		t.Fatalf("expected 3-node drift items in HealthDeepReport, got %+v", rep.CapabilityDrift)
+	}
+}
+
+type capacityHealthStore struct {
+	healthDeepStore
+	capacity db.PoolCapacity
+	capErr   error
+}
+
+func (s capacityHealthStore) CheckPoolCapacity(context.Context) (db.PoolCapacity, error) {
+	return s.capacity, s.capErr
+}
+
+func TestHealthDeepConnectionWatermarkIsReportOnly(t *testing.T) {
+	ctx := t.Context()
+	store := capacityHealthStore{
+		healthDeepStore: healthDeepStore{
+			pools: []db.PoolStat{{Role: db.PoolForeground.String(), MaxConns: 12, Total: 4, Acquired: 2}},
+		},
+		capacity: db.PoolCapacity{MaxConnections: 200, Reserved: 5, InUse: 38, Wanted: 21, Ours: 4},
+	}
+	rep := HealthDeep(ctx, store, nil)
+	if !rep.OK || !rep.DBReachable {
+		t.Fatalf("report-only connection watermark must not flip OK/DBReachable: %+v", rep)
+	}
+	if rep.DBConnections == nil {
+		t.Fatalf("expected DBConnections watermark, got nil")
+	}
+	if rep.DBConnections.InUse != 38 || rep.DBConnections.MaxConnections != 200 ||
+		rep.DBConnections.Reserved != 5 || rep.DBConnections.Ours != 4 ||
+		rep.DBConnections.Headroom != store.capacity.Headroom() {
+		t.Fatalf("DBConnections = %+v, want InUse=38 Max=200 Reserved=5 Ours=4 Headroom=%d",
+			rep.DBConnections, store.capacity.Headroom())
+	}
+
+	errStore := capacityHealthStore{
+		healthDeepStore: store.healthDeepStore,
+		capErr:          fmt.Errorf("permission denied"),
+	}
+	rep = HealthDeep(ctx, errStore, nil)
+	if !rep.OK || !rep.DBReachable || rep.DBConnections != nil {
+		t.Fatalf("failed watermark read must stay best-effort and nil: %+v", rep)
+	}
+}

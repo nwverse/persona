@@ -367,6 +367,147 @@ func TestFoldEntryDoesNotServeUnfoldedOrOtherRequests(t *testing.T) {
 	}
 }
 
+func TestFoldBackgroundEntryIsolatedFromOtherShapes(t *testing.T) {
+	var c Cache
+	k := keyOf("m", "s")
+	s := Session{rev: 1}
+	bg := []proto.Item{
+		userItem(1, "q1"),
+		assistantItem(2, "a1"),
+		{ID: "fold:u10", Seq: 10, Role: "assistant", Kind: proto.KindFold, Fold: &proto.Fold{Scope: proto.FoldScopeBackground, Rounds: 29, ThroughSeq: 120}},
+		userItem(121, "q2"),
+		assistantItem(122, "a2"),
+	}
+	bgQuery := Query{turns: 2, foldBackground: true}
+	c.Store(k, s, bgQuery, latestPage("h", false, bg...))
+	if got, ok := c.Lookup(k, s, bgQuery); !ok || !reflect.DeepEqual(got.Items(), bg) {
+		t.Fatalf("background fold query = %+v ok=%v", got.Items(), ok)
+	}
+	// Other turns counts and fold_work/raw shapes must not reuse it.
+	if _, ok := c.Lookup(k, s, Query{turns: 1, foldBackground: true}); ok {
+		t.Fatal("background entry served a different turns query")
+	}
+	if _, ok := c.Lookup(k, s, Query{turns: 2, foldWork: true}); ok {
+		t.Fatal("background entry served fold_work query")
+	}
+	if _, ok := c.Lookup(k, s, Query{turns: 2}); ok {
+		t.Fatal("background entry served raw query")
+	}
+	if _, ok := c.Stale(k, s, bgQuery); !ok {
+		t.Fatal("exact background query should serve stale")
+	}
+	if _, ok := c.Stale(k, s, Query{turns: 2, foldWork: true}); ok {
+		t.Fatal("stale background entry must not serve fold_work")
+	}
+}
+
+func TestFoldBackgroundFoldWorkIdentityIsolation(t *testing.T) {
+	// Review #9 (P3): a fold_background=1 page is cached with one exact fold_work identity. The nested work fold is
+	// present only when fold_work=1, so the two must never cross-hit or pollute each other's pages.
+	bgItems := []proto.Item{
+		userItem(1, "q1"),
+		assistantItem(2, "a1"),
+		{ID: "fold:u10", Seq: 10, Role: "assistant", Kind: proto.KindFold, Fold: &proto.Fold{Scope: proto.FoldScopeBackground, Rounds: 2, ThroughSeq: 12}},
+		userItem(121, "q2"),
+		assistantItem(122, "a2"),
+	}
+	page := latestPage("h", false, bgItems...)
+
+	t.Run("fold_work=0 entry does not serve fold_work=1", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "s")
+		s := Session{rev: 1}
+		noWork := Query{turns: 2, foldBackground: true}
+		withWork := Query{turns: 2, foldBackground: true, foldWork: true}
+		c.Store(k, s, noWork, page)
+		if _, ok := c.Lookup(k, s, noWork); !ok {
+			t.Fatal("exact fold_work=0 background query must hit")
+		}
+		if _, ok := c.Lookup(k, s, withWork); ok {
+			t.Fatal("fold_work=1 must not reuse a fold_work=0 background entry (missing nested work folds)")
+		}
+	})
+
+	t.Run("fold_work=1 entry does not serve fold_work=0", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "s")
+		s := Session{rev: 1}
+		noWork := Query{turns: 2, foldBackground: true}
+		withWork := Query{turns: 2, foldBackground: true, foldWork: true}
+		c.Store(k, s, withWork, page)
+		if _, ok := c.Lookup(k, s, withWork); !ok {
+			t.Fatal("exact fold_work=1 background query must hit")
+		}
+		if _, ok := c.Lookup(k, s, noWork); ok {
+			t.Fatal("fold_work=0 must not reuse a fold_work=1 background entry (unexpected nested work folds)")
+		}
+	})
+
+	t.Run("fold_background=1&fold_work=1 entry does not serve fold_work=1 without fold_background", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "s")
+		s := Session{rev: 1}
+		bgWithWork := Query{turns: 2, foldBackground: true, foldWork: true}
+		workOnly := Query{turns: 2, foldWork: true}
+		c.Store(k, s, bgWithWork, page)
+		if _, ok := c.Lookup(k, s, bgWithWork); !ok {
+			t.Fatal("exact fold_background=1&fold_work=1 query must hit")
+		}
+		if got, ok := c.Lookup(k, s, workOnly); ok {
+			t.Fatalf("fold_work=1 without fold_background must not reuse a fold_background=1&fold_work=1 entry: %+v", got.Items())
+		}
+		if got, ok := c.Stale(k, s, workOnly); ok {
+			t.Fatalf("stale fold_work=1 without fold_background must not reuse a fold_background=1&fold_work=1 entry: %+v", got.Items())
+		}
+	})
+
+	t.Run("non-latest or non-turns fold_background=1 does not hit or overwrite raw entry", func(t *testing.T) {
+		var c Cache
+		k := keyOf("m", "s")
+		s := Session{rev: 1}
+		rawItems := []proto.Item{
+			userItem(1, "q1"),
+			assistantItem(2, "a1"),
+			userItem(3, "q2"),
+			assistantItem(4, "a2"),
+		}
+		rawQuery := Query{turns: 2}
+		c.Store(k, s, rawQuery, latestPage("h", false, rawItems...))
+
+		// Scrolling up with fold_background=1 (before_seq > 0) must miss to the node so the node can fold background rounds.
+		if got, ok := c.Lookup(k, s, Query{turns: 2, beforeSeq: 4, foldBackground: true}); ok {
+			t.Fatalf("before_seq fold_background=1 query must not reuse raw entry: %+v", got.Items())
+		}
+		// A limit-based fold_background=1 query is not a supported backgroundFoldQuery and must neither hit raw nor clobber it.
+		if got, ok := c.Lookup(k, s, Query{limit: 80, foldBackground: true}); ok {
+			t.Fatalf("limit fold_background=1 query must not reuse raw entry: %+v", got.Items())
+		}
+		c.Store(k, s, Query{limit: 80, foldBackground: true, foldWork: true}, page)
+		if _, ok := c.Lookup(k, s, rawQuery); !ok {
+			t.Fatal("storing an unsupported non-turns fold_background=1 page must not evict an existing raw entry")
+		}
+	})
+}
+
+func TestQueryFromFoldBackground(t *testing.T) {
+	q := QueryFrom(url.Values{"fold_background": {"1"}, "turns": {"2"}})
+	if !q.foldBackground || q.turns != 2 || !q.backgroundFoldQuery() {
+		t.Fatalf("QueryFrom = %+v", q)
+	}
+	// Cursor/range/strict shapes are not the supported latest-turn background fold.
+	for _, bad := range []Query{
+		{foldBackground: true, turns: 2, after: true},
+		{foldBackground: true, turns: 2, beforeSeq: 3},
+		{foldBackground: true, turns: 2, foldRange: true},
+		{foldBackground: true, turns: 2, strict: true},
+		{foldBackground: true, turns: 0},
+	} {
+		if bad.backgroundFoldQuery() {
+			t.Fatalf("unsupported shape accepted: %+v", bad)
+		}
+	}
+}
+
 func TestFoldItemWithoutLatestThinkingCountsAndCaches(t *testing.T) {
 	var c Cache
 	k := keyOf("m", "s")
@@ -572,6 +713,17 @@ func TestPageMarshalJSONPreservesHTML(t *testing.T) {
 	raw, err := Page{items: []proto.Item{{ID: "t1#0", Seq: 1, Role: "assistant", Kind: proto.KindText, Text: "<b>&amp;</b>"}}}.MarshalJSON()
 	if err != nil || !strings.Contains(string(raw), `<b>&amp;</b>`) || strings.Contains(string(raw), `\u003c`) {
 		t.Fatalf("encoded page = %s, err=%v", raw, err)
+	}
+}
+
+func TestPageNextBeforeSeqRoundTrip(t *testing.T) {
+	raw, err := Page{nextBeforeSeq: 9}.MarshalJSON()
+	if err != nil || !strings.Contains(string(raw), `"next_before_seq":9`) {
+		t.Fatalf("encoded page = %s, err=%v", raw, err)
+	}
+	var p Page
+	if err := json.Unmarshal(raw, &p); err != nil || p.NextBeforeSeq() != 9 {
+		t.Fatalf("decoded cursor = %d, err=%v", p.nextBeforeSeq, err)
 	}
 }
 
@@ -1117,6 +1269,51 @@ func TestNonRereadPageRaisingWatermarkKeepsUnreplacedFrontier(t *testing.T) {
 	}
 }
 
+func TestCompleteRereadWithCommittedWatermarkKeepsProjectionFloor(t *testing.T) {
+	var c Cache
+	k := keyOf("m", "s")
+	s := Session{listed: true, rev: 1}
+	proj := func(prefix string, seq int) proto.Item {
+		return proto.Item{ID: fmt.Sprintf("%s%d#0", prefix, seq), Seq: seq, Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("%s %d", prefix, seq)}
+	}
+	items := []proto.Item{userItem(1, "q1"), assistantItem(2, "a1"), userItem(3, "q2"), proj("old", 4), proj("old", 5), proj("old", 6), proj("old", 7)}
+	page := latestPage("h", false, items...)
+	page.committedToSeq = ptr(3)
+	c.Store(k, s, Query{turns: 2}, page)
+
+	// A complete reread through 7 still reports committed_to_seq=3: rows above 3 remain projections, so the
+	// cache frontier must not advance past the watermark.
+	c.Store(k, s, Query{after: true, afterSeq: 0}, Page{
+		items:          []proto.Item{userItem(1, "q1"), assistantItem(2, "a1"), userItem(3, "q2"), proj("projected", 4), proj("projected", 5), proj("projected", 6), proj("projected", 7)},
+		committedToSeq: ptr(3), span: Span{history: "h", fromSeq: ptr(0), toSeq: ptr(7)},
+	})
+	e := c.entries[k]
+	if e == nil || e.committedToSeq == nil || *e.committedToSeq != 3 || e.projectionFrontier != 3 || !e.projectionFrontierSet {
+		t.Fatalf("complete reread raised frontier past watermark: %+v", e)
+	}
+
+	// A later authoritative reread anchored at the watermark uses the committed watermark as its floor and
+	// replaces every projected row at 4..7 with the persisted IDs.
+	c.Store(k, s, Query{after: true, afterSeq: 3}, Page{
+		items: []proto.Item{proj("persisted", 4), proj("persisted", 5), proj("persisted", 6), proj("persisted", 7)},
+		span:  Span{history: "h", fromSeq: ptr(3), toSeq: ptr(7)},
+	})
+	e = c.entries[k]
+	if e == nil || e.committedToSeq != nil || e.projectionFrontierSet || len(e.items) != 7 {
+		t.Fatalf("authoritative reread did not settle: %+v", e)
+	}
+	seen := map[int]string{}
+	for _, it := range e.items {
+		if strings.HasPrefix(it.ID, "old") || strings.HasPrefix(it.ID, "projected") {
+			t.Fatalf("superseded projection survived authoritative reread: %s", it.ID)
+		}
+		if old, dup := seen[it.Seq]; dup && old != it.ID {
+			t.Fatalf("duplicate copies at seq %d: %s and %s", it.Seq, old, it.ID)
+		}
+		seen[it.Seq] = it.ID
+	}
+}
+
 func TestQueryFrom(t *testing.T) {
 	q := QueryFrom(url.Values{
 		"strict": {"1"}, "user_inputs": {"1"}, "include_before_clear": {"1"}, "through_seq": {"5"},
@@ -1139,8 +1336,8 @@ func TestInPlaceGrowthMaintainsTotalBytesAndEvictsOverMaxBytes(t *testing.T) {
 		t.Helper()
 		want := 0
 		for _, e := range c.entries {
-			if e.bytes != sumItems(e.items)+256 {
-				t.Fatalf("%s: entry %+v bytes=%d, want %d", label, e.key, e.bytes, sumItems(e.items)+256)
+			if e.bytes != entryBytes(e) {
+				t.Fatalf("%s: entry %+v bytes=%d, want %d", label, e.key, e.bytes, entryBytes(e))
 			}
 			want += e.bytes
 		}

@@ -32,6 +32,7 @@ import {
   readTranscriptAsync,
   rememberObservedWake,
   stepsToItems,
+  stepsToItemsAsync,
 } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 
@@ -434,7 +435,7 @@ for (const sizes of [[32], [90], [14, 15, 16, 17, 18, 19, 20, 21]]) {
     })
     writeFileSync(fakeAcp, String.raw`
 import { createInterface } from 'node:readline'
-import { existsSync, watch, writeFileSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const home = process.argv[2]
 const send = msg => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n')
@@ -446,7 +447,9 @@ createInterface({ input: process.stdin }).on('line', line => {
   const gate = join(home, sessionId + '.chunks')
   const finish = join(home, sessionId + '.done')
   let streamed = false
-  const watcher = watch(home, () => {
+  // A retry can open after its finish marker exists. Check the marker
+  // directly so the fake does not depend on a subsequent directory event.
+  const poll = setInterval(() => {
     if (!streamed && existsSync(gate)) {
       streamed = true
       for (const text of ['new ', 'stream ', 'text']) {
@@ -454,10 +457,10 @@ createInterface({ input: process.stdin }).on('line', line => {
       }
     }
     if (existsSync(finish)) {
-      watcher.close()
+      clearInterval(poll)
       send({ id, result: { stopReason: 'end_turn' } })
     }
-  })
+  }, 20)
   writeFileSync(join(home, sessionId + '.held'), '')
 })
 `)
@@ -1349,7 +1352,8 @@ async function sampleMappingCPU(run) {
       for (const child of node.children ?? []) include(nodes.get(child))
     }
     for (const node of nodes.values()) {
-      if (node.callFrame.functionName === 'stepsToItemsAsync' && node.callFrame.url.endsWith('/lib/map.js')) include(node)
+      // stepsToItemsAsync as lib/map.js names it once built (src/map.js is minified)
+      if (node.callFrame.functionName === stepsToItemsAsync.name && node.callFrame.url.endsWith('/lib/map.js')) include(node)
     }
     const mappingMs = profile.samples.reduce((sum, sample, i) =>
       mapping.has(sample) ? sum + profile.timeDeltas[i] / 1_000 : sum, 0)

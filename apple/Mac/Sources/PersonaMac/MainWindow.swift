@@ -55,6 +55,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
         window.delegate = self
         if let screen = HostedScreen.make("sidebar", controller: controller) {
             sidebar = screen
+            screen.set("directionMarkVisible", .bool(controller.directionMarkVisible))
             embed(screen.view, in: side.view)
             screen.view.onEmit = { [weak self] name, args in
                 if name == "showCompatibility" {
@@ -191,6 +192,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
             state["placements"] = controller.placementEditorValue()
             state["secondaryLayout"] = controller.secondaryEditorValue()
             state["savedPromptLayout"] = controller.savedPromptEditorValue()
+            state["recommendation"] = controller.recommendationEditorValue()
         }
         guard let screen = HostedScreen.make(route.name, controller: controller, state: state) else {
             controller.openWeb(path: route.path)
@@ -228,6 +230,11 @@ final class MainWindow: NSObject, NSWindowDelegate {
     func placementEditorChanged(_ editor: Value) {
         guard current?.name == "settings" else { return }
         current?.set("placements", editor)
+    }
+
+    func recommendationChanged() {
+        guard current?.name == "settings" else { return }
+        current?.set("recommendation", controller.recommendationEditorValue())
     }
 
     func secondaryLayoutChanged() {
@@ -292,7 +299,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     func openTerminalMenu(path: String) {
-        guard controller.sessionTerminalPlacement == .more,
+        guard controller.shellPlacements.allowsMacTerminalMoreMenu,
               let view = current?.view, let button = view.element(id: "session-more") else { return }
         let menu = NSMenu()
         let item = menu.addItem(withTitle: controller.l10n("Session.Terminal"), action: #selector(openTerminal(_:)), keyEquivalent: "")
@@ -303,7 +310,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
     }
 
     @objc private func openTerminal(_ item: NSMenuItem) {
-        if controller.sessionTerminalPlacement == .more, let path = item.representedObject as? String { controller.open(path: path) }
+        if controller.shellPlacements.allowsMacTerminalMoreMenu, let path = item.representedObject as? String { controller.open(path: path) }
     }
 
     func linkChanged(_ name: String) { sidebar?.set("link", .string(name)) }

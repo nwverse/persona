@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/foldadapt"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -138,7 +139,7 @@ func (s *Service) toolVisibilityRole(ctx context.Context, machine, session strin
 			return true
 		}
 		// The logical caller has already been mapped to the root by the tool entry point.
-		caller, ok := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated)
+		caller, ok := ctx.Value(logicalhistory.LogicalAuthenticatedKey{}).(logicalhistory.LogicalAuthenticated)
 		return ok && caller.Machine == machine && caller.Session == session && s.sameMachine(caller.PhysicalMachine, expected)
 	}
 	switch {
@@ -229,31 +230,28 @@ func (s *Service) saveToolVisibility(ctx context.Context, policy *assistantwire.
 
 // Read the independent policy under its writer lock. A reconnect always
 // fences discovery. An update with the same policy needs no node fanout.
-func (s *Service) refreshToolVisibility(ctx context.Context, reconnect bool, apply func()) {
+func (s *Service) refreshToolVisibility(ctx context.Context, reconnect, placementChanged bool, apply func()) {
 	book := &s.toolVisibility
 	book.change.Lock()
 	defer book.change.Unlock()
 	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	fresh, err := s.readToolVisibility(readCtx)
 	cancel()
-	if err != nil {
-		s.logf("mcp visibility: refresh: %v", err)
-	}
 	refresh := reconnect || err == nil && !reflect.DeepEqual(book.current.Load(), fresh)
 	if refresh {
 		before := book.current.Swap(transitioningToolVisibility)
-		if invalidateErr := s.invalidateNodeToolVisibility(ctx); invalidateErr != nil {
-			s.logf("mcp visibility: refresh: %v", invalidateErr)
-			fresh = before
-		} else if err != nil {
+		if err = errors.Join(err, s.invalidateNodeToolVisibility(ctx)); err != nil {
 			fresh = before
 		}
+	}
+	if err != nil {
+		s.logf("mcp visibility: refresh: %v", err)
 	}
 	apply()
 	if refresh {
 		book.current.Store(fresh)
 	}
-	if s.updateToolLanguage(ctx) || refresh {
+	if s.updateToolLanguage(ctx) || refresh || placementChanged {
 		s.mcpChanges.Notify()
 	}
 }

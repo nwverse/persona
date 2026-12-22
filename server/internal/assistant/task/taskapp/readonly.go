@@ -39,13 +39,13 @@ func CheckReadonlyReuse(id, continuesWhy string, askedMode *string, capability s
 
 // OwnerReadonlyApproval returns the time of an effective owner decision made after the read-only dispatch.
 // Product policy treats that recorded owner engagement as approval for the supervisor's explicit writable
-// continuation. Agent notes, outcomes, superseded decisions and earlier decisions do not qualify.
+// continuation. Scoped execution decisions are usable only through the matching scope and target check.
 func OwnerReadonlyApproval(rows []db.TodoDecisionRow, readonlyAt time.Time) (time.Time, bool) {
 	if readonlyAt.IsZero() {
 		return time.Time{}, false
 	}
 	for _, row := range rows {
-		if row.SupersededBy != "" || !row.CreatedAt.UTC().After(readonlyAt) {
+		if row.ExecutionMode != "" || row.SupersededBy != "" || !row.CreatedAt.UTC().After(readonlyAt) {
 			continue
 		}
 		switch row.Source {
@@ -54,6 +54,16 @@ func OwnerReadonlyApproval(rows []db.TodoDecisionRow, readonlyAt time.Time) (tim
 		}
 	}
 	return time.Time{}, false
+}
+
+// AdvanceReadonlyFallback tracks the latest non-resume agent link timestamp when
+// a task lacks an explicit readonly-start record. Resuming an already-linked session
+// on an owner answer must not advance readonlyAt past an owner approval.
+func AdvanceReadonlyFallback(readonlyAt time.Time, source string, linkedAt time.Time) time.Time {
+	if source == "answer_resume" || !linkedAt.After(readonlyAt) {
+		return readonlyAt
+	}
+	return linkedAt
 }
 
 // PermissionRank orders modes by the authority retained across a provider or launcher switch.

@@ -33,8 +33,8 @@ func (n *Node) desktopSession(id string) bool {
 		return false
 	}
 	x := readClaudeDesktopIndex(n.home)
-	_, named := x.visible[id]
-	return named || len(x.earlier[id]) > 0
+	_, named := x.Visible[id]
+	return named || len(x.Earlier[id]) > 0
 }
 
 // stoppedRefusal refuses a send to session id's stopped agent: nothing was typed.
@@ -95,18 +95,10 @@ func (n *Node) markStoppedIn(s *proto.Session, pass *codexListPass) {
 	}
 	kind := s.Host
 	if kind == "" {
-		st, _ := n.state.get(s.SessionID)
-		pane := st.Pane
-		if pane == "" {
-			n.mu.Lock()
-			pane = n.lastPanes[s.SessionID]
-			n.mu.Unlock()
-		}
-		if pane != "" {
-			kind = host.ParsePane(pane).Kind
-		} else {
-			kind = n.defaultKind() // Older transcripts may have no recorded host.
-		}
+		kind = n.recordedTerminalHost(s.SessionID)
+	}
+	if kind == "" {
+		kind = n.defaultKind()
 	}
 	if _, runtime := engineRuntimes[kind]; runtime || n.hosts.Get(kind) == nil {
 		return

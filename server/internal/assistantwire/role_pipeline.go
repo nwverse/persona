@@ -1,6 +1,10 @@
 package assistantwire
 
-import "time"
+import (
+	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
 
 // The multi-role stage pipeline (Labs: collaboration_roles). A to-do may carry an ordered list of role stages:
 // investigate (read-only, hands an artifact on) → implement (in an isolated worktree, hands a commit on) → review
@@ -54,6 +58,16 @@ const (
 	RolePipelineCompleted     = "completed"      // the owner/supervisor accepted the pending result
 	RolePipelineNeedsUser     = "needs_user"     // blocked, or rework rounds ran out
 	RolePipelineCancelled     = "cancelled"
+)
+
+// Closure reasons recorded when a task accepts, cancels, closes or takes over an active pipeline. The document keeps
+// every attempt and accepted receipt as they were; closing never invents a stage receipt. Temporary waits (parking)
+// are task facts and never close the pipeline.
+const (
+	RolePipelineClosedTaskAccepted  = "task_accepted"
+	RolePipelineClosedTaskCancelled = "task_cancelled"
+	RolePipelineClosedTaskClosed    = "task_closed"
+	RolePipelineClosedTaskTakenOver = "task_taken_over"
 )
 
 // RoleReceiptKind is the closed set of a stage receipt's outcome (distinct from RolePipelineStageKind).
@@ -193,14 +207,18 @@ type RolePipelineAttempt struct {
 // RolePipelineRework is one bounded round back to a prior stage, carrying the review's findings and the evidence
 // they were about.
 type RolePipelineRework struct {
-	FromStage   int       `json:"from_stage"`
-	ToStage     int       `json:"to_stage"`
-	Round       int       `json:"round"`
-	Findings    []string  `json:"findings"`
-	Head        string    `json:"head,omitempty"`
-	ArtifactRef string    `json:"artifact_ref,omitempty"`
-	Summary     string    `json:"summary,omitempty"`
-	At          time.Time `json:"at"`
+	FromStage   int           `json:"from_stage"`
+	ToStage     int           `json:"to_stage"`
+	Round       int           `json:"round"`
+	Findings    []string      `json:"findings"`
+	Checks      []ReviewCheck `json:"checks,omitempty"`
+	Head        string        `json:"head,omitempty"`
+	ArtifactRef string        `json:"artifact_ref,omitempty"`
+	Summary     string        `json:"summary,omitempty"`
+	// RequestKey is a server-internal idempotency key for the owner acceptance round or review request, persisted
+	// with the rework so a retry does not append a second round. Clients may receive it as optional metadata.
+	RequestKey string    `json:"request_key,omitempty"`
+	At         time.Time `json:"at"`
 }
 
 // RolePipelineHotSwap is one in-task role switch: the current stage's role changes without a new session, so the
@@ -220,13 +238,25 @@ type RolePipelineHotSwap struct {
 // RolePipeline is one to-do's pipeline document (the durable row's body).
 type RolePipelineTodoID string
 
+// RoleStageDelivery is the one outstanding handoff for this document.
+// Target.SessionID is set for a message to an existing worker, empty for a new start.
+type RoleStageDelivery struct {
+	PriorState RolePipelineState         `json:"prior_state"`
+	Key        proto.StartIdempotencyKey `json:"key"`
+	Target     RolePipelineStageSession  `json:"target"`
+	Previous   RolePipelineSessionID     `json:"previous,omitempty"`
+}
+
 type RolePipeline struct {
+	Delivery        *RoleStageDelivery    `json:"delivery,omitempty"`
 	PersonalTurn    *RolePersonalTurn     `json:"personal_turn,omitempty"`
 	TodoID          RolePipelineTodoID    `json:"todo_id"`
 	Title           string                `json:"title,omitempty"`
 	Stages          []RolePipelineStage   `json:"stages"`
 	MaxReworkRounds int                   `json:"max_rework_rounds"`
 	State           RolePipelineState     `json:"state"`
+	ClosedReason    string                `json:"closed_reason,omitempty"`
+	ClosedAt        time.Time             `json:"closed_at,omitzero"`
 	Current         int                   `json:"current"`
 	ReworkRounds    int                   `json:"rework_rounds"`
 	Attempts        []RolePipelineAttempt `json:"attempts,omitempty"`

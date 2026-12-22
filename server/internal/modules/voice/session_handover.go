@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"slices"
 	"strings"
@@ -30,9 +31,9 @@ func (c *conversation) runTool(gen int, e event) {
 		return
 	}
 	at, reply := c.gate.agent, c.reply
-	label := toolLabels[e.name]
-	if label == "" {
-		label = e.name
+	label := e.name
+	if key := toolLabelKeys[e.name]; key != "" {
+		label = i18n.T(c.language(), key)
 	}
 	switch e.name {
 	case "remain_silent":
@@ -51,13 +52,13 @@ func (c *conversation) runTool(gen int, e event) {
 			c.ttsDropText = true
 			if c.ttsCurGen != 0 || c.ttsReplyHadTurn {
 				c.ttsCutLocked(now, true)
-				c.pace.playEnd = now
+				c.pace.drop(now)
 				c.barge = barge{}
 			}
 		} else {
 			c.dropAudio = true
 			if c.replyVoiced {
-				c.pace.playEnd = now
+				c.pace.drop(now)
 				c.barge = barge{}
 				c.clearApp()
 				c.closeReply(true)

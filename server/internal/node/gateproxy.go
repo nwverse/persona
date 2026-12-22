@@ -2,7 +2,6 @@ package node
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -10,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"log"
-	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -18,16 +16,18 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/execpolicy"
+	"github.com/nwverse/persona/server/internal/actionbatch"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
+	"github.com/nwverse/persona/server/internal/node/execpolicy"
+	"github.com/nwverse/persona/server/internal/node/larkgateport"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -77,6 +77,7 @@ type gateEndpoint interface {
 	serveLarkCLIApproval(http.ResponseWriter, *http.Request, gateKey, string)
 	gatePolicy(context.Context, string) execpolicy.Snapshot
 	gateStore() *execpolicy.PolicyStore
+	matchBatch(context.Context, uint64, string, proto.CommandGate, larkCall, bool) (proto.LarkLetThrough, bool)
 	observeAssistantLarkTransport()
 	isRemoteRuntimeSession(string) bool
 	runtimePeer() *rpc.Peer
@@ -103,6 +104,9 @@ type gateProxy struct {
 
 	// reporting holds a slot for each report to the manager in flight (gateReportsMax).
 	reporting chan struct{}
+
+	// sp is the lazy loopback attribution proxy sharing this gateProxy's owner lifecycle.
+	sp sourceproxy.Lazy
 }
 
 // gateSessionKey identifies one idempotent session-scoped proxy lease.
@@ -137,7 +141,7 @@ func (n *Node) existingGates() *gateProxy {
 	if n == nil {
 		return nil
 	}
-	if k := n.keeper; k != nil {
+	if k := n.keeper(); k != nil {
 		k.mu.Lock()
 		p := k.gp
 		k.mu.Unlock()
@@ -154,7 +158,7 @@ func (n *Node) existingGates() *gateProxy {
 // addresses, and a call the next connection's Node lets through is the one they send. Otherwise it is the Node's.
 func (n *Node) gates() *gateProxy {
 	var p *gateProxy
-	if k := n.keeper; k != nil {
+	if k := n.keeper(); k != nil {
 		k.mu.Lock()
 		if k.gp == nil {
 			k.gp = newGateProxy()
@@ -181,7 +185,7 @@ func (n *Node) gateProxyIfInit() *gateProxy {
 	if n == nil {
 		return nil
 	}
-	if k := n.keeper; k != nil {
+	if k := n.keeper(); k != nil {
 		k.mu.Lock()
 		gp := k.gp
 		k.mu.Unlock()
@@ -392,6 +396,7 @@ func (p *gateProxy) releaseSessions(sessions []string) {
 	if p == nil || len(sessions) == 0 {
 		return
 	}
+	p.sp.ReleaseSessions(sessions)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.sessionLeases) == 0 {
@@ -485,6 +490,7 @@ func (p *gateProxy) remoteSession(session string) bool {
 
 // close stops listening (tests; the node's proxy lives as long as the node).
 func (p *gateProxy) close() {
+	defer p.sp.Close()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.ln != nil {
@@ -497,69 +503,27 @@ func (p *gateProxy) close() {
 }
 
 func gateAgentToken(g proto.CommandGate) (string, bool) {
-	if execpolicy.GatePathPrefix(g.PathPrefix) != "/agent/v1" || g.Auth == nil || !strings.EqualFold(g.Auth.Header, "Authorization") {
-		return "", false
-	}
-	token, ok := strings.CutPrefix(gateAuthValue(g.Auth.Value, g.Env), "Bearer ")
-	token = strings.TrimSpace(token)
-	return token, ok && token != ""
+	return nodekit.GateAgentToken(g, execpolicy.GatePathPrefix(g.PathPrefix))
 }
-
-func normalizeAgentAccount(account string) string {
-	if account == "1" {
-		return ""
-	}
-	return account
-}
-
-func gateAgentQueryAccount(raw string) string {
-	query, _ := url.ParseQuery(raw)
-	return query.Get("ol_account")
-}
-
-func gateAgentAccountHeader(g proto.CommandGate) string {
-	for i := len(g.Headers) - 1; i >= 0; i-- {
-		if strings.HasSuffix(g.Headers[i], "-account") {
-			return g.Headers[i]
-		}
-	}
-	return ""
-}
-
-func gateAgentAccountEnv(g proto.CommandGate) string {
-	for i := len(g.AllowedEnv) - 1; i >= 0; i-- {
-		if strings.HasSuffix(strings.ToLower(g.AllowedEnv[i]), "_account") {
-			return g.AllowedEnv[i]
-		}
-	}
-	return ""
-}
-
+func normalizeAgentAccount(account string) string       { return nodekit.NormalizeAgentAccount(account) }
+func gateAgentQueryAccount(raw string) string           { return nodekit.GateAgentQueryAccount(raw) }
+func gateAgentAccountHeader(g proto.CommandGate) string { return nodekit.GateAgentAccountHeader(g) }
+func gateAgentAccountEnv(g proto.CommandGate) string    { return nodekit.GateAgentAccountEnv(g) }
 func gateAgentRequestAccount(g proto.CommandGate, r *http.Request) string {
-	if _, ok := gateAgentToken(g); !ok {
-		return ""
-	}
-	account := ""
-	if header := gateAgentAccountHeader(g); header != "" {
-		account = r.Header.Get(header)
-	}
-	if account == "" {
-		account = gateAgentQueryAccount(r.URL.RawQuery)
-	}
-	return normalizeAgentAccount(account)
+	return nodekit.GateAgentRequestAccount(g, execpolicy.GatePathPrefix(g.PathPrefix), r)
 }
 
 // The adapter knows which shell bodies are literal. Pin every inspectable
 // JSON value and never downgrade ambiguous JSON to a wildcard.
 func (p *gateProxy) issue(snapshot execpolicy.Snapshot, gate proto.CommandGate, session string, c larkCall, through proto.LarkLetThrough, now time.Time) {
 	var match func([]byte) bool
-	if c.bodyLiteral || !strings.Contains(c.Body, "$") {
-		if c.fileBodyAmbiguous {
+	if c.BodyLiteral || !strings.Contains(c.Body, "$") {
+		if c.FileBodyAmbiguous {
 			return
 		}
 		if v, ok := decodeGateJSON([]byte(c.Body)); ok {
 			match = matchGateBody(v)
-		} else if !c.fileBodyTruncated && isAmbiguousJSONPayload([]byte(c.Body)) {
+		} else if !c.FileBodyTruncated && nodekit.IsAmbiguousJSONPayload([]byte(c.Body)) {
 			return
 		}
 	}
@@ -580,335 +544,24 @@ func matchGateBody(confirmed any) func([]byte) bool {
 	}
 }
 
-func (p *gateProxy) take(store *execpolicy.PolicyStore, snapshot execpolicy.Snapshot, k gateKey, c larkCall, body []byte, isJSON bool) (string, proto.LarkLetThrough, []byte, bool) {
+func (p *gateProxy) take(store *execpolicy.PolicyStore, snapshot execpolicy.Snapshot, k gateKey, c larkCall, body []byte, isJSON bool, requireSession ...bool) (string, proto.LarkLetThrough, []byte, bool) {
 	if !isJSON {
 		body = nil
 	}
-	return p.grants.Consume(store, snapshot, execpolicy.NewTarget(k.command, k.session, c.Method, c.Path, c.Query, c.Account), k.space || k.remote, body, time.Now())
+	bound := k.space || k.remote || (len(requireSession) > 0 && requireSession[0])
+	return p.grants.Consume(store, snapshot, execpolicy.NewTarget(k.command, k.session, c.Method, c.Path, c.Query, c.Account), bound, body, time.Now())
 }
 
-// gateJSONExponentMax bounds the exponent a JSON number in a compared body may be written with. Past it a number
-// matches nothing, not even itself: no message the phone confirms needs one, and the bound keeps an exponent the
-// sender chose from deciding how much work a comparison is.
-const gateJSONExponentMax = 1000
+const gateJSONDepthMax = actionbatch.DepthMax
 
-// gateJSONDepthMax bounds nesting while decoding JSON bodies for grant matching and rule inspection.
-const gateJSONDepthMax = 256
+func decodeGateJSON(data []byte) (any, bool) { return actionbatch.DecodeJSON(data) }
 
-// canonicalFoldKey maps s to a canonical string such that strings.EqualFold(a, b) iff
-// canonicalFoldKey(a) == canonicalFoldKey(b), including Unicode fold cycles (e.g. 's'/'S'/'ſ', 'k'/'K'/'K').
-func canonicalFoldKey(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range s {
-		if r < utf8.RuneSelf {
-			if r >= 'a' && r <= 'z' {
-				r -= 'a' - 'A'
-			}
-			b.WriteByte(byte(r))
-			continue
-		}
-		min := r
-		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
-			if f < min {
-				min = f
-			}
-		}
-		b.WriteRune(min)
-	}
-	return b.String()
-}
-
-// isAmbiguousJSONPayload reports whether raw (which already failed decodeGateJSON) is an ambiguous or non-canonical
-// JSON payload rather than ordinary plain text: invalid UTF-8, valid JSON with BOM/format-char prefix, duplicate or
-// case-folded keys, depth > gateJSONDepthMax, lone surrogates, or a JSON value followed by trailing data/tokens.
-func isAmbiguousJSONPayload(raw []byte) bool {
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return false
-	}
-	if !utf8.Valid(raw) {
-		return true
-	}
-	trimmed := bytes.TrimLeftFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) })
-	if len(trimmed) == 0 {
-		return false
-	}
-	if json.Valid(trimmed) {
-		return true
-	}
-	var first any
-	return json.NewDecoder(bytes.NewReader(trimmed)).Decode(&first) == nil
-}
-
-func parseHex4(data []byte, at int) (uint16, bool) {
-	if at+4 > len(data) {
-		return 0, false
-	}
-	var v uint16
-	for i := 0; i < 4; i++ {
-		c := data[at+i]
-		v <<= 4
-		switch {
-		case c >= '0' && c <= '9':
-			v |= uint16(c - '0')
-		case c >= 'a' && c <= 'f':
-			v |= uint16(c - 'a' + 10)
-		case c >= 'A' && c <= 'F':
-			v |= uint16(c - 'A' + 10)
-		default:
-			return 0, false
-		}
-	}
-	return v, true
-}
-
-// hasUnpairedJSONSurrogate reports whether data contains an unpaired UTF-16 surrogate escape (\uD800-\uDFFF)
-// inside a JSON string literal. Go's encoding/json silently maps lone surrogates to U+FFFD, masking payload
-// differences against non-Go upstreams.
-func hasUnpairedJSONSurrogate(data []byte) bool {
-	inStr := false
-	for i := 0; i < len(data); i++ {
-		c := data[i]
-		if !inStr {
-			if c == '"' {
-				inStr = true
-			}
-			continue
-		}
-		if c == '"' {
-			inStr = false
-			continue
-		}
-		if c != '\\' {
-			continue
-		}
-		i++
-		if i >= len(data) {
-			return false
-		}
-		if data[i] != 'u' {
-			continue
-		}
-		u1, ok := parseHex4(data, i+1)
-		if !ok {
-			continue
-		}
-		i += 4
-		if u1 >= 0xD800 && u1 <= 0xDBFF {
-			if i+6 >= len(data) || data[i+1] != '\\' || data[i+2] != 'u' {
-				return true
-			}
-			u2, ok := parseHex4(data, i+3)
-			if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
-				return true
-			}
-			i += 6
-		} else if u1 >= 0xDC00 && u1 <= 0xDFFF {
-			return true
-		}
-	}
-	return false
-}
-
-// decodeGateJSON reads data as exactly one valid UTF-8 JSON value with nothing but whitespace after it, rejecting
-// duplicate or case-folded duplicate object keys at any nesting level, unpaired UTF-16 surrogates, and keeping
-// numbers as written (json.Number) so gateJSONEqual compares them exactly rather than as float64.
-func decodeGateJSON(data []byte) (any, bool) {
-	if !utf8.Valid(data) || hasUnpairedJSONSurrogate(data) {
-		return nil, false
-	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	v, ok := decodeGateJSONValue(dec, 0)
-	if !ok {
-		return nil, false
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return nil, false
-	}
-	return v, true
-}
-
-func decodeGateJSONValue(dec *json.Decoder, depth int) (any, bool) {
-	if depth > gateJSONDepthMax {
-		return nil, false
-	}
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, false
-	}
-	switch d := tok.(type) {
-	case json.Delim:
-		switch d {
-		case '{':
-			obj := map[string]any{}
-			folded := map[string]struct{}{}
-			for dec.More() {
-				kt, err := dec.Token()
-				if err != nil {
-					return nil, false
-				}
-				key, ok := kt.(string)
-				if !ok {
-					return nil, false
-				}
-				fk := canonicalFoldKey(key)
-				if _, dup := folded[fk]; dup {
-					return nil, false
-				}
-				folded[fk] = struct{}{}
-				val, ok := decodeGateJSONValue(dec, depth+1)
-				if !ok {
-					return nil, false
-				}
-				obj[key] = val
-			}
-			end, err := dec.Token()
-			if err != nil || end != json.Delim('}') {
-				return nil, false
-			}
-			return obj, true
-		case '[':
-			arr := []any{}
-			for dec.More() {
-				val, ok := decodeGateJSONValue(dec, depth+1)
-				if !ok {
-					return nil, false
-				}
-				arr = append(arr, val)
-			}
-			end, err := dec.Token()
-			if err != nil || end != json.Delim(']') {
-				return nil, false
-			}
-			return arr, true
-		default:
-			return nil, false
-		}
-	default:
-		return tok, true
-	}
-}
-
-// hasNonIdentityContentEncoding reports whether Content-Encoding headers specify any coding other than
-// RFC 9110 "identity" (uncompressed). Non-empty comma-only headers fail closed as opaque.
+// hasNonIdentityContentEncoding keeps the root entry point; the rule lives in secgate.
 func hasNonIdentityContentEncoding(vals []string) bool {
-	for _, v := range vals {
-		if strings.TrimSpace(v) == "" {
-			continue
-		}
-		sawToken := false
-		for _, tok := range strings.Split(v, ",") {
-			tok = strings.TrimSpace(tok)
-			if tok == "" {
-				continue
-			}
-			sawToken = true
-			if !strings.EqualFold(tok, "identity") {
-				return true
-			}
-		}
-		if !sawToken {
-			return true
-		}
-	}
-	return false
+	return secgate.HasNonIdentityContentEncoding(vals)
 }
 
-func inspectableJSONObject(data []byte) bool {
-	v, ok := decodeGateJSON(data)
-	if !ok {
-		return false
-	}
-	_, isObj := v.(map[string]any)
-	return isObj
-}
-
-// gateJSONEqual reports whether two values decodeGateJSON made are the same JSON: objects whatever their key order,
-// numbers by their exact decimal value (gateJSONNumbersEqual).
-func gateJSONEqual(a, b any) bool {
-	switch x := a.(type) {
-	case nil:
-		return b == nil
-	case bool:
-		y, ok := b.(bool)
-		return ok && x == y
-	case string:
-		y, ok := b.(string)
-		return ok && x == y
-	case json.Number:
-		y, ok := b.(json.Number)
-		return ok && gateJSONNumbersEqual(string(x), string(y))
-	case []any:
-		y, ok := b.([]any)
-		if !ok || len(x) != len(y) {
-			return false
-		}
-		for i := range x {
-			if !gateJSONEqual(x[i], y[i]) {
-				return false
-			}
-		}
-		return true
-	case map[string]any:
-		y, ok := b.(map[string]any)
-		if !ok || len(x) != len(y) {
-			return false
-		}
-		for k, xv := range x {
-			yv, ok := y[k]
-			if !ok || !gateJSONEqual(xv, yv) {
-				return false
-			}
-		}
-		return true
-	}
-	return false
-}
-
-// gateJSONNumbersEqual compares two JSON numbers by exact decimal value: 1 and 1.0, 100 and 1e2, 0 and -0.0 are equal,
-// 9007199254740992 and 9007199254740993 are not. A number written with an exponent past gateJSONExponentMax, or one
-// that is not a JSON number, equals nothing.
-func gateJSONNumbersEqual(a, b string) bool {
-	x, ok := gateJSONDecimalOf(a)
-	if !ok {
-		return false
-	}
-	y, ok := gateJSONDecimalOf(b)
-	return ok && x == y
-}
-
-// gateJSONDecimal is a JSON number's exact value as digits × 10^exponent: no leading or trailing zeros in digits, and
-// the zero value for zero of either sign.
-type gateJSONDecimal struct {
-	negative bool
-	digits   string
-	exponent int64
-}
-
-func gateJSONDecimalOf(s string) (gateJSONDecimal, bool) {
-	negative := strings.HasPrefix(s, "-")
-	s = strings.TrimPrefix(s, "-")
-	var exponent int64
-	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		e, err := strconv.ParseInt(s[i+1:], 10, 64)
-		if err != nil || e > gateJSONExponentMax || e < -gateJSONExponentMax {
-			return gateJSONDecimal{}, false
-		}
-		exponent, s = e, s[:i]
-	}
-	whole, fraction, _ := strings.Cut(s, ".")
-	if whole == "" || strings.Trim(whole+fraction, "0123456789") != "" {
-		return gateJSONDecimal{}, false
-	}
-	digits := strings.TrimLeft(whole+fraction, "0")
-	significant := strings.TrimRight(digits, "0")
-	if significant == "" {
-		return gateJSONDecimal{}, true
-	}
-	exponent += int64(len(digits)-len(significant)) - int64(len(fraction))
-	return gateJSONDecimal{negative: negative, digits: significant, exponent: exponent}, true
-}
+func gateJSONEqual(a, b any) bool { return actionbatch.EqualJSON(a, b) }
 
 // ServeHTTP is a request of a gated command's (or anything else the assistant runs) to its API.
 func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -967,20 +620,7 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Account: gateAgentRequestAccount(g, r)}
 	var body []byte
 	isJSON := false
-	hasEncoding := hasNonIdentityContentEncoding(r.Header.Values("Content-Encoding"))
-	cts := r.Header.Values("Content-Type")
-	jsonCT := false
-	// Reject RFC 2231 '*' continuation parameters (charset*, charset*0) which mime.ParseMediaType silently lets
-	// overwrite params["charset"], as well as any extra parameters beyond optional charset=utf-8/utf8.
-	if !hasEncoding && len(cts) == 1 && !strings.Contains(cts[0], "*") {
-		if mt, params, perr := mime.ParseMediaType(cts[0]); perr == nil && (mt == "application/json" || strings.HasSuffix(mt, "+json")) {
-			cs, hasCS := params["charset"]
-			if (!hasCS || strings.EqualFold(cs, "utf-8") || strings.EqualFold(cs, "utf8")) && (len(params) == 0 || (len(params) == 1 && hasCS)) {
-				jsonCT = true
-			}
-		}
-	}
-	if jsonCT {
+	if nodekit.IsInspectableJSONContentType(r.Header.Values("Content-Encoding"), r.Header.Values("Content-Type"), hasNonIdentityContentEncoding) {
 		if body, err = io.ReadAll(io.LimitReader(r.Body, gateBodyMax+1)); err != nil {
 			gateRefuse(w, http.StatusBadRequest, "读不完请求："+err.Error())
 			return
@@ -989,29 +629,25 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if isJSON {
 			if len(bytes.TrimSpace(body)) == 0 {
 				c.Body = ""
-			} else if inspectableJSONObject(body) {
+			} else if actionbatchgate.InspectableJSONObject(body) {
 				c.Body = string(body)
 			} else {
-				c.opaqueBody = true
+				c.OpaqueBody = true
 			}
-			// All of the body is in hand, so it goes on from here and not from the server's: once the proxy begins to
-			// answer, net/http closes the server's body and a read of it fails, and the transport does read it, past the
-			// body's length, to see that there was no more. Where that read comes after the API's answer has begun, the
-			// failed read closes the connection to the API with the answer half read.
 			r.Body = io.NopCloser(bytes.NewReader(body))
 		} else {
-			c.opaqueBody = true
-			r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), gateRest(r, len(body))))
+			c.OpaqueBody = true
+			r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), nodekit.GateRest(r, len(body))))
 		}
 	} else {
 		if r.ContentLength > 0 {
-			c.opaqueBody = true
+			c.OpaqueBody = true
 		} else if r.Body != nil && r.Body != http.NoBody {
 			var peek [1]byte
 			n, perr := io.ReadFull(r.Body, peek[:])
 			if n > 0 {
-				c.opaqueBody = true
-				r.Body = gateBody{io.MultiReader(bytes.NewReader(peek[:n]), r.Body), r.Body}
+				c.OpaqueBody = true
+				r.Body = nodekit.NewGateBody(io.MultiReader(bytes.NewReader(peek[:n]), r.Body), r.Body)
 			} else if perr != nil && perr != io.EOF {
 				gateRefuse(w, http.StatusBadRequest, "读不完请求："+perr.Error())
 				return
@@ -1022,8 +658,7 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if r.ContentLength > 0 {
-			// Not read here: it goes on from the server's, to the length it says and no further (see gateRest).
-			r.Body = gateBody{gateRest(r, 0), r.Body}
+			r.Body = nodekit.NewGateBody(nodekit.GateRest(r, 0), r.Body)
 		}
 	}
 	// Reading a request body can outlive a lease, transport or policy.
@@ -1039,15 +674,19 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	actual := c
 	actual.Path = restPath
 	session, through := gk.session, proto.LarkLetThrough{}
+	taintEnf := false
+	if te, ok := n.(interface{ taintEnforcesSession(string) bool }); ok {
+		taintEnf = te.taintEnforcesSession(session)
+	}
 	var rewriteBody []byte
 	switch larkDecision(cfg, c) {
 	case "allow":
-		// A call larkCheck confirmed and a rule allows too (a space or remote runtime conversation confirms what a rule allows)
-		// was let through by the card: it uses up its grant, as a confirmed call does. In a space or remote runtime conversation
+		// A call larkCheck confirmed and a rule allows too (a space, remote runtime, or tainted enforcing conversation confirms what a rule allows)
+		// was let through by the card: it uses up its grant, as a confirmed call does. In those conversations
 		// a write goes only so: a rule's allow is not the phone's yes.
-		if owner, proof, rewrite, ok := p.take(n.gateStore(), snapshot, gk, actual, body, isJSON); ok {
+		if owner, proof, rewrite, ok := p.take(n.gateStore(), snapshot, gk, actual, body, isJSON, taintEnf); ok {
 			session, through, rewriteBody = firstNonEmpty(owner, session), proof, rewrite
-		} else if (gk.space || gk.remote || n.isRemoteRuntimeSession(session)) && !larkGateRead(g, c) {
+		} else if (gk.space || gk.remote || taintEnf || n.isRemoteRuntimeSession(session)) && !larkGateRead(g, c) {
 			gateNeedsPhone(w, command, c)
 			return
 		} else if rule, ok := firstLarkForGate(g, c); ok {
@@ -1057,7 +696,13 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		gateRefuse(w, http.StatusForbidden, "这个操作按配置不允许（"+c.Method+" "+c.Path+"）。")
 		return
 	default:
-		owner, proof, rewrite, ok := p.take(n.gateStore(), snapshot, gk, actual, body, isJSON)
+		if isJSON && !c.OpaqueBody && !gk.space && !gk.remote && !taintEnf && actionbatchgate.ExactHTTP(r, g, rest, c.Path, gateAgentAccountHeader(g)) {
+			if proof, ok := n.matchBatch(r.Context(), snapshot.Generation(), session, g, c, true); ok {
+				through = proof
+				break
+			}
+		}
+		owner, proof, rewrite, ok := p.take(n.gateStore(), snapshot, gk, actual, body, isJSON, taintEnf)
 		if !ok {
 			gateNeedsPhone(w, command, c)
 			return
@@ -1068,12 +713,12 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body = rewriteBody
 		isJSON = true
 		c.Body = ""
-		c.opaqueBody = false
+		c.OpaqueBody = false
 		if len(bytes.TrimSpace(body)) > 0 {
-			if inspectableJSONObject(body) {
+			if actionbatchgate.InspectableJSONObject(body) {
 				c.Body = string(body)
 			} else {
-				c.opaqueBody = true
+				c.OpaqueBody = true
 			}
 		}
 		if larkDecision(cfg, c) == "deny" {
@@ -1087,16 +732,17 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set("Content-Type", "application/json; charset=utf-8")
 		r.TransferEncoding = nil
 	}
-	sw := &statusWriter{ResponseWriter: w}
+	var replyBuf *nodekit.GateReplyCopy
 	if !larkGateRead(g, c) {
-		sw.reply = &replyCopy{}
+		replyBuf = nodekit.NewGateReplyCopy(gateReplyMax, gunzipCapped)
 	}
+	sw := nodekit.NewGateStatusWriter(w, replyBuf, gateJSON)
 	// Told once the answer has been passed on, also when ReverseProxy gives up on its body halfway (it panics with
 	// http.ErrAbortHandler then): the API had taken the write by the time it answered 2xx. A client that went away
 	// before the API answered leaves no 2xx, and whether the API executed the call is not known: nothing is told.
 	defer func() {
-		if sw.status/100 == 2 && !larkGateRead(g, c) {
-			p.reportSent(n, proto.LarkSent{Command: command, Method: c.Method, Path: c.Path, SessionID: session, LetThrough: through}, body, isJSON && !c.opaqueBody, sw.reply)
+		if sw.Code()/100 == 2 && !larkGateRead(g, c) {
+			p.reportSent(n, proto.LarkSent{Command: command, Method: c.Method, Path: c.Path, SessionID: session, Account: c.Account, LetThrough: through}, body, isJSON && !c.OpaqueBody, sw.Reply())
 		}
 	}()
 	if g.Relay {
@@ -1129,192 +775,21 @@ func (p *gateProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rp.ServeHTTP(sw, r)
 }
 
-// validateGateProxyPath validates and unescapes the escaped path after /<key>/
-// so every segment seen by gate rules, AgentAPIWriteGET, grant matching, and
-// the upstream or relayed server agrees unambiguously. It rejects empty
-// interior segments ("//"), dot segments (".", "..", literal or
-// percent-encoded), percent-encoded path separators ("%2f"), backslashes, URL
-// delimiters ("?", "#"), and ASCII control characters.
-func validateGateProxyPath(rawRest string) (string, error) {
-	if rawRest == "" {
-		return "/", nil
-	}
-	segs := strings.Split(rawRest, "/")
-	var b strings.Builder
-	b.Grow(len(rawRest) + 1)
-	for i, rawSeg := range segs {
-		if rawSeg == "" {
-			if i == len(segs)-1 && len(segs) > 1 {
-				b.WriteByte('/')
-				continue
-			}
-			return "", errors.New("empty path segment")
-		}
-		seg, err := url.PathUnescape(rawSeg)
-		if err != nil {
-			return "", err
-		}
-		if seg == "." || seg == ".." {
-			return "", errors.New("dot path segment")
-		}
-		for j := 0; j < len(seg); j++ {
-			ch := seg[j]
-			if ch < 0x20 || ch == 0x7f || ch == '/' || ch == '\\' || ch == '?' || ch == '#' {
-				return "", errors.New("disallowed character in path")
-			}
-		}
-		b.WriteByte('/')
-		b.WriteString(seg)
-	}
-	return b.String(), nil
-}
+// validateGateProxyPath keeps the lowercase root entry point; the rule lives in secgate.
+func validateGateProxyPath(rawRest string) (string, error) { return secgate.ValidateProxyPath(rawRest) }
 
-// gateBody is a request's body on its way to the API: what is read of it, and the server's body to close.
-type gateBody struct {
-	io.Reader
-	io.Closer
-}
+// gateJSON keeps the root entry point; the rule lives in secgate.
+func gateJSON(contentType string) bool { return secgate.GateJSONContentType(contentType) }
 
-// gateRest is what is left of the request's body after got bytes of it were read, no more than its Content-Length says.
-// The transport reads once past the length of a body it sends, to see that there was no more, and that read must end
-// here and not reach the server's body: net/http closes that as soon as the proxy begins to answer, and a read of it
-// then fails and closes the connection to the API with the answer half read. A body of unknown length (chunked) goes
-// on as it is: it is sent to its end, and nothing reads past that.
-func gateRest(r *http.Request, got int) io.Reader {
-	if r.ContentLength < 0 {
-		return r.Body
-	}
-	return io.LimitReader(r.Body, max(r.ContentLength-int64(got), 0))
-}
-
-// statusWriter keeps the status the API answered with, which ReverseProxy writes through it, and, for a write (reply is
-// set), a copy of the start of a JSON answer. Unwrap lets the response controller reach the real writer for flushing
-// (streams go as they come) and upgrades.
-type statusWriter struct {
-	http.ResponseWriter
-	status int
-	reply  *replyCopy
-}
-
-func (s *statusWriter) WriteHeader(code int) {
-	if code >= 200 && s.status == 0 { // not an informational 1xx before the answer
-		s.answered(code)
-	}
-	s.ResponseWriter.WriteHeader(code)
-}
-
-func (s *statusWriter) Write(b []byte) (int, error) {
-	if s.status == 0 {
-		s.answered(http.StatusOK)
-	}
-	n, err := s.ResponseWriter.Write(b)
-	s.reply.add(b[:n]) // only what the command got, after it got it
-	return n, err
-}
-
-func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
-
-// answered notes the status the API answered with, and starts copying the body when it is a 2xx JSON one of a write.
-func (s *statusWriter) answered(code int) {
-	s.status = code
-	if s.reply != nil && code/100 == 2 && gateJSON(s.Header().Get("Content-Type")) {
-		s.reply.on = true
-		s.reply.encoding = strings.ToLower(strings.TrimSpace(s.Header().Get("Content-Encoding")))
-	}
-}
-
-// gateJSON says whether a Content-Type is JSON's (the gate reads a request's body by the same words).
-func gateJSON(contentType string) bool {
-	mt, _, _ := mime.ParseMediaType(contentType)
-	return mt == "application/json" || strings.HasSuffix(mt, "+json")
-}
-
-// replyCopy is the start of an answer's body, as it went to the command: at most gateReplyMax bytes, and whether there
-// was more. Nothing is kept for an answer that is not a 2xx JSON one.
-type replyCopy struct {
-	on       bool
-	encoding string // the answer's Content-Encoding
-	buf      []byte
-	over     bool
-}
-
-func (r *replyCopy) add(b []byte) {
-	if r == nil || !r.on || len(b) == 0 {
-		return
-	}
-	room := gateReplyMax - len(r.buf)
-	if len(b) > room {
-		b, r.over = b[:max(room, 0)], true
-	}
-	r.buf = append(r.buf, b...)
-}
-
-// messageRef is the id of the message the API's answer says the write made: the first non-empty string among
-// data.message_id, data.messageId, message_id and messageId (a gateway's receipt names it one way, the Open Platform's
-// answer another), as the API wrote it (proto.CleanMessageRef: one longer than proto.MessageRefMost characters is none,
-// never a cut one). It is empty when the answer has none, is not JSON, was longer than gateReplyMax (compressed or not),
-// or is compressed in a way other than gzip: the write is told all the same, only without an id. The copy is dropped once
-// it is read.
-func (r *replyCopy) messageRef() string {
-	if r == nil {
-		return ""
-	}
-	body := r.buf
-	r.buf = nil
-	if !r.on || r.over || len(body) == 0 {
-		return ""
-	}
-	switch r.encoding {
-	case "", "identity":
-	case "gzip", "x-gzip":
-		var ok bool
-		if body, ok = gunzipCapped(body, gateReplyMax); !ok {
-			return ""
-		}
-	default:
-		return ""
-	}
-	var answer map[string]any
-	if json.Unmarshal(body, &answer) != nil {
-		return ""
-	}
-	data, _ := answer["data"].(map[string]any)
-	for _, from := range []map[string]any{data, answer} {
-		for _, key := range []string{"message_id", "messageId"} {
-			if id, _ := from[key].(string); strings.TrimSpace(id) != "" {
-				return proto.CleanMessageRef(id)
-			}
-		}
-	}
-	return ""
-}
-
-// gunzipCapped is b gunzipped, which may be at most most bytes; false when it is not gzip or has more. It reads most+1
-// bytes at the most, so a small stream that inflates to gigabytes costs no more than an answer of most bytes.
-func gunzipCapped(b []byte, most int) ([]byte, bool) {
-	zr, err := gzip.NewReader(bytes.NewReader(b))
-	if err != nil {
-		return nil, false
-	}
-	return readCapped(zr, most)
-}
-
-// readCapped is all of r, which may be at most most bytes; false when it has more or fails. It reads most+1 bytes at
-// the most.
-func readCapped(r io.Reader, most int) ([]byte, bool) {
-	body, err := io.ReadAll(io.LimitReader(r, int64(most)+1))
-	if err != nil || len(body) > most {
-		return nil, false
-	}
-	return body, true
-}
+// gunzipCapped keeps the root entry point for reply decompression; the rule lives in secgate.
+func gunzipCapped(b []byte, most int) ([]byte, bool) { return secgate.GunzipCapped(b, most) }
 
 // reportSent tells the manager of a write the API took. It runs once the API's answer has gone to the command and does
 // not wait for the manager's: the words it said come from the body when it was JSON (proto.WrittenText), the id of the
 // message from the copy of the answer's start (replyCopy), and a report that fails is only logged, the write is done all
 // the same. At most gateReportsMax are in flight, the one over waiting up to gateReportWait for a place; a node without
 // a hub has nobody to tell.
-func (p *gateProxy) reportSent(n gateEndpoint, s proto.LarkSent, body []byte, isJSON bool, reply *replyCopy) {
+func (p *gateProxy) reportSent(n gateEndpoint, s proto.LarkSent, body []byte, isJSON bool, reply *nodekit.GateReplyCopy) {
 	peer := n.runtimePeer()
 	if peer == nil {
 		return
@@ -1329,11 +804,16 @@ func (p *gateProxy) reportSent(n gateEndpoint, s proto.LarkSent, body []byte, is
 	}
 	go func() {
 		defer func() { <-p.reporting }()
+		var reqJSON []byte
 		if isJSON {
-			s.Text = proto.WrittenText(body, gateTextMost)
+			reqJSON, s.Text = body, proto.WrittenText(body, gateTextMost)
 		}
-		s.MessageRef = reply.messageRef()
-		body = nil // the call below can take a while: the request body is let go of, as messageRef let go of the copy of the answer
+		respBody := reply.TakeBytes()
+		s.MessageRef = larkgateport.ExtractGateMessageRef(respBody)
+		if s.DocRef == "" && (s.Method == http.MethodPost || s.Method == http.MethodPut || s.Method == http.MethodPatch) {
+			s.DocRef = larkgateport.ExtractGateDocRef(s.Path, reqJSON, respBody)
+		}
+		body, reqJSON, respBody = nil, nil, nil // release request and response copies before the RPC
 		ctx, cancel := context.WithTimeout(context.Background(), gateReportFor)
 		defer cancel()
 		if err := peer.Call(ctx, proto.MethodLarkSent, s, nil); err != nil { // never the words it said
@@ -1342,22 +822,11 @@ func (p *gateProxy) reportSent(n gateEndpoint, s proto.LarkSent, body []byte, is
 	}()
 }
 
-// gatePassHeader: a header of the request that goes on to the API. A credential of the sender's own, cookies and
-// forwarding headers stay here.
-func gatePassHeader(name string, allowed []string) bool {
-	switch name = strings.ToLower(name); name {
-	case "accept", "accept-encoding", "accept-language", "content-type", "user-agent", "origin", "range", "if-none-match",
-		"if-modified-since":
-		return true
-	}
-	return name != "authorization" && slices.Contains(allowed, name)
-}
+// gatePassHeader keeps the root entry point for gaterelay.go and the proxy; the rule lives in secgate.
+func gatePassHeader(name string, allowed []string) bool { return secgate.PassHeader(name, allowed) }
 
-var gateAuthRef = lazyre.New(`\$\{([A-Z_][A-Z0-9_]*)\}`)
-
-// gateAuthValue is a gate's Auth.Value with its credentials filled in.
 func gateAuthValue(tmpl string, env map[string]string) string {
-	return gateAuthRef.ReplaceAllStringFunc(tmpl, func(m string) string { return env[m[2:len(m)-1]] })
+	return nodekit.GateAuthValue(tmpl, env)
 }
 
 // gateNeedsPhone refuses a call that goes only after the user confirmed it on the phone, and says how to ask.

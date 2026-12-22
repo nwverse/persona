@@ -1,11 +1,13 @@
 // The multi-role stage pipeline (Labs: collaboration_roles): one durable document per to-do, served by the manager.
 // Only loaded when the Labs switch is on; a default install makes no request.
 import { api } from "./api";
+import type { CriterionArtifact } from "./criterion-evidence-wire";
 import { MANAGER_HEADER } from "./manager-choice";
-import type { RolePipelineState } from "./task-core-wire";
-export type { RolePipelineState };
+import { apiTaskTwin } from "./task-twin";
+import type { RolePipelineEffectiveState, RolePipelineSeatState, RolePipelineStageKind, RolePipelineState } from "./task-core-wire";
+export type { RolePipelineEffectiveState, RolePipelineSeatState, RolePipelineStageKind, RolePipelineState };
 
-export type RoleStageKind = "investigate" | "design" | "implement" | "verify" | "review" | "custom";
+export type RoleStageKind = RolePipelineStageKind;
 
 export interface RoleStageContract {
   commit?: boolean;
@@ -20,8 +22,6 @@ export interface RolePersonalAgent {
   name: string;
   background?: boolean;
 }
-
-export type RolePipelineSeatState = "pending" | "running" | "passed" | "changes" | "failed";
 
 export interface RolePipelineVerifySeat {
   role: string;
@@ -68,11 +68,24 @@ export interface RolePipelineAttempt {
   at: string;
 }
 
+export interface RolePipelineReviewCheck {
+  criterion: string;
+  met: boolean;
+  evidence?: string;
+  index?: number;
+  /** Structured artifacts attached to this check by task_review. */
+  artifacts?: CriterionArtifact[];
+}
+
 export interface RolePipelineRework {
   from_stage: number;
   to_stage: number;
   round: number;
   findings: string[];
+  /** Full structured review checks carried into the stage handoff. */
+  checks?: RolePipelineReviewCheck[];
+  /** Server-internal idempotency key persisted with the rework; clients treat it as optional metadata. */
+  request_key?: string;
   head?: string;
   artifact_ref?: string;
   summary?: string;
@@ -98,12 +111,17 @@ export interface RolePipeline {
   stages: RolePipelineStage[];
   max_rework_rounds: number;
   state: RolePipelineState;
+  /** Closure reason recorded when a task settled an active pipeline (accepted, cancelled, closed or taken over). */
+  closed_reason?: string;
+  closed_at?: string;
   current: number;
   rework_rounds: number;
   attempts?: RolePipelineAttempt[];
   reworks?: RolePipelineRework[];
   hot_swaps?: RolePipelineHotSwap[];
   stage_heads?: string[];
+  /** Terminal sessions recorded by the manager. They may be absent on older pipelines. */
+  stage_sessions?: { stage_index: number; machine_id: string; session_id: string }[];
   created_at: string;
   updated_at: string;
   revision?: number;
@@ -156,7 +174,7 @@ export function announceRolePipelineChange(todoId: string) {
 /** The to-do's pipeline, or null when it has none (404). */
 export async function readRolePipeline(todoId: string, manager?: string, signal?: AbortSignal): Promise<RolePipeline | null> {
   try {
-    const res = await api<RolePipelineResponse>(`/todos/${encodeURIComponent(todoId)}/pipeline`, { headers: headers(manager), signal });
+    const res = await apiTaskTwin<RolePipelineResponse>(`/tasks/${encodeURIComponent(todoId)}/pipeline`, `/todos/${encodeURIComponent(todoId)}/pipeline`, { headers: headers(manager), signal });
     return res.pipeline ?? null;
   } catch (e) {
     if ((e as { status?: number }).status === 404) return null;
@@ -165,7 +183,7 @@ export async function readRolePipeline(todoId: string, manager?: string, signal?
 }
 
 export async function startRolePipeline(todoId: string, manager: string | undefined, stages: RolePipelineStage[], maxReworkRounds: number): Promise<RolePipeline> {
-  const res = await api<RolePipelineResponse>(`/todos/${encodeURIComponent(todoId)}/pipeline`, {
+  const res = await apiTaskTwin<RolePipelineResponse>(`/tasks/${encodeURIComponent(todoId)}/pipeline`, `/todos/${encodeURIComponent(todoId)}/pipeline`, {
     method: "POST", headers: headers(manager), json: { stages, max_rework_rounds: maxReworkRounds },
   });
   if (!res.pipeline) throw new Error("no pipeline");
@@ -173,7 +191,7 @@ export async function startRolePipeline(todoId: string, manager: string | undefi
 }
 
 export async function hotSwapRole(todoId: string, manager: string | undefined, role: string, reason?: string): Promise<RolePipeline> {
-  const res = await api<RolePipelineResponse>(`/todos/${encodeURIComponent(todoId)}/pipeline/hot-swap`, {
+  const res = await apiTaskTwin<RolePipelineResponse>(`/tasks/${encodeURIComponent(todoId)}/pipeline/hot-swap`, `/todos/${encodeURIComponent(todoId)}/pipeline/hot-swap`, {
     method: "POST", headers: headers(manager), json: { role, reason },
   });
   if (!res.pipeline) throw new Error("no pipeline");
@@ -181,7 +199,7 @@ export async function hotSwapRole(todoId: string, manager: string | undefined, r
 }
 
 export async function cancelRolePipeline(todoId: string, manager?: string): Promise<RolePipeline> {
-  const res = await api<RolePipelineResponse>(`/todos/${encodeURIComponent(todoId)}/pipeline/cancel`, {
+  const res = await apiTaskTwin<RolePipelineResponse>(`/tasks/${encodeURIComponent(todoId)}/pipeline/cancel`, `/todos/${encodeURIComponent(todoId)}/pipeline/cancel`, {
     method: "POST", headers: headers(manager), json: {},
   });
   if (!res.pipeline) throw new Error("no pipeline");
@@ -200,7 +218,7 @@ export async function readRoleAgents(manager?: string, signal?: AbortSignal): Pr
 }
 
 export async function dispatchRoleAgent(todoId: string, manager: string | undefined, revision: number): Promise<RolePipeline> {
-  const res = await api<RolePipelineResponse>(`/todos/${encodeURIComponent(todoId)}/pipeline/dispatch`, {
+  const res = await apiTaskTwin<RolePipelineResponse>(`/tasks/${encodeURIComponent(todoId)}/pipeline/dispatch`, `/todos/${encodeURIComponent(todoId)}/pipeline/dispatch`, {
     method: "POST", headers: headers(manager), json: { expected_revision: revision },
   });
   if (!res.pipeline) throw new Error("no pipeline");
@@ -212,16 +230,18 @@ export function shortHead(head?: string): string {
   return head.slice(0, 10);
 }
 
-/** A task status (lib/todos.ts TodoStatus) that says its Agent stopped without a stage receipt: cut off by an error
- *  (Interrupted), held by a usage limit, or never started (Didn't start). */
-export type RolePipelineStop = "interrupted" | "usage_limit" | "failed";
+/** A task status or server effective state that says a stage stopped without a receipt: its Agent stopped normally
+ *  without delivering one (receipt_missing), was cut off by an error (interrupted), held by a usage limit
+ *  (usage_limit), or never started (failed). */
+export type RolePipelineStop = "interrupted" | "usage_limit" | "failed" | "receipt_missing";
 
 /** The task's own status, when it says the current stage's Agent stopped while the pipeline is still active (ready,
  *  running or rework). The document moves only on receipts, cancel and rework, and nothing is inferred from an Agent
  *  stopping, so a stage whose Agent stopped on an error still reads `running` there (#33033). The pipeline's surfaces then
  *  say the task's status instead, so they never contradict its row and header. Undefined otherwise: a pipeline that waits
  *  for review, passed, needs the user or ended keeps its own word, and so does one whose task works, waits or asks. */
-export function rolePipelineStop(state: RolePipelineState | undefined, taskStatus: string | undefined): RolePipelineStop | undefined {
+export function rolePipelineStop(state: RolePipelineState | RolePipelineEffectiveState | undefined, taskStatus: string | undefined): RolePipelineStop | undefined {
+  if (state === "receipt_missing" || state === "interrupted" || state === "usage_limit" || state === "failed") return state;
   if (state !== "ready" && state !== "running" && state !== "rework") return undefined;
   return taskStatus === "interrupted" || taskStatus === "usage_limit" || taskStatus === "failed" ? taskStatus : undefined;
 }

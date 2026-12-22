@@ -39,6 +39,7 @@ import { Button, cx, Dialog, IconButton, Loading, Menu, Spinner, toast, type Men
 import { Icon } from "../../ui/icons";
 import { prefersReducedMotion } from "../../ui/stream/motion";
 import { PanelHeader } from "../../ui/PanelHeader";
+import { useKeptPanelShown } from "../KeptPanelShown";
 import { DrawnRows, rowsStyle } from "./terminal/DrawnRows";
 import { TerminalFeed, type FeedView } from "./terminal/feed";
 import { FindBar } from "./terminal/FindBar";
@@ -51,7 +52,7 @@ import { PaneActions } from "./terminal/PaneActions";
 import { ModeToggle } from "./terminal/ModeToggle";
 import { ShortcutsEditor, ShortcutsPopover } from "./terminal/Shortcuts";
 import { Surface } from "./terminal/Surface";
-import { TerminalLabsDialog, TerminalOptions } from "./terminal/TerminalOptions";
+import { TerminalOptions } from "./terminal/TerminalOptions";
 import { UploadStatus } from "./terminal/UploadStatus";
 import { t } from "../../i18n";
 import { useSidePanelHeader } from "../../lib/panel";
@@ -69,8 +70,10 @@ import {
 
 const nothing = () => () => {};
 
-function useFeed(feed: TerminalFeed | null): FeedView | null {
-  return useSyncExternalStore(feed?.subscribe ?? nothing, () => feed?.snapshot() ?? null);
+function useFeed(feed: TerminalFeed | null, shown: boolean): FeedView | null {
+  // Pin the last frame even across unrelated renders. Showing the panel reads the live snapshot before paint.
+  const frozen = useMemo(() => shown ? null : feed?.snapshot() ?? null, [feed, shown]);
+  return useSyncExternalStore(shown && feed ? feed.subscribe : nothing, () => shown ? feed?.snapshot() ?? null : frozen);
 }
 
 /** The single-pane surface: the panel as it has always been, less its header (the panel draws that; this draws its controls
@@ -84,6 +87,7 @@ export function PaneTerminal({
   live,
   resumable,
   onOffline,
+  onUnsupported,
   compact,
   watchFirst,
   fullSupported,
@@ -106,6 +110,7 @@ export function PaneTerminal({
   resumable?: boolean;
   /** Whether the stream says the session is not running (the panel's Resume line says the terminal is gone). */
   onOffline?: (offline: boolean) => void;
+  onUnsupported?: () => void;
   /** Compact standalone header: fold secondary actions into a single overflow menu. */
   compact?: boolean;
   /** Start watching (the workspace's Terminal tab, #30419; TerminalFeed `watch`). */
@@ -139,12 +144,13 @@ export function PaneTerminal({
   const viewport = useRef<HTMLDivElement>(null);
   const overflowAnchor = useRef<HTMLElement | null>(null);
   const [feed, setFeed] = useState<TerminalFeed | null>(null);
-  const v = useFeed(feed);
+  const panelShown = useKeptPanelShown();
+  const snapshot = useFeed(feed, panelShown);
+  const v = snapshot?.unavailable ? null : snapshot;
   const [keyBar, setKeyBar] = useState(savedKeyBar);
   const [options, setOptions] = useState<HTMLElement | null>(null);
   const [editing, setEditing] = useState(false);
   const [headerShortcuts, setHeaderShortcuts] = useState(false);
-  const [labs, setLabs] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const [find, dispatchFind] = useReducer(findReducer, FIND_CLOSED);
   const [menu, setMenu] = useState<{ x: number; y: number; selection: boolean } | null>(null);
@@ -168,6 +174,9 @@ export function PaneTerminal({
   useEffect(() => {
     if (feed) feed.cwd = dir;
   }, [feed, dir]);
+  useLayoutEffect(() => {
+    feed?.setShown?.(panelShown && live);
+  }, [feed, panelShown, live]);
   useEffect(() => {
     if (!onFeed || !feed) return;
     onFeed(feed);
@@ -178,6 +187,9 @@ export function PaneTerminal({
   // again at once instead of after the back-off.
   const offline = Boolean(v?.offline);
   useEffect(() => onOffline?.(offline), [offline, onOffline]);
+  useEffect(() => {
+    if (snapshot?.unavailable) onUnsupported?.();
+  }, [snapshot?.unavailable, onUnsupported]);
   const resumedAt = useResume(mid, sid);
   const back = resumedAt.phase === "done" ? resumedAt.at : 0;
   const stopped = isStoppedAgent(session);
@@ -210,18 +222,20 @@ export function PaneTerminal({
   // user scrolled up.
   useLayoutEffect(() => {
     const el = viewport.current;
-    if (!el) return;
-    if (older.length > lastOlder.current) el.scrollTop += el.scrollHeight - lastHeight.current;
-    else if (drawn && atBottom.current && !v?.paused) el.scrollTop = el.scrollHeight;
+    if (!panelShown || !el) return;
+    const height = el.scrollHeight;
+    if (older.length > lastOlder.current) el.scrollTop += height - lastHeight.current;
+    else if (drawn && atBottom.current && !v?.paused) el.scrollTop = height;
     lastOlder.current = older.length;
-    lastHeight.current = el.scrollHeight;
+    lastHeight.current = height;
     lastTop.current = el.scrollTop;
-  }, [older, drawn, v?.screen, v?.paused]);
+  }, [panelShown, older, drawn, v?.screen, v?.paused]);
 
   const nearTop = () => {
     if (feed && v && !driving && v.loaded && v.hasOlder && !v.loadingOlder && !v.offline) void feed.loadOlder();
   };
   const onScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    if (!panelShown) return;
     const el = e.currentTarget;
     atBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
     if (el.scrollTop < lastTop.current && el.scrollTop < 24) nearTop(); // scrolled up to the top
@@ -515,6 +529,7 @@ export function PaneTerminal({
             v?.dropping && "ring-2 ring-inset ring-accent",
           )}
         >
+          {snapshot?.unavailable && <p role="status" className="p-4 text-center text-ink-2">{t("chat-chatview.terminal_unsupported")}</p>}
           {v && older.length > 0 && (
             <div className={cx("font-mono", !drawn && "w-max min-w-full")} style={rowsStyle(v.palette, v.fontFamily, v.fontSize)}>
               <DrawnRows rows={older} fold={drawn} fromEnd marks={v.marks} />
@@ -605,7 +620,6 @@ export function PaneTerminal({
           keyBar={keyBar}
           onKeyBar={chooseKeyBar}
           onEditShortcuts={() => setEditing(true)}
-          onOpenLabs={() => setLabs(true)}
           onClose={() => setOptions(null)}
         />
       )}
@@ -622,7 +636,6 @@ export function PaneTerminal({
           width={176}
         />
       )}
-      <TerminalLabsDialog open={labs} onClose={() => setLabs(false)} />
       <ShortcutsEditor
         open={editing}
         defaults={shortcutDefaults}
@@ -704,6 +717,7 @@ export function TerminalPanel({
   onFiles,
   onClose,
   embedded,
+  onUnsupported,
   standalone,
   onToggleSidebar,
 }: {
@@ -719,6 +733,7 @@ export function TerminalPanel({
   onClose: () => void;
   /** Shown under a header of the page's own (a session's terminal view): this panel's header shrinks to a toolbar of its controls. */
   embedded?: boolean;
+  onUnsupported?: () => void;
   /** Standalone terminal workspace card (/terminal/<mid>/<id>): collapses header and toolbar into one compact 44px bar. */
   standalone?: boolean;
   /** Narrow-screen sidebar drawer button inside the compact standalone bar. */
@@ -847,6 +862,7 @@ export function TerminalPanel({
                   live={!leaving}
                   resumable={resumable}
                   onOffline={setPaneOffline}
+                  onUnsupported={onUnsupported}
                   compact={standalone}
                   watchFirst={side}
                   fullSupported={supported}

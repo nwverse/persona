@@ -1,7 +1,9 @@
+//go:build !node_shard || node_extgate
+
 package node
 
 import (
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 
 	"context"
 	"fmt"

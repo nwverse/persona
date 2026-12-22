@@ -109,10 +109,10 @@ func (e Entry) Guarded(lang string) string {
 	}
 	l := i18n.Lang(lang)
 	switch lang {
-	case "English":
-		l = "en"
-	case "日本語":
-		l = "ja"
+	case i18n.En.Name():
+		l = i18n.En
+	case i18n.Ja.Name():
+		l = i18n.Ja
 	}
 	return i18n.T(l, "assistant-memory.verify_speaker") + " " + e.record.Text
 }
@@ -152,6 +152,7 @@ func (e Entry) Assistant(lang string) proto.AssistantEntry {
 
 // Scene is computed by the hub. A tool or provider may narrow it, never widen it.
 type Scene struct {
+	taskContext    bool
 	params         wire.MemoryEntriesParams
 	assembly       string
 	receiverDomain string
@@ -166,6 +167,12 @@ func NewScene(space, domain string, projects []string, assembly string) Scene {
 
 func (s Scene) WithQuery(query string) Scene {
 	s.params.Query = query
+	return s
+}
+
+// ForTask marks a conversation whose entire working history belongs to one persisted task.
+func (s Scene) ForTask() Scene {
+	s.taskContext = true
 	return s
 }
 func (s Scene) InSpace() bool   { return s.params.Space != "" }
@@ -213,6 +220,13 @@ func (s Scene) Includes(e Entry) bool {
 		return false
 	}
 	if len(s.params.Projects) == 0 {
+		if s.taskContext {
+			for _, tag := range e.record.Subjects {
+				if strings.HasPrefix(strings.TrimPrefix(strings.ToLower(tag), "scope:"), "project:") && memrecall.NormalizeProject(tag) != "" {
+					return false
+				}
+			}
+		}
 		return true
 	}
 	scoped := false
@@ -267,6 +281,18 @@ func (s *Scene) Narrow(domain string, layers []string, project string) bool {
 	}
 	s.params.Layers = slices.Clone(layers)
 	return true
+}
+
+// NarrowRecall intersects a recall query's filters with the receiving scene before
+// any RPC. Outside a named space, queries that do not need a project (for example
+// an unspaced leader requesting channel="all" without an explicit project) drop
+// the conversation's default project scope; named spaces keep their configured
+// project isolation unchanged.
+func (s *Scene) NarrowRecall(q memrecall.Query, project string) bool {
+	if !s.InSpace() && !q.NeedsProject(project) {
+		s.params.Projects = nil
+	}
+	return s.Narrow(q.Domain(), q.Layers(), project)
 }
 
 type turnKey struct{}

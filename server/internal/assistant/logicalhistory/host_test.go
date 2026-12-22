@@ -91,12 +91,12 @@ func (fakeHost) UnwrittenSegmentReadable(context.Context, *db.LogicalConversatio
 // the branch snapshot the apps read, and without a database it keeps a rewind's branch in its own book.
 func TestNewTakesNoService(t *testing.T) {
 	base := platformtest.NewBase(t)
-	c := New(fakeHost{base})
+	c := New(fakeHost{base}, nil)
 	if c.host.Store() == nil {
 		t.Fatal("the component's Host hands it no store")
 	}
 	c.Routes()
-	if got, want := base.Patterns(), []string{assistantwire.RouteConversationBranch}; !slices.Equal(got, want) {
+	if got, want := base.Patterns(), []string{assistantwire.RouteConversationBranch, assistantwire.RouteSessionContextDetail}; !slices.Equal(got, want) {
 		t.Fatalf("routes %v, want %v", got, want)
 	}
 	ctx := t.Context()

@@ -25,7 +25,7 @@ import { DeleteSessionDialog, RenameDialog } from "../chat/SessionDialogs";
 import { lazyDialog } from "../LazyOverlay";
 import { NoComputers, useAddComputer } from "../machines/AddComputerEntry";
 import { HISTORY_ICON } from "../SidebarParts";
-import { unreadShown } from "../SidebarRows";
+import { unreadShown } from "../../lib/session-unread";
 import {
   AGENTS_DIR_FILTERS,
   AGENTS_DIR_NEW_AGENT,
@@ -101,15 +101,15 @@ export function AgentsDirectory({
   const sessions = useMemo(() => {
     const merged = new Map<string, Session>();
     for (const s of pagedSnap.rows) {
-      if (!s.assistant) merged.set(sessionKey(s), s);
+      if (!s.assistant || s.listed_in_agents) merged.set(sessionKey(s), s);
     }
     if (fullSessions) {
       for (const s of fullSessions) {
-        if (!s.assistant) merged.set(sessionKey(s), s);
+        if (!s.assistant || s.listed_in_agents) merged.set(sessionKey(s), s);
       }
     }
     for (const s of storeSessions) {
-      if (!s.assistant) merged.set(sessionKey(s), s);
+      if (!s.assistant || s.listed_in_agents) merged.set(sessionKey(s), s);
     }
     const list = [...merged.values()];
     list.sort((a, b) => {

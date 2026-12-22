@@ -385,6 +385,19 @@ describe("the model panel", () => {
     expect(onPick).not.toHaveBeenCalled();
   });
 
+  it("a hint on top is a plain line: every row stays open and a pick goes through", async () => {
+    const { onPick } = await open({
+      state: { ...baseState, hint: "这次回复结束后生效" },
+    });
+    const note = document.body.querySelector('[role="note"]');
+    expect(note?.textContent).toContain("这次回复结束后生效");
+    expect(note?.className).not.toContain("text-orange");
+    expect(rows().some((r) => r.getAttribute("aria-disabled") === "true")).toBe(false);
+    key(row("Sonnet"), "Enter");
+    await flush();
+    expect(onPick).toHaveBeenCalled();
+  });
+
   it("while busy the running model's row stays reachable for its flyout, but Enter picks nothing", async () => {
     const { onPick } = await open({
       state: { ...baseState, busy: "Agent 正在工作" },
@@ -761,6 +774,18 @@ describe("launcher-first acceptance #10249", () => {
     act(() => launcher("account-4").click());
     expect(search().value).toBe("");
     expect(launcher("account-4").getAttribute("aria-expanded")).toBe("true");
+  });
+
+  it("keeps the gateway and reported owner visible in search results", async () => {
+    await open({ providers: [claude({ name: "Team gateway", typable: false, models: [
+      { id: "vendor/model-a", name: "Example", owner: "north", efforts: [] },
+      { id: "vendor/model-b", name: "Example", owner: "south", efforts: [] },
+    ] })] });
+    type(search(), "NORTH");
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0].textContent).toContain("north");
+    expect(rows()[0].textContent).toContain("Team gateway");
+    expect(rows()[0].textContent).toContain("vendor/model-a");
   });
 
   it("search waits for unread launcher lists before claiming there are no matches", async () => {

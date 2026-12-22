@@ -24,10 +24,10 @@ type PoolSessionTimeouts struct {
 func defaultPoolSessionTimeouts(role PoolRole) PoolSessionTimeouts {
 	switch role {
 	case PoolForeground:
-		return PoolSessionTimeouts{Statement: 30 * time.Second, IdleInTx: 30 * time.Second, LockTimeout: 15 * time.Second}
+		return PoolSessionTimeouts{Statement: 30 * time.Second, IdleInTx: 30 * time.Second, LockTimeout: 3 * time.Second}
 	case PoolBackground:
 		return PoolSessionTimeouts{Statement: 5 * time.Minute, IdleInTx: 60 * time.Second, LockTimeout: 30 * time.Second}
-	case PoolControl:
+	case PoolControl, PoolLease:
 		return PoolSessionTimeouts{Statement: 10 * time.Second, IdleInTx: 10 * time.Second, LockTimeout: 5 * time.Second}
 	default:
 		// PoolPrimary (hub or single-pool callers).

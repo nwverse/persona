@@ -94,11 +94,7 @@ func TestToolVisibilityDiscoveryAndCallsAgree(t *testing.T) {
 	}
 	for _, alias := range []string{ownerTool, compat.SettingsTool, "mcp__persona__persona_settings", visibilityLegacyMCPName("persona_settings"), visibilityAGYLegacyMCPName("persona_settings")} {
 		direct := s.Tool(ctx, ToolCall{MachineID: "mac", SessionID: "ordinary-chat", Name: alias})
-		params, _ := json.Marshal(map[string]string{"session_id": "ordinary-chat", "name": alias})
-		out, handled, err := s.NodeRequest(ctx, "mac", "mcp.call", params)
-		if err != nil || !handled {
-			t.Fatalf("call %s handled=%t: %v", alias, handled, err)
-		}
+		out := privacyRequest(t, s, "mac", "mcp.call", map[string]string{"session_id": "ordinary-chat", "name": alias})
 		for _, result := range []proto.ToolResult{direct, out.(proto.ToolResult)} {
 			if !result.IsError || resultText(result) != i18n.T(s.lang(ctx), visibilityRefusedKey) {
 				t.Fatalf("%s was not refused by visibility: %+v", alias, result)
@@ -198,7 +194,7 @@ func TestToolVisibilityColdStartFailsClosedAndRecovers(t *testing.T) {
 	}
 	putVisibility(t, s, `{"tool_visibility":{"roles":{"ordinary":{"denylist":["resource_status"]}}}}`, http.StatusOK)
 	failRead.Store(true)
-	s.refreshToolVisibility(ctx, true, func() {})
+	s.refreshToolVisibility(ctx, true, false, func() {})
 	if res := visibilityDiscovery(t, s, ctx, query); toolListed(res.Tools, "resource_status") || res.ToolVisibility.Mode != assistantwire.ToolVisibilityCheck {
 		t.Fatalf("failed refresh discarded the last good policy: %+v", res)
 	}

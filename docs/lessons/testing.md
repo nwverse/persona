@@ -1,5 +1,17 @@
 # Lessons: testing and validation
 
+- In AGY functional tests, allow for the fake ACP process to start before asserting the contents of a native
+  error page (#34392). Keep short waits explicit in latency tests and check that a late result reaches watchers.
+  A Swarm progress log can precede delivery of the first session snapshot. Wait for the working row before
+  advancing the test clock, then check it again after the probe.
+
+- Keep both sides of an archive check inside the live catalog's age window (#34085). A fixed input date is
+  safe only when the reader uses the same clock. For a failed prompt write, let the worker's post-turn
+  usage query finish first. Close the fake input before replying to that query and wait for its result
+  before sending the prompt. Otherwise the query can consume the failure and trigger an early reconnect.
+  In process-group tests observe the expected timeout immediately, alongside the child startup signal.
+  Waiting for the signal first can leave an early rejection unhandled on a loaded host.
+
 - A dropped commit reply calls for two tests (#29283). Drop the reply after PostgreSQL commits, then separately hold
   COMMIT in a deferred trigger and return the transport error while PostgreSQL still holds the rows. Reuse the same
   warmed service for both reads, before and after releasing COMMIT. A plain SELECT in between can cache the old version
@@ -1783,3 +1795,12 @@ Adding a click handler in a test only proves that action discovery works. A mark
 without a handler, and a row can switch its existing icon based on membership without adding a view.
 Exercise both changes on the shipped row builders. Keep a style-only edit in the same test so that a
 broader detector cannot pass by flagging every icon change.
+
+## A subpackage test that imports the root compiles the root once more (#34675)
+
+Go builds the assistant root once for its own tests and once more for every subpackage whose external tests import
+it, because those tests are linked with the subpackage's test variant. At about a million lines each extra variant
+is a full compile in every test build of `server/internal`. Keep those tests in `<subpackage>/integration`, a
+test-only package next to the subpackage; the compiler then resolves the root once for all of them. `briefingadapt`
+still needs its in-package test scaffolding (`NewInstalledTestRunner` and the fakes behind it) extracted before its
+tests can move.

@@ -18,8 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/imessagewire"
@@ -100,7 +102,15 @@ const subscriptionKickWait = 10 * time.Second
 // callConnector runs a connector's tool for an agent or assistant conversation (by: none when the user acts in a
 // connector's thread); a write the gate leaves to the user is asked on the phone like mail_send, in that conversation.
 func (h *Manager) callConnector(ctx context.Context, by asker, name string, args json.RawMessage) proto.ToolResult {
+	if h.drQuarantined() {
+		return proto.TextResult("blocked: manager is in disaster-recovery quarantine safe mode ("+assistantwire.CodeDRQuarantined+")", true)
+	}
 	h.requestLarkCLIRecovery(ctx)
+	// Same-source /agent duplicate guard: refuse before PrepareCall so no phone
+	// approval card is opened and nothing is sent twice (#35082).
+	if res, blocked := h.sourceChatSendRefusal(ctx, by, name, args); blocked {
+		return res
+	}
 	if by.machine == "" || by.session == "" {
 		ctx = connector.WithoutOwnerCaller(ctx)
 		if cc, ok := connector.CallContextOf(ctx); ok && cc.ConversationID != "" {
@@ -132,7 +142,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	ctx = context.WithValue(ctx, sentTraceKey{}, trace)
 	var moveCall *mailMoveCall
 	if name == mailwire.ToolMove {
-		moveCall = &mailMoveCall{}
+		moveCall = newMailMoveCall()
 		ctx = context.WithValue(ctx, mailMoveKey{}, moveCall)
 	}
 	class := connectorApprovalDecisionClass(name, args)
@@ -144,12 +154,20 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 				defer cancel()
 				res, err := buswire.Call(check, assistantCaller(h.callAssistant), assistantwire.OutboundPrivacyMethod,
 					assistantwire.OutboundPrivacyParams{Text: content})
-				privacyReview = err != nil || !res.Clear
+				if err != nil {
+					h.logf("outbound privacy check unavailable for %s: %v", name, err)
+					privacyReview = false
+					return false
+				}
+				privacyReview = !res.Clear
 				return privacyReview
 			})
 		}
 	}
 	prep, immediate := h.connectors.PrepareCall(ctx, name, args)
+	if moveCall != nil {
+		moveCall.seal() // the gate has decided: a move from here on runs only as the approval path prepared it
+	}
 	if immediate != nil {
 		return *immediate
 	}
@@ -365,14 +383,56 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 			writeBodyErr(w, err, err)
 			return
 		}
-		p, err := h.connectorLoginStep(r.Context(), id, l, body.Step, body.Values)
+		if body.Step == "" {
+			h.connectorOAuth.cancel(id)
+		}
+		if len(body.Values) == 0 && body.Step != "" {
+			if pending, ok := h.connectorOAuth.poll(id, actor(r), body.Step); ok {
+				writeJSON(w, pending)
+				return
+			}
+		}
+		ctx := r.Context()
+		callbackURL := ""
+		if origin, ok := extwire.OAuthOrigin(r.Header.Get(extwire.HeaderOAuthOrigin)); ok {
+			callbackURL = origin + extwire.OAuthCallbackPath
+			ctx = connectorwire.WithLoginCallbackURL(ctx, callbackURL)
+		}
+		p, err := h.connectorLoginStep(ctx, id, l, body.Step, body.Values)
 		if err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
 		}
+		if p.Kind == connectorwire.PromptOAuth2 {
+			if callbackURL == "" || len(p.State) < 43 || !extwire.ValidLoopbackToken(p.State) || (!strings.HasPrefix(strings.ToLower(p.URL), "https://") || !extwire.IsSafeAuthWebURL(p.URL)) {
+				writeErr(w, http.StatusBadGateway, errors.New("invalid OAuth authorization prompt"))
+				return
+			}
+			if p.Link == "" {
+				p.Link = callbackURL
+			}
+			if p.Interval <= 0 {
+				p.Interval = 2
+			}
+			expires := time.Now().Add(3 * time.Minute)
+			if !p.ExpiresAt.IsZero() && p.ExpiresAt.Before(expires) {
+				expires = p.ExpiresAt
+			}
+			if !expires.After(time.Now()) {
+				writeErr(w, http.StatusBadGateway, errors.New("expired OAuth authorization prompt"))
+				return
+			}
+			p.ExpiresAt = expires
+		}
 		if err := withQR(&p); err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
+		}
+		if p.Kind == connectorwire.PromptOAuth2 {
+			if err := h.connectorOAuth.register(&connectorOAuthSession{lang: i18n.From(r.Context()), id: id, actor: actor(r), state: p.State, callback: callbackURL, step: p.Step, expires: p.ExpiresAt, prompt: p, login: l}); err != nil {
+				writeErr(w, http.StatusTooManyRequests, err)
+				return
+			}
 		}
 		writeJSON(w, p)
 	})
@@ -382,6 +442,7 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 		if !ok {
 			return
 		}
+		h.connectorOAuth.cancel(id)
 		if err := h.connectorLogout(r.Context(), id, l); err != nil {
 			writeErr(w, http.StatusBadGateway, err)
 			return
@@ -606,7 +667,7 @@ func withQR(p *connector.Prompt) error {
 		if !urlCarriesCode(p.URL, p.UserCode) {
 			return nil
 		}
-	} else if p.Kind != connector.PromptQRCode {
+	} else if p.Kind != connector.PromptQRCode && p.Kind != connectorwire.PromptOAuth2 {
 		return nil
 	}
 	if p.URL == "" {
@@ -893,10 +954,22 @@ func isMailAction(name string) bool { return name == mailwire.ToolSend || name =
 
 // mailMoveCall carries the prepared move from Describe to DoRef within this connector call. The registry invokes
 // them synchronously around the confirmation step. Ungated paths never acquire a prepared move.
+//
+// inPlace marks a call the gate has not decided yet (newMailMoveCall, made only by callConnector). A write that
+// reaches applyMail on such a call without Describe is the one the gate let through by a rule (connector.Allow), so
+// applyMail prepares and applies it there, once (#38350). Describe, applyMail and callConnector, once PrepareCall
+// returns, clear it, so a card, a replay or a second write never prepares a move of its own. The zero call never does.
 type mailMoveCall struct {
 	apply   mailwire.PreparedMove
 	summary string
+	inPlace bool
 }
+
+func newMailMoveCall() *mailMoveCall { return &mailMoveCall{inPlace: true} }
+
+// seal ends in-place preparation: the move runs only as Describe prepared it, or not at all.
+func (c *mailMoveCall) seal() { c.inPlace = false }
+
 type mailMoveKey struct{}
 
 // describeMail refuses an invalid write before the user is asked.
@@ -907,6 +980,7 @@ func describeMail(ctx context.Context, client Mail, name string, args json.RawMe
 		if call == nil {
 			return act, "", mailMoveNeedsApproval(ctx)
 		}
+		call.seal()
 		summary, move, err := client.PrepareMove(ctx, args)
 		if err != nil {
 			return act, "", mailMoveError(ctx, err)
@@ -945,9 +1019,23 @@ func mailHasAttachments(name string, args json.RawMessage) bool {
 func (h *Manager) applyMail(ctx context.Context, client Mail, name string, args json.RawMessage) (connector.DoResult, error) {
 	if name == mailwire.ToolMove {
 		call, _ := ctx.Value(mailMoveKey{}).(*mailMoveCall)
-		if call == nil || call.apply == nil || ctx.Err() != nil {
+		if call == nil || ctx.Err() != nil {
 			return connector.DoResult{}, mailMoveNeedsApproval(ctx)
 		}
+		if call.apply == nil && call.inPlace {
+			// The gate let this move through by a rule, without a card: prepare it as Describe would, with the
+			// same checks and errors, and apply it now.
+			call.seal()
+			summary, move, err := client.PrepareMove(ctx, args)
+			if err != nil {
+				return connector.DoResult{}, mailMoveError(ctx, err)
+			}
+			call.apply, call.summary = move, summary
+		}
+		if call.apply == nil {
+			return connector.DoResult{}, mailMoveNeedsApproval(ctx)
+		}
+		call.seal()
 		apply := call.apply
 		call.apply = nil
 		result, err := apply(ctx)

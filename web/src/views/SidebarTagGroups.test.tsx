@@ -26,7 +26,7 @@ import { setRecentCount } from "../lib/sidebar-recent";
 import { connect, disconnect, getState, patchAssistant, refresh, refreshAssistant, reset, upsertSession } from "../lib/store";
 import type { AssistantInfo, Session } from "../lib/types";
 import { Toasts } from "../ui/atoms";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 import { HOLD_MS } from "./assistant/hold-arrange";
 import { preloadHoldArrange } from "./assistant/hold-arrange-trigger";
 
@@ -252,7 +252,7 @@ describe("Sidebar Recent keeps the open conversation in view", () => {
     expect(writes).toEqual([]);
   });
 
-  it("leaves the main chat, compose, pinned directions, pinned tags, and the top five in their existing places", async () => {
+  it("leaves the main chat, new chat, pinned directions, pinned tags, and the top five in their existing places", async () => {
     overflow();
     await renderSidebar();
     for (const sid of ["main", "lead-1", "tagged", top[4]!]) {

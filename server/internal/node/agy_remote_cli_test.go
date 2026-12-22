@@ -1,3 +1,5 @@
+//go:build !node_shard || node_agy
+
 package node
 
 import (
@@ -75,10 +77,10 @@ func TestAgyRemoteCLIListedBesideAgy(t *testing.T) {
 	list, _, _, _ := mergeLaunchers(launcherBegin + strings.Join(parts, "\x1d") + launcherEnd)
 	rows := byName(list)
 	remote := rows[agyRemoteCLILauncher]
-	if !isAgyRemoteCLIRow(remote) || remote.RuntimeFallback || remote.Assistant || remote.BuiltinCompanion {
+	if !isAgyRemoteCLIRow(remote) || !remote.RunHere || remote.RuntimeFallback || remote.Assistant || remote.BuiltinCompanion {
 		t.Fatalf("remote row = %+v", remote)
 	}
-	if local := rows[agyAgent]; local.DisplayName != "Antigravity CLI" || !local.RuntimeFallback || local.RemoteAgent {
+	if local := rows[agyAgent]; local.DisplayName != "Antigravity CLI" || !local.RunHere || !local.RuntimeFallback || local.RemoteAgent {
 		t.Fatalf("local agy row changed: %+v", local)
 	}
 	if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "agy-remote" }) {
@@ -125,10 +127,6 @@ func TestAgyRemoteCLIListedBesideAgy(t *testing.T) {
 	if n.agyUsageLaunchers(t.Context()) != nil {
 		t.Fatal("a list with agy and its remote row alone started a usage scan")
 	}
-}
-
-func builtinAgyRemoteRow() proto.Launcher {
-	return proto.Launcher{Name: agyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc", DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true}
 }
 
 func setLauncherList(t *testing.T, list []proto.Launcher) {
@@ -240,14 +238,14 @@ func TestAgyRemoteLauncherRefusesModelRun(t *testing.T) {
 		if got := n.launcherAgent(t.Context(), name); got != agyAgent {
 			t.Fatalf("launcherAgent(%s) = %q, want agy", name, got)
 		}
-		_, err := n.modelRunAgy(t.Context(), proto.ModelRunParams{Launcher: name}, false, nil)
+		_, err := n.RunAgyModel(t.Context(), proto.ModelRunParams{Launcher: name}, false, nil)
 		if err == nil || !strings.Contains(err.Error(), "remote agents") {
 			t.Fatalf("%s: model run = %v, want a pane-only refusal", name, err)
 		}
 	}
 	// The probe (launcher page, model checks) reads the built-in row as agy, never a Claude it cannot find. Last: a probe
 	// may refresh the launcher list.
-	if d := n.launcherProbeCached(t.Context(), agyRemoteCLILauncher); d.Agent != agyAgent {
+	if d, _ := n.launcherProbeCached(t.Context(), agyRemoteCLILauncher); d.Agent != agyAgent {
 		t.Fatalf("probe = %+v, want agy", d)
 	}
 }

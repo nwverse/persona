@@ -1,3 +1,5 @@
+//go:build !node_shard || node_host
+
 package node
 
 import (
@@ -31,44 +33,39 @@ func TestSubscriptionsCoverEachPane(t *testing.T) {
 func TestPanesChangedResubscribes(t *testing.T) {
 	n := &Node{agents: map[string]host.Agent{"s1": {PaneID: "w1:p1"}}, events: newHerdrEvents()}
 	cancelled := 0
-	n.events.panes, n.events.resub = "w1:p1", func() { cancelled++ }
+	n.events.SetSubscription("w1:p1", func() { cancelled++ })
 	n.panesChanged()
 	if cancelled != 0 {
 		t.Fatal("same panes must keep the subscription")
 	}
 	n.agents["s2"] = host.Agent{PaneID: "w2:p1"}
 	n.panesChanged()
-	if cancelled != 1 || !n.events.resubbed || n.events.panes != "w1:p1 w2:p1" {
-		t.Fatalf("cancelled %d resubbed %v panes %q", cancelled, n.events.resubbed, n.events.panes)
+	if cancelled != 1 || !n.events.Resubbed() || n.events.Panes() != "w1:p1 w2:p1" {
+		t.Fatalf("cancelled %d resubbed %v panes %q", cancelled, n.events.Resubbed(), n.events.Panes())
 	}
 }
 
 func TestHostDue(t *testing.T) {
-	herdrSig := newWatcherSignals()
-	coreSig := newWatcherSignals()
+	herdrSig, coreSig := newWatcherSignals(), newWatcherSignals()
 	n := &Node{
 		agents:  map[string]host.Agent{"s1": {Agent: "claude", PaneID: "w1:p1"}},
 		hostSig: map[string]*watcherSignals{host.Herdr: herdrSig, host.HerdrCore: coreSig},
 	}
 	now := time.Now()
-	// Without a live stream every host is polled every tick.
+	// Without a live stream an inventory host is polled every tick.
 	if !n.hostDue(host.Herdr, now, false) {
 		t.Fatal("without an event stream herdr is polled every tick")
 	}
-	herdrSig.setLive(herdrSig.watcherID())
-	coreSig.setLive(coreSig.watcherID())
+	herdrSig.SetLive(herdrSig.WatcherID())
+	coreSig.SetLive(coreSig.WatcherID())
 	if n.hostDue(host.Herdr, now, false) {
 		t.Fatal("with events, a fresh snapshot is enough")
 	}
 	if !n.hostDue(host.Herdr, now.Add(-slowSnapshot), false) {
 		t.Fatal("the slow snapshot still runs")
 	}
-	// herdr-core announcing a change schedules only herdr-core, not herdr (the combined engine's isolation).
-	if n.hostDue(host.Herdr, now, false) {
-		t.Fatal("herdr-core's event must not snapshot herdr")
-	}
-	if !n.hostDue(host.HerdrCore, now, true) {
-		t.Fatal("the kicked host is due")
+	if !n.hostDue(host.HerdrCore, now, true) || n.hostDue(host.Herdr, now, false) {
+		t.Fatal("only the kicked host is due")
 	}
 	// a compatible CLI state lives in the title spinner, which sends no event: its own host stays due, the other one not.
 	n.agents["t1"] = host.Agent{Agent: traexAgent, PaneID: "herdr-core:t9"}
@@ -80,10 +77,14 @@ func TestHostDue(t *testing.T) {
 	}
 }
 
-func TestHostWithoutWatcherAlwaysDue(t *testing.T) {
-	n := &Node{} // Orca has no Watcher: hostDue is true on every tick
-	if !n.hostDue(host.Orca, time.Now(), false) {
-		t.Fatal("a host without an event stream is polled every tick")
+func TestHostsWithoutWatchers(t *testing.T) {
+	n := &Node{hosts: host.NewRegistry(newTmuxHost())}
+	now := time.Now()
+	if !n.hostDue(host.Orca, now, false) || n.hostDue(host.Tmux, now, false) {
+		t.Fatal("poll inventory hosts only")
+	}
+	if !n.hostDue(host.Tmux, time.Time{}, false) || !n.hostDue(host.Tmux, now, true) {
+		t.Fatal("passive host lost its initial or requested refresh")
 	}
 }
 
@@ -92,7 +93,7 @@ func TestHostWithoutWatcherAlwaysDue(t *testing.T) {
 func TestALoneEventSnapshotsItsHost(t *testing.T) {
 	sig := newWatcherSignals()
 	sigs := map[string]*watcherSignals{host.Herdr: sig, host.HerdrCore: newWatcherSignals()}
-	sig.poke(false)
+	sig.Poke(false)
 	start := time.Now()
 	kicked, ok := nextChange(context.Background(), nil, sigs, time.Time{})
 	if !ok || !kicked[host.Herdr] || kicked[host.HerdrCore] || time.Since(start) > 500*time.Millisecond {
@@ -100,63 +101,7 @@ func TestALoneEventSnapshotsItsHost(t *testing.T) {
 	}
 }
 
-// The list is rebuilt at most every listEvery on events, but a card's change (into or out of blocked) goes after
-// settle alone, also when it comes while an ordinary change waits.
-func TestACardSkipsThePacing(t *testing.T) {
-	old := listEvery
-	listEvery = 600 * time.Millisecond
-	t.Cleanup(func() { listEvery = old })
-	sig := newWatcherSignals()
-	sigs := map[string]*watcherSignals{host.Herdr: sig}
-	took := func(listed time.Time) time.Duration {
-		start := time.Now()
-		if kicked, ok := nextChange(context.Background(), nil, sigs, listed); !ok || !kicked[host.Herdr] {
-			t.Fatalf("kicked %v", kicked)
-		}
-		return time.Since(start)
-	}
-	sig.poke(false)
-	if d := took(time.Now()); d < 500*time.Millisecond {
-		t.Fatalf("an ordinary change went after %v, inside the pacing", d)
-	}
-	sig.poke(true)
-	if d := took(time.Now()); d < settle || d > 300*time.Millisecond {
-		t.Fatalf("a card's change went after %v", d)
-	}
-	if sig.urgent.Load() {
-		t.Fatal("the urgent mark outlived its snapshot")
-	}
-	sig.poke(false)
-	time.AfterFunc(100*time.Millisecond, func() { sig.poke(true) })
-	if d := took(time.Now()); d > 400*time.Millisecond {
-		t.Fatalf("a card's change during the pacing went after %v", d)
-	}
-	if sig.drained() {
-		t.Fatal("the change during the pacing was left for another snapshot")
-	}
-}
-
-func TestWaitsTellsACardsChange(t *testing.T) {
-	var w waits
-	for i, c := range []struct {
-		pane    string
-		blocked bool
-		want    bool
-	}{
-		{"w1:p1", false, true}, // first heard of
-		{"w1:p1", false, false},
-		{"w1:p1", true, true},
-		{"w1:p1", true, false},
-		{"w1:p1", false, true},
-		{"w1:p2", true, true},
-	} {
-		if got := w.changed(c.pane, c.blocked); got != c.want {
-			t.Errorf("%d: %s blocked=%v: %v", i, c.pane, c.blocked, got)
-		}
-	}
-}
-
-// herdr's status events are urgent into or out of blocked, in the names herdr 0.9 sends (dotted, like the
+// TestHerdrStatusEventsAreUrgent is urgent into or out of blocked, in the names herdr 0.9 sends (dotted, like the
 // subscriptions: #751 found the node only knew the underscored ones) and older herdrs send.
 func TestHerdrStatusEventsAreUrgent(t *testing.T) {
 	dir, err := os.MkdirTemp("", "herdr")
@@ -188,7 +133,7 @@ func TestHerdrStatusEventsAreUrgent(t *testing.T) {
 			status("pane_agent_status_changed", "w1:p2", "blocked") +
 			`{"event":"pane.updated","data":{"pane_id":"w1:p1"}}` + "\n"))
 	}()
-	h := &herdrHost{c: &herdr.Client{Socket: sock}}
+	h := newTestHerdrHost(&herdr.Client{Socket: sock}, nil)
 	var got []bool
 	_ = h.Watch(context.Background(), []host.PaneRef{{ID: "w1:p1"}, {ID: "w1:p2"}}, func(urgent bool) { got = append(got, urgent) })
 	want := []bool{false, true, true, true, false, true, false} // started, first status, into, out of, idle, older name, lifecycle

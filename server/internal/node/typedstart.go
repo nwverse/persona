@@ -12,8 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -208,7 +208,7 @@ func (n *Node) typeStartMode(ctx context.Context, launch host.Launcher, created 
 	if herdrCoreProgramIn(ctx) != nil {
 		// terminal.run already started PowerShell with its private script; no typed input.
 		p := herdrCoreProgramIn(ctx)
-		return &typedStart{launch: launch, created: created, path: p.startFile, script: p.script}, nil
+		return &typedStart{launch: launch, created: created, path: p.StartFile(), script: p.Script()}, nil
 	}
 	if err := windowsPaneShellError(shells...); err != nil {
 		if closeOnError {

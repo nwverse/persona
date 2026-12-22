@@ -8,15 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/agentexec/agy/profile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/node/agyprofile"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-const agyPoolModeFile = "pool-mode.json"
+const agyPoolModeFile = profile.PoolModeFile
 
 func init() {
 	for _, method := range []string{assistantwire.AgyProfilesListRPC, assistantwire.AgyProfilesAddRPC, assistantwire.AgyProfilesPatchRPC, assistantwire.AgyProfilesDeleteRPC} {
@@ -27,7 +27,7 @@ func init() {
 }
 
 func agyProfilesRefusal(code, message string) error {
-	return agyprofile.Refusal(code, message)
+	return profile.Refusal(code, message)
 }
 
 func (n *Node) agyProfilesCall(method string, raw json.RawMessage) (any, error) {
@@ -37,8 +37,8 @@ func (n *Node) agyProfilesCall(method string, raw json.RawMessage) (any, error) 
 			change.DisplayName != nil && !validAgyProfileName(*change.DisplayName) {
 			return nil, agyProfilesRefusal("invalid_request", "Invalid Antigravity profile ID or display name.")
 		}
-		if err := agyprofile.MapError(n.changeAgyProfiles(method, change)); err != nil {
-			if errors.Is(err, agyprofile.ErrDrainAfterCommit) && n.peer != nil {
+		if err := profile.MapError(n.changeAgyProfiles(method, change)); err != nil {
+			if errors.Is(err, profile.ErrDrainAfterCommit) && n.peer != nil {
 				_ = n.peer.Notify("launchers.changed", map[string]any{})
 			}
 			var refusal *rpc.Error
@@ -59,12 +59,12 @@ func (n *Node) agyProfilesCall(method string, raw json.RawMessage) (any, error) 
 }
 
 func (n *Node) changeAgyProfiles(method string, change assistantwire.AgyProfileChange) error {
-	if err := agyprofile.ValidateChange(method, change, validAgyProfileID); err != nil {
+	if err := profile.ValidateChange(method, change, validAgyProfileID); err != nil {
 		return err
 	}
 	switch method {
 	case assistantwire.AgyProfilesAddRPC:
-		return AddAgyProfile(n.home, string(change.ID), agyprofile.Label(change.DisplayName), 0)
+		return AddAgyProfile(n.home, string(change.ID), profile.Label(change.DisplayName), 0)
 	case assistantwire.AgyProfilesPatchRPC:
 		return patchAgyProfiles(n.home, change, n.drainAgyProfile)
 	case assistantwire.AgyProfilesDeleteRPC:
@@ -75,34 +75,13 @@ func (n *Node) changeAgyProfiles(method string, change assistantwire.AgyProfileC
 }
 
 func clearAgyProfileSignInAndIndex(root *os.Root, id string) error {
-	home, err := openAgyVirtualHome(root, id, false)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer home.Close()
-	data, err := openAgyProfileData(home, false)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	defer data.Close()
-	for _, name := range []string{agyProfileToken, agyUnifiedTokenFile, agyUnifiedSessionFile, "conversations", "conversation_summaries.db", "conversation_summaries.db-shm", "conversation_summaries.db-wal", "conversation_summaries.db-journal"} {
-		if err := data.RemoveAll(name); err != nil {
-			return err
-		}
-	}
-	return nil
+	return profile.ClearSignIn(root, id)
 }
 
 func patchAgyProfiles(home string, change assistantwire.AgyProfileChange, drain func(string) error) error {
 	root, err := openAgyProfileRegistry(home, change.PoolMode != "")
 	if change.PoolMode == "" && errors.Is(err, os.ErrNotExist) {
-		return agyprofile.ErrNotFound
+		return profile.ErrNotFound
 	}
 	if err != nil {
 		return err
@@ -120,7 +99,7 @@ func patchAgyProfiles(home string, change assistantwire.AgyProfileChange, drain 
 	if err != nil {
 		return err
 	}
-	return agyprofile.ApplyPatch(
+	return profile.ApplyPatch(
 		profiles, change,
 		func(p agyProfile) string { return p.ID },
 		func(p *agyProfile, name string) { p.DisplayName = name },
@@ -139,17 +118,11 @@ func (n *Node) agyProfilesView() (assistantwire.AgyProfiles, error) {
 	out := assistantwire.AgyProfiles{PoolMode: mode}
 	seen := map[string]string{}
 	dataDir, _ := n.agyDataRootForEnv(nil)
-	identity, signedIn, _ := readAgyTokenFileState(filepath.Join(dataDir, agyProfileToken))
-	isolation := "file"
-	if !signedIn {
-		if keychain, ok := strings.CutPrefix(agyKeychainStampFn(), "keychain:"); ok && keychain != "none" && keychain != "" {
-			identity, signedIn, isolation = keychain, true, "keychain"
-		}
-	}
+	identity, signedIn, isolation := agy.DefaultSignIn(filepath.Join(dataDir, agyProfileToken), nil, agyRuntimeGOOS, agy.KeychainStampFn)
 	out.Profiles = append(out.Profiles, assistantwire.AgyProfileView{
-		Launcher: "agy", Enabled: proto.BoolTrue, SignedIn: proto.BoolOf(signedIn), PoolMode: mode, IsolationMode: isolation,
+		Launcher: "agy", Enabled: proto.BoolTrue, SignedIn: signedIn, PoolMode: mode, IsolationMode: isolation,
 	})
-	if key := agyProfileBinding(identity, signedIn); key != "" {
+	if key := agyProfileBinding(identity, signedIn == proto.BoolTrue); key != "" {
 		seen[key] = "agy"
 	}
 	slices.SortFunc(profiles, func(a, b agyProfile) int {
@@ -176,14 +149,5 @@ func (n *Node) agyProfilesView() (assistantwire.AgyProfiles, error) {
 }
 
 func readAgyPoolMode(home string) assistantwire.AgyPoolMode {
-	if root, err := openAgyProfileRegistry(home, false); err == nil {
-		defer root.Close()
-		if info, err := root.Lstat(agyPoolModeFile); err == nil && info.Mode().IsRegular() && info.Size() <= 64 {
-			var mode assistantwire.AgyPoolMode
-			if data, err := root.ReadFile(agyPoolModeFile); err == nil && json.Unmarshal(data, &mode) == nil && mode.CrossAccount() {
-				return mode
-			}
-		}
-	}
-	return assistantwire.AgyPoolExplicit
+	return profile.ReadPoolMode(home)
 }

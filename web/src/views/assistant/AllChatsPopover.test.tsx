@@ -11,8 +11,8 @@ import { DEFAULT_ROW_DISPLAY, resetSidebarRowDisplay, setSidebarRowDisplayOption
 import { getState } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { DEFAULT_SIDEBAR_CONVERSATIONS } from "../sidebar-placements";
-import { SidebarConversationsPlacementContext } from "../SidebarRows";
-import { AllChatsPopover } from "./AllChatsPopover";
+import { SidebarConversationsPlacementContext } from "../shell/navigation/SidebarRows";
+import { AllChatsPopover } from "../shell/navigation/AllChatsPopover";
 import { POPOVER_POINTER_LEAVE_MS } from "./usePopoverPointerLeave";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -288,6 +288,50 @@ describe("All Persona chats beside the sidebar", () => {
     expect(clearButton()).toBeNull();
     expect(options()).toHaveLength(3);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it("lists the main chat first without a heading, lit while it is open, and leads to it (#36695)", () => {
+    const main = chat("main", "Persona", { last_text: "Dinner is booked", updated_at: "2026-11-01T10:00:00Z" });
+    const onClose = draw(true, vi.fn(), [chat("a", "Project notes")], { main, activeKey: "persona" });
+    const titles = () => options().map((r) => r.querySelector(".truncate")?.textContent);
+    expect(titles()).toEqual([t("sidebar.main_chat"), "Project notes"]);
+    const first = options()[0] as HTMLAnchorElement;
+    expect(first.getAttribute("aria-current")).toBe("page");
+    // ⌘-click opens the main chat, not the Start page `/` opens in a new tab
+    expect(first.getAttribute("href")).toBe("/persona");
+    expect(first.closest('[role="group"]')?.getAttribute("aria-label")).toBe(t("sidebar.main_chat"));
+    expect(first.closest('[role="group"]')?.children).toHaveLength(1);
+
+    // found by its name and its last message, gone when neither matches
+    search(t("sidebar.main_chat"));
+    expect(titles()).toEqual([t("sidebar.main_chat")]);
+    search("dinner");
+    expect(titles()).toEqual([t("sidebar.main_chat")]);
+    search("project");
+    expect(titles()).toEqual(["Project notes"]);
+
+    search("");
+    history.replaceState(null, "", "/history");
+    act(() => { input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+    expect(location.pathname).toBe("/");
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("filters the main chat by origin as the full page does (#36695)", () => {
+    draw(true, vi.fn(), [chat("a", "Morning briefing", { origin: "task" })], { main: chat("main", "Persona", { origin: "user" }), originFilters: true });
+    const press = (label: string) => act(() => [...panel()!.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!.click());
+    press(t("assistant-conversations.origin_task"));
+    expect(options()).toHaveLength(1);
+    expect(options()[0]!.textContent).toContain("Morning briefing");
+  });
+
+  it("leaves the main chat out of Directions only (#36695)", () => {
+    getState().assistant = { main: "main", leaders: ["lead"], conversation_pins_supported: true, conversation_pins_orthogonal: true } as never;
+    draw(true, vi.fn(), [chat("lead", "Garden"), chat("a", "Project notes")], { main: chat("main", "Persona") });
+    expect(options()).toHaveLength(3);
+    act(() => panel()!.querySelector<HTMLElement>("[data-all-chats-directions-filter]")!.closest("button")!.click());
+    expect(options()).toHaveLength(1);
+    expect(options()[0]!.textContent).toContain("Garden");
   });
 
   it("goes at once where exits do not play", () => {

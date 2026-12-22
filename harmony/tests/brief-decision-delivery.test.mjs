@@ -107,10 +107,12 @@ async function scenario(response = [202, recorded]) {
   };
   const calls = httpFixture(async c => {
     const {url, method} = c;
-    if (method === 'POST' && url.pathname === `/api/v1/todos/${task}/accept`) return state.reply;
+    // The real Hub dual-registers the same handler at /tasks and /todos (#34278).
+    if (method === 'POST' && (url.pathname === `/api/v1/todos/${task}/accept` || url.pathname === `/api/v1/tasks/${task}/accept`)) return state.reply;
+    if (method === 'POST' && (url.pathname.endsWith('/asks/' + 'ask-1' + '/answer') || url.pathname.includes('/asks/'))) return state.askReply ?? [200, recorded];
     if (method !== 'GET') throw Error('unexpected write: ' + method + ' ' + url.pathname);
     if (url.pathname === '/api/v1/todos') return [200, {todos: state.todos}];
-    if (url.pathname === `/api/v1/todos/${task}`) return [200, {todo: state.foreignTodo}];
+    if (url.pathname === `/api/v1/todos/${task}` || url.pathname === `/api/v1/tasks/${task}`) return [200, {todo: state.foreignTodo}];
     if (url.pathname.endsWith('/feed')) {
       const key = `${c.headers['X-Persona-Manager']} ${url.pathname}`;
       return [200, {items: state.feeds ? state.feeds.get(key) ?? [] : state.feed}];
@@ -236,7 +238,7 @@ test('a foreign-owned decision uses its own manager for the write and authoritat
   await s.act(); assert.equal(s.outcome(), 'recorded_pending');
   s.state.foreignTodo = {...todo, ask: blockedAsk}; await s.feed.refresh();
   assert.equal(s.outcome(), 'recorded_blocked');
-  const post = s.posts()[0], reads = s.calls.filter(c => c.method === 'GET' && c.url.pathname === `/api/v1/todos/${task}`);
+  const post = s.posts()[0], reads = s.calls.filter(c => c.method === 'GET' && (c.url.pathname === `/api/v1/todos/${task}` || c.url.pathname === `/api/v1/tasks/${task}`));
   assert.ok(reads.length > 0);
   for (const call of [post, ...reads]) {
     assert.equal(call.headers['X-Persona-Manager'], 'other'); assert.equal(call.url.searchParams.get('manager'), 'other');
