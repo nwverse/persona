@@ -222,6 +222,37 @@ func TestCalendarDeviceReplacementKeepsBothRequestedSets(t *testing.T) {
 			}
 		})
 	}
+	t.Run("expired meeting page with a poll in flight", func(t *testing.T) {
+		w, auth := newTwoCodeWorld(t)
+		w.ua.openedScopes = calendarAskSets[1]
+		polling, told := make(chan struct{}), make(chan struct{}, 1)
+		auth.holdFirstPoll = func(ctx context.Context) {
+			close(polling)
+			<-ctx.Done()
+		}
+		if _, err := w.svc.AskOwner(t.Context(), "ou_owner", [][]string{{MeetingScope}}, func() { told <- struct{}{} }); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-polling:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the meeting's page was not polled")
+		}
+		w.advance(6 * time.Minute) // The page expired, but its poll is still in flight.
+		if _, err := w.svc.AskOwner(t.Context(), "ou_owner", calendarAskSets, nil); err != nil {
+			t.Fatal(err)
+		}
+		want := append(slices.Clone(calendarAskSets[1]), scopeOffline, MeetingScope)
+		if got := auth.asked("device_2"); !slices.Equal(got, want) {
+			t.Fatalf("replacement asks for %v, want %v", got, want)
+		}
+		auth.complete("device_2")
+		select {
+		case <-told:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the meeting's waiter was not told by the replacement")
+		}
+	})
 }
 
 func TestMeetingGrantCompletesDuringCalendarScopeRead(t *testing.T) {
@@ -385,6 +416,8 @@ type twoCodeAuth struct {
 	polls  map[string]int
 	// holdFirst, when set, holds the first DeviceBegin's answer until it is closed.
 	holdFirst chan struct{}
+	// holdFirstPoll, when set, can block a poll of the first page.
+	holdFirstPoll func(context.Context)
 }
 
 type heldScopeListAuth struct {
@@ -423,7 +456,10 @@ func (a *twoCodeAuth) begunCount() int {
 	return a.begun
 }
 
-func (a *twoCodeAuth) DevicePoll(_ context.Context, _ larksyncwire.App, code string) (larksyncwire.DevicePoll, error) {
+func (a *twoCodeAuth) DevicePoll(ctx context.Context, _ larksyncwire.App, code string) (larksyncwire.DevicePoll, error) {
+	if code == "device_1" && a.holdFirstPoll != nil {
+		a.holdFirstPoll(ctx)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.polls[code]++

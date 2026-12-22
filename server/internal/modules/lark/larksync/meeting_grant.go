@@ -308,14 +308,15 @@ func (s *Service) planOwnerGrant(ctx context.Context, st *syncState, app larksyn
 	if b := st.ownerBinding(ownerOpenID); b != nil && b.authorized() {
 		plan.granted = b.GrantedScopes
 	}
+	s.ownerMu.Lock()
+	if a := s.ownerAsk; a != nil && a.owner == ownerOpenID {
+		plan.pending = slices.Clone(a.scopes)
+	}
+	s.ownerMu.Unlock()
 	if len(sets) == 1 {
-		s.ownerMu.Lock()
-		if a := s.ownerAsk; a != nil && a.owner == ownerOpenID {
-			plan.pending = slices.Clone(a.scopes)
-		}
-		s.ownerMu.Unlock()
 		return plan
 	}
+	// Calendar asks also preserve pending scopes across a restart.
 	now := s.clock()
 	for _, p := range asks {
 		if p != nil && p.AuthOwner == ownerOpenID && now.Before(p.AuthExpiresAt) {
