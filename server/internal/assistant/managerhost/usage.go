@@ -2,6 +2,7 @@ package managerhost
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"sync"
@@ -257,5 +258,17 @@ func (m *UsageMembership) Lookup(canonical func(string) string, root conversatio
 			return unassigned(isPersona)
 		}
 		return devicewire.UsageOwner{DirectionID: wireids.ConversationID(owner), Role: devicewire.UsageWorker}
+	}
+}
+
+// DeferredUsageOwners reads the service slot when invoked, not while the manager
+// is being assembled. Calls before initialization return an error so ingestion
+// preserves its last confirmed attribution checkpoint until the service is ready.
+func DeferredUsageOwners[T any](service **T, lookup func(*T, context.Context, map[string][]string) (devices.UsageOwnerLookup, error)) func(context.Context, map[string][]string) (devices.UsageOwnerLookup, error) {
+	return func(ctx context.Context, sessions map[string][]string) (devices.UsageOwnerLookup, error) {
+		if service == nil || *service == nil {
+			return nil, errors.New("usage owner service is not initialized")
+		}
+		return lookup(*service, ctx, sessions)
 	}
 }
