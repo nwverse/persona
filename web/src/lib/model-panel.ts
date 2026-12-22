@@ -157,6 +157,8 @@ export interface PanelState {
   busy?: string;
   /** A warning line on top of the list (a pending switch's consequence). */
   note?: string;
+  /** A plain line on top of the list that stops no pick (a model waiting for the turn to end, #38181). */
+  hint?: string;
   /** The choice is for an Agent that hasn't started yet (New Agent): no Recommended group, as Cindy's new task has none;
    *  the model picked stays in its provider's group. */
   starting?: boolean;

@@ -405,7 +405,8 @@ describe("a model picked while the Agent works (capabilities.model_queue, #38181
   it("draws the pick that waits with its words, or that it failed", () => {
     const { state } = sessionPanel(working({ pending_model: { model: "haiku", effort: "low" } }), launchers, listOf);
     expect(state.pending).toMatchObject({ provider: "claude", model: "haiku", effort: "low" });
-    expect(state.note).toBe(t("chat-modelpanel.queued_note"));
+    expect(state.hint).toBe(t("chat-modelpanel.queued_note"));
+    expect(state.note).toBeUndefined();
     const failed = sessionPanel(working({ pending_model: { model: "haiku", error: "refused" } }), launchers, listOf).state;
     expect(failed.pending).toBeFalsy();
     expect(failed.note).toBe(t("chat-modelpanel.queued_failed", { model: modelLabel("haiku"), current: modelLabel("claude-opus-5-5") }));

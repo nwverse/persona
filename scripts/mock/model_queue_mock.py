@@ -19,10 +19,12 @@ HELP = (
     "turn (capabilities.model_queue, pending_model; =pending starts with a pick waiting, =failed with one failed) (#38181)",
     "GET /mock/model-queue-rest  that Agent's turn is over: the waiting pick applies and it rests",
 )
+# each effort variant is a row of its own, listing its model's levels weakest first, as the node lists them
+LEVELS = ["low", "high", "xhigh"]
 CATALOG = {"agent": "agy", "models": [
-    {"id": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)", "default_effort": "low"},
-    {"id": RUNNING, "name": "Gemini 4 Neon (High)", "default_effort": "high", "default": True},
-    {"id": WAITING, "name": "Gemini 4 Neon (XHigh)", "default_effort": "xhigh"},
+    {"id": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)", "efforts": LEVELS, "default_effort": "low"},
+    {"id": RUNNING, "name": "Gemini 4 Neon (High)", "efforts": LEVELS, "default_effort": "high", "default": True},
+    {"id": WAITING, "name": "Gemini 4 Neon (XHigh)", "efforts": LEVELS, "default_effort": "xhigh"},
     {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5"},
 ]}
 

@@ -173,9 +173,8 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
   if (queued && !ps?.launcher) {
     // a model picked while it works (#38181): drawn as the pick that waits, its words on top; a failed one only says so
     if (!queued.error) state.pending = cleanSetup({ provider: own, model: queued.model, effort: queued.effort });
-    state.note = queued.error
-      ? t("chat-modelpanel.queued_failed", { model: modelLabel(queued.model), current: modelLabel(shownModel ?? "") })
-      : t("chat-modelpanel.queued_note");
+    if (queued.error) state.note = t("chat-modelpanel.queued_failed", { model: modelLabel(queued.model), current: modelLabel(shownModel ?? "") });
+    else state.hint = t("chat-modelpanel.queued_note");
   } else if (ps?.launcher && ps.launcher !== own) {
     state.pending = cleanSetup({ provider: ps.launcher, model: ps.model || defaultModel(listOf(ps.launcher).list?.models ?? [])?.id || "", effort: ps.effort });
     // to the other engine: Cindy's warning, only while such a switch waits (model-selector-unified.md 1.6)
