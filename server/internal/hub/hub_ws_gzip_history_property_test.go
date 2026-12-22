@@ -186,6 +186,9 @@ func TestHubWSHistoryMeter(t *testing.T) {
 		if k.identity != trafficIdentity(c.device) || row.maxBytes > row.bytes || row.count == 0 {
 			t.Fatalf("invalid bucket %+v: %+v", k, row)
 		}
+		if k.event != "websocket_frame" { // the socket's compression row (startSocketTraffic) is no frame
+			continue
+		}
 		i := 0
 		if k.action == "written" {
 			i = 1
