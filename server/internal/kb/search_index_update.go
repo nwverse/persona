@@ -240,7 +240,10 @@ func (u *indexUpdate) run(ctx context.Context) error {
 			u.ix.purge.Store(true)
 		}
 	}()
-	ents := u.e.indexFiles()
+	ents, err := u.indexFiles(ctx)
+	if err != nil {
+		return err
+	}
 	todo, stats, err := u.look(ctx, ents)
 	if err != nil {
 		return err
@@ -340,18 +343,62 @@ func (u *indexUpdate) unchanged(st *indexState) bool {
 }
 
 // indexFiles are the files the index holds, in the order searches read them: profile files, then message days
-// newest first.
+// newest first. Tests and other standalone callers use the background form.
 func (e *Engine) indexFiles() []*dirEnt {
-	w := e.files()
-	out := make([]*dirEnt, 0, len(w.files)+len(w.days))
-	for _, l := range [][]*dirEnt{w.files, w.days} {
-		for _, d := range l {
-			if indexedFile(d) {
-				out = append(out, d)
+	u := &indexUpdate{e: e}
+	ents, _ := u.indexFiles(context.Background())
+	return ents
+}
+
+// indexFiles is the context-aware form used by an update. It deliberately walks the directories itself instead of
+// taking findCache.walkMu: a first build or periodic rescan must not hold the lock that a foreground kb_search needs
+// for its own directory probe. Every 256 entries it checks the context and, in the manager, the background pressure
+// gate. The returned order is the legacy walk's: profile files followed by message days.
+func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
+	var files, days []*dirEnt
+	root := u.e.Store.Dir
+	rootPrefix := root + string(filepath.Separator)
+	seen := 0
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return fs.SkipAll
+			}
+			return nil // an unreadable directory is skipped as the cached walk skipped it
+		}
+		if path == root {
+			return nil
+		}
+		rel := filepath.ToSlash(strings.TrimPrefix(path, rootPrefix))
+		if d.IsDir() {
+			name := d.Name()
+			if name == "attachments" || strings.HasPrefix(name, ".") || rel == "history" || rel == selectDir || rel == "cursors" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		seen++
+		if seen%256 == 0 {
+			if err := u.yield(ctx); err != nil {
+				return err
 			}
 		}
+		ent := newDirEnt(rel, d.Name(), false)
+		switch {
+		case ent.file && indexedFile(&ent):
+			files = append(files, &ent)
+		case ent.day && indexedFile(&ent):
+			days = append(days, &ent)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return out
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return append(files, days...), nil
 }
 
 // look stats every file and tells which the index must read (their indices in ents), noting which entries are

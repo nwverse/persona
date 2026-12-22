@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -152,7 +153,7 @@ func (s *tieredScan) hitRecency(rel string, st fileStat, raw string) time.Time {
 		}
 		var data []byte
 		if s.recording != nil {
-			data = s.recording(id)["meta.json"]
+			data = s.recording.get(id)["meta.json"]
 		}
 		if r := dateOnlyRecording(data); r != nil {
 			return s.calendarRank(r.DateOnly())
@@ -205,7 +206,7 @@ type tieredScan struct {
 	skipPath         func(string) bool
 	skips            []func(string) bool
 	folded           func(string) bool
-	recording        recordingSearchSource
+	recording        *recordingSearchCache
 	coverage         *searchCoverage
 	alias            *aliasQuery
 	now              time.Time
@@ -300,12 +301,18 @@ func (e *Engine) collectTieredWithAlias(ctx context.Context, ws []string, filter
 	s.scanEnts(derived, false, capacity)
 	if kindFilter == "" && !s.stopped() {
 		for _, dir := range extraDirs {
+			if s.stopped() {
+				break
+			}
 			_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-				if err != nil {
-					return nil
+				if extraDirWalkHook != nil {
+					extraDirWalkHook(p)
 				}
 				if s.stopped() {
-					return filepath.SkipDir
+					return fs.SkipAll
+				}
+				if err != nil {
+					return nil
 				}
 				if d.IsDir() && p != dir && strings.HasPrefix(d.Name(), ".") {
 					return filepath.SkipDir

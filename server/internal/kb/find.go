@@ -237,6 +237,17 @@ func isUntitledDocStubContent(rel, raw string) bool {
 
 // Find searches every entry and returns at most limit, ranked; none when limit <= 0.
 func (e *Engine) Find(query string, limit int) []Result {
+	return e.FindContext(context.Background(), query, limit)
+}
+
+// FindContext is Find with foreground admission and cancellation. A context that ends while queued for a scan slot
+// or for the directory-walk lock returns no result; cancellation during the file scan stops at the next boundary.
+func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Result {
+	release, err := e.beginSearch(ctx)
+	if err != nil {
+		return nil
+	}
+	defer release()
 	match := matcher(query)
 	if match == nil || limit <= 0 {
 		return nil
@@ -263,8 +274,12 @@ func (e *Engine) Find(query string, limit int) []Result {
 	// (search_index.go) rules out the files that cannot hold every word, as long as they are as it read them; the
 	// others are read, through findCache (the app searches as the user types, so a file unchanged since the last
 	// search is not read again). Without an index, or for the files it does not have, that is every file.
-	all := e.files().all
-	filter := e.searchFilter(ws)
+	walk := e.filesContext(ctx)
+	if walk == nil || ctx.Err() != nil {
+		return nil
+	}
+	all := walk.all
+	filter := e.searchFilterContext(ctx, ws)
 	gen := e.find.begin()
 	const (
 		findSkip = iota // not a file of an entry, gone, or ruled out by the index
@@ -282,6 +297,9 @@ func (e *Engine) Find(query string, limit int) []Result {
 	// unread: a file that is there was not read, so its cached text was not seen by this search.
 	var unread atomic.Bool
 	each(len(all), workers, func(i int) {
+		if ctx.Err() != nil {
+			return
+		}
 		f := all[i]
 		if f.kind() == "" { // a file Matches does not read (shown)
 			return
@@ -309,6 +327,9 @@ func (e *Engine) Find(query string, limit int) []Result {
 		}
 		state[i] = findRead
 	})
+	if ctx.Err() != nil {
+		return nil
+	}
 	// The entries the lists show depend only on the JSON files (meta.json, docs/<id>.json): kept while none changed.
 	var metas []fileStat
 	for i, f := range all {
@@ -323,7 +344,7 @@ func (e *Engine) Find(query string, limit int) []Result {
 				known[k+"/"+en.ID] = en
 			}
 		}
-		for id, r := range e.Store.recordingSearchMetas() {
+		for id, r := range recording.metas() {
 			known[KindRecording+"/"+id] = recordingEntry(r)
 		}
 		return known
@@ -479,8 +500,16 @@ func (e *Engine) Find(query string, limit int) []Result {
 // files lists the profile files (summaries, metadata, timelines) and the message days, newest day first. What it
 // returns is shared with findCache: callers only read it.
 func (e *Engine) files() *dirWalk {
+	return e.filesContext(context.Background())
+}
+
+// filesContext is files with a cancellable wait for the shared directory-walk lock. A canceled caller gets nil and
+// does not queue behind a background index enumeration or another search.
+func (e *Engine) filesContext(ctx context.Context) *dirWalk {
 	c := &e.find
-	c.walkMu.Lock()
+	if !lockMutexContext(ctx, &c.walkMu) {
+		return nil
+	}
 	defer c.walkMu.Unlock()
 	return e.walkLocked()
 }

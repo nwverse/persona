@@ -106,10 +106,6 @@ func (c *Component) RPCRequest(ctx context.Context, method string, raw json.RawM
 	if !assistantwire.IsModuleMethod(method) {
 		return nil, false, nil
 	}
-	switch method { // foreground reads, not provider checkpoints or extension writes
-	case assistantwire.MethodKBList, assistantwire.MethodKBRecent, assistantwire.MethodKBGet, assistantwire.MethodKBDay:
-		c.kbPressure.noteInteraction(time.Now())
-	}
 	switch method {
 	case assistantwire.MethodKBProviderCheckpoint:
 		return handleKBRPC(ctx, assistantwire.KBProviderCheckpointMethod, method, raw, c.kbProviderCheckpointRPC)
@@ -199,6 +195,7 @@ func (c *Component) kbBarePutDoc(context.Context, json.RawMessage) (*kbwire.DocW
 
 func (c *Component) kbListRPC(ctx context.Context, list assistantwire.KBListParams) (*assistantwire.KBListResult, error) {
 	const method = assistantwire.MethodKBList
+	c.kbPressure.noteInteraction(time.Now())
 	if !kbwire.ValidBodyFilter(list.BodyState) {
 		return nil, kbInvalidParams(method, "invalid body_state filter")
 	}
@@ -326,6 +323,7 @@ func (c *Component) kbBodylessItemsRPC(ctx context.Context, p assistantwire.KBBo
 
 func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRecentParams) (*assistantwire.KBRecentResult, error) {
 	const method = assistantwire.MethodKBRecent
+	s.kbPressure.noteInteraction(time.Now())
 	since, err := time.Parse(time.RFC3339, recent.Since)
 	if err != nil {
 		return nil, kbInvalidParams(method, "since must be an RFC 3339 time")
@@ -380,6 +378,7 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 
 func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams) (*assistantwire.KBGetResult, error) {
 	const method = assistantwire.MethodKBGet
+	c.kbPressure.noteInteraction(time.Now())
 	if problem := get.Validate(); problem != "" {
 		return nil, kbInvalidParams(method, problem)
 	}
@@ -403,6 +402,7 @@ func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams)
 
 func (c *Component) kbDayRPC(ctx context.Context, day assistantwire.KBDayParams, sentOrigin bool) (*assistantwire.KBDayResult, error) {
 	const method = assistantwire.MethodKBDay
+	c.kbPressure.noteInteraction(time.Now())
 	if strings.TrimSpace(day.ID.String()) == "" {
 		return nil, kbInvalidParams(method, "id is required")
 	}

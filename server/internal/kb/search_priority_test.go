@@ -188,7 +188,7 @@ func TestRecordingSearchViewCancellationWhileWriteLocked(t *testing.T) {
 	source := s.recordingSearchSourceContext(ctx)
 	done := make(chan struct{})
 	go func() {
-		_ = source("r1") // the lazy load waits for the write lock, not source construction
+		_ = source.get("r1") // the lazy load waits for the write lock, not source construction
 		close(done)
 	}()
 	select {

@@ -3,6 +3,7 @@ package kb
 import (
 	"cmp"
 	"context"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -527,6 +528,9 @@ func (e *Engine) SearchFiltered(query string, messages bool, limit int, skipPath
 	return hits
 }
 
+// extraDirWalkHook, when set by a test, observes each external-directory walk entry before cancellation is checked.
+var extraDirWalkHook func(path string)
+
 // SearchFilteredContext is SearchFiltered with foreground admission and cancellation. A canceled scan returns the
 // hits gathered before the next file boundary and no error; only a context that ends while waiting for a scan slot
 // returns ctx.Err before any file was read.
@@ -557,7 +561,13 @@ func (e *Engine) SearchFilteredContext(ctx context.Context, query string, messag
 			continue
 		}
 		_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-			if err != nil || s.stopped() {
+			if extraDirWalkHook != nil {
+				extraDirWalkHook(p)
+			}
+			if s.stopped() {
+				return fs.SkipAll
+			}
+			if err != nil {
 				return nil
 			}
 			if d.IsDir() && p != dir && strings.HasPrefix(d.Name(), ".") {
@@ -637,16 +647,25 @@ func (e *Engine) SearchRanked(query string, messages bool, limit int, skip ...fu
 // SearchKindFiltered is SearchKind with an optional path predicate; files for which skipPath returns true are skipped
 // before being read and never consume limit.
 func (e *Engine) SearchKindFiltered(query, kind string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) []Hit {
+	hits, _ := e.SearchKindFilteredContext(context.Background(), query, kind, messages, limit, skipPath, skip...)
+	return hits
+}
+
+// SearchKindFilteredContext is SearchKindFiltered with foreground admission and cancellation.
+func (e *Engine) SearchKindFilteredContext(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) ([]Hit, error) {
 	switch kind {
 	case KindProject, KindChat, KindPerson, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic:
 	default:
-		return nil
+		return nil, nil
 	}
-	release, _ := e.beginSearch(context.Background())
+	release, err := e.beginSearch(ctx)
+	if err != nil {
+		return nil, err
+	}
 	defer release()
-	s := e.newSearcher(query, limit, kind == KindRecording)
+	s := e.newSearcherContext(ctx, query, limit, kind == KindRecording)
 	if s == nil {
-		return nil
+		return nil, nil
 	}
 	s.skip = skip
 	s.skipPath = skipPath
@@ -666,7 +685,10 @@ func (e *Engine) SearchKindFiltered(query, kind string, messages bool, limit int
 		}
 		rank[SafeID(en.ID)] = r
 	}
-	o := e.searchFiles()
+	o := e.searchFilesContext(ctx)
+	if o == nil || ctx.Err() != nil {
+		return nil, nil
+	}
 	type ranked struct {
 		d    *dirEnt
 		rank int
@@ -693,11 +715,11 @@ func (e *Engine) SearchKindFiltered(query, kind string, messages bool, limit int
 		inOrder[i] = f.d
 	}
 	s.scanAll(inOrder)
-	if messages && kind == KindChat {
+	if messages && kind == KindChat && !s.stopped() {
 		// Every day is a chat's: o.days are the files under a messages/ directory, which only chats have.
 		s.scanAll(o.days, func(d *dirEnt) bool { return strings.HasPrefix(d.rel, kind+"/") })
 	}
-	return s.hits
+	return s.hits, nil
 }
 
 // SearchKind is Search within one kind of entry (projects, chats, people, docs, meetings, events, recordings): the
@@ -715,7 +737,7 @@ type searcher struct {
 	match     func(string) bool
 	ws        []string
 	gen       uint64
-	recording recordingSearchSource
+	recording *recordingSearchCache
 	limit     int
 	hits      []Hit
 	skip      []func(line string) bool // lines never to give (Search's skip)

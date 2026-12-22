@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -155,6 +157,39 @@ func countRunning(k *kbLanes) int {
 		}
 	}
 	return n
+}
+
+func TestKBIndexLaneDefersWithoutFailureBackoff(t *testing.T) {
+	s := newKBService(t, newFakeHub())
+	e := kbEng(t, s)
+	r := &kbIndexRuns{failed: 3, wait: kbIndexRetry, last: time.Now()}
+	last := r.last
+	e.Store.SearchIndexPurge() // wanted: without the gate this would start at once
+	s.kbPressure.noteInteraction(time.Now())
+	if s.kbIndexLane(context.Background(), e, r) {
+		t.Fatal("a wanted index run started during recent foreground activity")
+	}
+	if r.failed != 3 || r.wait != kbIndexRetry || !r.last.Equal(last) {
+		t.Fatalf("deferred run changed failure bookkeeping: %+v", r)
+	}
+}
+
+func TestRegisteredKBReadMarksForegroundActivity(t *testing.T) {
+	f := newFakeHub()
+	c, reg := kernelComponent(t, f)
+	_, ok, err := reg.Answer(context.Background(), assistantwire.MethodKBList, json.RawMessage(`{"kind":"people"}`))
+	if !ok {
+		t.Fatal("the registered kb.list handler did not answer")
+	}
+	if err != nil {
+		t.Fatalf("kb.list: %v", err)
+	}
+	c.kbPressure.mu.Lock()
+	at := c.kbPressure.lastForeground
+	c.kbPressure.mu.Unlock()
+	if at.IsZero() {
+		t.Fatal("the production kb.list handler did not record foreground activity")
+	}
 }
 
 func TestKBOpenLockWaitHonorsCancellation(t *testing.T) {

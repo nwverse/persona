@@ -171,15 +171,14 @@ func (s *Store) recordingSearchViewContext(ctx context.Context) map[string]map[s
 // recordingSearchSourceContext is the lazy form of recordingSearchViewContext: the search asks for a recording only
 // when it reaches one of that recording's files. Repeated asks in one search share the read. A canceled wait returns
 // no accepted text for that recording; the search checks its context and stops rather than treating it as absent.
-func (s *Store) recordingSearchSourceContext(ctx context.Context) recordingSearchSource {
+func (s *Store) recordingSearchSourceContext(ctx context.Context) *recordingSearchCache {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if s.recordingReadWait != nil {
 		s.recordingReadWait()
 	}
-	c := &recordingSearchCache{store: s, ctx: ctx, loaded: map[string]map[string][]byte{}, loading: map[string]*recordingLoad{}}
-	return c.get
+	return &recordingSearchCache{store: s, ctx: ctx, loaded: map[string]map[string][]byte{}, loading: map[string]*recordingLoad{}}
 }
 
 type recordingSearchCache struct {
@@ -302,20 +301,17 @@ func (s *Store) acceptedRecordingFile(id, name string, groupUndo *kbdocCommitUnd
 	return raw, true
 }
 
-// recordingSearchMetas freezes every recording's metadata for Find's entry list. Unlike the full text snapshot this
-// reads only meta.json, one recording at a time; the transcripts stay lazy until a search reaches them.
-func (s *Store) recordingSearchMetas() map[string]*Recording {
+// metas freezes every recording's metadata for Find's entry list through the same cache the hit reads use. An
+// unloaded recording is frozen whole by get, so its entry, matched text and hit metadata cannot come from different
+// accepted revisions; later gets reuse exactly that snapshot.
+func (c *recordingSearchCache) metas() map[string]*Recording {
 	out := map[string]*Recording{}
-	for _, id := range s.IDs(KindRecording) {
-		s.recFilesMu.RLock()
-		groupUndo, undo, ok := s.recordingSearchOverlays(id)
-		var raw []byte
-		var valid bool
-		if ok {
-			raw, valid = s.acceptedRecordingFile(id, "meta.json", groupUndo, undo)
+	for _, id := range c.store.IDs(KindRecording) {
+		if c.ctx.Err() != nil {
+			break
 		}
-		s.recFilesMu.RUnlock()
-		if !valid {
+		raw := c.get(id)["meta.json"]
+		if raw == nil {
 			continue
 		}
 		var r Recording

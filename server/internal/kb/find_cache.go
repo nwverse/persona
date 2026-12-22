@@ -181,18 +181,14 @@ func (c *findCache) begin() uint64 {
 
 // Recording text bypasses the disk cache: a journal may mask a newer physical
 // file without changing that file's stat. Other archive files keep their cache.
-// recordingSearchSource returns one recording's accepted revision on demand. It is lazy in a search so a query
-// that never reaches the recordings does not read every transcript first.
-type recordingSearchSource func(id string) map[string][]byte
-
-func (e *Engine) searchText(p string, gen uint64, recording recordingSearchSource) (*findText, fileStat, bool) {
+func (e *Engine) searchText(p string, gen uint64, recording *recordingSearchCache) (*findText, fileStat, bool) {
 	rel, err := filepath.Rel(e.Store.Dir, p)
 	if err == nil {
 		parts := strings.Split(filepath.ToSlash(rel), "/")
 		if len(parts) == 3 && parts[0] == KindRecording && (parts[2] == "meta.json" || parts[2] == "transcript.md") {
 			var accepted map[string][]byte
 			if recording != nil {
-				accepted = recording(parts[1])
+				accepted = recording.get(parts[1])
 			}
 			raw := e.Store.recordingSearchText(accepted, parts[2])
 			if raw == nil {
