@@ -9,8 +9,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 )
 
 // ClaudeSetting is one Claude Code /config option the app may change. Only these keys are read or written;

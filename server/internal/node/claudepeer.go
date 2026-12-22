@@ -5,8 +5,8 @@ import (
 	"context"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/peer"
 )
 
 // The Claude Code peer-inbox wire, socket dial and transcript confirmation
