@@ -134,8 +134,8 @@ func (s *Service) ownerConversationTools(ctx context.Context, machine, session s
 		names = append(names, hometerm.ToolName)
 	}
 	start, starting, _ := s.startingToolCatalog(ctx, machine, session)
-	if _, ok := s.ext.(exttools.TaskOfferReader); ok && (s.extensionDiscoveryCaller(ctx, machine, session) ||
-		starting && start.Owner && start.Space == "" && s.extensionDiscoveryScope(ctx, machine, session)) {
+	if _, ok := s.ext.(exttools.TaskOfferReader); ok && (!starting || start.Space == "") &&
+		(s.extensionDiscoveryCaller(ctx, machine, session) || starting && start.Owner && s.extensionDiscoveryScope(ctx, machine, session)) {
 		names = append(names, exttools.DiscoverTool)
 	}
 	return localizedMCPTools(toolsNamed(names), s.toolLanguage(ctx))
@@ -261,8 +261,7 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			if tool, ok := s.sessionReviews.scoped.AssistantTool(ctx); ok && s.agentCallerSpace(ctx, machine, session) == "" {
 				tools = append(tools, tool)
 			}
-			start, _, _ := s.startingToolCatalog(ctx, machine, session)
-			tools = append(tools, s.spaceTools(ctx, machine, session, start.Space)...)
+			tools = append(tools, s.spaceTools(ctx, machine, session)...) // space_state_update (track_space_md.go)
 		}
 		if !assistant {
 			if s.agentKnowledgeAllowed(ctx, machine, session) {

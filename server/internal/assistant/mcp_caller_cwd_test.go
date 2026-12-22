@@ -197,11 +197,11 @@ func TestSpaceToolsDiscoveryKeepsListAndCursorOnSameSnapshot(t *testing.T) {
 	listing := s.mcpDiscoveryContext(ctx, "server", "new", true)
 	before := guardDiscoveryCursorForTest(s, listing, "server", "new", true, "cursor")
 	devices.setSessions("server", []proto.Session{{SessionID: "new", Cwd: "/home/u/.persona/tracks/qa-plain", Assistant: true}})
-	if s.agentCallerSpace(listing, "server", "new") != SpaceHealth || len(s.spaceTools(listing, "server", "new", "")) != 0 || guardDiscoveryCursorForTest(s, listing, "server", "new", true, "cursor") != before {
+	if s.agentCallerSpace(listing, "server", "new") != SpaceHealth || len(s.spaceTools(listing, "server", "new")) != 0 || guardDiscoveryCursorForTest(s, listing, "server", "new", true, "cursor") != before {
 		t.Fatal("a row arriving during discovery changed the list or its cursor")
 	}
 	fresh := s.mcpDiscoveryContext(ctx, "server", "new", true)
-	if s.agentCallerSpace(fresh, "server", "new") != "qa-plain" || len(s.spaceTools(fresh, "server", "new", "")) == 0 || guardDiscoveryCursorForTest(s, fresh, "server", "new", true, "cursor") == before {
+	if s.agentCallerSpace(fresh, "server", "new") != "qa-plain" || len(s.spaceTools(fresh, "server", "new")) == 0 || guardDiscoveryCursorForTest(s, fresh, "server", "new", true, "cursor") == before {
 		t.Fatal("the next discovery did not use the authoritative row")
 	}
 }

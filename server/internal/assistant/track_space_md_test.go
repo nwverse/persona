@@ -177,11 +177,11 @@ func TestIsolatedSpaceTrust(t *testing.T) {
 func TestSpaceToolsTrust(t *testing.T) {
 	s, _, _ := spaceMDService(t)
 	ctx, id := t.Context(), "plain-00-0000"
-	if toolListed(s.spaceTools(ctx, "node-b", id, ""), spaceStateTool) {
+	if toolListed(s.spaceTools(ctx, "node-b", id), spaceStateTool) {
 		t.Fatal("untrusted session")
 	}
 	s.originSet(ctx, "node-b", id, OriginUser, "", "")
-	if !toolListed(s.spaceTools(ctx, "node-b", id, ""), spaceStateTool) {
+	if !toolListed(s.spaceTools(ctx, "node-b", id), spaceStateTool) {
 		t.Fatal("trusted session")
 	}
 }

@@ -134,7 +134,7 @@ func (s *Service) ToolsFor(ctx context.Context, machine, session string) []proto
 	if err != nil && guarded == nil {
 		return []proto.Tool{}
 	}
-	return visibility.Filter(append(guarded, s.spaceTools(ctx, machine, session, "")...), compat.MCPToolIdentity)
+	return visibility.Filter(append(guarded, s.spaceTools(ctx, machine, session)...), compat.MCPToolIdentity)
 }
 
 // guardDecisionCapture keeps one effective decision shared by filtering and the revision returned for that list.

@@ -313,10 +313,7 @@ func (p briefLaterPort) Rows(ctx context.Context, lang, web string, now time.Tim
 
 // ---- Scoped reviews ----
 
-type secondOpinionHost struct {
-	s             *Service
-	startingSpace string // only supplied when listing a matched start's space tools
-}
+type secondOpinionHost struct{ s *Service }
 
 func (h secondOpinionHost) ReviewSettings() secondopinionadapt.Settings { return h.s.store() }
 func (h secondOpinionHost) ResolveReviewPlan(ctx context.Context) (assistantwire.ModelBinding, ai.Config, string, error) {
@@ -334,14 +331,10 @@ func (h secondOpinionHost) SpaceReviewOn(ctx context.Context) bool {
 	return settings.BoolOn(h.s.settings(ctx).SpaceLocalReview)
 }
 func (h secondOpinionHost) IsolatedSpace(ctx context.Context, machine, session string) bool {
-	space, ok := h.startingSpace, true
-	if space == "" {
-		space, ok = h.s.selfSpace(ctx, session)
-	}
+	space, ok := h.s.selfSpace(ctx, session)
 	_, guest, err := h.s.guestOf(ctx, machine, session)
 	p := h.s.trackPolicy(ctx, space)
-	return ok && space != "" && err == nil && !guest && p.NoKBWrite && p.ConfirmOutbound &&
-		(h.startingSpace != "" || h.s.spaceMachineAllowed(ctx, h.s.settings(ctx), machine, session))
+	return ok && space != "" && err == nil && !guest && h.s.spaceMachineAllowed(ctx, h.s.settings(ctx), machine, session) && p.NoKBWrite && p.ConfirmOutbound
 }
 func (h secondOpinionHost) OwnerTurn(ctx context.Context, machine, session string) bool {
 	return h.s.verifiedOwnerRequestTurn(ctx, machine, session)

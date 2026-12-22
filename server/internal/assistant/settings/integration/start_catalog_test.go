@@ -50,7 +50,7 @@ type launchCatalogHub struct {
 
 func (h launchCatalogHub) Hello(ctx context.Context) (assistant.Hello, error) {
 	hello, err := h.kbVisitorHub.Hello(ctx)
-	hello.Agents.A2A.Machines = []string{"server", "box"}
+	hello.Agents.A2A.Machines = []string{"server"}
 	return hello, err
 }
 
@@ -102,16 +102,14 @@ func TestStartCatalogMatchesRecordedOrigin(t *testing.T) {
 		{name: "Inbox", origin: assistant.OriginInbox, requestedID: "00000000-0000-4000-8000-000000000004"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			target, session, cwd := machine, tc.session, "/home/user/.persona/assistant"
+			session, cwd := tc.session, "/home/user/.persona/assistant"
 			if tc.requestedID != "" {
 				session = tc.requestedID
 			}
 			if tc.space != "" {
-				target, cwd = "box", "/home/user/.persona/tracks/"+tc.space
+				cwd = "/home/user/.persona/tracks/" + tc.space
 			}
-			fleet := newFleetTestHub(false,
-				assistant.Device{ID: machine, Home: "/home/user", Online: true, Reachable: true},
-				assistant.Device{ID: "box", Home: "/home/user", Online: true, Reachable: true})
+			fleet := newFleetTestHub(false, assistant.Device{ID: machine, Home: "/home/user", Online: true, Reachable: true})
 			hub := launchCatalogHub{kbVisitorHub: &kbVisitorHub{trustSettingsTestHub: fleet.trustSettingsTestHub, during: make(map[string]func())}}
 			devices := launchCatalogDevices{&fleetTestDevices{hub: fleet}, hub}
 			s := assistant.New(assistant.Options{Hub: hub, Devices: devices, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
@@ -129,7 +127,7 @@ func TestStartCatalogMatchesRecordedOrigin(t *testing.T) {
 				if err != nil {
 					return reply, err
 				}
-				out, handled, err := s.NodeRequest(ctx, target, assistantwire.NodeMCPTools, raw)
+				out, handled, err := s.NodeRequest(ctx, machine, assistantwire.NodeMCPTools, raw)
 				if err != nil {
 					return reply, err
 				}
@@ -165,8 +163,17 @@ func TestStartCatalogMatchesRecordedOrigin(t *testing.T) {
 			var launchDigest string
 			hub.during[tc.requestedID] = func() {
 				launchNames, launchDigest = snapshot()
+				if tc.space != "" {
+					legacy, err := discover(ctx, assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(session), Assistant: true})
+					must(t, err)
+					if legacy.Error != "" || len(legacy.Tools) == 0 || slices.ContainsFunc(legacy.Tools, func(tool proto.Tool) bool {
+						return tool.Name == exttools.DiscoverTool || tool.Name == "space_state_update"
+					}) {
+						t.Errorf("unexpected startup catalog without caller_cwd: error %q, tools %v", legacy.Error, legacy.Tools)
+					}
+				}
 				if tc.ownerTools {
-					result := s.Tool(ctx, assistant.ToolCall{MachineID: target, SessionID: session, Name: views.PageToolName,
+					result := s.Tool(ctx, assistant.ToolCall{MachineID: machine, SessionID: session, Name: views.PageToolName,
 						Arguments: json.RawMessage(`{"action":"list"}`)})
 					if !result.IsError || len(result.Content) != 1 || !strings.Contains(result.Content[0].Text, "writes to other people") {
 						t.Errorf("page call during start must still fail the outward-reader check: %+v", result)
@@ -174,14 +181,14 @@ func TestStartCatalogMatchesRecordedOrigin(t *testing.T) {
 				}
 			}
 			started, err := s.Start(ctx, assistant.StartParams{Text: "hello", Origin: tc.origin, OriginRef: tc.origin, Human: tc.ownerTools,
-				MachineID: target, Cwd: cwd, Space: tc.space, NewSessionID: tc.requestedID, Untitled: true})
+				MachineID: machine, Cwd: cwd, Space: tc.space, NewSessionID: tc.requestedID, Untitled: true})
 			must(t, err)
 			if started.SessionID != session || started.Cwd != cwd {
 				t.Fatalf("unexpected start: id %q, cwd %q", started.SessionID, started.Cwd)
 			}
 			fleet.mu.Lock()
 			fleet.trustSettingsTestHub.mu.Lock()
-			fleet.sessions[target] = []proto.Session{started}
+			fleet.sessions[machine] = []proto.Session{started}
 			fleet.trustSettingsTestHub.mu.Unlock()
 			fleet.mu.Unlock()
 			recorded = true
