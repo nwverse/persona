@@ -32,6 +32,52 @@ func VisitorSettingArgs() []string {
 	return []string{"--setting-sources", ""}
 }
 
+// ApplyGuestIsolation adds claudeMdExcludes and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 to a Claude --settings map.
+func ApplyGuestIsolation(s map[string]any, excludes []string) {
+	s["claudeMdExcludes"] = excludes
+	env, _ := s["env"].(map[string]any)
+	if env == nil {
+		env = map[string]any{}
+	}
+	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+	s["env"] = env
+}
+
+// ApplyVisitorIsolation removes autoMemoryDirectory, excludes owner CLAUDE.md/rules paths, and disables auto-memory
+// and tool search in a visitor Claude --settings map.
+func ApplyVisitorIsolation(s map[string]any, excludes []string) {
+	delete(s, "autoMemoryDirectory")
+	s["claudeMdExcludes"] = excludes
+	env, _ := s["env"].(map[string]any)
+	if env == nil {
+		env = map[string]any{}
+	}
+	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+	env["ENABLE_TOOL_SEARCH"] = "false"
+	s["env"] = env
+}
+
+// KeepGuestSettings copies allowlisted auth/env/model keys from from into s, merging env by name.
+func KeepGuestSettings(s, from map[string]any, keys []string) {
+	for _, k := range keys {
+		v, ok := from[k]
+		if !ok {
+			continue
+		}
+		if env, isEnv := v.(map[string]any); isEnv && k == "env" {
+			merged, _ := s["env"].(map[string]any)
+			if merged == nil {
+				merged = map[string]any{}
+			}
+			for name, value := range env {
+				merged[name] = value
+			}
+			v = merged
+		}
+		s[k] = v
+	}
+}
+
 // VisitorHookAllowsTool reports whether a PreToolUse / PermissionRequest hook tool name belongs to Persona's MCP
 // namespace (either canonical mcp__persona__ or legacy alias when negotiated). Every built-in and third-party tool
 // returns false so visitor hooks fail closed.
