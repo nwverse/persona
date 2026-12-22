@@ -1,14 +1,18 @@
 package knowledge
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // Exercise the same bus deletion and pushed items path used by the manager.
@@ -52,5 +56,54 @@ func TestKBPurgeFencesReadsAndLateRetain(t *testing.T) {
 	again, _, err := s.Request(ctx, assistantwire.MethodKBForget, raw)
 	if err != nil || again != out {
 		t.Fatalf("same request lost its result: %v %v", again, err)
+	}
+}
+
+func TestKBPurgeRejectsLateReplacementCompression(t *testing.T) {
+	for _, scenario := range []struct {
+		name string
+		err  error
+	}{{"digest", nil}, {"refusal", aiwire.ErrRefused}} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx := t.Context()
+			st := newKBStore()
+			c := kbServiceOn(t, newFakeHub(), st, t.TempDir(), nil)
+			e := kbEng(t, c)
+			src := ConnectorSource{id: "keep", connector: "keep"}
+			n, err := e.Ingest(ctx, src, kb.SourceChat{ID: "thread", Name: "Example", Kind: "pr"}, []kb.SourceMessage{{
+				ID: "line", SenderID: "example", SenderName: "Example", Type: "TEXT", Text: "Retained source", At: time.Now().Add(-time.Hour),
+			}})
+			if err != nil || n != 1 {
+				t.Fatalf("archive: %d lines, %v", n, err)
+			}
+			work, err := memorypurge.CaptureWork(ctx, st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := kb.ChatID("keep", "thread")
+			chat, ok := e.Store.Chat(id)
+			if !ok || chat.Pending != 1 {
+				t.Fatalf("expected a pending chat: %+v", chat)
+			}
+			calls := 0
+			compressor := chatCompressorFunc(func(ctx context.Context, _ prompts.KBCompressInput) (kbwire.ChatDigest, error) {
+				calls++
+				if _, err := memorypurge.Accept(ctx, st, "request", assistantwire.PurgeSelector{Source: "erase"}, nil); err != nil {
+					return kbwire.ChatDigest{}, err
+				}
+				return kbwire.ChatDigest{Summary: "Revoked digest"}, scenario.err
+			})
+			if err := e.CompressWith(work, chat, compressor); !errors.Is(err, memorypurge.ErrRevoked) {
+				t.Fatalf("late compression returned %v", err)
+			}
+			if err := e.CompressWith(work, chat, compressor); !errors.Is(err, memorypurge.ErrRevoked) || calls != 1 {
+				t.Fatalf("revoked work reached the compressor: %d calls, %v", calls, err)
+			}
+			fresh, ok := e.Store.Chat(id)
+			if !ok || fresh.Pending != 1 || fresh.CompressFailures != 0 || !fresh.CoveredUntil.IsZero() ||
+				e.Store.Summary(kb.KindChat, id) != "" {
+				t.Fatalf("revoked compression changed the retained chat: %+v", fresh)
+			}
+		})
 	}
 }

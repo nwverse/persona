@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,10 +21,10 @@ import (
 // meeting's minutes, a slow model) no longer holds back the others. The lanes are split by what they write, so no two
 // write the same thing at once, but for topics and organize, which both write topics/ (see organize):
 //
-//   - archive: the sources, compression, project rewrites, recordings' summaries and retention, duplicate projects,
-//     Moments links, item tagging and pruning (chats, projects, people, items); its steps keep their order, so the
-//     project rewrites see what this run's compression made due. The sources are read at every run; compression,
-//     project rewrites and finished projects look at every chat or project, so not at every kick (kbScanEvery);
+//   - archive: the sources, recordings' summaries and retention, item tagging and pruning;
+//   - chat-compression: the selected chat compressor and project upkeep. Project rewrites, closing, deduplication
+//     and Moments links follow compression in the same lane because they work on its project output. The compressor
+//     can be disabled independently. Compression and project scans run at most every kbScanEvery when caught up;
 //   - topics: knowledge points' distill and merge (topics and their sources' marks, under the store's topicMu); not at
 //     every kick either (kbScanEvery): finding what to distill lists all chats and projects and checks file stamps;
 //   - organize: the daily tidy of the topics' subtopics and tree (kb_organize.go; Labs, off until kb.organizing is on).
@@ -118,8 +119,14 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 	indexed := &kbIndexRuns{}                    // the index lane's bookkeeping (only that lane touches it)
 	topics := &kbScans{}                         // the topics lane's (only that lane touches it; the organize lane reads settled)
 	organized := &kbOrganizeRuns{topics: topics} // the organize lane's (only that lane touches it)
+	compression := &kbCompressionScans{}
+	projects := &kbProjectScans{}
 	return newKBLanes(
 		&Lane{name: "archive", run: func(ctx context.Context, e *kb.Engine) { c.kbArchiveLane(ctx, e, r) }},
+		&Lane{name: "chat-compression", run: func(ctx context.Context, e *kb.Engine) {
+			c.guarded(ctx, func() { c.kbCompressionLane(ctx, e, compression) })
+			c.kbProjectUpkeep(ctx, e, projects)
+		}},
 		&Lane{name: "topics", run: func(ctx context.Context, e *kb.Engine) { c.kbTopicsLane(ctx, e, topics) }},
 		// The daily tidy of the topics' subtopics and tree, a Labs trial (kb_organize.go): beside topics, as both write topics/.
 		&Lane{name: "organize", run: func(ctx context.Context, e *kb.Engine) { c.kbOrganizeLane(ctx, e, organized) }},
@@ -135,6 +142,113 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 		&Lane{name: "recap", run: func(ctx context.Context, e *kb.Engine) { e.RecordingProvider().WriteDayRecaps(ctx, 1) }},
 		&Lane{name: "index", run: func(ctx context.Context, e *kb.Engine) { c.kbIndexLane(ctx, e, indexed) }},
 	)
+}
+
+type kbCompressionScans struct {
+	kbScans
+	writer     *chatCompressionWriter
+	maintained bool
+}
+
+func (c *Component) chatCompressionEnabled(ctx context.Context) bool {
+	set := c.Settings(ctx)
+	return set != nil && !set.Off && !set.ReadOnly && !set.ChatCompressionOff
+}
+
+func (c *Component) kbCompressionLane(ctx context.Context, e *kb.Engine, scans *kbCompressionScans) {
+	slot := &c.kb.chatCompression
+	writer := slot.selected()
+	if writer == nil || !c.chatCompressionEnabled(ctx) {
+		scans.writer = nil
+		return
+	}
+	now := time.Now()
+	if scans.writer == writer && !scans.due(now) {
+		return
+	}
+	scans.writer = writer
+	scans.ran(now, c.compressChats(ctx, e, writer, scans))
+}
+
+func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *chatCompressionWriter, scans *kbCompressionScans) bool {
+	slot := &c.kb.chatCompression
+	compressor := writer.compressor
+	if writer.builtin {
+		if !scans.maintained {
+			release, ok := slot.begin(writer)
+			if !ok {
+				return true
+			}
+			func() {
+				defer release()
+				if n := e.RetagMail(); n > 0 {
+					c.host.Logf("kb: %d mail chat(s) queued to be tagged again under the current rules", n)
+				}
+				if n := e.ClearStaleCompressBackoff(); n > 0 {
+					c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
+				}
+			}()
+			scans.maintained = true
+		}
+		compressor = e.ModelChatCompressor()
+	}
+	if compressor == nil {
+		return false
+	}
+	for i, chat := range e.DueForCompression(time.Now()) {
+		if i >= kbCompressMax {
+			return true
+		}
+		if ctx.Err() != nil || !c.chatCompressionEnabled(ctx) {
+			break
+		}
+		release, ok := slot.begin(writer)
+		if !ok {
+			return true
+		}
+		err := func() error {
+			defer release()
+			return e.CompressWith(ctx, chat, compressor)
+		}()
+		if ai.IsPaused(err) || ai.IsNotConfigured(err) {
+			break // keep the work due until a model is available
+		}
+		if err != nil {
+			c.host.Logf("kb: compress %s: %v", chat.ID, err)
+		}
+	}
+	return false
+}
+
+type kbProjectScans struct {
+	kbScans
+	links time.Time
+}
+
+func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kbProjectScans) {
+	now := time.Now()
+	if scans.due(now) {
+		more := false
+		c.guarded(ctx, func() { more = e.RefreshProjects(ctx, kbRefreshProjectsMax) >= kbRefreshProjectsMax })
+		// A finished source can close a quiet project, unless an unfinished to-do keeps it open (#9427).
+		c.guarded(ctx, func() {
+			if done := e.FinishProjects(now, c.ProjectBusy(ctx, e)); len(done) > 0 {
+				c.host.Logf("kb: finished %d project(s) whose chats have all ended: %s", len(done), strings.Join(done, ", "))
+			}
+		})
+		scans.ran(now, more)
+	}
+	if now.Sub(scans.links) >= kbItemsPoll {
+		scans.links = now
+		c.guarded(ctx, func() {
+			if n := e.DedupeProjects(ctx, 4); n > 0 {
+				c.host.Logf("kb: merged %d duplicate project(s)", n)
+			}
+			if n := e.LinkMoments(ctx, 3); n > 0 {
+				c.host.Logf("kb: linked %d 公司圈 post(s) to projects", n)
+			}
+		})
+	}
 }
 
 const (
