@@ -187,6 +187,7 @@
   "err_config_dir_invalid": "新しい会話のプロファイルは private または legacy にしてください",
   "err_config_dir_assistant_only": "新しい会話のプロファイルを選べるのはメインチャットだけです",
   "err_meeting_room_claude_only": "会議中の会話は Claude Code でのみ動きます。Claude Code のランチャーか Messages API の接続を選んでください。",
+  "err_larkx_guest_claude_only": "Lark の個人チャットゲスト会話は Claude Code でのみ動きます。Claude Code のランチャーか Messages API の接続を選んでください。",
   "use_delegate": "エージェントの質問に代わりに答えるかの判断",
   "source_delegate_default": "振り分けと同じ接続（{provider}）、モデルは {model}",
   "source_delegate_connection": "振り分けと同じ接続（{provider}）",

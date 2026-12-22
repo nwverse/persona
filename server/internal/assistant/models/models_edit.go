@@ -269,8 +269,9 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 	}
 	if compatible && headlessPurpose(p) && v.Kind == "launcher" {
 		switch p.ID {
-		case kb.PurposeMeetingRoom:
-			// Claude Code only, enforced below by claudeCodeProvider + non-runtime check.
+		case kb.PurposeMeetingRoom, PurposeLarkxGuest:
+			// Claude Code only, enforced below by claudeCodeProvider + non-runtime check
+			// (meeting.room also allows opt-in verified GuestIsolation runtimes).
 		case PurposeAgent:
 			compatible = inboxProviderCompatible(p, v)
 		default:
@@ -298,6 +299,9 @@ func (c *Component) ModelProviderCompatible(p ModelPurpose, v ModelProvider, sto
 	}
 	if compatible && p.ID == kb.PurposeMeetingRoom { // Claude Code or opt-in verified GuestIsolation runtime (models_room.go)
 		compatible = claudeCodeProvider(v, stored) || roomGuestProviderCompatible(p, v)
+	}
+	if compatible && p.ID == PurposeLarkxGuest { // Claude Code CLI only (models_room.go)
+		compatible = !RuntimeSource(v.Source) && claudeCodeProvider(v, stored)
 	}
 	if compatible && p.ID == PurposeReviewCode && v.Kind == "launcher" {
 		compatible = reviewCodeProviderCompatible(p, v)
@@ -348,6 +352,11 @@ func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.Conf
 			v.Agent = ""
 		}
 	}
+	if p.ID == PurposeLarkxGuest {
+		if runtime || dispatchcap.CompanionAgent(v.Agent) {
+			return false
+		}
+	}
 	if p.ID == PurposeAgent && v.Kind == "launcher" {
 		if runtime || dispatchcap.CompanionAgent(v.Agent) {
 			if !(dispatchcap.CompanionAgent(v.Agent) && l.BuiltinCompanion && l.Assistant && l.InboxPolicy) {
@@ -357,7 +366,7 @@ func (c *Component) ModelLauncherCompatible(p ModelPurpose, l assistantwire.Conf
 		} else if !inboxLauncherCompatible(l.Launcher, v.Agent) {
 			return false
 		}
-	} else if headlessPurpose(p) && p.ID != kb.PurposeMeetingRoom && (runtime || v.Kind == "launcher" && dispatchcap.NeedsAssistantBackend(v.Agent)) {
+	} else if headlessPurpose(p) && p.ID != kb.PurposeMeetingRoom && p.ID != PurposeLarkxGuest && (runtime || v.Kind == "launcher" && dispatchcap.NeedsAssistantBackend(v.Agent)) {
 		if !l.Assistant {
 			return false
 		}
@@ -516,6 +525,8 @@ func purposeUnsupportedError(purposeID string) error {
 		return errInboxAgentLauncher
 	case PurposeLarkAgent:
 		return errLarkAgentLauncher
+	case PurposeLarkxGuest:
+		return errLarkxGuestClaudeOnly
 	default:
 		return i18n.Err("assistant-models.err_provider_unsupported")
 	}
@@ -551,6 +562,8 @@ func (c *Component) purposeProviderTypeCompatible(p ModelPurpose, v ModelProvide
 	switch p.ID {
 	case kb.PurposeMeetingRoom:
 		return claudeCodeProvider(v, stored) || roomGuestProviderCompatible(p, v)
+	case PurposeLarkxGuest:
+		return !RuntimeSource(v.Source) && claudeCodeProvider(v, stored)
 	case PurposeAgent:
 		if dispatchcap.CompanionAgent(v.Agent) || RuntimeSource(v.Source) {
 			if len(v.inboxMachines) == 0 {
@@ -700,6 +713,9 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 	}
 	if p.ID == kb.PurposeMeetingRoom && !s.roomClaudeCode(ctx, p.MachineID, b.Provider, providers) {
 		return errMeetingRoomClaudeOnly // before anything else: Codex, a runtime, a Responses or Chat connection
+	}
+	if p.ID == PurposeLarkxGuest && !s.larkxGuestClaudeCode(ctx, p.MachineID, b.Provider, providers) {
+		return errLarkxGuestClaudeOnly // before anything else: Codex, agy/runtime, desktop app, or direct connection
 	}
 	if headlessPurpose(p) && p.MachineID != "" {
 		// Model settings and the picker share the current machine's merged launchers, not the global discovery cache.
@@ -933,6 +949,10 @@ func (s *Component) ValidateModel(ctx context.Context, p ModelPurpose, b assista
 				case kb.PurposeMeetingRoom:
 					if result.Agent != "" && result.Agent != "claude" && !s.roomGuestIsolationAllowed(ctx, machine, name) {
 						return errMeetingRoomClaudeOnly // the machine runs another agent under this launcher's name
+					}
+				case PurposeLarkxGuest:
+					if result.Agent != "" && result.Agent != "claude" {
+						return errLarkxGuestClaudeOnly // the machine runs another agent under this launcher's name
 					}
 				case PurposeReviewCode:
 					if !s.ReviewCodeModelCheckAgentAllowed(ctx, machine, name, result.Agent) {

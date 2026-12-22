@@ -20,7 +20,10 @@ import (
 // runtime launcher on the assistant's computer that explicitly advertises caps.guest_isolation (proto.Launcher.GuestIsolation)
 // opts into the same contract. Non-Claude launchers without verified GuestIsolation remain refused fail-closed.
 
-var errMeetingRoomClaudeOnly = i18n.Err("assistant-models.err_meeting_room_claude_only")
+var (
+	errMeetingRoomClaudeOnly = i18n.Err("assistant-models.err_meeting_room_claude_only")
+	errLarkxGuestClaudeOnly  = i18n.Err("assistant-models.err_larkx_guest_claude_only")
+)
 
 // guestIsolatedLauncher reports whether launcher l explicitly advertises verified guest-room isolation support.
 func guestIsolatedLauncher(l proto.Launcher) bool {
@@ -173,6 +176,40 @@ func (c *Component) roomClaudeCode(ctx context.Context, machine, provider string
 		here = c.roomLaunchers(ctx, machine, name, true)
 	}
 	_, ok := roomProvider(provider, providers, stored, here)
+	return ok
+}
+
+// larkxGuestProvider reports whether provider runs Claude Code's CLI on the assistant's computer (never Codex,
+// desktop apps, external launchers, or runtime launchers such as agy), matching the DM visitor isolation boundary.
+func larkxGuestProvider(provider string, providers []ModelProvider, stored []StoredLauncher, here []assistantwire.ConfiguredLauncher) (ModelProvider, bool) {
+	v := providerNamed(provider, providers)
+	name, isLauncher := strings.CutPrefix(v.ID, "launcher.")
+	if !isLauncher || name == "" || name == ClaudeDesktopLauncher || proto.IsExternalLauncher(name) {
+		return v, false
+	}
+	if src := compat.Source(v.Source); src == proto.SourceClaudeDesktop || src == proto.SourceCodexApp || RuntimeSource(v.Source) {
+		return v, false
+	}
+	if _, own := ownLauncher(v.ID, stored); own {
+		if i := slices.IndexFunc(here, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == name }); i >= 0 {
+			if RuntimeSource(here[i].Source) {
+				return v, false
+			}
+			v.Agent = cmp.Or(here[i].AgentType, here[i].Agent)
+		}
+	}
+	return v, claudeCodeProvider(v, stored)
+}
+
+// larkxGuestClaudeCode reports whether provider runs Claude Code's CLI on machine, rejecting Codex and runtime
+// launchers (including verified guest-isolated runtimes, which do not satisfy DM visitor isolation).
+func (c *Component) larkxGuestClaudeCode(ctx context.Context, machine, provider string, providers []ModelProvider) bool {
+	stored := c.StoredLaunchers(ctx)
+	var here []assistantwire.ConfiguredLauncher
+	if name, own := ownLauncher(provider, stored); own {
+		here = c.roomLaunchers(ctx, machine, name, true)
+	}
+	_, ok := larkxGuestProvider(provider, providers, stored, here)
 	return ok
 }
 
