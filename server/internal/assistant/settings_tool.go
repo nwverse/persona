@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -341,6 +342,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			func(v *Settings) **bool { return &v.ApprovalPlainExplain }),
 		s.offByDefaultBoolSetting("assistant.cross_space_borrow_enabled", "assistant-settings_tool.change_cross_space_borrow", getSet,
 			func(v *Settings) **bool { return &v.CrossSpaceBorrow }),
+		s.offByDefaultBoolSetting(settings.RequireOwnerAcceptanceKey, "assistant-settings_tool.change_require_owner_acceptance", getSet, func(v *Settings) **bool { return &v.RequireOwnerAcceptance }),
 		sidebarDerivedNavSetting(s, getSet),
 		// New key is absent from autonomy's autonomousOn map, so offByDefault stays off even under autonomous.
 		s.offByDefaultBoolSetting(settings.VisualEvidenceAnyPathKey, "assistant-settings_tool.change_visual_evidence_any_path", getSet,
@@ -626,19 +628,19 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 				if err != nil {
 					return nil, err
 				}
-				if !p.HasApply() {
+				return &ownChange{cardText: p.CardText, apply: p.ApplyFunc(), cardDiff: p.CardDiff,
+					preview: &settingChangePreview{before: p.PreviewBefore(), after: p.PreviewAfter(), note: p.PreviewNote()}}, nil
+			}},
+		{Setting: settings.ManagerEntry(settings.LaunchersHiddenKey, []string{"get", "add", "remove"}), get: s.models().GetLaunchersHiddenSetting,
+			change: func(ctx context.Context, action string, raw json.RawMessage) (*ownChange, error) {
+				p, err := s.models().PrepareLaunchersHiddenSetting(ctx, action, raw)
+				if err != nil {
+					return nil, err
+				}
+				if p.ApplyFunc() == nil {
 					return &ownChange{summary: p.Summary()}, nil
 				}
-				return &ownChange{
-					cardText: p.CardText, apply: p.Apply,
-					preview: &settingChangePreview{before: p.PreviewBefore(), after: p.PreviewAfter(), note: p.PreviewNote()},
-					cardDiff: func(l i18n.Lang) *settings.CardDiff {
-						return settings.NewCardDiff(l, []settings.CardDiffGroup{{
-							Title: i18n.T(l, "assistant-settings_tool.title_execution_discovered_opt_in"),
-							Note:  strings.TrimSpace(p.CardText(l) + "\n" + p.PreviewNote()),
-						}})
-					},
-				}, nil
+				return &ownChange{summary: p.Summary(), apply: p.ApplyFunc(), preview: &settingChangePreview{before: p.PreviewBefore(), after: p.PreviewAfter()}}, nil
 			}},
 		{Setting: settings.ManagerEntry(admissionSettingsKey, getSet), get: s.getAdmission, set: s.setAdmission},
 		// Dashboards (#15017, views/pages_tool.go): read only. The owner turns it on in Settings › Assistant; a change from
@@ -1528,8 +1530,7 @@ func (s *Service) setNotes(ctx context.Context, v json.RawMessage) (*ownChange, 
 }
 
 func sidebarDerivedNavSetting(s *Service, actions []string) ownSetting {
-	base := s.offByDefaultBoolSetting("assistant.sidebar_derived_nav", "assistant-settings_tool.change_sidebar_derived_nav", actions,
-		func(v *Settings) **bool { return &v.SidebarDerivedNav })
+	base := boolSettingWith(s, "assistant.sidebar_derived_nav", "assistant-settings_tool.change_sidebar_derived_nav", actions, func(ctx context.Context) bool { return s.settings(ctx).on(featurechannel.FeatureSidebarDerivedNav()) }, func(v *Settings) **bool { return &v.SidebarDerivedNav })
 	origSet := base.set
 	base.set = func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 		ch, err := origSet(ctx, raw)
@@ -1545,13 +1546,7 @@ func sidebarDerivedNavSetting(s *Service, actions []string) ownSetting {
 			return out, err
 		}
 		if ch.reversible != nil {
-			origAfter := ch.reversible.afterSave
-			ch.reversible.afterSave = func(ctx context.Context) {
-				if origAfter != nil {
-					origAfter(ctx)
-				}
-				broadcastSettingsChanged(ctx, s)
-			}
+			ch.reversible.afterSave = func(ctx context.Context) { broadcastSettingsChanged(ctx, s) }
 		}
 		return ch, nil
 	}
@@ -1723,10 +1718,13 @@ func (s *Service) setExtensionInstructionsMode(ctx context.Context, raw json.Raw
 }
 
 func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []string, field func(*Settings) **bool) ownSetting {
-	current := func(ctx context.Context) bool {
+	return boolSettingWith(s, key, changeKey, actions, func(ctx context.Context) bool {
 		v := s.settings(ctx)
 		return autonomy.BoolSetting(v.OrchestrationPolicy, key, *field(&v))
-	}
+	}, field)
+}
+
+func boolSettingWith(s *Service, key, changeKey string, actions []string, current func(context.Context) bool, field func(*Settings) **bool) ownSetting {
 	return ownSetting{
 		Setting: dispatchcatalog.ManagerEntry(key, actions),
 		get:     func(ctx context.Context) (string, error) { return fmt.Sprint(current(ctx)), nil },
