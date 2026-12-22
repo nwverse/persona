@@ -1,0 +1,271 @@
+package extmgr
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/kbwire"
+)
+
+const methodMemoryRetain = "memory.retain"
+
+var errMemoryRetainPending = errors.New("memory retain receipt is pending")
+
+func (c *memoryEngineConfig) archiveWriter() *memoryEngineBinding {
+	if c == nil || c.Primary == nil {
+		return nil
+	}
+	b := c.Primary
+	if !b.Write || b.OwnerID == "" || !slices.Contains(b.Spaces, kbwire.RetainArchiveSpace) ||
+		!slices.Contains(b.WriteVisibility, kbwire.RetainArchiveVisibility) {
+		return nil
+	}
+	return b
+}
+
+// MemoryRetainConfigured is checked when the archive's lanes are built.
+// Configuration is loaded before either manager starts its worker loops.
+func (h *Manager) MemoryRetainConfigured() bool {
+	if h == nil {
+		return false
+	}
+	if h.startedNow() && h.extensions != nil {
+		return h.extensions.memory.engineConfig().archiveWriter() != nil
+	}
+	return h.cfg != nil && h.cfg.ExtensionMemoryEngines.archiveWriter() != nil
+}
+
+type memoryRetainGrant struct {
+	config   *memoryEngineConfig
+	binding  *memoryEngineBinding
+	target   assistantwire.PurgeTarget
+	epoch    uint64
+	consumer kbwire.EventConsumer
+}
+
+func (h *Manager) memoryRetainGrant() (memoryRetainGrant, bool) {
+	if h == nil || !h.startedNow() || h.extensions == nil || h.isMember() {
+		return memoryRetainGrant{}, false
+	}
+	ps := h.extensions
+	cfg := ps.memory.engineConfig()
+	b := cfg.archiveWriter()
+	if b == nil {
+		return memoryRetainGrant{}, false
+	}
+	p, epoch := ps.reg.SnapshotExactWithSettingsEpoch(b.Extension)
+	if !b.matches(p) || epoch&1 != 0 || p.Manifest == nil || !slices.Contains(p.Manifest.Items("memory_sources"), b.Contribution) {
+		return memoryRetainGrant{}, false
+	}
+	// A read-only contribution, including one from an older peer, must
+	// never be probed with private source text to discover retain support.
+	if !slices.ContainsFunc(p.Manifest.MemorySources(), func(source extension.MemorySourceItem) bool {
+		return source.ID == b.Contribution && slices.Contains(source.Methods, extension.MemorySourceRetainMethod)
+	}) {
+		return memoryRetainGrant{}, false
+	}
+	target := assistantwire.PurgeTarget{
+		Installation: db.ExtensionInstallationScope(p.Record.StorageKey(), p.Record.InstalledAt),
+		Dataset:      b.Dataset,
+	}
+	consumer := kbwire.EventConsumer("memory-retain:" + retainIdentity(target.Installation, b.Contribution, b.Dataset, b.OwnerID))
+	return memoryRetainGrant{config: cfg, binding: b, target: target, epoch: epoch, consumer: consumer}, true
+}
+
+func retainIdentity(parts ...string) string {
+	raw, _ := json.Marshal(parts)
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+func (h *Manager) MemoryRetainConsumer() kbwire.EventConsumer {
+	grant, ok := h.memoryRetainGrant()
+	if !ok {
+		return ""
+	}
+	return grant.consumer
+}
+
+func (h *Manager) MemoryRetainAllowed(ctx context.Context, consumer kbwire.EventConsumer, categories []string) (bool, error) {
+	grant, ok := h.memoryRetainGrant()
+	if !ok || grant.consumer != consumer {
+		return false, errMemorySourceChanged
+	}
+	return h.retainCategoriesAllowed(ctx, grant.binding.Extension, categories)
+}
+
+func (h *Manager) retainCategoriesAllowed(ctx context.Context, extensionID string, categories []string) (bool, error) {
+	if categories == nil || slices.ContainsFunc(categories, func(category string) bool { return !kbwire.IsSensitiveCategory(category) }) {
+		return false, nil
+	}
+	if len(categories) == 0 {
+		return true, nil
+	}
+	store, ok := h.store.(interface {
+		ExtensionTrusts(context.Context) (map[string]db.ExtensionTrust, error)
+	})
+	if !ok {
+		return false, memorypurge.ErrUnavailable
+	}
+	trusts, err := store.ExtensionTrusts(ctx)
+	if err != nil {
+		return false, err
+	}
+	trust := trusts[extensionID]
+	return trust.Trust == assistantwire.ExtensionTrustOwner || !slices.ContainsFunc(categories, func(category string) bool {
+		return !slices.Contains(trust.Categories, category)
+	}), nil
+}
+
+// This is the private candidate retain envelope for an explicitly declared
+// memory_sources method. The source field is the versioned source reference.
+// The stream position supplies an increasing revision for a stable segment.
+type memoryRetainSourceRef struct {
+	ID       string `json:"source_id"`
+	Segment  string `json:"segment"`
+	Revision uint64 `json:"source_revision"`
+}
+
+type memoryRetainScope struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+}
+
+type memoryRetainParams struct {
+	Contribution    string                `json:"contribution"`
+	ContractVersion int                   `json:"contract_version"`
+	OwnerID         string                `json:"owner_id"`
+	SpaceID         string                `json:"space_id"`
+	DatasetID       string                `json:"dataset_id"`
+	OperationID     string                `json:"operation_id"`
+	SourceRef       memoryRetainSourceRef `json:"source"`
+	Scope           memoryRetainScope     `json:"scope"`
+	Visibility      string                `json:"visibility"`
+	Categories      []string              `json:"categories"`
+	Content         string                `json:"content"`
+	Timestamp       string                `json:"timestamp"`
+}
+
+func retainParams(grant memoryRetainGrant, event kbwire.DurableEvent, material kbwire.RetainMaterial) memoryRetainParams {
+	ref := material.Ref
+	b := grant.binding
+	return memoryRetainParams{
+		Contribution: b.Contribution, ContractVersion: memoryContractVersion, OwnerID: b.OwnerID, SpaceID: "main", DatasetID: b.Dataset,
+		OperationID: "retain-" + retainIdentity(string(grant.consumer), string(event.StreamID), string(event.EventID), ref.Day),
+		SourceRef:   memoryRetainSourceRef{ID: string(ref.SourceID), Segment: retainIdentity(string(event.StreamID), string(ref.SourceEpoch), ref.Day), Revision: uint64(event.Position)},
+		Scope:       memoryRetainScope{Kind: "global", ID: "main"}, Visibility: kbwire.RetainArchiveVisibility,
+		Categories: material.Categories, Content: material.Content, Timestamp: ref.ObservedAt.UTC().Format(time.RFC3339Nano),
+	}
+}
+
+// RetainMemorySource is called only with a staged source revision. Recheck
+// the grant and the purge policy before the process receives any text.
+func (h *Manager) RetainMemorySource(ctx context.Context, consumer kbwire.EventConsumer, event kbwire.DurableEvent, material kbwire.RetainMaterial) error {
+	grant, ok := h.memoryRetainGrant()
+	if !ok || consumer != grant.consumer {
+		return errMemorySourceChanged
+	}
+	if event.Position <= 0 || event.StreamID == "" || event.EventID == "" || !slices.ContainsFunc(event.SourceRefs, material.Ref.Equal) ||
+		strings.TrimSpace(material.Content) == "" || len(material.Content) > kbwire.RetainContentMost ||
+		fmt.Sprintf("%x", sha256.Sum256([]byte(material.Content))) != material.Ref.Digest {
+		return ErrMemoryRequestInvalid
+	}
+	st := memorypurge.StoreOf(h.store)
+	if st == nil {
+		return memorypurge.ErrUnavailable
+	}
+	ctx, err := memorypurge.CaptureWork(ctx, h.store)
+	if err != nil {
+		return err
+	}
+	if err := memorypurge.Register(ctx, st, []assistantwire.PurgeTarget{grant.target}); err != nil {
+		return err
+	}
+	ledger, err := memorypurge.Load(ctx, st)
+	if err != nil {
+		return err
+	}
+	if memorypurge.ArchiveBlocked(ledger) || memorypurge.TargetBlocked(ledger, grant.target) {
+		return memorypurge.ErrRevoked
+	}
+	ps, b := h.extensions, grant.binding
+	hp := ps.runtimeAt(b.Extension)
+	if !memoryRuntimeEpoch(hp, grant.epoch) {
+		return errMemorySourceChanged
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(b.TimeoutMS)*time.Millisecond)
+	defer cancel()
+	caller, gen, _, err := ps.memory.processCaller(hp, b.Extension, ctx)
+	if err != nil {
+		return err
+	}
+	if process, ok := caller.(memoryProcessCaller); ok {
+		var bound bool
+		var stop context.CancelFunc
+		ctx, stop, bound = process.proc.BindRun(ctx)
+		if !bound {
+			return errMemorySourceChanged
+		}
+		defer stop()
+	}
+	current := func() bool {
+		return ps.memory.engineConfig() == grant.config && ps.memorySourceCurrent(b.Extension, hp, grant.epoch, gen) && !h.isMember()
+	}
+	params := retainParams(grant, event, material)
+	var raw json.RawMessage
+	err = memorypurge.CommitWork(ctx, func() error {
+		if !current() {
+			return errMemorySourceChanged
+		}
+		allowed, err := h.retainCategoriesAllowed(ctx, b.Extension, params.Categories)
+		if err != nil {
+			return err
+		}
+		if !allowed {
+			return errMemoryReadNotGranted
+		}
+		return fencedMemoryCaller{caller, current}.Call(ctx, methodMemoryRetain, params, &raw)
+	})
+	if err != nil {
+		return err
+	}
+	if !current() {
+		return errMemorySourceChanged
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := memorypurge.CheckWork(ctx); err != nil {
+		return err
+	}
+	return verifyRetainReceipt(raw, params)
+}
+
+func verifyRetainReceipt(raw json.RawMessage, params memoryRetainParams) error {
+	var receipt struct {
+		OperationID string   `json:"operation_id"`
+		Status      string   `json:"status"`
+		DocumentID  string   `json:"document_id"`
+		Revision    uint64   `json:"revision"`
+		Pending     []string `json:"pending"`
+	}
+	if len(raw) > memoryMethodMaxResponseByte || decodeMemoryMethod(raw, &receipt) != nil || receipt.OperationID != params.OperationID {
+		return ErrMemoryResponseInvalid
+	}
+	if receipt.Status == "pending" {
+		return errMemoryRetainPending
+	}
+	if receipt.Status != "complete" || receipt.DocumentID == "" || receipt.Revision != params.SourceRef.Revision || len(receipt.Pending) != 0 {
+		return ErrMemoryResponseInvalid
+	}
+	return nil
+}

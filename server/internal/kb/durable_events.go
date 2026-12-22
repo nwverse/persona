@@ -43,9 +43,13 @@ func chatSourceID(c *Chat) kbwire.SourceID {
 }
 
 func chatSourceDigest(c *Chat) string {
+	return sourceDigest(chatSourceBytes(c))
+}
+
+func chatSourceBytes(c *Chat) []byte {
 	// The source owns these fields. Compression, tags and links are derived.
 	raw, _ := json.Marshal([]string{c.State, c.StateAt.UTC().Format(time.RFC3339Nano), c.SourceURL})
-	return sourceDigest(raw)
+	return raw
 }
 
 func sourceEventID(ref kbwire.DurableSourceRef) kbwire.SourceEventID {
@@ -270,8 +274,7 @@ func (s *Store) readSourceEventLocked(position kbwire.EventPosition) (kbwire.Dur
 }
 
 func sameSourceRef(a, b kbwire.DurableSourceRef) bool {
-	return a.SourceID == b.SourceID && a.SourceRevision == b.SourceRevision && a.SourceEpoch == b.SourceEpoch &&
-		a.ChatID == b.ChatID && a.Day == b.Day && a.Digest == b.Digest && a.ObservedAt.Equal(b.ObservedAt)
+	return a.Equal(b)
 }
 
 // SourceEventReceipts reads a bounded page of committed receipts. The DB
@@ -318,38 +321,45 @@ func (s *Store) hasSourceRef(ref kbwire.DurableSourceRef) (bool, error) {
 // VerifySourceRef rechecks the current archive identity and retained material.
 // The caller uses the normal permission-checked KB reads to obtain any text.
 func (s *Store) VerifySourceRef(ref kbwire.DurableSourceRef) (kbwire.SourceAvailability, error) {
+	_, _, status, err := s.ReadSourceRef(ref)
+	return status, err
+}
+
+// ReadSourceRef takes the source metadata and the retained bytes under the
+// same archive lock as verification. The caller must apply its current
+// authorization before delivering any material outside the archive.
+func (s *Store) ReadSourceRef(ref kbwire.DurableSourceRef) (*Chat, []byte, kbwire.SourceAvailability, error) {
 	id := string(ref.ChatID)
 	if ref.SourceID == "" || ref.SourceRevision == "" || ref.SourceEpoch == "" || ref.Digest == "" || id == "" || SafeID(id) != id {
-		return kbwire.SourceUnverified, nil
+		return nil, nil, kbwire.SourceUnverified, nil
 	}
 	s.lockArchive()
 	defer s.unlockArchive()
 	if known, err := s.hasSourceRef(ref); !known || err != nil {
-		return kbwire.SourceUnverified, err
+		return nil, nil, kbwire.SourceUnverified, err
 	}
 	if err := s.pendingIngestLocked(id); err != nil {
-		return kbwire.SourceUnavailable, err
+		return nil, nil, kbwire.SourceUnavailable, err
 	}
 	c, ok, err := s.ChatStrict(id)
 	if err != nil || !ok {
-		return kbwire.SourceUnavailable, err
+		return nil, nil, kbwire.SourceUnavailable, err
 	}
 	if chatSourceID(c) != ref.SourceID || c.SourceEpoch != ref.SourceEpoch {
-		return kbwire.SourceUnavailable, nil
+		return nil, nil, kbwire.SourceUnavailable, nil
 	}
-	digest := chatSourceDigest(c)
+	raw := chatSourceBytes(c)
 	if ref.Day != "" {
 		if _, err := time.Parse(time.DateOnly, ref.Day); err != nil {
-			return kbwire.SourceUnverified, nil
+			return nil, nil, kbwire.SourceUnverified, nil
 		}
-		raw, ok, err := readRegularFileStrict(s.path(KindChat, c.ID, "messages", ref.Day+".md"))
+		raw, ok, err = readRegularFileStrict(s.path(KindChat, c.ID, "messages", ref.Day+".md"))
 		if err != nil || !ok {
-			return kbwire.SourceUnavailable, err
+			return nil, nil, kbwire.SourceUnavailable, err
 		}
-		digest = sourceDigest(raw)
 	}
-	if digest != ref.Digest {
-		return kbwire.SourceSuperseded, nil
+	if sourceDigest(raw) != ref.Digest {
+		return c, raw, kbwire.SourceSuperseded, nil
 	}
-	return kbwire.SourceAvailable, nil
+	return c, raw, kbwire.SourceAvailable, nil
 }

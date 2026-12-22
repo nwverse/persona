@@ -23,6 +23,7 @@ import (
 //
 //   - archive: the sources, recordings' summaries and retention, item tagging and pruning;
 //   - source-events: copies committed source receipts into the replay outbox independently of archive and compression;
+//   - memory-retain: the explicitly granted primary writer's independent checkpoint and bounded delivery retries;
 //   - chat-compression: the selected chat compressor and project upkeep. Project rewrites, closing, deduplication
 //     and Moments links follow compression in the same lane because they work on its project output. The compressor
 //     can be disabled independently. Compression and project scans run at most every kbScanEvery when caught up;
@@ -122,7 +123,7 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 	organized := &kbOrganizeRuns{topics: topics} // the organize lane's (only that lane touches it)
 	compression := &kbCompressionScans{}
 	projects := &kbProjectScans{}
-	return newKBLanes(
+	lanes := []*Lane{
 		&Lane{name: "archive", run: func(ctx context.Context, e *kb.Engine) { c.kbArchiveLane(ctx, e, r) }},
 		c.sourceEventsLane(),
 		&Lane{name: "chat-compression", run: func(ctx context.Context, e *kb.Engine) {
@@ -143,7 +144,11 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 		// at its recap time; appends that finished an hour wake it.
 		&Lane{name: "recap", run: func(ctx context.Context, e *kb.Engine) { e.RecordingProvider().WriteDayRecaps(ctx, 1) }},
 		&Lane{name: "index", run: func(ctx context.Context, e *kb.Engine) { c.kbIndexLane(ctx, e, indexed) }},
-	)
+	}
+	if c.memoryRetainer != nil && c.memoryRetainer.MemoryRetainConfigured() {
+		lanes = append(lanes, c.memoryRetainLane())
+	}
+	return newKBLanes(lanes...)
 }
 
 type kbCompressionScans struct {

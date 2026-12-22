@@ -311,6 +311,13 @@ func (c *Component) forgetLocal(ctx context.Context, source string, archiveSourc
 	if err != nil {
 		return assistantwire.KBForgotten{}, err
 	}
+	if store, ok := c.host.Store().(interface {
+		DiscardKBPurgeRetainProgress(context.Context, string, []string) error
+	}); ok {
+		if err := store.DiscardKBPurgeRetainProgress(ctx, source, archiveSources); err != nil {
+			return assistantwire.KBForgotten{}, err
+		}
+	}
 	for _, name := range append([]string{source}, archiveSources...) {
 		if err := c.kbForgetOwner(name); err != nil {
 			return assistantwire.KBForgotten{}, err

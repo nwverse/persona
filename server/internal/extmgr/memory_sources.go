@@ -527,7 +527,16 @@ func (ps *extensions) memoryPurgeTargetAllowed(ledger assistantwire.PurgeLedger,
 	p := ps.reg.Snapshot(target.source.Extension)
 	for _, candidate := range memoryPurgeTargets(p) {
 		if candidate.Dataset == target.source.Contribution {
-			return slices.Contains(ledger.Installations, candidate) && !memorypurge.TargetBlocked(ledger, candidate)
+			if !slices.Contains(ledger.Installations, candidate) || memorypurge.TargetBlocked(ledger, candidate) {
+				return false
+			}
+			if target.binding != nil {
+				candidate.Dataset = target.binding.Dataset
+				if memorypurge.TargetBlocked(ledger, candidate) {
+					return false
+				}
+			}
+			return true
 		}
 	}
 	return false

@@ -1839,6 +1839,33 @@ has its own timeout and backoff. Disabling or removing an installation withdraws
 changing the approved permissions requires a matching grant. Restart the manager after editing its configuration.
 An explicit empty selection stops scoped reads without restoring implicit discovery.
 
+**Experimental primary archive retain.** The manager may also deliver committed chat archive events to the primary
+memory contribution. This requires `primary.write: true`, its pinned installation and permissions, an explicit
+`owner_id` (an opaque namespace agreed with the engine), the main space in `spaces` (`""`), and
+`"assistant_only"` in `write_visibility`. The contribution must declare `retain` in its `memory_sources.methods`.
+This is a private host experiment using the existing optional method declaration. Legacy readers and supplemental
+providers receive no retain calls. Existing ledger feedback grants remain valid without the additional retain fields.
+
+The independent archive consumer reads verified source receipts. It uses the main space's `global` scope and
+`assistant_only` visibility for raw archive material, including chats linked to projects. It checks the current
+extension trust and all sensitive category grants before delivering a segment. The candidate `memory.retain` request
+uses `contract_version: 2`, `contribution`, `owner_id`, `space_id: "main"`, `dataset_id`, `operation_id`, a versioned
+`source` reference (`source_id`, `segment`, `source_revision`), `scope`, `visibility`, `categories`, `content` and the
+source timestamp. The segment identity includes the archive stream and source epoch. The durable event position is
+the increasing revision and every retry uses the same operation ID. Categories are explicit even when empty.
+
+The event log keeps references. The checkpoint for an enabled writer stages the reference, size and ordered line
+digests of one bounded segment (up to 1 MiB) before dispatch. Chat text remains in the original archive. The consumer
+can reconstruct the exact attempted segment after an append or late arrival while its lines are still retained.
+A matching complete operation
+receipt settles that segment. Pending, invalid or timed-out replies preserve the checkpoint and use a bounded
+exponential retry delay. Replay checks the current archive identity, retained material, category grants and purge
+epoch. Deleting a source removes its staged retry metadata as well, including for a stopped writer. A dataset with an
+outstanding deletion receipt cannot receive retain calls. Source collection and compression continue independently.
+Disabling the writer stops the consumer and keeps its checkpoint. Restart the manager after editing the configuration.
+The initial event coverage is the live chat archive and its committed source updates. Existing durable receipts can
+be replayed under the current grant.
+
 Each entry (`MemoryEntry`):
 
 | Field | Meaning |

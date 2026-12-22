@@ -27,6 +27,7 @@ const (
 	MemorySourceEntriesMethod        = "entries"
 	MemorySourceTensionBriefMethod   = "tension_brief"
 	MemorySourceLedgerFeedbackMethod = "ledger_feedback"
+	MemorySourceRetainMethod         = "retain"
 	memorySourceMethodsMost          = 16
 	memorySourceMethodNameMost       = 64
 )

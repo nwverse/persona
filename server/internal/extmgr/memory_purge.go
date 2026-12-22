@@ -36,6 +36,9 @@ func (h *Manager) memoryPurgeInventory() []assistantwire.PurgeTarget {
 	if h.extensions != nil {
 		for _, p := range h.extensions.reg.Snapshots() {
 			out = append(out, memoryPurgeTargets(p)...)
+			if target, ok := h.extensions.retainPurgeTarget(p); ok && !slices.Contains(out, target) {
+				out = append(out, target)
+			}
 		}
 	}
 	return out
@@ -159,11 +162,12 @@ func (h *Manager) resolvePurgeEngine(target assistantwire.PurgeTarget) memorypur
 		return nil
 	}
 	for _, src := range h.extensions.reg.MemorySources() {
-		if !src.On || src.Contribution != target.Dataset {
+		if !src.On {
 			continue
 		}
 		p := h.extensions.reg.Snapshot(src.Extension)
-		if !slices.Contains(memoryPurgeTargets(p), target) {
+		configured, configuredOK := h.extensions.retainPurgeTarget(p)
+		if !(src.Contribution == target.Dataset && slices.Contains(memoryPurgeTargets(p), target)) && !(configuredOK && configured == target) {
 			continue
 		}
 		hp := h.extensions.get(src.Extension)
@@ -172,6 +176,16 @@ func (h *Manager) resolvePurgeEngine(target assistantwire.PurgeTarget) memorypur
 		}
 	}
 	return nil
+}
+
+// A configured dataset can have a different identity from its contribution.
+// Keep its deletion obligation even while the installation is switched off.
+func (ps *extensions) retainPurgeTarget(p *extension.Extension) (assistantwire.PurgeTarget, bool) {
+	b := ps.memory.engineConfig().archiveWriter()
+	if b == nil || p == nil || p.Record.ID != b.Extension || !p.Record.InstalledAt.Equal(b.InstalledAt) {
+		return assistantwire.PurgeTarget{}, false
+	}
+	return assistantwire.PurgeTarget{Installation: db.ExtensionInstallationScope(p.Record.StorageKey(), p.Record.InstalledAt), Dataset: b.Dataset}, true
 }
 
 // The retry loop also picks up intents from a restored bundle, and keeps

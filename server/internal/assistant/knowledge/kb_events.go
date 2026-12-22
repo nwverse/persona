@@ -66,6 +66,13 @@ func (c *Component) ConsumeSourceEvents(ctx context.Context, consumer kbwire.Eve
 	if err != nil {
 		return 0, err
 	}
+	return c.consumeSourceEvents(ctx, e, consumer, limit, settle)
+}
+
+func (c *Component) consumeSourceEvents(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, limit int, settle func(context.Context, kbwire.DurableEvent) error) (int, error) {
+	if limit <= 0 || limit > kbwire.SourceEventPageMost || settle == nil {
+		return 0, errors.New("invalid source event consumption")
+	}
 	store, ok := c.host.Store().(durableKBEventStore)
 	if !ok {
 		return 0, errors.New("source event database unavailable")

@@ -199,6 +199,8 @@ func (s *Service) SetExtensions(e ExtensionTools) {
 	s.extEvents.jobs.Bind(e)
 	history, _ := e.(knowledge.HistoryProvider)
 	s.knowledge.BindHistory(history)
+	retainer, _ := e.(knowledge.MemoryRetainer)
+	s.knowledge.BindMemoryRetainer(retainer)
 	aliases, _ := e.(settings.ModuleAliases)
 	s.moduleChanges.BindAliases(aliases)
 	s.integrationReads, _ = e.(integrationReads)

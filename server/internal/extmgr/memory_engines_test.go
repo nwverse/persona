@@ -61,6 +61,20 @@ func TestMemoryEngineFixtureProgram(t *testing.T) {
 				Version int    `json:"contract_version,omitempty"`
 				Dataset string `json:"dataset_id,omitempty"`
 			}{wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{e}}, p.ContractVersion, p.Dataset}, nil
+		case methodMemoryRetain:
+			if mode != "retain" {
+				return nil, &rpc.Error{Code: extension.CodeUnknownMethod}
+			}
+			var p memoryRetainParams
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return nil, err
+			}
+			if p.Contribution != id || p.ContractVersion != memoryContractVersion || p.OwnerID != "example-owner" ||
+				p.DatasetID != "sample" || p.SpaceID != "main" || p.Scope.Kind != "global" || p.Scope.ID != "main" ||
+				p.Visibility != "assistant_only" || p.Categories == nil || p.Content == "" || p.SourceRef.Revision == 0 || p.SourceRef.ID == "" || p.SourceRef.Segment == "" || p.OperationID == "" {
+				return nil, errors.New("invalid retain envelope")
+			}
+			return map[string]any{"operation_id": p.OperationID, "status": "complete", "revision": p.SourceRef.Revision, "document_id": "example-document"}, nil
 		default:
 			return nil, &rpc.Error{Code: extension.CodeUnknownMethod}
 		}
@@ -79,10 +93,14 @@ func memoryEnginePackage(t *testing.T, id, mode string) string {
 	if err := os.WriteFile(filepath.Join(dir, "memory"), []byte(launcher), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	methods := `["ledger_feedback"]`
+	if mode == "retain" {
+		methods = `["ledger_feedback","retain"]`
+	}
 	m := fmt.Sprintf(`{"manifest_version":1,"id":%q,"name":%q,"version":"1.0.0","engines":{"plugin_protocol":1},
 		"activation_events":["on_startup"],"runtime":{"command":{%q:"memory"}},
-		"contributes":{"memory_sources":[{"id":%q,"name":"Memory","methods":["ledger_feedback"]}]}}`,
-		id, id, runtime.GOOS+"-"+runtime.GOARCH, id)
+		"contributes":{"memory_sources":[{"id":%q,"name":"Memory","methods":%s}]}}`,
+		id, id, runtime.GOOS+"-"+runtime.GOARCH, id, methods)
 	if err := os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(m), 0o600); err != nil {
 		t.Fatal(err)
 	}

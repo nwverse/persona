@@ -43,11 +43,13 @@ type memoryEngineBinding struct {
 	ShareQuery      bool     `json:"share_query,omitempty"`
 	AllowRemote     bool     `json:"allow_remote,omitempty"`
 	AllowLegacyPool bool     `json:"allow_legacy_pool,omitempty"`
-	// Write records the owner's choice for a dataset. Dispatching new write
-	// methods requires their own admission and is outside this read contract.
-	Write     bool `json:"write,omitempty"`
-	MaxBytes  int  `json:"max_bytes"`
-	TimeoutMS int  `json:"timeout_ms"`
+	// Write records the owner's choice for a dataset. Retain additionally
+	// requires the explicit owner namespace and permitted visibility.
+	Write           bool     `json:"write,omitempty"`
+	OwnerID         string   `json:"owner_id,omitempty"`
+	WriteVisibility []string `json:"write_visibility,omitempty"`
+	MaxBytes        int      `json:"max_bytes"`
+	TimeoutMS       int      `json:"timeout_ms"`
 }
 
 var memoryEngineToken = lazyre.New(`^[a-z0-9][a-z0-9._-]{0,127}$`)
@@ -76,6 +78,14 @@ func (c *memoryEngineConfig) validate() error {
 		}
 		if b.Write && (i != 0 || c.Primary == nil) {
 			return fmt.Errorf("memory engine %d: only the primary may be the dataset writer", i+1)
+		}
+		if b.OwnerID != "" && !memoryEngineToken.MatchString(b.OwnerID) {
+			return fmt.Errorf("memory engine %d: invalid owner namespace", i+1)
+		}
+		for _, visibility := range b.WriteVisibility {
+			if visibility != "assistant_only" && visibility != "owner_only" && visibility != "shared_with_workers" {
+				return fmt.Errorf("memory engine %d: invalid write visibility", i+1)
+			}
 		}
 		if b.MaxBytes < 1 || b.MaxBytes > c.MaxBytes || b.TimeoutMS < 1 || b.TimeoutMS > memoryEngineTimeoutMax {
 			return fmt.Errorf("memory engine %d: invalid byte budget or timeout", i+1)

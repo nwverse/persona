@@ -147,7 +147,8 @@ func (d *DB) AdvanceKBEventCheckpoint(ctx context.Context, stream kbwire.EventSt
 		if !found {
 			return kbwire.ErrSourceEventGap
 		}
-		_, err := tx.Exec(ctx, `UPDATE kb_event_checkpoints SET position=$3, updated_at=now() WHERE stream_id=$1 AND consumer=$2`, stream, consumer, position)
+		_, err := tx.Exec(ctx, `UPDATE kb_event_checkpoints SET position=$3, updated_at=now(),
+			retain_progress=NULL, retain_version=retain_version+1 WHERE stream_id=$1 AND consumer=$2`, stream, consumer, position)
 		return err
 	})
 }

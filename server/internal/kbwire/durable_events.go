@@ -32,6 +32,11 @@ type DurableSourceRef struct {
 	ObservedAt     time.Time      `json:"observed_at"`
 }
 
+func (r DurableSourceRef) Equal(other DurableSourceRef) bool {
+	return r.SourceID == other.SourceID && r.SourceRevision == other.SourceRevision && r.SourceEpoch == other.SourceEpoch &&
+		r.ChatID == other.ChatID && r.Day == other.Day && r.Digest == other.Digest && r.ObservedAt.Equal(other.ObservedAt)
+}
+
 type SourceEventKind string
 
 const (
