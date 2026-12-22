@@ -5,20 +5,21 @@ import (
 	"errors"
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
-	"github.com/nwverse/persona/server/internal/kb/kbdocadapt"
 )
 
 const ManagedMemoryWriteRefusal = "managed memory is read-only to runtimes; submit a revisioned memory commit"
 
 // ManagedMemoryMode reports whether a filesystem collection has crossed the
-// legacy-to-managed handoff. A missing or unreadable marker fails closed to the
-// legacy path so old nodes continue to browse their files.
+// legacy-to-managed handoff. An unreadable marker keeps legacy writers off.
 func ManagedMemoryMode(dir string) bool {
 	if dir == "" {
 		return false
 	}
-	snapshot, err := kbdocadapt.NewMarkdownAdapter(dir).Snapshot(context.Background())
-	return err == nil && snapshot.Mode != kbdoc.MarkdownLegacy
+	adapter := NewMarkdownAdapter(dir)
+	adapter.mu.Lock()
+	defer adapter.mu.Unlock()
+	state, err := adapter.loadState()
+	return err != nil || (state != nil && state.Mode != kbdoc.MarkdownLegacy)
 }
 
 // ManagedMemoryOp is the node-free operation core for the managed memory RPC.
@@ -26,7 +27,7 @@ func ManagedMemoryOp(dir string, a MemoryOp) (any, error) {
 	if dir == "" {
 		return nil, errors.New("managed memory directory is unavailable")
 	}
-	adapter := kbdocadapt.NewMarkdownAdapter(dir)
+	adapter := NewMarkdownAdapter(dir)
 	ctx := context.Background()
 	switch a.Op {
 	case "managed-snapshot":

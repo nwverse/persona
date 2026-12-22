@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // PurgeMemoryFile erases the live and recoverable copies in the scope the
@@ -13,6 +15,14 @@ import (
 func PurgeMemoryFile(a MemoryOp, dirs []string, mergeRoot, dreamReceiptsDir string) (any, error) {
 	if !memoryNameRe.MatchString(a.Name) || a.Name == memoryIndexName || a.PolicyEpoch == 0 {
 		return nil, errors.New("invalid memory purge")
+	}
+	// A rolled-back collection can retain managed recovery files.
+	for _, path := range dirs {
+		if _, err := os.Lstat(filepath.Join(path, markdownStateDir)); err == nil {
+			return nil, assistantwire.ErrPurgeReadback
+		} else if !os.IsNotExist(err) {
+			return nil, err
+		}
 	}
 	for _, path := range dirs {
 		if err := eraseMemoryFile(filepath.Join(path, a.Name)); err != nil {

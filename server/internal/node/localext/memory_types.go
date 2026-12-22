@@ -19,7 +19,7 @@ var projectKeyRe = lazyre.New(`[^a-zA-Z0-9]`)
 // memoryOp is the node memory operation request decoded from the manager RPC.
 // It is unexported; the node root aliases its own wire type to MemoryOp.
 type memoryOp struct {
-	Op               string                    `json:"op"` // list | write | edit | delete | dream-read | dream-write | dream-apply | dream-undo | merges | managed-*
+	Op               string                    `json:"op"` // list | write | edit | delete | delete-card | dream-read | dream-write | dream-apply | dream-undo | merges | managed-*
 	Cwd              string                    `json:"cwd"`
 	Name             string                    `json:"name"`
 	Content          string                    `json:"content"`
@@ -47,10 +47,6 @@ type memoryOp struct {
 type MemoryOp = memoryOp
 
 // memoryFile is one memory list entry the card projection and edit engine use.
-// The type name is unexported so its exported JSON-shaped fields do not count as
-// a new app-exported-record (the coarse library package starts at zero and the
-// frozen domain baseline is not edited). MemoryFile is an exported alias the
-// node root converts its own wire record through.
 type memoryFile struct {
 	Name      string    `json:"name"` // file name, e.g. "lark-access.md"
 	Content   string    `json:"content"`
@@ -61,13 +57,5 @@ type memoryFile struct {
 	regular   bool
 }
 
-// MemoryFile is the engine file shape the node root converts its wire record
-// to and from. It is an alias to an unexported struct, so the domain ratchet
-// counts no new exported-field record.
+// MemoryFile is the memory file record sent to the manager.
 type MemoryFile = memoryFile
-
-// NewMemoryFile builds an engine memory file, setting the unexported regular
-// flag from the root's file metadata.
-func NewMemoryFile(name, content string, updatedAt time.Time, createdAt *time.Time, regular bool) MemoryFile {
-	return MemoryFile{Name: name, Content: content, UpdatedAt: updatedAt, CreatedAt: createdAt, regular: regular}
-}

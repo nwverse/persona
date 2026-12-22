@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/node/workspace"
 )
 
 // File is one selected Markdown memory file. Its fields stay private so the package owns the boundary.
@@ -98,4 +100,43 @@ func ListRecordFiles(dir string) ([]File, error) {
 		}
 	}
 	return files, nil
+}
+
+// ListMemory builds the node memory RPC response for an already-resolved directory.
+func ListMemory(dir string, a MemoryOp, managed bool) (map[string]any, error) {
+	var selected []File
+	var err error
+	if a.RecordProjection && len(a.Names) == 0 {
+		selected, err = ListRecordFiles(dir)
+	} else {
+		selected, err = List(dir, a.Names)
+	}
+	if err != nil {
+		return nil, err
+	}
+	files := []MemoryFile{}
+	for _, selectedFile := range selected {
+		f := MemoryFile{Name: selectedFile.Name(), Content: selectedFile.Content()}
+		if info := selectedFile.Info(); info != nil {
+			f.regular = info.Mode().IsRegular()
+			f.UpdatedAt = info.ModTime().UTC()
+			if born, ok := workspace.FileBirth(filepath.Join(dir, f.Name), info); ok {
+				f.CreatedAt = &born
+			}
+		}
+		files = append(files, f)
+	}
+	if a.Cards {
+		files = MemoryCards(files)
+		if managed {
+			for _, file := range files {
+				file.Card.Revision, file.Card.EditMetadata = "", false
+			}
+		}
+	}
+	result := map[string]any{"files": files, "dir": dir}
+	if a.RecordProjection {
+		result["supports_revision_delete"] = !managed
+	}
+	return result, nil
 }

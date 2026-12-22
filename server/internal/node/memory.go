@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/localext"
@@ -23,19 +22,8 @@ import (
 // the root white-box tests on the old type name and JSON shape.
 type memoryOp = localext.MemoryOp
 
-// MemoryFile is the node root's JSON wire record for one memory file. The card
-// projection engine lives in node/localext and uses an unexported-field alias
-// of the same shape; this exported root record stays the manager-facing type
-// (and is counted in the frozen node root baseline).
-type MemoryFile struct {
-	Name      string    `json:"name"` // file name, e.g. "lark-access.md"
-	Content   string    `json:"content"`
-	UpdatedAt time.Time `json:"updated_at"`
-	// CreatedAt is when the file was made, where the file system keeps it (fileBirth); absent otherwise.
-	CreatedAt *time.Time                `json:"created_at,omitempty"`
-	Card      *assistantwire.MemoryCard `json:"card,omitempty"`
-	regular   bool
-}
+// MemoryFile is the manager-facing record returned by the node memory RPC.
+type MemoryFile = localext.MemoryFile
 
 var (
 	projectKeyRe = lazyre.New(`[^a-zA-Z0-9]`)
@@ -73,52 +61,29 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 	}
 	n.memoryMu.Lock()
 	defer n.memoryMu.Unlock()
+	dir := n.memoryDir(a.Cwd)
+	if strings.HasPrefix(a.Op, "managed-") {
+		return localext.ManagedMemoryOp(dir, a)
+	}
+	managed := n.memoryManagedDir(dir)
+	if managed {
+		switch a.Op {
+		case "write", "edit", "delete", "delete-card", "dream-write", "dream-apply", "dream-undo":
+			return nil, errors.New(localext.ManagedMemoryWriteRefusal)
+		}
+	}
 	if a.Op == "delete" && a.PurgeID != "" {
-		dir, key := n.memoryDir(a.Cwd), memoryKey(a.Cwd)
+		key := memoryKey(a.Cwd)
 		return localext.PurgeMemoryFile(a, append([]string{dir}, n.memoryCopies(key, dir)...), n.memoryMergeRoot(key), n.memoryDreamReceiptsDir(a.Cwd))
 	}
-	if strings.HasPrefix(a.Op, "managed-") {
-		return localext.ManagedMemoryOp(n.memoryDir(a.Cwd), a)
-	}
-	dir := n.mergedMemoryDir(a.Cwd) // the other profiles' copies are in before anything reads it
-	if n.memoryManagedDir(dir) && (a.Op == "write" || a.Op == "edit" || a.Op == "delete" || a.Op == "delete-card" || a.Op == "dream-write" || a.Op == "dream-apply" || a.Op == "dream-undo") {
-		return nil, errors.New(localext.ManagedMemoryWriteRefusal)
+	if !managed {
+		dir = n.mergedMemoryDir(a.Cwd)
 	}
 	switch a.Op {
 	case "merges":
 		return map[string]any{"runs": n.memoryMerges(a.Cwd, a.After), "dir": dir}, nil
 	case "list":
-		var selected []localext.File
-		var err error
-		if a.RecordProjection && len(a.Names) == 0 {
-			selected, err = localext.ListRecordFiles(dir)
-		} else {
-			selected, err = localext.List(dir, a.Names)
-		}
-		if err != nil {
-			return nil, err
-		}
-		files := []MemoryFile{}
-		for _, selectedFile := range selected {
-			name, content, info := selectedFile.Name(), selectedFile.Content(), selectedFile.Info()
-			f := MemoryFile{Name: name, Content: content}
-			if info != nil {
-				f.regular = info.Mode().IsRegular()
-				f.UpdatedAt = info.ModTime().UTC()
-				if born, ok := fileBirth(filepath.Join(dir, name), info); ok {
-					f.CreatedAt = &born
-				}
-			}
-			files = append(files, f)
-		}
-		if a.Cards {
-			files = memoryCards(files)
-		}
-		result := map[string]any{"files": files, "dir": dir}
-		if a.RecordProjection {
-			result["supports_revision_delete"] = true
-		}
-		return result, nil
+		return localext.ListMemory(dir, a, managed)
 	case "dream-read", "dream-write", "dream-apply", "dream-undo":
 		if err := checkDreamMemoryDir(a.Cwd); err != nil {
 			return nil, err
@@ -136,7 +101,7 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 		}
 		return ok(os.WriteFile(filepath.Join(dir, a.Name), []byte(a.Content), 0o600))
 	case "edit":
-		return editMemoryCard(dir, a.Name, a.Edit)
+		return localext.EditMemoryCard(dir, a.Name, a.Edit)
 	case "delete-card":
 		return localext.DeleteMemoryCard(dir, a.Name, a.Revision)
 	case "delete":
@@ -149,32 +114,6 @@ func (n *Node) assistantMemory(a memoryOp) (any, error) {
 		return ok(localext.DropMemoryIndexLine(filepath.Join(dir, "MEMORY.md"), a.Name))
 	}
 	return nil, errors.New("unknown memory op " + a.Op)
-}
-
-// memoryCards projects root wire records through the localext card engine and
-// converts the engine records back to the root MemoryFile type.
-func memoryCards(files []MemoryFile) []MemoryFile {
-	engine := make([]localext.MemoryFile, len(files))
-	for i, f := range files {
-		engine[i] = localext.NewMemoryFile(f.Name, f.Content, f.UpdatedAt, f.CreatedAt, f.regular)
-	}
-	projected := localext.MemoryCards(engine)
-	out := make([]MemoryFile, len(projected))
-	for i, f := range projected {
-		out[i] = MemoryFile{Name: f.Name, Content: f.Content, UpdatedAt: f.UpdatedAt, CreatedAt: f.CreatedAt, Card: f.Card}
-	}
-	return out
-}
-
-// editMemoryCard runs the localext card edit engine and returns the root wire
-// record the white-box tests and RPC callers assert on.
-func editMemoryCard(dir, name string, edit assistantwire.MemoryEdit) (any, error) {
-	out, err := localext.EditMemoryCard(dir, name, edit)
-	if err != nil {
-		return nil, err
-	}
-	f := out.(localext.MemoryFile)
-	return MemoryFile{Name: f.Name, Card: f.Card, UpdatedAt: f.UpdatedAt}, nil
 }
 
 func checkDreamMemoryDir(cwd string) error { return localext.CheckDreamMemoryDir(cwd) }
