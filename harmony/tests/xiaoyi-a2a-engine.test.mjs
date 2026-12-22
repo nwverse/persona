@@ -42,6 +42,7 @@ function makeBridge(overrides = {}) {
   const contexts = new Map();
   return {
     calls,
+    async isDeviceLocked() { return false; },
     contexts,
     async askPersona(question, conversationId, machineId, onProgress, isCancelled) {
       calls.push({ op: 'askPersona', question, conversationId, machineId });

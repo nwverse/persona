@@ -56,6 +56,7 @@ function makeBaseBridge(overrides = {}) {
   const calls = [];
   return {
     calls,
+    async isDeviceLocked() { return false; },
     async askPersona() { throw new Error('unexpected askPersona'); },
     async checkStatus() {
       return { workingCount: 1, pendingCount: 0, unreadPersonalCount: 0, headline: 'ok', detail: '', spokenText: 'ok' };

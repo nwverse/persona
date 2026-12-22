@@ -1,6 +1,6 @@
 import { InsightIntentEntry, InsightIntentEntryExecutor, insightIntent } from '@kit.AbilityKit';
-import { XiaoYiRuntimeContext } from '../XiaoYiRuntimeContext';
-import { PersonaActionResultEntity, errorIntentResult, okIntentResult } from './PersonaIntentEntities';
+import { HeadlessHubService } from '../HeadlessHubService';
+import { PersonaActionResultEntity, okIntentResult, runPersonaIntent } from './PersonaIntentEntities';
 
 @InsightIntentEntry({
   intentName: 'QueryPersonaWatches',
@@ -22,6 +22,7 @@ import { PersonaActionResultEntity, errorIntentResult, okIntentResult } from './
     type: 'object',
     properties: {
       entityId: { type: 'string' },
+      choices: { type: 'array', items: { type: 'string' } },
       summary: { type: 'string' },
       status: { type: 'string' },
       deepLinkUri: { type: 'string' }
@@ -32,8 +33,7 @@ export default class QueryPersonaWatchesIntent extends InsightIntentEntryExecuto
   status: string = '';
 
   async onExecute(): Promise<insightIntent.IntentResult<PersonaActionResultEntity>> {
-    const hub = XiaoYiRuntimeContext.openHub();
-    try {
+    return runPersonaIntent('QueryPersonaWatches', 'persona://open?dest=watches', async (hub: HeadlessHubService) => {
       const result = await hub.queryWatches(this.status);
       return okIntentResult(
         'watches:' + String(result.summary.activeCount) + ':' + String(result.summary.pausedCount),
@@ -41,10 +41,6 @@ export default class QueryPersonaWatchesIntent extends InsightIntentEntryExecuto
         'ok',
         result.deepLinkUri
       );
-    } catch (error) {
-      return errorIntentResult('watches:error', error as Error, 'persona://open?dest=watches');
-    } finally {
-      await hub.close();
-    }
+    });
   }
 }

@@ -8,9 +8,15 @@ import type {
 } from './XiaoYiActions';
 import {
   buildApprovalPayload,
-  recordingModuleRefusalText
+  buildXiaoYiScopedDeepLink,
+  hasSensitiveXiaoYiText,
+  recordingModuleRefusalText,
+  validXiaoYiId,
+  validXiaoYiText
 } from './XiaoYiActions';
-import { buildXiaoYiRouteUri, createXiaoYiRoute } from './XiaoYiRoutes';
+import { validA2AId } from './XiaoYiIntentCatalog';
+export { validA2AId } from './XiaoYiIntentCatalog';
+import { buildXiaoYiRouteUri, createXiaoYiRoute, sanitizeHttpUrl } from './XiaoYiRoutes';
 
 /** Numeric task states aligned 1:1 with `@hms.ai.A2A.TaskState`. */
 export class A2ATaskState {
@@ -37,6 +43,8 @@ export interface A2APart {
 
 export interface A2ARequestSnapshot {
   taskId: string;
+  messageId?: string;
+  continuation?: boolean;
   contextId: string;
   userInput: string;
   parts: A2APart[];
@@ -53,8 +61,10 @@ export interface A2AArtifactUpdate {
 }
 
 export interface A2ATaskSink {
-  updateStatus(taskId: string, state: A2ATaskStateValue, messageText?: string): void;
-  addArtifact(taskId: string, artifact: A2AArtifactUpdate): void;
+  // SDK status updates address a shared task by ID, not the incoming request.
+  readonly sharedTaskStatus?: boolean;
+  updateStatus: (taskId: string, state: A2ATaskStateValue, messageText?: string) => void;
+  addArtifact: (taskId: string, artifact: A2AArtifactUpdate) => void;
 }
 
 export interface A2AAskResult {
@@ -114,36 +124,43 @@ export interface A2AVoiceCaptureResult {
 }
 
 export interface A2AHubBridge {
-  askPersona(
+  askPersona: (
     question: string,
     conversationId: string,
     machineId: string,
     onProgress: (text: string, done: boolean) => void,
     isCancelled: () => boolean,
-    onTarget?: (machineId: string, sessionId: string) => void
-  ): Promise<A2AAskResult>;
-  checkStatus(): Promise<XiaoYiStatusSummary>;
-  isRecordingAllowed?(): Promise<boolean>;
-  checkNextMeeting?(): Promise<XiaoYiMeetingSummary>;
-  manageMeetingJoin?(
+    onTarget?: (machineId: string, sessionId: string) => void,
+    contextId?: string
+  ) => Promise<A2AAskResult>;
+  isDeviceLocked: () => Promise<boolean>;
+  checkStatus: () => Promise<XiaoYiStatusSummary>;
+  isRecordingAllowed?: () => Promise<boolean>;
+  prepareRecordingStart?: () => Promise<string>;
+  checkNextMeeting?: () => Promise<XiaoYiMeetingSummary>;
+  manageMeetingJoin?: (
     action: 'join' | 'skip',
     target: string,
-    isCancelled?: () => boolean
-  ): Promise<A2AManageMeetingResult>;
-  checkSwarmStatus?(): Promise<XiaoYiSwarmSummary>;
-  quickVoiceCapture?(
+    isCancelled?: () => boolean,
+    choiceScope?: string
+  ) => Promise<A2AManageMeetingResult>;
+  checkSwarmStatus?: () => Promise<XiaoYiSwarmSummary>;
+  quickVoiceCapture?: (
     content: string,
     target: 'todo' | 'draft',
     isCancelled?: () => boolean
-  ): Promise<A2AVoiceCaptureResult>;
-  addTodo(title: string, notes: string): Promise<A2ATodoResult>;
-  logWater(amountMl?: number): Promise<A2AWaterResult>;
-  searchKnowledge(query: string): Promise<A2AKnowledgeHit[]>;
-  sendAgentTask(prompt: string, machineName: string, sessionName: string): Promise<A2ASendTaskResult>;
-  interruptSession(machineId: string, sessionId: string): Promise<void>;
-  getContextConversation(contextId: string): Promise<A2AContextBinding | undefined>;
-  setContextConversation(contextId: string, machineId: string, sessionId: string): Promise<void>;
-  formatError(error: Error): string;
+  ) => Promise<A2AVoiceCaptureResult>;
+  addTodo: (title: string, notes: string, isCancelled?: () => boolean) => Promise<A2ATodoResult>;
+  logWater: (amountMl?: number, isCancelled?: () => boolean) => Promise<A2AWaterResult>;
+  searchKnowledge: (query: string) => Promise<A2AKnowledgeHit[]>;
+  sendAgentTask: (prompt: string, machineName: string, sessionName: string, isCancelled?: () => boolean,
+    choiceScope?: string) => Promise<A2ASendTaskResult>;
+  // Single-scope bridges may own these directly. The native bridge instead binds and
+  // interrupts inside askPersona, on the same connection that accepted the message.
+  interruptSession?: (machineId: string, sessionId: string) => Promise<void>;
+  getContextConversation?: (contextId: string) => Promise<A2AContextBinding | undefined>;
+  setContextConversation?: (contextId: string, machineId: string, sessionId: string) => Promise<void>;
+  formatError: (error: Error) => string;
 }
 
 export type A2AClassifiedKind =
@@ -165,6 +182,7 @@ export interface A2AClassifiedIntent {
   arg: string;
   amountMl?: number;
   machineName?: string;
+  sessionName?: string;
   meetingAction?: 'join' | 'skip';
   captureTarget?: 'todo' | 'draft';
 }
@@ -181,7 +199,24 @@ const MAX_CHUNK_CHARS: number = 4096;
 const MAX_CONCURRENT_TASKS: number = 8;
 const PERCEPTION_BUDGET_MS: number = 1800;
 
+// Refuse overflow inside the replay window instead of evicting recent mutation IDs.
+const MAX_ACCEPTED_TASKS: number = 8192;
+const REPLAY_WINDOW_MS: number = 24 * 60 * 60 * 1000;
+export const MAX_A2A_PARTS: number = 32;
+
+interface PendingReply {
+  contextId: string;
+  issuedAt: number;
+  command?: A2AClassifiedIntent;
+  choices?: string[];
+  scope?: string;
+  machine?: string;
+}
+
 interface ActiveTaskHandle {
+  reply?: PendingReply;
+  contextId: string;
+  dialogue: boolean;
   cancelled: boolean;
   machineId: string;
   sessionId: string;
@@ -204,17 +239,28 @@ function isAuthError(error: Error): boolean {
   return msg === 'xiaoyi_not_paired' || msg === 'xiaoyi_auth_expired';
 }
 
+function validPartUrl(value: string): boolean {
+  return typeof value === 'string' && value.length <= 2048 && !/[\s\\\u0000-\u001f\u007f]/.test(value) &&
+    (!!sanitizeHttpUrl(value) || /^file:\/\/\/[^/].*$/i.test(value));
+}
+
 /** Combine text, URL, file, and structured data A2A parts into a bounded prompt. */
 export function extractMultimodalPrompt(parts: readonly A2APart[], fallbackText: string = ''): string {
+  if (!Array.isArray(parts) || parts.length > MAX_A2A_PARTS || typeof fallbackText !== 'string' ||
+    fallbackText.length > MAX_PROMPT_CHARS) return '';
   const pieces: string[] = [];
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
+    if (!part || typeof part !== 'object' || Array.isArray(part)) return '';
+    const fields = [part.text, part.url, part.filename, part.mediaType];
+    if (fields.some((value: string | undefined): boolean => value !== undefined &&
+      (typeof value !== 'string' || value.length > MAX_PROMPT_CHARS))) return '';
     if (part.text && part.text.trim()) {
       pieces.push(part.text.trim());
     }
     if (part.url && part.url.trim()) {
       const url = part.url.trim();
-      if (/^https?:\/\//i.test(url) || /^file:\/\//i.test(url)) {
+      if (validPartUrl(url)) {
         const label = part.filename ? `[${part.filename}] ` : '';
         pieces.push(label + url);
       }
@@ -222,21 +268,24 @@ export function extractMultimodalPrompt(parts: readonly A2APart[], fallbackText:
       const media = part.mediaType ? ` (${part.mediaType})` : '';
       pieces.push(`[File: ${part.filename.trim()}${media}]`);
     }
-    if (part.data !== undefined && part.data !== null) {
+    if (part.data !== undefined) {
+      if (part.data === null) return '';
       try {
-        const serialized = typeof part.data === 'string' ? part.data : JSON.stringify(part.data);
-        if (serialized && serialized !== '{}' && serialized !== '[]') {
-          pieces.push(clipChars(serialized, 1500));
-        }
+        const serialized = JSON.stringify(part.data);
+        if (!serialized || serialized.length > 1500) return '';
+        pieces.push(serialized);
       } catch (_) {
-        // Ignore unserializable data parts.
+        return '';
       }
     }
   }
-  if (pieces.length === 0 && fallbackText && fallbackText.trim()) {
+  if (parts.length === 0 && fallbackText.trim()) {
     pieces.push(fallbackText.trim());
+  } else if (pieces.length > 0 && fallbackText.trim() && !parts.some((p: A2APart): boolean => !!p.text?.trim())) {
+    pieces.unshift(fallbackText.trim());
   }
-  return clipChars(pieces.join('\n').trim(), MAX_PROMPT_CHARS);
+  const prompt = pieces.join('\n').trim();
+  return prompt.length > MAX_PROMPT_CHARS || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(prompt) ? '' : prompt;
 }
 
 /** Route structured quick commands vs open-ended assistant dialogue. */
@@ -245,17 +294,18 @@ export function classifyA2AIntent(prompt: string): A2AClassifiedIntent {
   const lowered = clean.toLowerCase();
 
   // Add to-do
-  const todoMatch = /^(?:add\s+(?:a\s+)?to-?do|new\s+to-?do|新建待办|记个待办|加个待办|添加待办|待办|ToDoを追加|タスクを追加)\s*[:：]?\s*([\s\S]+)$/i.exec(clean);
-  if (todoMatch && todoMatch[1].trim()) {
+  const todoMatch = /^(?:add\s+(?:a\s+)?to-?do|new\s+to-?do|新建待办|记个待办|加个待办|添加待办|待办|ToDoを追加|タスクを追加)\s*[:：]?\s*([\s\S]*)$/i.exec(clean);
+  if (todoMatch) {
     return { kind: 'add_todo', arg: todoMatch[1].trim() };
   }
 
   // Log water
-  if (/^(?:log\s+water|drink\s+water|记喝水|喝了一杯水|喝水|记录喝水|水分を記録)/i.test(clean)) {
-    const mlMatch = /(-?\d+)\s*(?:ml|毫升|ミリリットル)?/i.exec(clean);
+  const water = /^(?:log\s+water|drink\s+water|记喝水|喝了一杯水|喝水|记录喝水|水分を記録)\s*[:：]?\s*([\s\S]*)$/i.exec(clean);
+  if (water) {
+    const mlMatch = /^(\d+)\s*(?:ml|毫升|ミリリットル)?$/i.exec(water[1]);
     const parsedMl = mlMatch ? Number(mlMatch[1]) : undefined;
     const validMl = parsedMl !== undefined && Number.isInteger(parsedMl) && parsedMl >= 1 && parsedMl <= 3000 ? parsedMl : undefined;
-    return { kind: 'log_water', arg: '', amountMl: validMl };
+    return { kind: 'log_water', arg: water[1], amountMl: validMl };
   }
 
   // Knowledge search
@@ -265,12 +315,19 @@ export function classifyA2AIntent(prompt: string): A2AClassifiedIntent {
   }
 
   // Dispatch to Agent
-  const agentMatch = /^(?:send\s+to\s+agent|ask\s+claude|have\s+(?:an\s+)?agent|让\s*agent\s*(?:去做)?|交给\s*agent|エージェントに依頼)\s*[:：]?\s*([\s\S]+)$/i.exec(clean);
-  if (agentMatch && agentMatch[1].trim()) {
+  const agentMatch = /^(?:send\s+to\s+agent|ask\s+claude|have\s+(?:an\s+)?agent|让\s*agent\s*(?:去做)?|交给\s*agent|エージェントに依頼)\s*[:：]?\s*([\s\S]*)$/i.exec(clean);
+  if (agentMatch) {
     const rawArg = agentMatch[1].trim();
-    const scoped = /^on\s+([^:：\n]+?)\s*[:：]\s*([\s\S]+)$/i.exec(rawArg);
-    if (scoped && scoped[1].trim() && scoped[2].trim()) {
-      return { kind: 'send_agent', arg: scoped[2].trim(), machineName: scoped[1].trim() };
+    if (/^on(?:\s|[:：]|$)/i.test(rawArg)) {
+      const scoped = /^on\s+([^:：\n]+?)\s*[:：]\s*([\s\S]*)$/i.exec(rawArg);
+      if (!scoped) return { kind: 'send_agent', arg: '' };
+      const target = scoped[1].trim();
+      if (!target) return { kind: 'send_agent', arg: '' };
+      const session = /^(.+?)\s+in\s+session\s+(.+)$/i.exec(target);
+      if (session) {
+        return { kind: 'send_agent', arg: scoped[2].trim(), machineName: session[1].trim(), sessionName: session[2].trim() };
+      }
+      return { kind: 'send_agent', arg: scoped[2].trim(), machineName: target };
     }
     return { kind: 'send_agent', arg: rawArg };
   }
@@ -308,7 +365,7 @@ export function classifyA2AIntent(prompt: string): A2AClassifiedIntent {
   }
 
   // Start meeting recording (strictly gated by the Hub's `module.recording` flag)
-  if (/^(?:start\s+(?:a\s+)?(?:meeting\s+)?recording|record\s+(?:a\s+)?meeting|开始(?:会议)?录音|用\s*persona\s*录音|会議を録音|録音を開始)/i.test(clean)) {
+  if (/^(?:start\s+(?:a\s+)?(?:meeting\s+)?recording|record\s+(?:a\s+)?meeting|开始(?:会议)?录音|用\s*persona\s*录音|会議を録音|録音を開始)[.!。！]?$/i.test(clean)) {
     return { kind: 'start_recording', arg: '' };
   }
 
@@ -466,7 +523,6 @@ function buildSuggestionsForStatus(
   ];
   if (recordingAllowed) {
     const recRoute = createXiaoYiRoute('recording');
-    recRoute.autoStart = true;
     defaults.push({
       id: 'start_recording',
       title: lang === 'zh-Hans' ? '开始会议录音' : lang === 'ja' ? '会議を録音' : 'Start meeting recording',
@@ -479,6 +535,29 @@ function buildSuggestionsForStatus(
     chips.push(defaults[i]);
   }
   return chips.slice(0, 4);
+}
+
+class A2AChoiceError extends Error {
+  readonly choices: string[];
+  choiceScope?: string;
+  choiceMachine?: string;
+
+  constructor(choices: string[]) {
+    super('xiaoyi_ambiguous');
+    this.choices = choices;
+  }
+}
+
+function safeChoices(error: A2AChoiceError): string[] {
+  if (!Array.isArray(error.choices)) return [];
+  const choices: string[] = [];
+  for (let i = 0; i < Math.min(16, error.choices.length) && choices.length < 5; i++) {
+    const label = error.choices[i];
+    if (typeof label !== 'string' || label.length > 128 || !label.trim() ||
+      /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(label) || hasSensitiveXiaoYiText(label)) continue;
+    if (!choices.includes(label.trim())) choices.push(label.trim());
+  }
+  return choices;
 }
 
 function buildCardMetadata(cardType: string, deepLinkUri: string, extras?: Record<string, Object>): Record<string, Object> {
@@ -498,6 +577,9 @@ function buildCardMetadata(cardType: string, deepLinkUri: string, extras?: Recor
 export class XiaoYiA2AEngine {
   private readonly bridge: A2AHubBridge;
   private readonly activeTasks: Map<string, ActiveTaskHandle> = new Map();
+  private readonly acceptedIds: Map<string, number> = new Map();
+  private readonly pendingReplies: Map<string, PendingReply> = new Map();
+  private readonly acceptedMessages: Map<string, number> = new Map();
   private readonly perceptionBudgetMs: number;
 
   constructor(bridge: A2AHubBridge, perceptionBudgetMs: number = PERCEPTION_BUDGET_MS) {
@@ -509,53 +591,107 @@ export class XiaoYiA2AEngine {
     return this.activeTasks.size;
   }
 
-  cancelAll(): void {
-    const ids = Array.from(this.activeTasks.keys());
-    for (let i = 0; i < ids.length; i++) {
-      const handle = this.activeTasks.get(ids[i]);
-      if (handle) {
-        handle.cancelled = true;
-        if (handle.machineId && handle.sessionId) {
-          this.bridge.interruptSession(handle.machineId, handle.sessionId).catch(() => {});
-        }
-      }
+  private cancel(handle: ActiveTaskHandle): void {
+    if (handle.cancelled) return;
+    handle.cancelled = true;
+    if (handle.machineId && handle.sessionId && this.bridge.interruptSession) {
+      this.bridge.interruptSession(handle.machineId, handle.sessionId).catch(() => {});
     }
-    this.activeTasks.clear();
+  }
+
+  cancelAll(): void {
+    this.activeTasks.forEach((handle: ActiveTaskHandle): void => this.cancel(handle));
+    this.pendingReplies.clear();
+    // Keep ownership until the original operation has unwound, even after disconnect.
+  }
+
+  private pruneReplayWindow(ledger: Map<string, number>, now: number): void {
+    if (ledger.size < MAX_ACCEPTED_TASKS) return;
+    ledger.forEach((timestamp: number, id: string): void => {
+      if (now - timestamp >= REPLAY_WINDOW_MS) ledger.delete(id);
+    });
+  }
+
+  private rejectRequest(taskId: string, sink: A2ATaskSink): void {
+    // Do not overwrite an existing SDK task from a duplicate or wrong-context request.
+    if (!sink.sharedTaskStatus || !this.acceptedIds.has(taskId)) {
+      sink.updateStatus(taskId, A2ATaskState.REJECTED);
+    }
   }
 
   async handleMethod(method: string, req: A2ARequestSnapshot, sink: A2ATaskSink): Promise<void> {
+    if (!validA2AId(req.taskId) || (req.contextId !== '' && !validA2AId(req.contextId)) ||
+      (req.messageId !== undefined && !validA2AId(req.messageId))) {
+      this.rejectRequest(req.taskId, sink);
+      return;
+    }
+    if (typeof req.locale !== 'string' || req.locale.length > 64 || typeof req.userInput !== 'string' ||
+      req.userInput.length > MAX_PROMPT_CHARS || !Array.isArray(req.parts) || req.parts.length > MAX_A2A_PARTS) {
+      this.rejectRequest(req.taskId, sink);
+      return;
+    }
+    const existing = this.activeTasks.get(req.taskId);
     if (method === 'Cancel') {
-      await this.handleCancel(req.taskId, sink);
-      return;
-    }
-    if (method === 'PerceptionSuggest') {
-      await this.handlePerceptionSuggest(req, sink);
-      return;
-    }
-    if (method === 'Execute') {
-      await this.handleExecute(req, sink);
-      return;
-    }
-    sink.updateStatus(req.taskId, A2ATaskState.REJECTED, 'Unsupported A2A method: ' + method);
-  }
-
-  private async handleCancel(taskId: string, sink: A2ATaskSink): Promise<void> {
-    const handle = this.activeTasks.get(taskId);
-    if (handle) {
-      handle.cancelled = true;
-      this.activeTasks.delete(taskId);
-      if (handle.machineId && handle.sessionId) {
-        try {
-          await this.bridge.interruptSession(handle.machineId, handle.sessionId);
-        } catch (_) {
-          // Best-effort cancellation.
-        }
+      if (!existing && this.pendingReplies.get(req.taskId)?.contextId === req.contextId) {
+        this.pendingReplies.delete(req.taskId);
+        sink.updateStatus(req.taskId, A2ATaskState.CANCELED);
+        return;
       }
+      if (!existing || existing.cancelled || existing.contextId !== req.contextId) {
+        this.rejectRequest(req.taskId, sink);
+        return;
+      }
+      this.cancel(existing);
+      sink.updateStatus(req.taskId, A2ATaskState.CANCELED);
+      return;
     }
-    sink.updateStatus(taskId, A2ATaskState.CANCELED, 'Canceled');
+    // A reply to an Assistant question is a fresh message, not a replay of the original command.
+    const now = Date.now();
+    this.pruneReplayWindow(this.acceptedIds, now);
+    this.pruneReplayWindow(this.acceptedMessages, now);
+    this.pendingReplies.forEach((entry: PendingReply, key: string): void => {
+      if (now - entry.issuedAt >= 10 * 60 * 1000 || now < entry.issuedAt) this.pendingReplies.delete(key);
+    });
+    const pending = this.pendingReplies.get(req.taskId);
+    const reply = method === 'Execute' && !!req.messageId && !!pending && pending.contextId === req.contextId;
+    if ((method !== 'Execute' && method !== 'PerceptionSuggest') || existing || ((req.continuation || this.acceptedIds.has(req.taskId)) && !reply) ||
+      (req.messageId !== undefined && this.acceptedMessages.has(req.messageId)) ||
+      this.acceptedMessages.size >= MAX_ACCEPTED_TASKS || this.acceptedIds.size >= MAX_ACCEPTED_TASKS ||
+      this.activeTasks.size >= MAX_CONCURRENT_TASKS ||
+      (req.contextId !== '' && Array.from(this.activeTasks.values()).some((t: ActiveTaskHandle): boolean => t.contextId === req.contextId))) {
+      this.rejectRequest(req.taskId, sink);
+      return;
+    }
+    this.pendingReplies.delete(req.taskId);
+    const handle: ActiveTaskHandle = { reply: pending, contextId: req.contextId, dialogue: false, cancelled: false, machineId: '', sessionId: '' };
+    this.acceptedIds.set(req.taskId, now);
+    if (req.messageId !== undefined) this.acceptedMessages.set(req.messageId, now);
+    this.activeTasks.set(req.taskId, handle);
+    try {
+      if (method === 'Execute') await this.handleExecute(req, sink, handle);
+      else await this.handlePerceptionSuggest(req, sink, handle);
+    } finally {
+      // Fence retained progress/target callbacks as well as explicitly cancelled work.
+      handle.cancelled = true;
+      this.activeTasks.delete(req.taskId);
+    }
   }
 
-  private async handlePerceptionSuggest(req: A2ARequestSnapshot, sink: A2ATaskSink): Promise<void> {
+  private async isLocked(): Promise<boolean> {
+    if (!this.bridge.isDeviceLocked) return true;
+    try { return await this.bridge.isDeviceLocked() !== false; } catch (_) { return true; }
+  }
+
+  private async withholdPrivateResult(req: A2ARequestSnapshot, sink: A2ATaskSink, handle: ActiveTaskHandle, committed: boolean = false): Promise<boolean> {
+    const locked = await this.isLocked();
+    if (handle.cancelled) return true;
+    if (!locked) return false;
+    // A successful mutation must not appear retryable simply because its receipt is private.
+    sink.updateStatus(req.taskId, committed ? A2ATaskState.COMPLETED : A2ATaskState.REJECTED);
+    return true;
+  }
+
+  private async handlePerceptionSuggest(req: A2ARequestSnapshot, sink: A2ATaskSink, handle: ActiveTaskHandle): Promise<void> {
     sink.updateStatus(req.taskId, A2ATaskState.WORKING);
     let status: XiaoYiStatusSummary | undefined = undefined;
     let recordingAllowed: boolean = false;
@@ -586,7 +722,9 @@ export class XiaoYiA2AEngine {
       if (timerId !== -1) clearTimeout(timerId);
     }
 
-    const chips = buildSuggestionsForStatus(status, authError, req.locale, recordingAllowed);
+    const locked = await this.isLocked();
+    if (handle.cancelled) return;
+    const chips = buildSuggestionsForStatus(locked ? undefined : status, authError, req.locale, !locked && recordingAllowed);
     const payload: Record<string, Object> = {};
     payload['suggestions'] = chips as Object;
     sink.addArtifact(req.taskId, {
@@ -600,30 +738,60 @@ export class XiaoYiA2AEngine {
     sink.updateStatus(req.taskId, A2ATaskState.COMPLETED);
   }
 
-  private async handleExecute(req: A2ARequestSnapshot, sink: A2ATaskSink): Promise<void> {
+  private async handleExecute(req: A2ARequestSnapshot, sink: A2ATaskSink, handle: ActiveTaskHandle): Promise<void> {
     const prompt = extractMultimodalPrompt(req.parts, req.userInput);
-    if (!prompt) {
-      sink.updateStatus(req.taskId, A2ATaskState.REJECTED, 'Empty prompt');
+    if (!validXiaoYiText(prompt, MAX_PROMPT_CHARS) || req.parts.some((p: A2APart): boolean => p.url !== undefined && !validPartUrl(p.url))) {
+      sink.updateStatus(req.taskId, A2ATaskState.REJECTED);
       return;
     }
-    if (this.activeTasks.has(req.taskId)) {
-      sink.updateStatus(req.taskId, A2ATaskState.REJECTED, 'Task already in progress');
-      return;
-    }
-    if (this.activeTasks.size >= MAX_CONCURRENT_TASKS) {
-      sink.updateStatus(req.taskId, A2ATaskState.REJECTED, 'Too many concurrent tasks');
-      return;
-    }
-
-    const handle: ActiveTaskHandle = { cancelled: false, machineId: '', sessionId: '' };
-    this.activeTasks.set(req.taskId, handle);
 
     // Super Rule 5: emit immediate SUBMITTED -> WORKING feedback before Hub I/O.
     sink.updateStatus(req.taskId, A2ATaskState.SUBMITTED);
     sink.updateStatus(req.taskId, A2ATaskState.WORKING);
 
+    const reply = handle.reply;
+    const answer: A2AClassifiedIntent = { kind: 'ask_persona', arg: prompt };
+    const intent = reply ? (reply.command ?? answer) : classifyA2AIntent(prompt);
     try {
-      const intent = classifyA2AIntent(prompt);
+      if (reply?.command) {
+        // A choice is an exact, single-use ID. Never parse it as another command or re-run a fuzzy search.
+        if (!reply.scope || !reply.choices?.includes(prompt)) {
+          sink.updateStatus(req.taskId, A2ATaskState.REJECTED);
+          return;
+        }
+        if (intent.kind === 'manage_meeting') intent.arg = prompt;
+        else if (reply.machine) {
+          intent.machineName = reply.machine;
+          intent.sessionName = prompt;
+        } else intent.machineName = prompt;
+      }
+      const attachmentOnly = req.parts.length > 0 && !req.userInput.trim() &&
+        !req.parts.some((p: A2APart): boolean => !!p.text?.trim());
+      if (attachmentOnly || (intent.kind !== 'ask_persona' && req.parts.length > 0 &&
+        (req.parts.some((part: A2APart): boolean => !part.text || part.url !== undefined || part.filename !== undefined || part.data !== undefined) ||
+          (!!req.userInput.trim() && req.userInput.trim() !== prompt)))) {
+        // Attached files, structured values and conflicting text are not commands.
+        sink.updateStatus(req.taskId, A2ATaskState.REJECTED);
+        return;
+      }
+      if ((intent.kind === 'add_todo' || intent.kind === 'send_agent') && !intent.arg) {
+        sink.updateStatus(req.taskId, A2ATaskState.INPUT_REQUIRED, this.bridge.formatError(new Error('xiaoyi_nothing_to_send')));
+        return;
+      }
+      if (intent.kind === 'ask_persona') {
+        // Even distinct context IDs can resolve to the same main conversation.
+        if (Array.from(this.activeTasks.values()).some((t: ActiveTaskHandle): boolean => t.dialogue)) {
+          sink.updateStatus(req.taskId, A2ATaskState.REJECTED);
+          return;
+        }
+        handle.dialogue = true;
+      }
+      const aggregate = intent.kind === 'status' || intent.kind === 'next_meeting' || intent.kind === 'swarm_status';
+      if (!aggregate && await this.isLocked()) {
+        if (!handle.cancelled) sink.updateStatus(req.taskId, A2ATaskState.REJECTED, this.bridge.formatError(new Error('xiaoyi_unlock_required')));
+        return;
+      }
+      if (handle.cancelled) return;
 
       if (intent.kind === 'next_meeting') {
         if (!this.bridge.checkNextMeeting) {
@@ -631,7 +799,7 @@ export class XiaoYiA2AEngine {
           return;
         }
         const summary = await this.bridge.checkNextMeeting();
-        if (handle.cancelled) return;
+        if ((!summary.redacted && await this.withholdPrivateResult(req, sink, handle)) || handle.cancelled) return;
         const extras: Record<string, Object> = {};
         extras['liveCount'] = summary.liveCount;
         extras['upcomingCount'] = summary.upcomingCount;
@@ -676,9 +844,10 @@ export class XiaoYiA2AEngine {
           const res = await this.bridge.manageMeetingJoin(
             meetingAction,
             intent.arg,
-            (): boolean => handle.cancelled
+            (): boolean => handle.cancelled,
+            reply?.scope
           );
-          if (handle.cancelled) return;
+          if (await this.withholdPrivateResult(req, sink, handle, true) || handle.cancelled) return;
           const text = localizedMeetingActionReceipt(res.action, res.title, res.redacted, req.locale);
           sink.addArtifact(req.taskId, {
             artifactId: req.taskId + ':meeting_action',
@@ -693,20 +862,7 @@ export class XiaoYiA2AEngine {
         } catch (meetingErr) {
           if (handle.cancelled) return;
           const mErr = meetingErr as Error;
-          if (mErr.message === 'xiaoyi_cancelled') return;
-          if (mErr.message === 'xy2_meeting_ambiguous') {
-            const msg = this.bridge.formatError(mErr);
-            sink.addArtifact(req.taskId, {
-              artifactId: req.taskId + ':meeting_ambiguous',
-              name: 'persona_meeting_ambiguous',
-              parts: [{ text: msg, mediaType: 'text/plain' }],
-              metadata: buildCardMetadata('meeting', buildXiaoYiRouteUri(createXiaoYiRoute('recording'))),
-              append: false,
-              lastChunk: true
-            });
-            sink.updateStatus(req.taskId, A2ATaskState.INPUT_REQUIRED, msg);
-            return;
-          }
+          if (mErr.message === 'xiaoyi_cancelled') throw mErr;
           if (
             mErr.message === 'xiaoyi_unlock_required' ||
             mErr.message === 'xiaoyi_recording_module_off' ||
@@ -739,7 +895,7 @@ export class XiaoYiA2AEngine {
           return;
         }
         const summary = await this.bridge.checkSwarmStatus();
-        if (handle.cancelled) return;
+        if ((!summary.redacted && await this.withholdPrivateResult(req, sink, handle)) || handle.cancelled) return;
         const extras: Record<string, Object> = {};
         extras['activeCount'] = summary.activeCount;
         extras['workingCount'] = summary.workingCount;
@@ -764,7 +920,7 @@ export class XiaoYiA2AEngine {
           sink.updateStatus(req.taskId, A2ATaskState.REJECTED, 'Voice capture unavailable');
           return;
         }
-        if (!intent.arg.trim()) {
+        if (!validXiaoYiText(intent.arg, capTarget === 'todo' ? 240 : 2000)) {
           const msg = this.bridge.formatError(new Error('xy2_capture_empty'));
           sink.updateStatus(req.taskId, A2ATaskState.INPUT_REQUIRED, msg);
           return;
@@ -775,7 +931,7 @@ export class XiaoYiA2AEngine {
             capTarget,
             (): boolean => handle.cancelled
           );
-          if (handle.cancelled) return;
+          if (await this.withholdPrivateResult(req, sink, handle, cap.target === 'todo') || handle.cancelled) return;
           const isRedacted = cap.redacted === true || (cap.target === 'todo' && !cap.text);
           const text = cap.target === 'draft'
             ? localizedDraftSaved(req.locale)
@@ -797,7 +953,7 @@ export class XiaoYiA2AEngine {
         } catch (capErr) {
           if (handle.cancelled) return;
           const cErr = capErr as Error;
-          if (cErr.message === 'xiaoyi_cancelled') return;
+          if (cErr.message === 'xiaoyi_cancelled') throw cErr;
           if (
             cErr.message === 'xiaoyi_unlock_required' ||
             cErr.message === 'xiaoyi_needs_screen' ||
@@ -840,12 +996,14 @@ export class XiaoYiA2AEngine {
         }
         const route = createXiaoYiRoute('recording');
         route.autoStart = true;
+        const uri = this.bridge.prepareRecordingStart ? await this.bridge.prepareRecordingStart() : buildXiaoYiRouteUri(route);
+        if (await this.withholdPrivateResult(req, sink, handle) || handle.cancelled) return;
         const text = localizedOpeningRecording(req.locale);
         sink.addArtifact(req.taskId, {
           artifactId: req.taskId + ':recording',
           name: 'persona_recording_open',
           parts: [{ text: text, mediaType: 'text/plain' }],
-          metadata: buildCardMetadata('receipt', buildXiaoYiRouteUri(route)),
+          metadata: buildCardMetadata('receipt', uri),
           append: false,
           lastChunk: true
         });
@@ -860,11 +1018,13 @@ export class XiaoYiA2AEngine {
         extras['workingCount'] = summary.workingCount;
         extras['pendingCount'] = summary.pendingCount;
         extras['unreadCount'] = summary.unreadPersonalCount;
-        const uri = buildXiaoYiRouteUri(createXiaoYiRoute('agents'));
+        const locked = await this.isLocked();
+        const uri = locked ? '' : buildXiaoYiScopedDeepLink('agents', summary.profileId, summary.managerId);
+        if (handle.cancelled) return;
         sink.addArtifact(req.taskId, {
           artifactId: req.taskId + ':status',
           name: 'persona_status',
-          parts: [{ text: summary.spokenText, mediaType: 'text/plain' }],
+          parts: [{ text: locked ? summary.headline : summary.spokenText, mediaType: 'text/plain' }],
           metadata: buildCardMetadata('status', uri, extras),
           append: false,
           lastChunk: true
@@ -875,7 +1035,10 @@ export class XiaoYiA2AEngine {
 
       if (intent.kind === 'inspect_approval') {
         const summary = await this.bridge.checkStatus();
-        if (handle.cancelled) return;
+        if (await this.withholdPrivateResult(req, sink, handle) || handle.cancelled) return;
+        if (summary.pendingCount > 1) {
+          throw new A2AChoiceError(summary.pendingChoices || []);
+        }
         const top: XiaoYiInteraction | undefined = summary.topPending;
         if (!top) {
           sink.addArtifact(req.taskId, {
@@ -890,22 +1053,17 @@ export class XiaoYiA2AEngine {
           return;
         }
         const approvalPlan = buildApprovalPayload(top);
-        let deepLink: string;
-        if (top.machineId && top.sessionId) {
-          const route = createXiaoYiRoute('session');
-          route.profile = summary.profileId || '';
-          route.manager = summary.managerId || '';
-          route.machine = top.machineId;
-          route.session = top.sessionId;
-          deepLink = buildXiaoYiRouteUri(route);
-        } else {
-          deepLink = buildXiaoYiRouteUri(createXiaoYiRoute('agents'));
-        }
+        // AgentCardPayload clips identifiers to 128 characters. Never make a clipped identity actionable.
+        const scoped = validXiaoYiId(summary.profileId || '') && (summary.profileId || '').length <= 128 &&
+          (!summary.managerId || (validXiaoYiId(summary.managerId) && summary.managerId.length <= 128));
+        const target = scoped && validXiaoYiId(top.machineId) && validXiaoYiId(top.sessionId);
+        const deepLink = buildXiaoYiScopedDeepLink(target ? 'session' : 'agents', summary.profileId, summary.managerId,
+          top.machineId, top.sessionId);
         const extras: Record<string, Object> = {};
         extras['decisionId'] = top.id;
         extras['decisionKind'] = top.kind;
         extras['summary'] = top.summary || top.toolName || top.kind;
-        extras['canApproveInline'] = approvalPlan.kind === 'resolve';
+        extras['canApproveInline'] = target && validXiaoYiId(top.id) && top.id.length <= 128 && approvalPlan.kind === 'resolve';
         if (summary.profileId) extras['profileId'] = summary.profileId;
         if (summary.managerId) extras['managerId'] = summary.managerId;
         sink.addArtifact(req.taskId, {
@@ -921,9 +1079,14 @@ export class XiaoYiA2AEngine {
       }
 
       if (intent.kind === 'add_todo') {
-        const saved = await this.bridge.addTodo(intent.arg, '');
-        if (handle.cancelled) return;
-        const text = localizedTodoReceipt(saved.title, req.locale);
+        if (!validXiaoYiText(intent.arg, 512)) {
+          sink.updateStatus(req.taskId, A2ATaskState.REJECTED);
+          return;
+        }
+        const saved = await this.bridge.addTodo(intent.arg, '', (): boolean => handle.cancelled);
+        if (await this.withholdPrivateResult(req, sink, handle, true) || handle.cancelled) return;
+        const text = hasSensitiveXiaoYiText(saved.title) || !saved.title
+          ? localizedTodoSavedGeneric(req.locale) : localizedTodoReceipt(saved.title, req.locale);
         sink.addArtifact(req.taskId, {
           artifactId: req.taskId + ':todo',
           name: 'persona_todo_receipt',
@@ -937,8 +1100,12 @@ export class XiaoYiA2AEngine {
       }
 
       if (intent.kind === 'log_water') {
-        const logged = await this.bridge.logWater(intent.amountMl);
-        if (handle.cancelled) return;
+        if (intent.arg && intent.amountMl === undefined) {
+          sink.updateStatus(req.taskId, A2ATaskState.INPUT_REQUIRED);
+          return;
+        }
+        const logged = await this.bridge.logWater(intent.amountMl, (): boolean => handle.cancelled);
+        if (await this.withholdPrivateResult(req, sink, handle, true) || handle.cancelled) return;
         const text = localizedWaterReceipt(logged.recordedMl, logged.todayMl, logged.goalMl, req.locale);
         sink.addArtifact(req.taskId, {
           artifactId: req.taskId + ':water',
@@ -954,7 +1121,7 @@ export class XiaoYiA2AEngine {
 
       if (intent.kind === 'search_kb') {
         const hits = await this.bridge.searchKnowledge(intent.arg);
-        if (handle.cancelled) return;
+        if (await this.withholdPrivateResult(req, sink, handle) || handle.cancelled) return;
         const text = hits.length === 0
           ? localizedKbEmpty(intent.arg, req.locale)
           : hits.slice(0, 5).map((h: A2AKnowledgeHit): string => h.path + (h.line ? ': ' + h.line : '')).join('\n');
@@ -971,8 +1138,9 @@ export class XiaoYiA2AEngine {
       }
 
       if (intent.kind === 'send_agent') {
-        const sent = await this.bridge.sendAgentTask(intent.arg, intent.machineName || '', '');
-        if (handle.cancelled) return;
+        const sent = await this.bridge.sendAgentTask(intent.arg, intent.machineName || '', intent.sessionName || '',
+          (): boolean => handle.cancelled, reply?.scope);
+        if (await this.withholdPrivateResult(req, sink, handle, true) || handle.cancelled) return;
         const text = localizedAgentReceipt(sent.sessionTitle, sent.machineName, req.locale);
         sink.addArtifact(req.taskId, {
           artifactId: req.taskId + ':agent',
@@ -987,9 +1155,12 @@ export class XiaoYiA2AEngine {
       }
 
       // General Persona Assistant dialogue with contextId persistence & incremental streaming.
-      const existingBinding = req.contextId ? await this.bridge.getContextConversation(req.contextId) : undefined;
+      const existingBinding = req.contextId && this.bridge.getContextConversation
+        ? await this.bridge.getContextConversation(req.contextId) : undefined;
       if (handle.cancelled) return;
+      if (handle.reply && this.bridge.getContextConversation && !existingBinding) throw new Error('xiaoyi_needs_screen');
       if (existingBinding) {
+        if (!validXiaoYiId(existingBinding.machineId) || !validXiaoYiId(existingBinding.sessionId)) throw new Error('xiaoyi_needs_screen');
         handle.machineId = existingBinding.machineId;
         handle.sessionId = existingBinding.sessionId;
       }
@@ -999,50 +1170,21 @@ export class XiaoYiA2AEngine {
       let chunkCount = 0;
       let emittedFinalChunk = false;
 
-      const askResult = await this.bridge.askPersona(
-        prompt,
-        existingBinding ? existingBinding.sessionId : '',
-        existingBinding ? existingBinding.machineId : '',
-        (fullText: string, done: boolean) => {
-          if (handle.cancelled) return;
-          const isPrefix = fullText.startsWith(emittedText);
-          if (isPrefix) {
-            const delta = fullText.slice(emittedText.length);
-            if (delta) {
-              emittedText = fullText;
-              const slices = splitTextChunks(delta, MAX_CHUNK_CHARS);
-              for (let i = 0; i < slices.length; i++) {
-                const isLast = done && i === slices.length - 1;
-                sink.addArtifact(req.taskId, {
-                  artifactId: artifactId,
-                  name: 'persona_answer',
-                  parts: [{ text: slices[i], mediaType: 'text/plain' }],
-                  append: chunkCount > 0,
-                  lastChunk: isLast
-                });
-                chunkCount++;
-                if (isLast) emittedFinalChunk = true;
-              }
-            } else if (done && chunkCount > 0 && !emittedFinalChunk) {
-              sink.addArtifact(req.taskId, {
-                artifactId: artifactId,
-                name: 'persona_answer',
-                parts: [{ text: '', mediaType: 'text/plain' }],
-                append: true,
-                lastChunk: true
-              });
-              emittedFinalChunk = true;
-            }
-          } else if (fullText) {
+      const publishProgress = (fullText: string, done: boolean): void => {
+        if (handle.cancelled || emittedFinalChunk) return;
+        const isPrefix = fullText.startsWith(emittedText);
+        if (isPrefix) {
+          const delta = fullText.slice(emittedText.length);
+          if (delta) {
             emittedText = fullText;
-            const slices = splitTextChunks(fullText, MAX_CHUNK_CHARS);
+            const slices = splitTextChunks(delta, MAX_CHUNK_CHARS);
             for (let i = 0; i < slices.length; i++) {
               const isLast = done && i === slices.length - 1;
               sink.addArtifact(req.taskId, {
                 artifactId: artifactId,
                 name: 'persona_answer',
                 parts: [{ text: slices[i], mediaType: 'text/plain' }],
-                append: i > 0,
+                append: chunkCount > 0,
                 lastChunk: isLast
               });
               chunkCount++;
@@ -1058,18 +1200,68 @@ export class XiaoYiA2AEngine {
             });
             emittedFinalChunk = true;
           }
-        },
-        (): boolean => handle.cancelled,
-        (targetMachineId: string, targetSessionId: string) => {
-          handle.machineId = targetMachineId;
-          handle.sessionId = targetSessionId;
+        } else if (fullText) {
+          emittedText = fullText;
+          const slices = splitTextChunks(fullText, MAX_CHUNK_CHARS);
+          for (let i = 0; i < slices.length; i++) {
+            const isLast = done && i === slices.length - 1;
+            sink.addArtifact(req.taskId, {
+              artifactId: artifactId,
+              name: 'persona_answer',
+              parts: [{ text: slices[i], mediaType: 'text/plain' }],
+              append: i > 0,
+              lastChunk: isLast
+            });
+            chunkCount++;
+            if (isLast) emittedFinalChunk = true;
+          }
+        } else if (done && chunkCount > 0 && !emittedFinalChunk) {
+          sink.addArtifact(req.taskId, {
+            artifactId: artifactId,
+            name: 'persona_answer',
+            parts: [{ text: '', mediaType: 'text/plain' }],
+            append: true,
+            lastChunk: true
+          });
+          emittedFinalChunk = true;
         }
-      );
+      };
+      let acceptingProgress = true;
+      let progressLocked = false;
+      let progressQueue = Promise.resolve();
+      let askResult: A2AAskResult;
+      try {
+        askResult = await this.bridge.askPersona(
+          prompt, existingBinding ? existingBinding.sessionId : '', existingBinding ? existingBinding.machineId : '',
+          (text: string, done: boolean): void => {
+            if (!acceptingProgress || handle.cancelled) return;
+            progressQueue = progressQueue.then(async (): Promise<void> => {
+              if (progressLocked || handle.cancelled) return;
+              progressLocked = await this.isLocked();
+              if (!progressLocked) publishProgress(text, done);
+            });
+          },
+          (): boolean => handle.cancelled || progressLocked,
+          (machineId: string, sessionId: string): void => {
+            if (!acceptingProgress || handle.cancelled) return;
+            handle.machineId = machineId;
+            handle.sessionId = sessionId;
+          },
+          req.contextId
+        );
+      } finally {
+        acceptingProgress = false;
+        handle.machineId = '';
+        handle.sessionId = '';
+        await progressQueue;
+      }
 
       if (handle.cancelled) return;
-      handle.machineId = askResult.machineId;
-      handle.sessionId = askResult.sessionId;
-      if (req.contextId && askResult.machineId && askResult.sessionId) {
+      if (progressLocked) {
+        sink.updateStatus(req.taskId, A2ATaskState.REJECTED);
+        return;
+      }
+      if (req.contextId && askResult.machineId && askResult.sessionId && this.bridge.setContextConversation) {
         try {
           await this.bridge.setContextConversation(req.contextId, askResult.machineId, askResult.sessionId);
         } catch (_) {
@@ -1078,6 +1270,7 @@ export class XiaoYiA2AEngine {
         if (handle.cancelled) return;
       }
 
+      if (await this.withholdPrivateResult(req, sink, handle, true) || handle.cancelled) return;
       if (askResult.askUserPrompt) {
         if (chunkCount > 0 && !emittedFinalChunk) {
           sink.addArtifact(req.taskId, {
@@ -1099,6 +1292,9 @@ export class XiaoYiA2AEngine {
           append: false,
           lastChunk: true
         });
+        if (this.pendingReplies.size < 64 && req.contextId && req.messageId && askResult.machineId && askResult.sessionId) {
+          this.pendingReplies.set(req.taskId, { contextId: req.contextId, issuedAt: Date.now() });
+        }
         sink.updateStatus(req.taskId, A2ATaskState.INPUT_REQUIRED, askResult.askUserPrompt);
         return;
       }
@@ -1165,8 +1361,37 @@ export class XiaoYiA2AEngine {
     } catch (error) {
       if (handle.cancelled) return;
       const err = error as Error;
+      if (err.message === 'xiaoyi_cancelled') {
+        sink.updateStatus(req.taskId, A2ATaskState.CANCELED);
+        return;
+      }
+      if (await this.withholdPrivateResult(req, sink, handle) || handle.cancelled) return;
+      if (err.message === 'xiaoyi_ambiguous' || err.message === 'xy2_meeting_ambiguous') {
+        const failure = err as A2AChoiceError;
+        const choices = safeChoices(failure);
+        if (failure.choiceScope && choices.length > 1 && req.contextId && req.messageId &&
+          (intent.kind === 'send_agent' || intent.kind === 'manage_meeting') && this.pendingReplies.size < 64) {
+          this.pendingReplies.set(req.taskId, { contextId: req.contextId, issuedAt: Date.now(), command: intent,
+            choices: choices, scope: failure.choiceScope, machine: failure.choiceMachine });
+        }
+        const question = this.bridge.formatError(new Error(err.message));
+        const message = choices.length ? question + '\n' + choices.join('\n') : question;
+        const extras: Record<string, Object> = {};
+        extras['choices'] = choices;
+        const meeting = err.message === 'xy2_meeting_ambiguous';
+        sink.addArtifact(req.taskId, {
+          artifactId: req.taskId + ':choice', name: 'persona_input_required',
+          parts: [{ text: message, mediaType: 'text/plain' }],
+          metadata: buildCardMetadata(meeting ? 'meeting' : 'answer', buildXiaoYiRouteUri(createXiaoYiRoute(meeting ? 'recording' : 'agents')), extras),
+          append: false, lastChunk: true
+        });
+        sink.updateStatus(req.taskId, A2ATaskState.INPUT_REQUIRED, message);
+        return;
+      }
       const message = this.bridge.formatError(err);
-      if (isAuthError(err)) {
+      if (err.message === 'xiaoyi_needs_screen' || err.message === 'xiaoyi_unlock_required' || err.message === 'xiaoyi_recording_module_off') {
+        sink.updateStatus(req.taskId, A2ATaskState.REJECTED, message);
+      } else if (isAuthError(err)) {
         sink.addArtifact(req.taskId, {
           artifactId: req.taskId + ':auth',
           name: 'persona_auth_required',
@@ -1186,10 +1411,6 @@ export class XiaoYiA2AEngine {
           lastChunk: true
         });
         sink.updateStatus(req.taskId, A2ATaskState.FAILED, message);
-      }
-    } finally {
-      if (this.activeTasks.get(req.taskId) === handle) {
-        this.activeTasks.delete(req.taskId);
       }
     }
   }

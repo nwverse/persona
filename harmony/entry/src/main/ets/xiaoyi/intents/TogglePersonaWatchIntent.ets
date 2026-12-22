@@ -1,7 +1,7 @@
 import { InsightIntentEntry, InsightIntentEntryExecutor, insightIntent } from '@kit.AbilityKit';
 import { tr } from '../../design/Strings';
-import { XiaoYiRuntimeContext } from '../XiaoYiRuntimeContext';
-import { PersonaActionResultEntity, errorIntentResult, okIntentResult } from './PersonaIntentEntities';
+import { HeadlessHubFailure, HeadlessHubService } from '../HeadlessHubService';
+import { PersonaActionResultEntity, okIntentResult, runPersonaIntent } from './PersonaIntentEntities';
 
 @InsightIntentEntry({
   intentName: 'TogglePersonaWatch',
@@ -25,6 +25,7 @@ import { PersonaActionResultEntity, errorIntentResult, okIntentResult } from './
     type: 'object',
     properties: {
       entityId: { type: 'string' },
+      choices: { type: 'array', items: { type: 'string' } },
       summary: { type: 'string' },
       status: { type: 'string' },
       deepLinkUri: { type: 'string' }
@@ -37,10 +38,11 @@ export default class TogglePersonaWatchIntent extends InsightIntentEntryExecutor
   action: string = 'toggle';
 
   async onExecute(): Promise<insightIntent.IntentResult<PersonaActionResultEntity>> {
-    const hub = XiaoYiRuntimeContext.openHub();
-    try {
-      const target = (this.watchId || this.watchName || '').trim();
-      const result = await hub.toggleWatch(target, this.action || 'toggle');
+    return runPersonaIntent('TogglePersonaWatch', 'persona://open?dest=watches', async (hub: HeadlessHubService) => {
+      if (typeof this.watchId !== 'string' || typeof this.watchName !== 'string' || (this.watchId && this.watchName)) {
+        throw new HeadlessHubFailure('xiaoyi_needs_screen');
+      }
+      const result = await hub.toggleWatch(this.watchId || this.watchName, this.action);
       const key = result.status === 'paused' ? 'xy2_watch_paused_receipt' : 'xy2_watch_resumed_receipt';
       const localized = tr(key).replace('{name}', result.title);
       const summary = localized === key
@@ -52,10 +54,6 @@ export default class TogglePersonaWatchIntent extends InsightIntentEntryExecutor
         'ok',
         result.deepLinkUri
       );
-    } catch (error) {
-      return errorIntentResult('watch:error', error as Error, 'persona://open?dest=watches');
-    } finally {
-      await hub.close();
-    }
+    });
   }
 }
