@@ -407,9 +407,9 @@ nonisolated enum SessionModes {
     }
 
     /// What picking the model `id` (run with `effort`) sends now; nil where the pick applies as before (at rest, an older
-    /// node, another agent, or a switch to another launcher waiting).
+    /// node, another agent). An engine switch that waits is dropped before the model queues (`AppModel.applyQueuedPick`).
     @MainActor static func queuedPick(_ s: Session?, model id: String, effort: String? = nil, list: [AgentModel]?) -> QueuedPick? {
-        guard queuesModelNow(s), s?.pendingSwitch == nil else { return nil }
+        guard queuesModelNow(s) else { return nil }
         if id == PromptItems.runningModelID(s?.shownModel, list: list) { return s?.pendingModel == nil ? .keep : .cancel }
         // An Antigravity model carries its effort in its ID (`queuedEffortPick`): only the model goes.
         let effort = s?.isAgy == true ? nil : effort.flatMap { $0.isEmpty ? nil : $0 }

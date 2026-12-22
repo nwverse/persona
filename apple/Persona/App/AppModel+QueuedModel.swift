@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(PersonaAgentSwitch)
+import PersonaAgentSwitch
+#endif
 
 extension AppModel {
     /// Sends a model picked while the session works (#38346, `SessionModes.queuedPick`; docs/protocol/protocol.md
@@ -14,6 +17,10 @@ extension AppModel {
             case .keep:
                 return true
             case .queue(let id, let effort):
+                #if canImport(PersonaAgentSwitch)
+                // an engine switch that waits for the next message gives way to the model picked now, as a pick at rest
+                if agentSwitch.viewState(for: key)?.canCancel == true { _ = await cancelAgentSwitch(key) }
+                #endif
                 let answer = try await api.queueModel(key, model: id, effort: effort)
                 patchListedSession(key) { row in
                     if answer == .queued {

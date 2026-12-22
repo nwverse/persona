@@ -78,6 +78,15 @@ struct ModelSwitchTests {
         #expect(SessionModes.queuedPick(claude, model: "sonnet", effort: "", list: nil) == .queue(model: "sonnet", effort: nil))
     }
 
+    /// An engine switch that waits for the next message does not stop a pick from waiting for the turn (the switch is
+    /// dropped first, `AppModel.applyQueuedPick`): a plain model request would be refused while the Agent works.
+    @MainActor @Test func aPickWaitsEvenWhileAnEngineSwitchWaits() throws {
+        let s = try queuing(#","pending_switch":{"launcher":"cx","agent":"codex","at":"2026-12-22T03:00:00Z"}"#)
+        #expect(s.pendingSwitch != nil)
+        #expect(SessionModes.queuedPick(s, model: "gemini-4-neon-xhigh", list: variants) == .queue(model: "gemini-4-neon-xhigh", effort: nil))
+        #expect(SessionModes.queuedPick(s, model: "gemini-4-neon-high", list: variants) == .keep)
+    }
+
     /// The model it runs drops a pick that waits (or failed); the pick that waits already sends nothing; another replaces it.
     @MainActor @Test func theRunningModelDropsTheWaitingPick() throws {
         let waiting = try queuing(#","pending_model":{"model":"gemini-4-neon-xhigh","at":"2026-12-22T03:00:00Z"}"#)
