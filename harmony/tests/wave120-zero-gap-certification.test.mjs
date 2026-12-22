@@ -23,19 +23,49 @@ print(json.dumps(load_yaml_text(sys.stdin.read())['items']))`;
   return JSON.parse(result.stdout);
 }
 
-test('Wave 120: no Harmony gaps, including shipped mobile features, and all Harmony evidence exists', () => {
+const WAVE120_CERTIFIED_IDS = new Set([
+  'selective-background-unread', 'extension-page-uploads', 'extension-side-panel', 'scheduled-run-outcomes',
+  'scheduled-task-tags', 'progressive-context-inspector', 'persona-chat-total', 'subscription-quota-account-label',
+  'quiet-relay-deliver-now', 'park-watch-auto-approve', 'task-dependencies-and-one-todo-home',
+  'automatic-memory-organization', 'agent-communication-grants', 'assistant-view-v15', 'assistant-view-v17-charts',
+  'labeled-task-deliverables', 'settings-v2', 'tasks-kernel', 'todos-v2', 'integrations-v2', 'counts-view',
+  'question-reads-sync', 'archived-agent-deeplink-search', 'remote-file-conflict-edit-zip', 'agent-engine-switch',
+  'scheduled-cron-editor', 'sidebar-navigation-sync', 'inbox-folders', 'rust-core-continuity',
+  'extension-client-platforms', 'extension-compose-handoff', 'new-agent-pin-default-model',
+  'reply-language-translate-button', 'voice-playout-reports', 'main-accept-all-verifications', 'assistant-watches',
+  'file-archive-preview', 'home-terminal-space', 'withdrawn-messages', 'card-reply-plan-b', 'sent-quote-bar',
+  'machine-remove', 'assistant-conversation-delete', 'extension-hosted-connectors', 'model-names-and-reply-model',
+  'model-inheritance-catalog', 'model-override-reset-restore', 'model-switch-all', 'model-pick-pin',
+  'share-first-use-and-one-dialog', 'share-default-hub-address', 'question-option-previews',
+  'published-pages-in-place-versions', 'published-pages-owner-device-enrollment', 'meeting-bot-attendance-switch',
+  'cursor-agent-acp-runtime', 'accept-landing-guards', 'collaboration-role-contract', 'assistant-direction-mentions',
+  'assistant-conversation-pins', 'new-conversation-call', 'lark-bot-token-source', 'meetings-booking',
+  'meetings-auto-join-rules', 'lark-meeting-join', 'live-swarm-board', 'long-picture-slices',
+  'main-background-to-notifications', 'plan-owner-confirm-unverified', 'queued-model-change'
+]);
+
+test('Wave 120: no Harmony gaps in the 70-item Wave 120 baseline and all Harmony evidence exists', () => {
   const items = trackingItems();
+  const byId = new Map(items.map(item => [item.id, item]));
+  const missingBaseline = [...WAVE120_CERTIFIED_IDS].filter(id => !byId.has(id));
+  assert.deepEqual(missingBaseline, [], 'missing Wave 120 certified baseline items');
+
   const promoted = new Set(['selective-background-unread', 'voice-playout-reports', 'model-inheritance-catalog',
     'model-override-reset-restore', 'model-switch-all', 'model-pick-pin', 'live-swarm-board', 'long-picture-slices',
     'main-background-to-notifications', 'queued-model-change', 'new-conversation-call']);
-  const gaps = items.filter(item => item.clients.harmony.status === 'gap');
+  const experimentAllowed = new Set(['selective-background-unread', 'voice-playout-reports',
+    'main-background-to-notifications', 'new-conversation-call']);
+
+  const certified = [...WAVE120_CERTIFIED_IDS].map(id => byId.get(id));
+  const gaps = certified.filter(item => item.clients.harmony.status === 'gap');
   const mobileGaps = gaps.filter(({ clients }) => [clients.ios.status, clients.android.status].includes('shipped'));
   assert.deepEqual(mobileGaps.map(item => item.id), [], 'shipped on iOS or Android but missing on Harmony');
-  assert.deepEqual(gaps.map(item => item.id), [], 'remaining Harmony gaps');
+  assert.deepEqual(gaps.map(item => item.id), [], 'remaining Wave 120 baseline Harmony gaps');
+
   for (const { id, clients, evidence } of items) {
     const paths = evidence.paths.filter(path => path.startsWith('harmony/'));
     if (promoted.delete(id)) {
-      const allowed = id === 'selective-background-unread' ? ['experiment', 'shipped'] : ['shipped'];
+      const allowed = experimentAllowed.has(id) ? ['experiment', 'shipped'] : ['shipped'];
       assert.ok(allowed.includes(clients.harmony.status), `${id}: ${clients.harmony.status}`);
       assert.ok(paths.length > 0, `${id}: missing Harmony evidence`);
     }

@@ -52,7 +52,7 @@
 | [extension-compose-handoff](#extension-compose-handoff) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [new-agent-pin-default-model](#new-agent-pin-default-model) | `P2` | `sync-fix` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [reply-language-translate-button](#reply-language-translate-button) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
-| [voice-playout-reports](#voice-playout-reports) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
+| [voice-playout-reports](#voice-playout-reports) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `experiment` |
 | [main-accept-all-verifications](#main-accept-all-verifications) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [assistant-watches](#assistant-watches) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
 | [file-archive-preview](#file-archive-preview) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
@@ -79,14 +79,14 @@
 | [collaboration-role-contract](#collaboration-role-contract) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `experiment` | `experiment` |
 | [assistant-direction-mentions](#assistant-direction-mentions) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [assistant-conversation-pins](#assistant-conversation-pins) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `shipped` | `shipped` |
-| [new-conversation-call](#new-conversation-call) | `P2` | `feature` | `shipped` | `experiment` | `shipped` | `gap` | `shipped` |
+| [new-conversation-call](#new-conversation-call) | `P2` | `feature` | `shipped` | `experiment` | `shipped` | `gap` | `experiment` |
 | [lark-bot-token-source](#lark-bot-token-source) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [meetings-booking](#meetings-booking) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [meetings-auto-join-rules](#meetings-auto-join-rules) | `P2` | `feature` | `experiment` | `experiment` | `gap` | `gap` | `experiment` |
 | [lark-meeting-join](#lark-meeting-join) | `P2` | `feature` | `experiment` | `experiment` | `experiment` | `gap` | `experiment` |
 | [live-swarm-board](#live-swarm-board) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
 | [long-picture-slices](#long-picture-slices) | `P2` | `feature` | `n/a` | `shipped` | `gap` | `shipped` | `shipped` |
-| [main-background-to-notifications](#main-background-to-notifications) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
+| [main-background-to-notifications](#main-background-to-notifications) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `experiment` |
 | [plan-owner-confirm-unverified](#plan-owner-confirm-unverified) | `P1` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [queued-model-change](#queued-model-change) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 
@@ -775,7 +775,7 @@
    - **Web** (`shipped`): `PlayoutTracker` in `modules/voice/playout.ts`, `BrowserVoiceAudio.pending`, reported from `conversation.ts` (#38071).
    - **iOS** (`shipped`): `VoicePlayoutReport` and `PhoneVoiceAudio.pending`, reported from `VoiceConversation` (#38071).
    - **Android** (`shipped`): `VoicePlayoutReport` and `AndroidVoiceAudio.pending`, reported from `VoiceSession` (#38071).
-   - **Harmony** (`shipped`): DeviceFeatures.ets negotiates playout and reports every 500 ms. VoiceRendererClock and VoicePlayoutTracker use renderer frame positions, flush on reply rollover and report before interrupt or clear. Wave 116 included an API 26 emulator run; host tests verify report timing and ordering (#38817).
+   - **Harmony** (`experiment`): DeviceFeatures.ets negotiates playout and reports every 500 ms. VoiceRendererClock and VoicePlayoutTracker use renderer frame positions, flush on reply rollover and report before interrupt or clear (#38817). Host tests verify report timing and ordering; on-device verification against the voice extension log remains follow-up.
 5. **Exit bar**: Every client that plays the voice reports playout, verified on a device against the extension's log.
 6. **Evidence**:
    - Issues: [#33179](https://github.com/nwverse/persona/issues/33179), [#38071](https://github.com/nwverse/persona/issues/38071)
@@ -1342,7 +1342,7 @@
    - **Web** (`experiment`): The Starter's starter.trailingAction slot and the voice module's dialing hand-off (#31271).
    - **iOS** (`shipped`): The composer's phone icon opens the conversation with an empty prompt and calls it: a system call on the iPhone, the voice chat in the app on the iPad. Refused at the tap while another voice chat in the app is on; Opening and Still opening, and a 2-minute limit; the iPad's dial given up when the starter leaves the screen; Siri's Ask Persona takes the same one-start hold before it opens the main conversation.
    - **Android** (`gap`): NewChatPage has no call button and voice speaks protocol 1 (#31272, #31058).
-   - **Harmony** (`shipped`): The starter dialer handles slow conversation starts. ShareHubAddressStarterCallE2E checked protocol 2 routing to a newly opened conversation on API 26 in Waves 88, 116, 117 and 119, not audio continuity.
+   - **Harmony** (`experiment`): The starter dialer handles slow conversation starts (#37862). ShareHubAddressStarterCallE2E checked protocol 2 routing to a newly opened conversation on API 26 (#37862, #38817, #38896); >20s start and continuous audio verification remain follow-up.
 5. **Exit bar**: Every client calls from the new-conversation screen and the call connects in a listed conversation, also when its start takes over 20 seconds.
 6. **Evidence**:
    - Issues: [#31254](https://github.com/nwverse/persona/issues/31254), [#31271](https://github.com/nwverse/persona/issues/31271), [#31272](https://github.com/nwverse/persona/issues/31272), [#31273](https://github.com/nwverse/persona/issues/31273), [#34101](https://github.com/nwverse/persona/issues/34101), [#37862](https://github.com/nwverse/persona/issues/37862)
@@ -1485,7 +1485,7 @@
    - **Web** (`shipped`): Strict Main Chat projection detachment, per-conversation Background Activity unseen badges and explicit Mark seen, attention-first Scheduled tasks tiers and quiet-run toggle, and Settings › Automation preview toggle (#24004).
    - **iOS** (`gap`): Follow-up needed to read `main_background_to_notifications`, `background_seen`, `owner_alert`, and `unrecovered_error`, detach eligible Main Chat rounds, and expose per-conversation Mark seen (#24004).
    - **Android** (`gap`): Follow-up needed to read `main_background_to_notifications`, `background_seen`, `owner_alert`, and `unrecovered_error`, detach eligible Main Chat rounds, and expose per-conversation Mark seen (#24004).
-   - **Harmony** (`shipped`): MainChatBackgroundDetach.ts matches every shared fixture. ClientModel.ets and BackgroundActivity.ts route eligible rounds to PhoneBackgroundActivity.ets with per-conversation Mark seen. Scheduled Tasks does not yet mark routine outcomes seen.
+   - **Harmony** (`experiment`): MainChatBackgroundDetach.ts matches every shared fixture. ClientModel.ets and BackgroundActivity.ts route eligible rounds to PhoneBackgroundActivity.ets with per-conversation Mark seen. Scheduled Tasks routine-outcome seen acknowledgement remains follow-up.
 5. **Exit bar**: Server, Web, iOS, and Android honor `assistant.main_background_to_notifications`, the shared `spec/fixtures/main-chat-background/cases.json` fail-open rules, and server-backed per-conversation seen watermarks.
 6. **Evidence**:
    - Issues: [#24004](https://github.com/nwverse/persona/issues/24004)

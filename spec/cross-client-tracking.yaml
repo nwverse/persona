@@ -1524,8 +1524,8 @@ items:
         status: shipped
         note: "`VoicePlayoutReport` and `AndroidVoiceAudio.pending`, reported from `VoiceSession` (#38071)."
       harmony:
-        status: shipped
-        note: "DeviceFeatures.ets negotiates playout and reports every 500 ms. VoiceRendererClock and VoicePlayoutTracker use renderer frame positions, flush on reply rollover and report before interrupt or clear. Wave 116 included an API 26 emulator run; host tests verify report timing and ordering (#38817)."
+        status: experiment
+        note: "DeviceFeatures.ets negotiates playout and reports every 500 ms. VoiceRendererClock and VoicePlayoutTracker use renderer frame positions, flush on reply rollover and report before interrupt or clear (#38817). Host tests verify report timing and ordering; on-device verification against the voice extension log remains follow-up."
     exit_bar: Every client that plays the voice reports playout, verified on a device against the extension's log.
     evidence:
       issues: [33179, 38071]
@@ -2688,8 +2688,8 @@ items:
         status: gap
         note: "NewChatPage has no call button and voice speaks protocol 1 (#31272, #31058)."
       harmony:
-        status: shipped
-        note: "The starter dialer handles slow conversation starts. ShareHubAddressStarterCallE2E checked protocol 2 routing to a newly opened conversation on API 26 in Waves 88, 116, 117 and 119, not audio continuity."
+        status: experiment
+        note: "The starter dialer handles slow conversation starts (#37862). ShareHubAddressStarterCallE2E checked protocol 2 routing to a newly opened conversation on API 26 (#37862, #38817, #38896); >20s start and continuous audio verification remain follow-up."
     exit_bar: Every client calls from the new-conversation screen and the call connects in a listed conversation, also when its start takes over 20 seconds.
     evidence:
       issues: [31254, 31271, 31272, 31273, 34101, 37862]
@@ -2967,8 +2967,8 @@ items:
         status: gap
         note: Follow-up needed to read `main_background_to_notifications`, `background_seen`, `owner_alert`, and `unrecovered_error`, detach eligible Main Chat rounds, and expose per-conversation Mark seen (#24004).
       harmony:
-        status: shipped
-        note: "MainChatBackgroundDetach.ts matches every shared fixture. ClientModel.ets and BackgroundActivity.ts route eligible rounds to PhoneBackgroundActivity.ets with per-conversation Mark seen. Scheduled Tasks does not yet mark routine outcomes seen."
+        status: experiment
+        note: "MainChatBackgroundDetach.ts matches every shared fixture. ClientModel.ets and BackgroundActivity.ts route eligible rounds to PhoneBackgroundActivity.ets with per-conversation Mark seen. Scheduled Tasks routine-outcome seen acknowledgement remains follow-up."
     exit_bar: Server, Web, iOS, and Android honor `assistant.main_background_to_notifications`, the shared `spec/fixtures/main-chat-background/cases.json` fail-open rules, and server-backed per-conversation seen watermarks.
     evidence:
       issues: [24004]
