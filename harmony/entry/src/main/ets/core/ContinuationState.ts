@@ -146,7 +146,7 @@ function decodePercentSafe(raw: string): string {
 
 function matchesAnySensitivePattern(candidate: string): boolean {
   // Only the path check exempts web links. Still scan the complete URL for credentials.
-  if (PRIVATE_PATH.test(candidate.replace(/\bhttps?:\/\/[a-z0-9.-]+(?::\d+)?\/[^\s()\[\]<>"'`,;\uff0c\uff1b\uff1a\u3002]*/gi, ' '))) return true;
+  if (PRIVATE_PATH.test(candidate.replace(/\bhttps?:\/\/[a-z0-9.-]+(?::\d+)?\/[^\s()\[\]<>"'`,;|\uff0c\uff1b\uff1a\u3002]*/gi, ' '))) return true;
   for (let i = 0; i < CONTINUATION_SENSITIVE_PATTERNS.length; i++) {
     if (CONTINUATION_SENSITIVE_PATTERNS[i].test(candidate)) return true;
   }

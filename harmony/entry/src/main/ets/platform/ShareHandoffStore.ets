@@ -78,18 +78,64 @@ export async function stageShareHandoff(
 
 type Withdrawal = 'withdrawn' | 'delivered' | 'retry';
 
+interface CancelReservation {
+  outcome: Withdrawal | 'reserved';
+  raw?: string;
+  review?: ShareHandoffEnvelope;
+  lease?: string;
+}
+
 /** A failed launch must confirm withdrawal before staging a replacement. */
 export async function cancelShareHandoff(context: common.Context, token: string): Promise<Withdrawal> {
   if (!token) return 'retry';
+  let reservedLease = '';
+  let finalized = false;
   try {
-    // The draft and its receipt commit in persona.db before the separate WAL acknowledgement.
-    // Only withdraw the exact envelope inspected, with no lease live since the receipt read began.
-    const raw = await widgetSharedStore.get(context, SHARE_HANDOFF_WAL_KEY, SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME);
-    const checkedAt = Date.now();
-    const review = parseShareHandoffEnvelope(raw, checkedAt);
+    // Phase 1: Atomically claim a cancellation lease BEFORE inspecting persona.db so no reader
+    // can claim/commit this envelope while we check the receipt, and terminal absence/expiry
+    // never traps withdrawal in an infinite retry loop.
+    const reservation = await widgetSharedStore.update<CancelReservation>(context, HANDOFF_KEYS,
+      (current: Record<string, string>): WidgetStoreMutation<CancelReservation> => {
+        const writes: Record<string, string> = {};
+        const now = Date.now();
+        const consumed = parseConsumedHandoffTokens(current[SHARE_HANDOFF_CONSUMED_KEY], now);
+        if (consumed.some((entry: ConsumedHandoffToken): boolean => entry.token === token)) {
+          return { writes: writes, result: { outcome: 'delivered' } };
+        }
+        const raw = current[SHARE_HANDOFF_WAL_KEY] || '';
+        const activeLease = leaseDeadline(current) > now;
+        if (!raw) {
+          if (activeLease) return { writes: writes, result: { outcome: 'retry' } };
+          if (current[CLAIM_KEY]) writes[CLAIM_KEY] = '';
+          return { writes: writes, result: { outcome: 'withdrawn' } };
+        }
+        const review = parseShareHandoffEnvelope(raw, now, true);
+        if (!review) {
+          if (activeLease) return { writes: writes, result: { outcome: 'retry' } };
+          writes[SHARE_HANDOFF_WAL_KEY] = '';
+          if (current[CLAIM_KEY]) writes[CLAIM_KEY] = '';
+          return { writes: writes, result: { outcome: 'withdrawn' } };
+        }
+        if (review.token !== token) {
+          // A newer envelope owns the WAL; never disturb it.
+          return { writes: writes, result: { outcome: 'withdrawn' } };
+        }
+        if (activeLease) return { writes: writes, result: { outcome: 'retry' } };
+        const lease = String(now + CLAIM_MS) + ':cancel:' + util.generateRandomUUID();
+        writes[CLAIM_KEY] = lease;
+        return { writes: writes, result: { outcome: 'reserved', raw: raw, review: review, lease: lease } };
+      }, SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true);
+    if (reservation.outcome !== 'reserved' || !reservation.lease || !reservation.review || reservation.raw === undefined) {
+      return reservation.outcome === 'reserved' ? 'retry' : reservation.outcome;
+    }
+    reservedLease = reservation.lease;
+    // Phase 2: Reconcile the durable receipt in persona.db while holding the cancellation lease.
     let accepted = false;
-    if (review && review.token === token && review.targetProfileId) {
-      const scope = scopeKey({ groupId: review.targetProfileId, managerId: review.targetManagerId });
+    if (reservation.review.targetProfileId) {
+      const scope = scopeKey({
+        groupId: reservation.review.targetProfileId,
+        managerId: reservation.review.targetManagerId
+      });
       const local = new LocalStore('persona.db');
       try {
         await local.open(context);
@@ -98,7 +144,8 @@ export async function cancelShareHandoff(context: common.Context, token: string)
         await local.close();
       }
     }
-    return await widgetSharedStore.update<Withdrawal>(context, HANDOFF_KEYS,
+    // Phase 3: Finalize only if we still hold the exact cancellation lease continuously.
+    const outcome = await widgetSharedStore.update<Withdrawal>(context, HANDOFF_KEYS,
       (current: Record<string, string>): WidgetStoreMutation<Withdrawal> => {
         const writes: Record<string, string> = {};
         const now = Date.now();
@@ -106,8 +153,9 @@ export async function cancelShareHandoff(context: common.Context, token: string)
         if (consumed.some((entry: ConsumedHandoffToken): boolean => entry.token === token)) {
           return { writes: writes, result: 'delivered' };
         }
-        if (!review || review.token !== token || current[SHARE_HANDOFF_WAL_KEY] !== raw ||
-          (!accepted && leaseDeadline(current) > checkedAt)) return { writes: writes, result: 'retry' };
+        if (current[CLAIM_KEY] !== reservedLease || current[SHARE_HANDOFF_WAL_KEY] !== reservation.raw) {
+          return { writes: writes, result: 'retry' };
+        }
         if (accepted) {
           consumed.push({ token: token, consumedAtMs: now });
           writes[SHARE_HANDOFF_CONSUMED_KEY] = serializeConsumedHandoffTokens(consumed);
@@ -116,8 +164,21 @@ export async function cancelShareHandoff(context: common.Context, token: string)
         writes[CLAIM_KEY] = '';
         return { writes: writes, result: accepted ? 'delivered' : 'withdrawn' };
       }, SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true);
+    finalized = true;
+    return outcome;
   } catch (_) {
     return 'retry';
+  } finally {
+    if (reservedLease && !finalized) {
+      try {
+        await widgetSharedStore.update<void>(context, HANDOFF_KEYS,
+          (current: Record<string, string>): WidgetStoreMutation<void> => {
+            const writes: Record<string, string> = {};
+            if (current[CLAIM_KEY] === reservedLease) writes[CLAIM_KEY] = '';
+            return { writes: writes, result: undefined };
+          }, SHARE_HANDOFF_PREFS_NAME, WIDGET_SHARED_DB_NAME, true);
+      } catch (_) {}
+    }
   }
 }
 
@@ -162,8 +223,8 @@ export async function claimPendingShareHandoff(
         const envelope = parseShareHandoffEnvelope(current[SHARE_HANDOFF_WAL_KEY], now);
         if (envelope && expectedToken && expectedToken !== envelope.token) return { writes: writes, result: undefined };
         const deadline = leaseDeadline(current);
-        if (envelope && deadline > now) {
-          reader?.retryAt(deadline);
+        if (deadline > now) {
+          if (envelope) reader?.retryAt(deadline);
           return { writes: writes, result: undefined };
         }
         const consumed = parseConsumedHandoffTokens(current[SHARE_HANDOFF_CONSUMED_KEY], now);

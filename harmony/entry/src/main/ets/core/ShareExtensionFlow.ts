@@ -1107,7 +1107,11 @@ export function serializeShareHandoffEnvelope(envelope: ShareHandoffEnvelope): s
   return JSON.stringify(envelope);
 }
 
-export function parseShareHandoffEnvelope(raw: string, nowMs: number = Date.now()): ShareHandoffEnvelope | undefined {
+export function parseShareHandoffEnvelope(
+  raw: string,
+  nowMs: number = Date.now(),
+  allowExpired: boolean = false
+): ShareHandoffEnvelope | undefined {
   if (!raw || raw.length > 65536) return undefined;
   try {
     const parsed = JSON.parse(raw) as Record<string, Object>;
@@ -1130,7 +1134,8 @@ export function parseShareHandoffEnvelope(raw: string, nowMs: number = Date.now(
       : 0;
     const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
     if (createdAtMs !== parsed['createdAtMs'] || expiresAtMs !== parsed['expiresAtMs'] ||
-      createdAtMs <= 0 || createdAtMs > safeNow || expiresAtMs <= safeNow ||
+      createdAtMs <= 0 || createdAtMs > safeNow || expiresAtMs <= createdAtMs ||
+      (!allowExpired && expiresAtMs <= safeNow) ||
       expiresAtMs - createdAtMs > SHARE_HANDOFF_TTL_MS) return undefined;
 
 

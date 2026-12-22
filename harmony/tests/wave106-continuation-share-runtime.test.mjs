@@ -585,10 +585,71 @@ test('failed launches release their own slot but cannot cancel a newer review', 
   await store.cancelShareHandoff(ctx, 'launch');
   assert.equal(wal(), '');
   assert.equal(await store.stageShareHandoff(ctx, envelope('retry')), true);
-  await store.cancelShareHandoff(ctx, 'launch');
+  assert.equal(await store.cancelShareHandoff(ctx, 'launch'), 'withdrawn');
   const retry = await store.claimPendingShareHandoff(ctx, 'retry', reader);
   assert.equal(retry.envelope.token, 'retry');
   assert.equal(await retry.acknowledge(), true);
+});
+
+test('cancelShareHandoff reserves a cancel lease before reading receipts and terminates cleanly on empty or expired WAL', async t => {
+  const localStore = new LocalStore();
+  await localStore.open(ctx);
+  t.after(() => localStore.close());
+
+  // 1. Empty WAL (e.g. cleared by Hub forget) must terminate as withdrawn rather than retrying forever.
+  assert.equal(wal(), '');
+  assert.equal(await store.cancelShareHandoff(ctx, 'vanished-token'), 'withdrawn');
+
+  // 2. Expired WAL without a receipt clears cleanly as withdrawn; with a receipt reconciles to delivered.
+  const now = Date.now();
+  const put = db.prepare('INSERT OR REPLACE INTO widget_kv(k,v) VALUES (?, ?)');
+  const expiredUnreceipted = {
+    ...envelope('expired-unreceipted'),
+    targetProfileId: 'hub-1',
+    createdAtMs: now - flow.SHARE_HANDOFF_TTL_MS,
+    expiresAtMs: now
+  };
+  put.run(flow.SHARE_HANDOFF_WAL_KEY, JSON.stringify(expiredUnreceipted));
+  assert.equal(await store.cancelShareHandoff(ctx, 'expired-unreceipted'), 'withdrawn');
+  assert.equal(wal(), '');
+
+  const expiredReceipted = {
+    ...envelope('expired-receipted'),
+    targetProfileId: 'hub-1',
+    targetManagerId: '',
+    createdAtMs: now - flow.SHARE_HANDOFF_TTL_MS,
+    expiresAtMs: now
+  };
+  put.run(flow.SHARE_HANDOFF_WAL_KEY, JSON.stringify(expiredReceipted));
+  const receiptScope = JSON.stringify(['hub-1', '']);
+  await new ChatDraftStore(localStore).saveShare('main', Object.assign(new ChatDraft(), { text: 'Saved', revision: 'r1' }),
+    receiptScope, 'expired-receipted', now + 60000);
+  assert.equal(await store.cancelShareHandoff(ctx, 'expired-receipted'), 'delivered');
+  assert.equal(wal(), '');
+
+  // 3. Cancellation lease blocks concurrent reader claims while persona.db is being checked.
+  const raced = { ...envelope('raced-cancel'), targetProfileId: 'hub-1', targetManagerId: '' };
+  assert.equal(await store.stageShareHandoff(ctx, raced), true);
+  let readerResult = 'uncalled';
+  const origGet = LocalStore.prototype.get;
+  LocalStore.prototype.get = async function(key) {
+    if (key === 'share-receipt:' + receiptScope) {
+      readerResult = await store.claimPendingShareHandoff(ctx, 'raced-cancel', reader);
+    }
+    return origGet.call(this, key);
+  };
+  try {
+    assert.equal(await store.cancelShareHandoff(ctx, 'raced-cancel'), 'withdrawn');
+    assert.equal(readerResult, undefined);
+    assert.equal(wal(), '');
+  } finally {
+    LocalStore.prototype.get = origGet;
+  }
+
+  // 4. Markdown table pipe boundary cannot exempt an adjacent local private path.
+  const tableDraft = '|https://example.com/help|/Users/alice/private.txt|';
+  assert.equal(continuation.containsSensitiveContinuationText(tableDraft), true);
+  assert.equal(continuation.containsSensitiveContinuationText('|https://example.com/users/alice|notes|'), false);
 });
 
 test('expired WAL and old consume markers are evicted, forged timestamps and unsafe arrays never stage', async () => {
