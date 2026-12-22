@@ -11,7 +11,8 @@
       },
       "required": []
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "ask_user",
@@ -150,7 +151,8 @@
           }
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "ask_user_withdraw",
@@ -169,7 +171,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "notify_user",
@@ -204,7 +207,8 @@
           "description": "Optional subject key (PR URL or to-do id) for 12h dedup and grouping under push grading."
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "supervision_finish",
@@ -230,7 +234,8 @@
         }
       },
       "additionalProperties": false
-    }
+    },
+    "access": "write"
   },
   {
     "name": "schedule_followup",
@@ -406,7 +411,8 @@
           ]
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "schedule_routine",
@@ -585,7 +591,8 @@
           "maxLength": 300
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "schedule_state_set",
@@ -605,7 +612,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "schedule_run_quiet",
@@ -623,7 +631,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "delete_routine",
@@ -639,7 +648,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "list_followups",
@@ -660,7 +670,8 @@
           "type": "string"
         }
       }
-    }
+    },
+    "access": "read"
   },
   {
     "name": "cancel_followup",
@@ -675,7 +686,8 @@
           "type": "string"
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "list_places",
@@ -684,7 +696,8 @@
       "type": "object",
       "properties": {}
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "save_place",
@@ -717,7 +730,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "machines_list",
@@ -736,7 +750,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "machine_redeploy",
@@ -752,7 +767,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "agents_list",
@@ -795,7 +811,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "agent_read",
@@ -837,7 +854,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "agent_send",
@@ -1019,7 +1037,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_modes",
@@ -1067,7 +1086,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "agent_switch",
@@ -1107,7 +1127,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agents_switch",
@@ -1165,7 +1186,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_interrupt",
@@ -1191,7 +1213,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_start",
@@ -1379,7 +1402,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_supervise",
@@ -1444,7 +1468,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_transfer",
@@ -1472,7 +1497,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_archive",
@@ -1510,7 +1536,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_unarchive",
@@ -1533,7 +1560,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_autoname",
@@ -1557,7 +1585,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_autoname_receipt",
@@ -1591,7 +1620,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "interaction_answer",
@@ -1652,7 +1682,8 @@
           "description": "why; saved as task decision"
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "ask_escalate",
@@ -1724,7 +1755,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_suggest",
@@ -1935,7 +1967,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_draft",
@@ -1979,7 +2012,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_folders",
@@ -1997,7 +2031,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "inbox_move",
@@ -2022,7 +2057,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_post",
@@ -2058,7 +2094,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_replay",
@@ -2099,7 +2136,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "message_send",
@@ -2191,7 +2229,8 @@
       ],
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "kb_search",
@@ -2228,7 +2267,8 @@
           "description": "default 40, max 200"
         }
       }
-    }
+    },
+    "access": "read"
   },
   {
     "name": "kb_list",
@@ -2282,7 +2322,8 @@
           "default": 30
         }
       }
-    }
+    },
+    "access": "read"
   },
   {
     "name": "kb_get",
@@ -2345,7 +2386,8 @@
           "description": "Recordings only, exclusive"
         }
       }
-    }
+    },
+    "access": "read"
   },
   {
     "name": "kb_update",
@@ -2591,7 +2633,8 @@
           }
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "persona_settings",
@@ -2706,7 +2749,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "secret_run",
@@ -2752,7 +2796,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "skill_import",
@@ -2791,7 +2836,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_profiles_list",
@@ -2800,7 +2846,8 @@
       "type": "object",
       "properties": {},
       "additionalProperties": false
-    }
+    },
+    "access": "read"
   },
   {
     "name": "model_profile_get",
@@ -2818,7 +2865,8 @@
         "id"
       ]
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "model_profile_switch",
@@ -2836,7 +2884,8 @@
         "id"
       ]
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_profile_rollback",
@@ -2846,7 +2895,8 @@
       "properties": {},
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_profile_capture",
@@ -2864,7 +2914,8 @@
         "id"
       ]
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_profile_deactivate",
@@ -2874,7 +2925,8 @@
       "properties": {},
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_profile_clear",
@@ -2884,7 +2936,8 @@
       "properties": {},
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_probe",
@@ -2962,7 +3015,8 @@
         "samples"
       ]
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "launcher_import",
@@ -3001,7 +3055,8 @@
         "machine"
       ]
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "repositories_list",
@@ -3029,7 +3084,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "repository_get",
@@ -3050,7 +3106,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "repository_add",
@@ -3108,7 +3165,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "view_show",
@@ -3125,7 +3183,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "view_update",
@@ -3153,7 +3212,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "view_get",
@@ -3170,7 +3230,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "conversations_list",
@@ -3213,7 +3274,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "conversations_switch",
@@ -3269,7 +3331,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "conversation_read",
@@ -3314,7 +3377,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "conversation_rename",
@@ -3361,7 +3425,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "conversation_archive",
@@ -3379,7 +3444,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "conversation_unarchive",
@@ -3397,7 +3463,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "conversation_tags_set",
@@ -3426,7 +3493,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "owner_messages",
@@ -3464,7 +3532,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "conversation_new",
@@ -3508,7 +3577,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "conversation_send",
@@ -3552,7 +3622,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_plan",
@@ -4084,7 +4155,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_plan_withdraw",
@@ -4107,7 +4179,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_review",
@@ -4751,7 +4824,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_scope",
@@ -4825,7 +4899,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_decided",
@@ -4861,7 +4936,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_start_screen",
@@ -4883,7 +4959,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_start_keys",
@@ -4919,7 +4996,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_retry",
@@ -4950,7 +5028,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_workspace",
@@ -5003,7 +5082,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "todo_repositories_get",
@@ -5021,7 +5101,8 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "todo_repositories_set",
@@ -5124,7 +5205,8 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_repository_links_set",
@@ -5191,7 +5273,8 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_repository_links_add",
@@ -5252,7 +5335,8 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_list",
@@ -5321,7 +5405,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "todo_get",
@@ -5339,7 +5424,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "todo_create",
@@ -5521,7 +5607,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_update",
@@ -5624,7 +5711,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_complete",
@@ -5642,7 +5730,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_reopen",
@@ -5676,7 +5765,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_delete",
@@ -5697,7 +5787,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "concern_report",
@@ -5720,7 +5811,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "direction_name",
@@ -5743,7 +5835,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "leader_progress",
@@ -5774,7 +5867,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "decision_record",
@@ -5810,7 +5904,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "decisions_query",
@@ -5870,7 +5965,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "rulebook_read",
@@ -5906,7 +6002,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "propose_external_actions",
@@ -5959,7 +6056,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "kb_history_plan",
@@ -6015,7 +6113,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "kb_history_status",
@@ -6033,7 +6132,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "kb_history_stop",
@@ -6047,7 +6147,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "kb_history_resume",
@@ -6072,7 +6173,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "todo_split",
@@ -6148,7 +6250,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "todo_merge",
@@ -6175,7 +6278,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "todo_external_run",
@@ -6234,7 +6338,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "todo_evidence_add",
@@ -6261,7 +6366,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "bgjob_register",
@@ -6334,7 +6440,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "bgjob_update",
@@ -6378,7 +6485,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "bgjob_status",
@@ -6392,7 +6500,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "bgjob_ack",
@@ -6418,7 +6527,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "kb_graph",
@@ -6459,7 +6569,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "kb_relations",
@@ -6548,7 +6659,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "direction_get",
@@ -6561,7 +6673,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "task_list",
@@ -6594,7 +6707,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "task_get",
@@ -6622,7 +6736,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "task_create",
@@ -6645,7 +6760,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_update",
@@ -6674,7 +6790,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_complete",
@@ -6692,7 +6809,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_reopen",
@@ -6722,7 +6840,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_delete",
@@ -6744,7 +6863,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_gates",
@@ -6789,7 +6909,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "task_links",
@@ -6852,7 +6973,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "task_decisions",
@@ -6891,7 +7013,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "task_external_run",
@@ -6956,7 +7079,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "file_transfer",
@@ -6994,7 +7118,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_reconcile",
@@ -7043,7 +7168,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_list",
@@ -7078,7 +7204,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "inbox_get",
@@ -7095,6 +7222,7 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   }
 ]
