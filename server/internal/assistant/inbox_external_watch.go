@@ -228,6 +228,10 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 				OriginRef: string(watch.ID),
 				MachineID: machine,
 				Space:     watch.Space,
+				// A rule a non-owner/visitor created wakes into that same tree (#34993); an owner rule's pair is
+				// zero, so its start is unchanged from before this mark existed.
+				Visitor:   watch.CreatorVisitor,
+				DMVisitor: watch.CreatorDMVisitor,
 			})
 		})
 	if sess.SessionID != "" {

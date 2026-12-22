@@ -179,6 +179,8 @@ func (c *Component) createExternalWatchTool(ctx context.Context, call w.ToolCall
 	if err != nil {
 		return "", err
 	}
+	// Server-derived provenance, never from the client arguments: the wake opens the same non-owner/visitor tree.
+	normalized.CreatorVisitor, normalized.CreatorDMVisitor = c.host.CreatorRole(ctx, call.MachineID, call.SessionID)
 	l := c.host.Lang(ctx)
 	if normalized.Title == "" {
 		normalized.Title = inboxview.WatchSourceLabel(l, normalized.ExternalRef)

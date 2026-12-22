@@ -107,6 +107,11 @@ type ExternalWatchInput struct {
 	NewConversation bool                   `json:"new_conversation,omitempty"`
 	Space           string                 `json:"space,omitempty"`
 	AckText         string                 `json:"ack_text,omitempty"`
+	// CreatorVisitor/CreatorDMVisitor are server-derived provenance of who created the rule (#34993):
+	// whether it was a non-owner conversation and, for a private-DM visitor's tree, the root the wake
+	// must open under. Client arguments never set them; an empty pair is the owner.
+	CreatorVisitor   bool   `json:"creator_visitor,omitempty"`
+	CreatorDMVisitor string `json:"creator_dm_visitor,omitempty"`
 }
 
 // ExternalWatch is a persisted deterministic watch rule.
