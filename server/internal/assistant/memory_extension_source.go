@@ -218,7 +218,7 @@ func (s *Service) withStandingMemory(ctx context.Context, machine, session, snap
 func (s *Service) withStandingMemoryWith(ctx context.Context, machine, session, snapshot string, dedup *memrecall.TurnDedup) string {
 	snapshot = appendSnapshotSection(snapshot, s.standingMemorySectionWith(ctx, machine, session, dedup))
 	if seat, _ := s.activeSupervisor(ctx, session); seat.IsSpace() {
-		snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
+		snapshot = appendSnapshotSection(snapshot, s.rulebooks().LeaderSection(ctx, machine, session, dedup, s.ownersPersonal, normalizeMemoryLine))
 	}
 	return snapshot
 }
