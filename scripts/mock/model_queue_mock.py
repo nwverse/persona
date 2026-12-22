@@ -37,9 +37,10 @@ def _pending():
 
 def _session(hub):
     s = hub.sess(MACHINE, SESSION, "整理发布说明", "/home/me/code/release-notes", "working", "working", "", 0, "", 0, 1,
-                 "正在读这一周合并的改动…", agent="agy", agent_label="Antigravity", launcher="agy",
+                 "正在读这一周合并的改动…", agent="agy", agent_label="Antigravity",
                  capabilities={"read": True, "send": True, "interrupt": True, "approve": True, "terminal": False,
-                               "attach": False, "modes": True, "model": True, "model_queue": True}, **hub.NO_SPACE)
+                               "attach": False, "modes": True, "model": True, "model_queue": True},
+                 **{**hub.NO_SPACE, "launcher": "agy"})  # NO_SPACE names no launcher
     s.update(model=RUNNING, source_kind="runtime", source_instance_id="agy")
     if _pending():
         s["pending_model"] = _pending()

@@ -14,7 +14,7 @@ import model_queue_mock as m  # noqa: E402
 
 
 class Hub:
-    NO_SPACE = {}
+    NO_SPACE = {"pane_id": None, "launcher": None}  # as mock_hub.py's, which names no launcher
 
     def __init__(self):
         self.SESSIONS, self.LAUNCHER_MODELS, self.MODES_LOG, self.pushed = [], {}, [], []
