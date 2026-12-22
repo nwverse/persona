@@ -31,7 +31,7 @@ import (
 func BenchmarkSocketFrameMeter(b *testing.B) {
 	h := &Hub{logger: log.New(io.Discard, "", 0)}
 	c := &client{hub: h, device: "sample-device", meta: clientMeta{Platform: "iOS-App"}}
-	c.startSocketTraffic()
+	c.startSocketTraffic(false)
 	b.Cleanup(func() { c.rotateSocketTraffic(time.Now(), true); h.flushTraffic(time.Now(), true) })
 	for b.Loop() {
 		if c.meter != nil {
@@ -160,7 +160,7 @@ func TestHubWSHistoryHeartbeat(t *testing.T) {
 func TestHubWSHistoryMeter(t *testing.T) {
 	h := &Hub{logger: log.New(io.Discard, "", 0)}
 	c := &client{hub: h, device: "fixture"}
-	c.startSocketTraffic()
+	c.startSocketTraffic(false)
 	now := time.Now()
 	var workers sync.WaitGroup
 	for i, d := range []*socketFrameDirection{&c.meter.read, &c.meter.written} {
