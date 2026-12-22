@@ -69,7 +69,7 @@ function corePhase(todo: Todo): string | undefined {
 const FROM_SUMMARY: Record<Exclude<keyof TaskSummary, "id" | "manager">, boolean> = {
   title: true, phase: true, updated_at: true, created_at: true, done_at: true, cancelled_at: true, due_at: true,
   priority: true, quiet: true, project: true, effective_direction_id: true, effective_direction_name: true,
-  ask_pending: true, idle: true, working: true, needs: true, role_pipeline: true,
+  ask_pending: true, idle: true, working: true, needs: true, role_pipeline: true, failed_start_superseded: true,
   // the summary's wait is the narrower Core wait (no waiting_on, no wake condition): handled in withLive
   wait: false,
 };
