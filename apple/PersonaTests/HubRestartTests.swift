@@ -273,6 +273,11 @@ import Testing
         #expect(live.switching?.reason == .config && live.drop == nil && live.state != .connected)
         try await until { live.state == .connected }
         #expect(live.switching == nil && live.drop == nil)
+        // a switch whose new socket an incompatible hub refuses is given up, not reported later with old timing
+        #expect(live.renewCredential(from: "t2", to: "t3") && live.switching != nil)
+        live.handleSocketFailure(URLError(.networkConnectionLost), gen: live.generation, response: nil,
+                                 closeCode: .policyViolation, closeReason: "app_too_old")
+        #expect(live.switching == nil && live.incompatible == .appTooOld)
         live.disconnect()
         #expect(live.switching == nil)
     }

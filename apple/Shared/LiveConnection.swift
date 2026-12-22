@@ -766,7 +766,6 @@ final class LiveConnection {
         local?.close()
         local = nil
         endDrop()
-        switching = nil
         state = .idle
         stalled = false
         nextTry = nil
@@ -1175,7 +1174,6 @@ final class LiveConnection {
         if first {
             if let ended = drop, config?.isDemo != true { Self.dropEnded?(ended, max(1, tries + fastTries)) }
             if let replaced = switching, config?.isDemo != true { Self.switchEnded?(replaced) }
-            switching = nil
             endDrop()
         }
         if meta.type != "extension_ui_stream" { note(meta) } // private sessions have no broadcast cursor
@@ -1228,7 +1226,9 @@ final class LiveConnection {
             return // never auto-reconnect an incompatible client/hub
         }
         let planned = restartNotice || (!closedQuiet && closeCode == .goingAway)
-        dropped(restart: planned, closeCode: closeCode == .invalid ? nil : closeCode.rawValue, errorCode: (err as NSError).code)
+        // the heartbeat's own 1001 on a socket gone quiet is no close frame from the hub: no code then
+        dropped(restart: planned, closeCode: closedQuiet || closeCode == .invalid ? nil : closeCode.rawValue,
+                errorCode: (err as NSError).code)
         // The handshake's answer: 401 is the hub refusing this credential, not the hub being away.
         let refused = (response as? HTTPURLResponse)?.statusCode == 401
         if refused != rejected { rejected = refused }
@@ -1334,8 +1334,10 @@ final class LiveConnection {
         }
     }
 
+    /// The drop, and a switch under way, are over: answered by a hello, or given up (`disconnect`, an incompatible hub).
     private func endDrop() {
         drop = nil
+        switching = nil
         graceOver = false
         inGrace = false
         restartNotice = false
