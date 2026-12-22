@@ -37,7 +37,7 @@ func SupervisionReviewReply(section string, receipt func(bool)) func(*string, *e
 
 // ReadSupervision uses the internal Recall port and compares its ledger hits
 // against a fresh active projection before they can go on the wire.
-func ReadSupervision(ctx context.Context, scope memoryapp.SupervisionScope, assembly memoryapp.Assembly, ledger memoryapp.EntrySource, ext func(context.Context) (RecallSources, error), selectEntries func(context.Context, RecallSources) []proto.AssistantEntry) ([]proto.AssistantEntry, error) {
+func ReadSupervision(ctx context.Context, scope memoryapp.SupervisionScope, assembly memoryapp.Assembly, ledger memoryapp.EntrySource, ext func(context.Context) (RecallSources, error), currentGeneration func() uint64, selectEntries func(context.Context, RecallSources) []proto.AssistantEntry) ([]proto.AssistantEntry, error) {
 	read := func(ctx context.Context, p proto.AssistantEntriesParams, personal bool) ([]proto.AssistantEntry, error) {
 		if ledger == nil {
 			return nil, nil
@@ -49,7 +49,7 @@ func ReadSupervision(ctx context.Context, scope memoryapp.SupervisionScope, asse
 	}
 	port := NewRecallPortFromEntrySource(read, func(ctx context.Context, _ RecallRequest) (RecallSources, error) {
 		return ext(ctx)
-	}, func(ctx context.Context, _ RecallRequest, sources RecallSources) (RecallSelection, error) {
+	}, currentGeneration, func(ctx context.Context, _ RecallRequest, sources RecallSources) (RecallSelection, error) {
 		entries := selectEntries(ctx, sources)
 		return NewRecallSelection(nil, nil, 0, entries, nil, memoryapp.EntryBytes(entries), nil), nil
 	}, nil)

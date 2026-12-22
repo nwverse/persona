@@ -184,8 +184,10 @@ func (s *Service) recallSupervision(ctx context.Context, machine, to, task, quer
 		cur, ok := s.todoNow(ref)
 		return !ok || cur.DoneAt != nil || cur.Cancelled()
 	})
+	var generation func() uint64
 	currentSource := func() bool { return true }
 	if c, ok := s.memoryExtension.(*memoryExtensionCache); ok && !decisionsOnly {
+		generation = c.r.MemorySourcesGeneration
 		cache := c.cache()
 		revision := cache.RecallVersion()
 		currentSource = func() bool { return cache.RecallCurrent(revision) }
@@ -199,8 +201,8 @@ func (s *Service) recallSupervision(ctx context.Context, machine, to, task, quer
 			return entrysources.RecallSources{}, nil
 		}
 		b, err := s.memoryExtension.MemoryExtensionEntries(ctx, true)
-		return entrysources.NewRecallSources(nil, b.Entries, b.Tagged, b.StandingBytes, b.Names), err
-	}, func(ctx context.Context, sources entrysources.RecallSources) []proto.AssistantEntry {
+		return recallSources(nil, b), err
+	}, generation, func(ctx context.Context, sources entrysources.RecallSources) []proto.AssistantEntry {
 		rows := slices.DeleteFunc(sources.Ledger(), func(e proto.AssistantEntry) bool {
 			return !entrysources.SupervisionTagsMatch(e.Tag, task, to, supervisorOf(t), t.DirectionID) ||
 				e.Source.Card != "" && e.Source.Session != to && e.Source.Session != t.Origin && entryTodoID(e) != task
