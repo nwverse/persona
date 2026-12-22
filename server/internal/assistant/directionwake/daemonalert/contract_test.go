@@ -25,19 +25,19 @@ func TestLocalWiringContract(t *testing.T) {
 		}
 		return string(raw)
 	}
-	if bus := read("../bus.go"); !strings.Contains(bus, "assistantwire.CapabilityDaemonAlertWake") {
+	if bus := read("../../bus.go"); !strings.Contains(bus, "assistantwire.CapabilityDaemonAlertWake") {
 		t.Fatal("manager.hello does not advertise daemon_alert_wake")
 	}
-	if routes := read("../../node/local_routes.go"); !strings.Contains(routes, `"conversation.daemon_alert"`) {
+	if routes := read("../../../node/local_routes.go"); !strings.Contains(routes, `"conversation.daemon_alert"`) {
 		t.Fatal("node.sock owner route does not accept conversation.daemon_alert")
 	}
-	if conversations := read("../conversations.go"); !strings.Contains(conversations, "assistantwire.DaemonAlertTool}") {
+	if conversations := read("../../conversations.go"); !strings.Contains(conversations, "assistantwire.DaemonAlertTool}") {
 		t.Fatal("daemon alerts are not in the non-report notice source list")
 	} else if !strings.Contains(conversations, "s.relays.daemonAlerts.MarkDelivered") {
 		t.Fatal("relay delivery does not record the daemon-alert cooldown")
 	}
 
-	wireDir := filepath.Join(dir, "..", "..", "assistantwire")
+	wireDir := filepath.Join(dir, "..", "..", "..", "assistantwire")
 	entries, err := os.ReadDir(wireDir)
 	if err != nil {
 		t.Fatal(err)

@@ -10,9 +10,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
-	"github.com/nwverse/persona/server/internal/assistant/daemonalert"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert/observedevent"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/observedevent"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -70,7 +70,7 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 	if !extEventIDRe.MatchString(req.Extension) { // the manager's word, but it ends up in the assistant's prompt as it is
 		return assistantwire.AssistantEventResult{}, conversationsInvalid(assistantwire.MethodExtensionEvent, "extension is not an extension id")
 	}
-	ev, err := observedevent.Check(json.RawMessage(req.Params))
+	ev, replace, err := observedevent.Check(json.RawMessage(req.Params))
 	if err != nil {
 		return assistantwire.AssistantEventResult{}, conversationsInvalid(assistantwire.MethodAssistantEvent, err.Error())
 	}
@@ -136,7 +136,7 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 	}
 	delivery, err := s.deliverObservedEvent(ctx, machine, to, c, msg, observedEventOptions{
 		method: assistantwire.MethodAssistantEvent, logFrom: "extension " + req.Extension, goneCode: goneCode,
-		targeted: targeted, replace: ev.ReplaceQueued, queueMost: extEventQueueMost, countFrom: req.Extension,
+		targeted: targeted, replace: replace, queueMost: extEventQueueMost, countFrom: req.Extension,
 	})
 	if err != nil {
 		return assistantwire.AssistantEventResult{}, err
@@ -225,12 +225,12 @@ func (s *Service) queueObservedEvent(machine, to string, msg relayMsg, directFai
 
 	var queuedCopy relayMsg
 	q := b.st.Queue[to]
-	entries := make([]daemonalert.QueueEntry, 0, len(q))
+	entries := make([]assistantwire.DaemonAlertQueueEntry, 0, len(q))
 	for i := range q {
 		if q[i].Tool != msg.Tool || (opts.countFrom != "" && q[i].From != opts.countFrom) {
 			continue
 		}
-		entries = append(entries, daemonalert.QueueEntry{
+		entries = append(entries, assistantwire.DaemonAlertQueueEntry{
 			Index: i, Source: q[i].From, Key: q[i].Key, Tried: !q[i].TriedAt.IsZero(),
 			Head: i == 0, Draining: b.draining[to],
 		})

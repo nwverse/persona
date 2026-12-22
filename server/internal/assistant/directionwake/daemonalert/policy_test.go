@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/daemonalert"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -26,8 +26,8 @@ func validRequest() assistantwire.DaemonAlertRequest {
 	}
 }
 
-func eligibleTarget() daemonalert.Target {
-	return daemonalert.Target{
+func eligibleTarget() assistantwire.DaemonAlertTarget {
+	return assistantwire.DaemonAlertTarget{
 		ID: testTarget, Machine: "machine-1", MainID: testMain, Allowed: []string{testTarget},
 		Found: true, Assistant: true, SpaceKnown: true, DirectionSupervisor: true,
 	}
@@ -76,28 +76,28 @@ func TestAuthorizeTargetGuardsFailClosed(t *testing.T) {
 	alert, _ := daemonalert.CheckRequest(validRequest())
 	cases := []struct {
 		name   string
-		mutate func(*daemonalert.Target)
+		mutate func(*assistantwire.DaemonAlertTarget)
 		code   string
 	}{
-		{"empty allowlist", func(t *daemonalert.Target) { t.Allowed = nil }, "not_whitelisted"},
-		{"other target allowlisted", func(t *daemonalert.Target) { t.Allowed = []string{"conv-other"} }, "not_whitelisted"},
-		{"main by profile id", func(t *daemonalert.Target) { t.ID = testMain; t.Allowed = []string{testMain} }, "main_not_allowed"},
-		{"literal main alias", func(t *daemonalert.Target) { t.ID = "main"; t.Allowed = []string{"main"} }, "main_not_allowed"},
-		{"missing session", func(t *daemonalert.Target) { t.Found = false }, "target_not_found"},
-		{"missing machine", func(t *daemonalert.Target) { t.Machine = "" }, "target_not_found"},
-		{"not assistant", func(t *daemonalert.Target) { t.Assistant = false }, "target_not_eligible"},
-		{"pane", func(t *daemonalert.Target) { t.Pane = true }, "target_not_eligible"},
-		{"deleted", func(t *daemonalert.Target) { t.Deleted = true }, "target_not_eligible"},
-		{"archived row", func(t *daemonalert.Target) { t.Archived = true }, "target_not_eligible"},
-		{"guest", func(t *daemonalert.Target) { t.Guest = true }, "target_not_eligible"},
-		{"background", func(t *daemonalert.Target) { t.Background = true }, "target_not_eligible"},
-		{"room", func(t *daemonalert.Target) { t.Room = true }, "target_not_eligible"},
-		{"aside", func(t *daemonalert.Target) { t.Aside = true }, "target_not_eligible"},
-		{"outside direction", func(t *daemonalert.Target) { t.Outside = true }, "target_not_eligible"},
-		{"inactive placeholder", func(t *daemonalert.Target) { t.PlaceholderInactive = true }, "target_not_eligible"},
-		{"space membership unknown", func(t *daemonalert.Target) { t.SpaceKnown = false }, "target_not_eligible"},
-		{"space conversation", func(t *daemonalert.Target) { t.Space = true }, "target_not_eligible"},
-		{"ordinary or inactive conversation", func(t *daemonalert.Target) { t.DirectionSupervisor = false }, "target_not_eligible"},
+		{"empty allowlist", func(t *assistantwire.DaemonAlertTarget) { t.Allowed = nil }, "not_whitelisted"},
+		{"other target allowlisted", func(t *assistantwire.DaemonAlertTarget) { t.Allowed = []string{"conv-other"} }, "not_whitelisted"},
+		{"main by profile id", func(t *assistantwire.DaemonAlertTarget) { t.ID = testMain; t.Allowed = []string{testMain} }, "main_not_allowed"},
+		{"literal main alias", func(t *assistantwire.DaemonAlertTarget) { t.ID = "main"; t.Allowed = []string{"main"} }, "main_not_allowed"},
+		{"missing session", func(t *assistantwire.DaemonAlertTarget) { t.Found = false }, "target_not_found"},
+		{"missing machine", func(t *assistantwire.DaemonAlertTarget) { t.Machine = "" }, "target_not_found"},
+		{"not assistant", func(t *assistantwire.DaemonAlertTarget) { t.Assistant = false }, "target_not_eligible"},
+		{"pane", func(t *assistantwire.DaemonAlertTarget) { t.Pane = true }, "target_not_eligible"},
+		{"deleted", func(t *assistantwire.DaemonAlertTarget) { t.Deleted = true }, "target_not_eligible"},
+		{"archived row", func(t *assistantwire.DaemonAlertTarget) { t.Archived = true }, "target_not_eligible"},
+		{"guest", func(t *assistantwire.DaemonAlertTarget) { t.Guest = true }, "target_not_eligible"},
+		{"background", func(t *assistantwire.DaemonAlertTarget) { t.Background = true }, "target_not_eligible"},
+		{"room", func(t *assistantwire.DaemonAlertTarget) { t.Room = true }, "target_not_eligible"},
+		{"aside", func(t *assistantwire.DaemonAlertTarget) { t.Aside = true }, "target_not_eligible"},
+		{"outside direction", func(t *assistantwire.DaemonAlertTarget) { t.Outside = true }, "target_not_eligible"},
+		{"inactive placeholder", func(t *assistantwire.DaemonAlertTarget) { t.PlaceholderInactive = true }, "target_not_eligible"},
+		{"space membership unknown", func(t *assistantwire.DaemonAlertTarget) { t.SpaceKnown = false }, "target_not_eligible"},
+		{"space conversation", func(t *assistantwire.DaemonAlertTarget) { t.Space = true }, "target_not_eligible"},
+		{"ordinary or inactive conversation", func(t *assistantwire.DaemonAlertTarget) { t.DirectionSupervisor = false }, "target_not_eligible"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,7 +181,7 @@ func TestBookRefundAndCooldownUpgrade(t *testing.T) {
 }
 
 func TestEvaluateQueueReplacementAndCap(t *testing.T) {
-	entries := []daemonalert.QueueEntry{
+	entries := []assistantwire.DaemonAlertQueueEntry{
 		{Index: 0, Source: "source-a", Key: "same"},
 		{Index: 1, Source: "source-b", Key: "other"},
 	}
@@ -198,14 +198,14 @@ func TestEvaluateQueueReplacementAndCap(t *testing.T) {
 		t.Fatalf("draining head replaced: %+v", decision)
 	}
 
-	full := make([]daemonalert.QueueEntry, daemonalert.QueueMost)
+	full := make([]assistantwire.DaemonAlertQueueEntry, daemonalert.QueueMost)
 	for i := range full {
-		full[i] = daemonalert.QueueEntry{Index: i, Source: "source", Key: "key-" + string(rune('a'+i))}
+		full[i] = assistantwire.DaemonAlertQueueEntry{Index: i, Source: "source", Key: "key-" + string(rune('a'+i))}
 	}
 	if decision = daemonalert.EvaluateQueue(full, "source", "new-key", daemonalert.QueueMost, true); !decision.Full || decision.Count != 5 {
 		t.Fatalf("new key at cap: %+v", decision)
 	}
-	full[2] = daemonalert.QueueEntry{Index: 2, Source: "source", Key: "same"}
+	full[2] = assistantwire.DaemonAlertQueueEntry{Index: 2, Source: "source", Key: "same"}
 	if decision = daemonalert.EvaluateQueue(full, "source", "same", daemonalert.QueueMost, true); decision.Full || decision.ReplaceIndex != 2 {
 		t.Fatalf("same key at cap must replace: %+v", decision)
 	}
@@ -215,42 +215,39 @@ func TestEvaluateQueueReplacementAndCap(t *testing.T) {
 }
 
 type fakeHost struct {
-	target   daemonalert.Target
-	resolve  *daemonalert.Rejection
-	deliver  daemonalert.Delivery
-	delivery *daemonalert.Rejection
+	target   assistantwire.DaemonAlertTarget
+	resolve  *assistantwire.DaemonAlertRejection
+	deliver  assistantwire.DaemonAlertDelivery
+	delivery *assistantwire.DaemonAlertRejection
 	calls    int
-	messages []daemonalert.Message
+	messages []assistantwire.DaemonAlertMessage
 }
 
-func (h *fakeHost) host() daemonalert.Host {
-	return daemonalert.Host{
-		Resolve: func(context.Context, string) (daemonalert.Target, *daemonalert.Rejection) {
-			return h.target, h.resolve
-		},
-		Deliver: func(_ context.Context, _ daemonalert.Target, msg daemonalert.Message) (daemonalert.Delivery, *daemonalert.Rejection) {
-			h.calls++
-			h.messages = append(h.messages, msg)
-			return h.deliver, h.delivery
-		},
-	}
+func (h *fakeHost) Resolve(context.Context, string) (assistantwire.DaemonAlertTarget, *assistantwire.DaemonAlertRejection) {
+	return h.target, h.resolve
+}
+
+func (h *fakeHost) Deliver(_ context.Context, _ assistantwire.DaemonAlertTarget, msg assistantwire.DaemonAlertMessage) (assistantwire.DaemonAlertDelivery, *assistantwire.DaemonAlertRejection) {
+	h.calls++
+	h.messages = append(h.messages, msg)
+	return h.deliver, h.delivery
 }
 
 func TestPostDeliveredDeduplicatesAndEnforcesRate(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	var book daemonalert.Book
 	book.SetClock(func() time.Time { return now })
-	host := &fakeHost{target: eligibleTarget(), deliver: daemonalert.Delivery{Status: assistantwire.DaemonAlertDelivered}}
+	host := &fakeHost{target: eligibleTarget(), deliver: assistantwire.DaemonAlertDelivery{Status: assistantwire.DaemonAlertDelivered}}
 	req := validRequest()
 
-	first := daemonalert.Post(context.Background(), req, &book, host.host())
+	first := daemonalert.Post(context.Background(), req, &book, host)
 	if first.Status != assistantwire.DaemonAlertDelivered || first.ConversationID != testTarget || host.calls != 1 {
 		t.Fatalf("first reply=%+v calls=%d", first, host.calls)
 	}
 	if len(host.messages) != 1 || !strings.Contains(host.messages[0].Text, "local daemon") {
 		t.Fatalf("delivery did not receive the daemon envelope: %+v", host.messages)
 	}
-	second := daemonalert.Post(context.Background(), req, &book, host.host())
+	second := daemonalert.Post(context.Background(), req, &book, host)
 	if second.Status != assistantwire.DaemonAlertDeduplicated || !second.Deduplicated || host.calls != 1 {
 		t.Fatalf("duplicate reply=%+v calls=%d", second, host.calls)
 	}
@@ -259,12 +256,12 @@ func TestPostDeliveredDeduplicatesAndEnforcesRate(t *testing.T) {
 	otherKey.Key = "another-key"
 	for i := 1; i < daemonalert.PairMax; i++ { // one slot remains in this pair after the first accepted alert
 		otherKey.Key = "key-" + string(rune('a'+i))
-		if res := daemonalert.Post(context.Background(), otherKey, &book, host.host()); !res.Status.Kept() {
+		if res := daemonalert.Post(context.Background(), otherKey, &book, host); !res.Status.Kept() {
 			t.Fatalf("accepted alert %d rejected: %+v", i, res)
 		}
 	}
 	otherKey.Key = "key-overflow"
-	limited := daemonalert.Post(context.Background(), otherKey, &book, host.host())
+	limited := daemonalert.Post(context.Background(), otherKey, &book, host)
 	if limited.Status != assistantwire.DaemonAlertRateLimited || limited.Code != "rate_limited" || limited.RetryAfter < 1 {
 		t.Fatalf("rate-limited reply = %+v", limited)
 	}
@@ -272,10 +269,10 @@ func TestPostDeliveredDeduplicatesAndEnforcesRate(t *testing.T) {
 
 func TestPostRejectionsAndDeliveryRefund(t *testing.T) {
 	var book daemonalert.Book
-	host := &fakeHost{target: eligibleTarget(), delivery: &daemonalert.Rejection{Status: assistantwire.DaemonAlertFailed, Code: "relay_unavailable", Reason: "unavailable"}}
+	host := &fakeHost{target: eligibleTarget(), delivery: &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertFailed, Code: "relay_unavailable", Reason: "unavailable"}}
 	req := validRequest()
 	for i := 0; i < daemonalert.PairMax+2; i++ {
-		res := daemonalert.Post(context.Background(), req, &book, host.host())
+		res := daemonalert.Post(context.Background(), req, &book, host)
 		if res.Status != assistantwire.DaemonAlertFailed || res.Code != "relay_unavailable" {
 			t.Fatalf("failed delivery %d = %+v", i, res)
 		}
@@ -286,12 +283,12 @@ func TestPostRejectionsAndDeliveryRefund(t *testing.T) {
 
 	denied := &fakeHost{target: eligibleTarget()}
 	denied.target.Allowed = nil
-	res := daemonalert.Post(context.Background(), req, &book, denied.host())
+	res := daemonalert.Post(context.Background(), req, &book, denied)
 	if res.Status != assistantwire.DaemonAlertFailed || res.Code != "not_whitelisted" || denied.calls != 0 {
 		t.Fatalf("denied target reply=%+v calls=%d", res, denied.calls)
 	}
 
-	invalid := daemonalert.Post(context.Background(), assistantwire.DaemonAlertRequest{}, &book, host.host())
+	invalid := daemonalert.Post(context.Background(), assistantwire.DaemonAlertRequest{}, &book, host)
 	if invalid.Status != assistantwire.DaemonAlertInvalid || host.calls != daemonalert.PairMax+2 {
 		t.Fatalf("invalid request = %+v calls=%d", invalid, host.calls)
 	}
@@ -299,12 +296,12 @@ func TestPostRejectionsAndDeliveryRefund(t *testing.T) {
 
 func TestPostQueuedDoesNotMarkDeliveredCooldown(t *testing.T) {
 	var book daemonalert.Book
-	host := &fakeHost{target: eligibleTarget(), deliver: daemonalert.Delivery{Status: assistantwire.DaemonAlertQueued, QueuedCount: 1}}
+	host := &fakeHost{target: eligibleTarget(), deliver: assistantwire.DaemonAlertDelivery{Status: assistantwire.DaemonAlertQueued, QueuedCount: 1}}
 	req := validRequest()
-	if res := daemonalert.Post(context.Background(), req, &book, host.host()); res.Status != assistantwire.DaemonAlertQueued {
+	if res := daemonalert.Post(context.Background(), req, &book, host); res.Status != assistantwire.DaemonAlertQueued {
 		t.Fatalf("queued reply = %+v", res)
 	}
-	if res := daemonalert.Post(context.Background(), req, &book, host.host()); res.Status != assistantwire.DaemonAlertQueued || host.calls != 2 {
+	if res := daemonalert.Post(context.Background(), req, &book, host); res.Status != assistantwire.DaemonAlertQueued || host.calls != 2 {
 		t.Fatalf("queued duplicate should reach replacement path: reply=%+v calls=%d", res, host.calls)
 	}
 }

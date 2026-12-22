@@ -30,15 +30,9 @@ const (
 // ConversationPattern validates an optional target conversation_id (no whitespace or control characters).
 var ConversationPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
 
-// Checked is an event whose fields are within their limits, trimmed, with severity and replacement filled in.
-type Checked struct {
-	assistantwire.AssistantEventParams
-	ReplaceQueued bool
-}
-
-// Check parses and validates one assistant.event params object. The returned error text has no method prefix; the
-// caller adds its own RPC method when building the invalid-params result.
-func Check(raw json.RawMessage) (Checked, error) {
+// Check parses and validates one assistant.event params object and reports whether its replacement flag is set.
+// The returned error text has no method prefix; the caller adds its own RPC method when building the invalid result.
+func Check(raw json.RawMessage) (assistantwire.AssistantEventParams, bool, error) {
 	if len(raw) == 0 {
 		raw = json.RawMessage(`{}`)
 	}
@@ -46,16 +40,16 @@ func Check(raw json.RawMessage) (Checked, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&p); err != nil {
-		return Checked{}, err
+		return p, false, err
 	}
-	bad := func(msg string) (Checked, error) { return Checked{}, fmt.Errorf("%s", msg) }
+	bad := func(msg string) error { return fmt.Errorf("%s", msg) }
 	p.Key, p.Title = strings.TrimSpace(p.Key), strings.TrimSpace(p.Title)
 	p.Body, p.ActionHint = strings.TrimSpace(p.Body), strings.TrimSpace(p.ActionHint)
 	p.State = assistantwire.AssistantEventState(strings.TrimSpace(string(p.State)))
 	rawConv := string(p.ConversationID)
 	trimmedConv := strings.TrimSpace(rawConv)
 	if rawConv != "" && trimmedConv == "" {
-		return bad("conversation_id must not be blank")
+		return p, false, bad("conversation_id must not be blank")
 	}
 	p.ConversationID = assistantwire.AssistantConversationID(trimmedConv)
 	for _, f := range []struct {
@@ -69,21 +63,21 @@ func Check(raw json.RawMessage) (Checked, error) {
 		{"conversation_id", string(p.ConversationID), ConversationMost, false},
 	} {
 		if f.need && f.value == "" {
-			return bad(f.name + " is required")
+			return p, false, bad(f.name + " is required")
 		}
 		if n := utf8.RuneCountInString(f.value); n > f.most {
-			return bad(f.name + " is longer than " + strconv.Itoa(f.most) + " characters")
+			return p, false, bad(f.name + " is longer than " + strconv.Itoa(f.most) + " characters")
 		}
 	}
 	if p.ConversationID != "" && !ConversationPattern.MatchString(string(p.ConversationID)) {
-		return bad("conversation_id has invalid characters")
+		return p, false, bad("conversation_id has invalid characters")
 	}
 	switch p.Severity {
 	case "":
 		p.Severity = assistantwire.EventSeverityInfo
 	case assistantwire.EventSeverityInfo, assistantwire.EventSeverityWarning, assistantwire.EventSeverityCritical:
 	default:
-		return bad("severity must be info, warning or critical")
+		return p, false, bad("severity must be info, warning or critical")
 	}
-	return Checked{AssistantEventParams: p, ReplaceQueued: p.Replace.Replaces()}, nil
+	return p, p.Replace.Replaces(), nil
 }

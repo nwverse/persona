@@ -10,13 +10,14 @@ import (
 	"slices"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/daemonalert"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const quietMessageBodyMax = 32 << 10 // 32 KiB JSON body limit
@@ -73,7 +74,7 @@ func (s *Service) postQuietMessage(ctx context.Context, rawTargetID string, in a
 	if caller.Scoped() {
 		space, spaceKnown = s.logicalHistory().ConversationRowSpace(ctx, c)
 	}
-	qerr = keptwatch.CheckQuietTarget(keptwatch.QuietTarget{
+	qerr = keptwatch.CheckQuietTarget(assistantwire.QuietMessageTarget{
 		Found: ok, Machine: machine, Assistant: c.Assistant, Pane: c.PaneID != "", Deleted: c.IsDeleted(),
 		Archived: c.Archived || s.isArchived(targetID), Guest: gerr != nil || guest,
 		Aside: s.isAside(ctx, targetID), Room: s.isRoom(targetID), Background: s.isBackgroundSession(ctx, targetID),
@@ -163,29 +164,26 @@ func quietSendNodeInvalidReply(message string) assistantwire.QuietSendReply {
 // daemonAlertNode handles conversation.daemon_alert after the node's localOwner check. All policy is in daemonalert;
 // this method only supplies one profile/target snapshot and the existing relay adapter.
 func (s *Service) daemonAlertNode(ctx context.Context, machine string, in assistantwire.DaemonAlertRequest) assistantwire.DaemonAlertReply {
-	cfg := s.settings(ctx)
-	host := daemonalert.Host{
-		Resolve: func(ctx context.Context, id string) (daemonalert.Target, *daemonalert.Rejection) {
-			return s.resolveDaemonAlertTarget(ctx, id, machine, cfg), nil
-		},
-		Deliver: func(ctx context.Context, target daemonalert.Target, msg daemonalert.Message) (daemonalert.Delivery, *daemonalert.Rejection) {
-			return s.deliverDaemonAlert(ctx, target, msg)
-		},
-	}
-	return daemonalert.Post(ctx, in, &s.relays.daemonAlerts, host)
+	return daemonalert.Post(ctx, in, &s.relays.daemonAlerts, daemonAlertHost{s: s, machine: machine, cfg: s.settings(ctx)})
 }
 
-// resolveDaemonAlertTarget reads only existing state. It never creates, starts, restarts or unarchives a conversation.
-func (s *Service) resolveDaemonAlertTarget(ctx context.Context, id, preferred string, cfg Settings) daemonalert.Target {
-	machine, c, ok := s.findQuietTargetSession(ctx, id, cmp.Or(preferred, cfg.mainRouteMachine()))
-	t := daemonalert.Target{
-		ID: id, Machine: machine, MainID: cfg.Main, Allowed: daemonalert.NormalizeTargets(cfg.DaemonAlertTargets), SpaceKnown: true,
-	}
+// daemonAlertHost adapts the narrow policy port to target reads and the existing relay queue. It holds one settings
+// snapshot so authorization and delivery agree on main and the allowlist.
+type daemonAlertHost struct {
+	s       *Service
+	machine string
+	cfg     Settings
+}
+
+// Resolve reads only existing state. It never creates, starts, restarts or unarchives a conversation.
+func (h daemonAlertHost) Resolve(ctx context.Context, id string) (assistantwire.DaemonAlertTarget, *assistantwire.DaemonAlertRejection) {
+	s := h.s
+	machine, c, ok := s.findQuietTargetSession(ctx, id, cmp.Or(h.machine, h.cfg.mainRouteMachine()))
+	t := assistantwire.DaemonAlertTarget{ID: wireids.ConversationID(id), Machine: wireids.MachineID(machine), MainID: wireids.ConversationID(h.cfg.Main), Allowed: daemonalert.NormalizeTargets(h.cfg.DaemonAlertTargets), SpaceKnown: true}
 	if !ok || machine == "" {
-		return t
+		return t, nil
 	}
-	t.Found, t.Assistant, t.Pane = true, c.Assistant, c.PaneID != ""
-	t.Deleted, t.Archived = c.IsDeleted(), c.Archived || s.isArchived(id)
+	t.Found, t.Assistant, t.Pane, t.Deleted, t.Archived = true, c.Assistant, c.PaneID != "", c.IsDeleted(), c.Archived || s.isArchived(id)
 	if _, guest, err := s.guestOf(ctx, machine, id); err != nil || guest {
 		t.Guest = true
 	}
@@ -198,27 +196,29 @@ func (s *Service) resolveDaemonAlertTarget(ctx context.Context, id, preferred st
 		t.DirectionSupervisor = seat.IsDirection() && seat.Space == ""
 		t.Space = seat.IsSpace() || seat.Space != ""
 	}
-	return t
+	return t, nil
 }
 
-func (s *Service) deliverDaemonAlert(ctx context.Context, target daemonalert.Target, in daemonalert.Message) (daemonalert.Delivery, *daemonalert.Rejection) {
-	c, ok := s.session(ctx, target.Machine, target.ID)
-	if !ok || c.IsDeleted() || c.Archived || s.isArchived(target.ID) {
-		return daemonalert.Delivery{}, &daemonalert.Rejection{Status: assistantwire.DaemonAlertFailed, Code: "target_not_found", Reason: "active conversation not found"}
+func (h daemonAlertHost) Deliver(ctx context.Context, target assistantwire.DaemonAlertTarget, in assistantwire.DaemonAlertMessage) (assistantwire.DaemonAlertDelivery, *assistantwire.DaemonAlertRejection) {
+	s := h.s
+	targetID, targetMachine := target.ID.String(), target.Machine.String()
+	c, ok := s.session(ctx, targetMachine, targetID)
+	if !ok || c.IsDeleted() || c.Archived || s.isArchived(targetID) {
+		return assistantwire.DaemonAlertDelivery{}, &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertFailed, Code: "target_not_found", Reason: "active conversation not found"}
 	}
 	msg := relayMsg{
 		From: in.Source, FromTitle: in.SourceTitle, Tool: assistantwire.DaemonAlertTool,
 		Key: in.Key, Title: in.Title, State: in.Severity, Text: in.Text, At: s.relays.clock().UTC(),
 	}
-	delivery, err := s.deliverObservedEvent(ctx, target.Machine, target.ID, c, msg, observedEventOptions{
+	delivery, err := s.deliverObservedEvent(ctx, targetMachine, targetID, c, msg, observedEventOptions{
 		method: assistantwire.MethodConversationDaemonAlert, logFrom: "daemon alert " + in.Source,
 		goneCode: assistantwire.CodeConversationNotFound, targeted: true, replace: true,
 		queueMost: daemonalert.QueueMost,
 	})
 	if err != nil {
-		return daemonalert.Delivery{}, daemonalert.DeliveryRejection(err)
+		return assistantwire.DaemonAlertDelivery{}, daemonalert.DeliveryRejection(err)
 	}
-	return daemonalert.Delivery{Status: assistantwire.DaemonAlertStatus(delivery), QueuedCount: s.queuedFor(target.ID)}, nil
+	return assistantwire.DaemonAlertDelivery{Status: assistantwire.DaemonAlertStatus(delivery), QueuedCount: s.queuedFor(targetID)}, nil
 }
 
 // deliverKeptRelays moves a snapshot as one owner-requested notice, preserving the kept provenance block.

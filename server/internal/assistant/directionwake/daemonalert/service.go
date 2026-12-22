@@ -10,29 +10,11 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// Message is the rendered observation passed to the relay adapter.
-type Message struct {
-	Source      string
-	SourceTitle string
-	Key         string
-	Title       string
-	Body        string
-	State       string
-	Severity    string
-	Text        string
-}
-
-// Delivery is the adapter's accepted outcome.
-type Delivery struct {
-	Status      assistantwire.DaemonAlertStatus
-	QueuedCount int
-}
-
-// Host is the narrow assistant-root adapter: read target facts and persist/deliver one rendered alert. It never
-// creates, restarts or unarchives a conversation. A non-nil Rejection is a complete CLI-facing refusal.
-type Host struct {
-	Resolve func(ctx context.Context, conversationID string) (Target, *Rejection)
-	Deliver func(ctx context.Context, target Target, msg Message) (Delivery, *Rejection)
+// Host is the narrow assistant-root port: read target facts and persist/deliver one rendered alert. It never
+// creates, restarts or unarchives a conversation. A non-nil rejection is a complete CLI-facing refusal.
+type Host interface {
+	Resolve(ctx context.Context, conversationID string) (assistantwire.DaemonAlertTarget, *assistantwire.DaemonAlertRejection)
+	Deliver(ctx context.Context, target assistantwire.DaemonAlertTarget, msg assistantwire.DaemonAlertMessage) (assistantwire.DaemonAlertDelivery, *assistantwire.DaemonAlertRejection)
 }
 
 // Post applies validation, target authorization, cooldown and rate limits, renders the untrusted-data prompt, and
@@ -42,29 +24,29 @@ func Post(ctx context.Context, in assistantwire.DaemonAlertRequest, book *Book, 
 	if rejection != nil {
 		return replyFor("", rejection)
 	}
-	if book == nil || host.Resolve == nil || host.Deliver == nil {
-		return replyFor(alert.ConversationID, failed("unavailable", "daemon alert delivery is not initialized"))
+	if book == nil || host == nil {
+		return replyFor(alert.ConversationID.String(), failed("unavailable", "daemon alert delivery is not initialized"))
 	}
-	target, rejection := host.Resolve(ctx, alert.ConversationID)
+	target, rejection := host.Resolve(ctx, alert.ConversationID.String())
 	if rejection != nil {
-		return replyFor(alert.ConversationID, rejection)
+		return replyFor(alert.ConversationID.String(), rejection)
 	}
 
 	if rejection = Authorize(alert, target.MainID, target.Allowed, target); rejection != nil {
-		return replyFor(alert.ConversationID, rejection)
+		return replyFor(alert.ConversationID.String(), rejection)
 	}
 
 	now := book.Clock()
-	if book.Duplicate(target.ID, alert.Source, alert.Key, alert.Severity, now) {
+	if book.Duplicate(target.ID.String(), alert.Source, alert.Key, alert.Severity, now) {
 		return assistantwire.DaemonAlertReply{
 			Status:         assistantwire.DaemonAlertDeduplicated,
-			ConversationID: wireids.ConversationID(target.ID),
+			ConversationID: target.ID,
 			Deduplicated:   true,
 		}
 	}
-	token, retryAfter, limited := book.Reserve(alert.Source, target.ID, now)
+	token, retryAfter, limited := book.Reserve(alert.Source, target.ID.String(), now)
 	if limited {
-		return replyFor(alert.ConversationID, &Rejection{
+		return replyFor(alert.ConversationID.String(), &assistantwire.DaemonAlertRejection{
 			Status: assistantwire.DaemonAlertRateLimited, Code: "rate_limited",
 			Reason: "too many daemon alerts were posted recently; try again later", RetryAfter: retryAfter,
 		})
@@ -74,43 +56,43 @@ func Post(ctx context.Context, in assistantwire.DaemonAlertRequest, book *Book, 
 		Source: alert.Source, Key: alert.Key, Title: alert.Title, Body: alert.Body,
 		State: alert.State, Severity: alert.Severity,
 	})
-	msg := Message{
+	msg := assistantwire.DaemonAlertMessage{
 		Source: alert.Source, SourceTitle: alert.Source, Key: alert.Key, Title: alert.Title,
 		Body: alert.Body, State: alert.State, Severity: alert.Severity, Text: text,
 	}
 	delivery, rejection := host.Deliver(ctx, target, msg)
 	if rejection != nil {
 		book.Refund(token)
-		return replyFor(alert.ConversationID, rejection)
+		return replyFor(alert.ConversationID.String(), rejection)
 	}
 	switch delivery.Status {
 	case assistantwire.DaemonAlertDelivered:
-		book.MarkDelivered(target.ID, alert.Source, alert.Key, alert.Severity, book.Clock())
+		book.MarkDelivered(target.ID.String(), alert.Source, alert.Key, alert.Severity, book.Clock())
 	case assistantwire.DaemonAlertQueued, assistantwire.DaemonAlertReplaced:
 	default:
 		book.Refund(token)
-		return replyFor(alert.ConversationID, failed("delivery_failed", "the relay did not accept the alert"))
+		return replyFor(alert.ConversationID.String(), failed("delivery_failed", "the relay did not accept the alert"))
 	}
 	return assistantwire.DaemonAlertReply{
 		Status:         delivery.Status,
-		ConversationID: wireids.ConversationID(target.ID),
+		ConversationID: target.ID,
 		QueuedCount:    delivery.QueuedCount,
 	}
 }
 
 // DeliveryRejection maps the shared relay adapter's error to a CLI-facing refusal. A full per-target alert queue is
 // rate limiting with a bounded wait; every other relay persistence/delivery failure is a failed delivery.
-func DeliveryRejection(err error) *Rejection {
+func DeliveryRejection(err error) *assistantwire.DaemonAlertRejection {
 	var rpcErr *rpc.Error
 	if errors.As(err, &rpcErr) && rpcErr.Code == assistantwire.CodeQueueFull {
-		return &Rejection{
+		return &assistantwire.DaemonAlertRejection{
 			Status: assistantwire.DaemonAlertRateLimited, Code: "queue_full", Reason: err.Error(), RetryAfter: 60,
 		}
 	}
-	return &Rejection{Status: assistantwire.DaemonAlertFailed, Code: "relay_unavailable", Reason: err.Error()}
+	return &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertFailed, Code: "relay_unavailable", Reason: err.Error()}
 }
 
-func replyFor(id string, r *Rejection) assistantwire.DaemonAlertReply {
+func replyFor(id string, r *assistantwire.DaemonAlertRejection) assistantwire.DaemonAlertReply {
 	return assistantwire.DaemonAlertReply{
 		Status:         r.Status,
 		Code:           r.Code,

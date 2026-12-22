@@ -1,29 +1,14 @@
 package keptwatch
 
-import "net/http"
+import (
+	"net/http"
 
-// QuietTarget is the read-only facts behind quiet-message destination guards. Found and Machine describe session
-// resolution; the remaining fields are deliberately explicit so the caller cannot accidentally skip a check.
-type QuietTarget struct {
-	Found               bool
-	Machine             string
-	Assistant           bool
-	Pane                bool
-	Deleted             bool
-	Archived            bool
-	Guest               bool
-	Aside               bool
-	Room                bool
-	Background          bool
-	PlaceholderInactive bool
-	SpaceKnown          bool
-	Space               string
-	Hidden              bool
-}
+	"github.com/nwverse/persona/server/internal/assistantwire"
+)
 
 // CheckQuietTarget applies the quiet-message destination rules in their historical precedence. Scoped callers must
 // not read a Space unless its Space membership is known and empty; extension-hidden conversations stay not-found.
-func CheckQuietTarget(t QuietTarget, scoped bool) *QuietMessageError {
+func CheckQuietTarget(t assistantwire.QuietMessageTarget, scoped bool) *QuietMessageError {
 	notFound := func() *QuietMessageError {
 		return NewQuietMessageError(http.StatusNotFound, "conversation_not_found", "conversation not found", 0)
 	}

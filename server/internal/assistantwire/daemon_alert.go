@@ -79,3 +79,80 @@ func (s DaemonAlertStatus) Kept() bool {
 		return false
 	}
 }
+
+// DaemonAlertObservation is a validated local alert. Its free-text fields are untrusted observation data.
+type DaemonAlertObservation struct {
+	ConversationID wireids.ConversationID
+	Key            string
+	Title          string
+	Severity       string
+	Source         string
+	Body           string
+	State          string
+}
+
+// DaemonAlertTarget is the manager's read-only destination facts plus the profile settings for one request.
+type DaemonAlertTarget struct {
+	ID      wireids.ConversationID
+	Machine wireids.MachineID
+	MainID  wireids.ConversationID
+	Allowed []string
+
+	Found               bool
+	Assistant           bool
+	Pane                bool
+	Deleted             bool
+	Archived            bool
+	Guest               bool
+	Background          bool
+	Room                bool
+	Aside               bool
+	Outside             bool
+	PlaceholderInactive bool
+	Space               bool
+	SpaceKnown          bool
+	DirectionSupervisor bool
+}
+
+// DaemonAlertMessage is the rendered observation handed to the relay adapter.
+type DaemonAlertMessage struct {
+	Source      string
+	SourceTitle string
+	Key         string
+	Title       string
+	Body        string
+	State       string
+	Severity    string
+	Text        string
+}
+
+// DaemonAlertDelivery is the relay adapter's accepted outcome.
+type DaemonAlertDelivery struct {
+	Status      DaemonAlertStatus
+	QueuedCount int
+}
+
+// DaemonAlertRejection is a bounded refusal; RetryAfter is seconds for rate limiting.
+type DaemonAlertRejection struct {
+	Status     DaemonAlertStatus
+	Code       string
+	Reason     string
+	RetryAfter int
+}
+
+// DaemonAlertQueueEntry is the policy projection of one queued alert. Index is its position in the full relay queue.
+type DaemonAlertQueueEntry struct {
+	Index    int
+	Source   string
+	Key      string
+	Tried    bool
+	Head     bool
+	Draining bool
+}
+
+// DaemonAlertQueueDecision is the replacement/cap decision for one incoming alert.
+type DaemonAlertQueueDecision struct {
+	ReplaceIndex int
+	Count        int
+	Full         bool
+}

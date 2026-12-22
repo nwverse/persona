@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
@@ -39,39 +40,18 @@ const (
 
 var conversationIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
 
-// Alert is a validated local observation. All free-text fields are untrusted data.
-type Alert struct {
-	ConversationID string
-	Key            string
-	Title          string
-	Severity       string
-	Source         string
-	Body           string
-	State          string
+func invalid(code, reason string) *assistantwire.DaemonAlertRejection {
+	return &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertInvalid, Code: code, Reason: reason}
 }
 
-// Rejection is a bounded, machine-readable refusal. RetryAfter is seconds for rate_limited.
-type Rejection struct {
-	Status     assistantwire.DaemonAlertStatus
-	Code       string
-	Reason     string
-	RetryAfter int
-}
-
-func (r *Rejection) Error() string { return r.Reason }
-
-func invalid(code, reason string) *Rejection {
-	return &Rejection{Status: assistantwire.DaemonAlertInvalid, Code: code, Reason: reason}
-}
-
-func failed(code, reason string) *Rejection {
-	return &Rejection{Status: assistantwire.DaemonAlertFailed, Code: code, Reason: reason}
+func failed(code, reason string) *assistantwire.DaemonAlertRejection {
+	return &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertFailed, Code: code, Reason: reason}
 }
 
 // CheckRequest validates and normalizes a node request. It never creates or resolves a conversation.
-func CheckRequest(in assistantwire.DaemonAlertRequest) (Alert, *Rejection) {
-	a := Alert{
-		ConversationID: strings.TrimSpace(in.ConversationID.String()),
+func CheckRequest(in assistantwire.DaemonAlertRequest) (assistantwire.DaemonAlertObservation, *assistantwire.DaemonAlertRejection) {
+	a := assistantwire.DaemonAlertObservation{
+		ConversationID: wireids.ConversationID(strings.TrimSpace(in.ConversationID.String())),
 		Key:            keptwatch.Title(in.Key),
 		Title:          keptwatch.Title(in.Title),
 		Severity:       strings.TrimSpace(in.Severity),
@@ -80,79 +60,53 @@ func CheckRequest(in assistantwire.DaemonAlertRequest) (Alert, *Rejection) {
 		State:          keptwatch.Title(in.State),
 	}
 	if a.ConversationID == "" {
-		return Alert{}, invalid("conversation_id_required", "exactly one non-empty conversation id is required")
+		return assistantwire.DaemonAlertObservation{}, invalid("conversation_id_required", "exactly one non-empty conversation id is required")
 	}
-	if !conversationIDRe.MatchString(a.ConversationID) {
-		return Alert{}, invalid("conversation_id_invalid", "conversation id has invalid characters or is longer than 128 characters")
+	if !conversationIDRe.MatchString(a.ConversationID.String()) {
+		return assistantwire.DaemonAlertObservation{}, invalid("conversation_id_invalid", "conversation id has invalid characters or is longer than 128 characters")
 	}
 	if a.Key == "" {
-		return Alert{}, invalid("key_required", "--key is required and must be non-empty")
+		return assistantwire.DaemonAlertObservation{}, invalid("key_required", "--key is required and must be non-empty")
 	}
 	if utf8.RuneCountInString(a.Key) > KeyMost {
-		return Alert{}, invalid("key_too_long", fmt.Sprintf("key exceeds %d characters", KeyMost))
+		return assistantwire.DaemonAlertObservation{}, invalid("key_too_long", fmt.Sprintf("key exceeds %d characters", KeyMost))
 	}
 	if a.Title == "" {
-		return Alert{}, invalid("title_required", "--title is required and must be non-empty")
+		return assistantwire.DaemonAlertObservation{}, invalid("title_required", "--title is required and must be non-empty")
 	}
 	if utf8.RuneCountInString(a.Title) > TitleMost {
-		return Alert{}, invalid("title_too_long", fmt.Sprintf("title exceeds %d characters", TitleMost))
+		return assistantwire.DaemonAlertObservation{}, invalid("title_too_long", fmt.Sprintf("title exceeds %d characters", TitleMost))
 	}
 	if a.Source == "" {
 		a.Source = SourceDefault
 	}
 	if utf8.RuneCountInString(a.Source) > SourceMost {
-		return Alert{}, invalid("source_too_long", fmt.Sprintf("source exceeds %d characters", SourceMost))
+		return assistantwire.DaemonAlertObservation{}, invalid("source_too_long", fmt.Sprintf("source exceeds %d characters", SourceMost))
 	}
 	if utf8.RuneCountInString(a.State) > StateMost {
-		return Alert{}, invalid("state_too_long", fmt.Sprintf("state exceeds %d characters", StateMost))
+		return assistantwire.DaemonAlertObservation{}, invalid("state_too_long", fmt.Sprintf("state exceeds %d characters", StateMost))
 	}
 	if utf8.RuneCountInString(a.Body) > BodyMost {
-		return Alert{}, invalid("body_too_long", fmt.Sprintf("body exceeds %d characters", BodyMost))
+		return assistantwire.DaemonAlertObservation{}, invalid("body_too_long", fmt.Sprintf("body exceeds %d characters", BodyMost))
 	}
 	switch a.Severity {
 	case "":
 		a.Severity = string(assistantwire.DaemonAlertWarning)
 	case string(assistantwire.DaemonAlertWarning), string(assistantwire.DaemonAlertCritical):
 	default:
-		return Alert{}, invalid("severity_invalid", "severity must be warning or critical")
+		return assistantwire.DaemonAlertObservation{}, invalid("severity_invalid", "severity must be warning or critical")
 	}
 	return a, nil
 }
 
-// Target is the manager's read-only view of a possible destination. DirectionSupervisor means the active
-// supervision record is a direction lead; it deliberately excludes Space leads and ordinary conversations.
-type Target struct {
-	ID      string
-	Machine string
-
-	// MainID and Allowed are the effective profile settings for this request. They travel with the target facts so
-	// Post has one adapter read and cannot accidentally use a different settings snapshot.
-	MainID  string
-	Allowed []string
-
-	Found               bool
-	Assistant           bool
-	Pane                bool
-	Deleted             bool
-	Archived            bool
-	Guest               bool
-	Background          bool
-	Room                bool
-	Aside               bool
-	Outside             bool
-	PlaceholderInactive bool
-	Space               bool
-	SpaceKnown          bool
-	DirectionSupervisor bool
-}
-
 // Authorize applies the allowlist and every destination guard. It is fail-closed: missing facts, an unknown Space
 // lookup, a missing session or an inactive/non-direction record all reject.
-func Authorize(a Alert, mainID string, allowed []string, t Target) *Rejection {
-	if a.ConversationID == "main" || (mainID != "" && a.ConversationID == mainID) {
+func Authorize(a assistantwire.DaemonAlertObservation, mainID wireids.ConversationID, allowed []string, t assistantwire.DaemonAlertTarget) *assistantwire.DaemonAlertRejection {
+	id := a.ConversationID.String()
+	if id == "main" || (mainID != "" && id == mainID.String()) {
 		return failed("main_not_allowed", "the main conversation cannot receive daemon alerts")
 	}
-	if !Whitelisted(a.ConversationID, allowed) {
+	if !Whitelisted(id, allowed) {
 		return failed("not_whitelisted", "this conversation is not in assistant.daemon_alert_targets")
 	}
 	if !t.Found || t.Machine == "" {
