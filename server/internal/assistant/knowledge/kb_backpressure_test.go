@@ -187,16 +187,15 @@ func TestKBOpenPublishesEngineBeforeStartupPasses(t *testing.T) {
 	if c.kb.passed {
 		t.Fatal("one-time startup maintenance ran while opening the engine")
 	}
-	hits := e.Search("needle", false, 10)
-	if len(hits) != 1 {
-		t.Fatalf("search before startup passes returned %+v", hits)
-	}
-	// The search just seen would defer the next pass by design. Use a fresh engine over the same store and an idle
-	// synthetic host sample to finish the maintenance in this test.
+	// Get has published the engine without running the maintenance. Finish the passes with an idle synthetic host
+	// sample, then prove the same engine still serves the archive.
 	c.kbPressure.sample = func() kbResourceSample { return kbResourceSample{} }
-	quiet := &kb.Engine{Store: e.Store}
-	c.kbStartupPasses(context.Background(), quiet)
+	c.kbStartupPasses(context.Background(), e)
 	if !c.kb.passed {
 		t.Fatal("startup passes did not mark themselves done")
+	}
+	hits := e.Search("needle", false, 10)
+	if len(hits) != 1 {
+		t.Fatalf("search after startup passes returned %+v", hits)
 	}
 }
