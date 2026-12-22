@@ -103,3 +103,26 @@ func TestCredentialNamesTableAtAutonomousGates(t *testing.T) {
 		check(name, false)
 	}
 }
+
+// credentialToolName keeps the case of the name the card carries, behind every namespace canonicalInnerTool cuts off,
+// also when lowercasing changes the name's length in bytes; a name canonicalInnerTool maps to another stays mapped.
+func TestCredentialToolNameKeepsCase(t *testing.T) {
+	for in, want := range map[string]string{
+		"createApiToken":                  "createApiToken",
+		"  mcp__persona__createApiToken ": "createApiToken",
+		"MCP__Persona__createApiToken":    "createApiToken",
+		"persona. rotateApiKey":           "rotateApiKey",
+		"mcp_persona_1a2b3c4d_verifyPin":  "verifyPin",
+		"mcp__exampleidp__changePinCode":  "mcp__exampleidp__changePinCode",
+		"mcp__İdp__createApiToken":        "mcp__İdp__createApiToken",
+		"jarvis_settings":                 settings.ToolName,
+		"":                                "",
+	} {
+		if got := credentialToolName(in); got != want {
+			t.Errorf("credentialToolName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if !credentialOrLockWrite("mcp__İdp__createApiToken") {
+		t.Error("credentialOrLockWrite(mcp__İdp__createApiToken) = false, want true")
+	}
+}

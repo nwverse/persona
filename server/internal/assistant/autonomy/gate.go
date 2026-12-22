@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
@@ -92,13 +93,16 @@ func credentialOrLockWrite(toolName string) bool {
 
 // credentialToolName is canonicalInnerTool(toolName) with the letters' case of toolName kept: SensitiveWriteName splits
 // camelCase words (createApiToken), which the lowercased canonical name loses. canonicalInnerTool only trims the name
-// and cuts a Persona namespace off its front, so its result is the end of toolName up to case; a name it maps to
-// another one (the settings tool) has no camelCase words and stays as canonicalInnerTool gives it.
+// and cuts a Persona namespace off its front, so its result is the end of toolName lowercased, rune for rune
+// (strings.ToLower keeps the number of runes, not of bytes); a name it maps to another one (the settings tool) has no
+// camelCase words and stays as canonicalInnerTool gives it.
 func credentialToolName(toolName string) string {
-	raw := strings.TrimSpace(toolName)
-	inner := canonicalInnerTool(raw)
-	if i := len(raw) - len(inner); i >= 0 && strings.EqualFold(raw[i:], inner) {
-		return raw[i:]
+	raw := []rune(strings.TrimSpace(toolName))
+	inner := canonicalInnerTool(string(raw))
+	if n := utf8.RuneCountInString(inner); n <= len(raw) {
+		if end := string(raw[len(raw)-n:]); strings.ToLower(end) == inner {
+			return end
+		}
 	}
 	return inner
 }
