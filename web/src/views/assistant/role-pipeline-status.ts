@@ -106,10 +106,10 @@ export function normalizeRolePipelineSummary(summary: RolePipelineSummary): Role
   };
 }
 
-/** Normalize residual running seats in a stored pipeline document for the same matching comparison. */
-export function pipelineSeatState(pipeline: RolePipeline, index: number, seatState: string): string {
+/** Normalize residual running seats in a stored pipeline document using the same effective state as the summary. */
+export function pipelineSeatState(pipeline: RolePipeline, index: number, seatState: string, effectiveState?: RolePipelineEffectiveState | RolePipelineState): string {
   const stage = pipeline.stages[index];
-  const live = activeParallelStage(pipeline.state, index, pipeline.current,
+  const live = activeParallelStage(effectiveState ?? pipeline.state, index, pipeline.current,
     (stage?.parallel_roles?.length ?? 0) > 0 || (stage?.verify_seats?.length ?? 0) > 1);
   return seatState === "running" && !live ? "pending" : seatState;
 }
@@ -127,10 +127,12 @@ export function matchingRolePipelineSummary(pipeline: RolePipeline | null | unde
     candidate.total === pipeline.stages.length && candidate.stages?.length === candidate.total &&
     candidate.stages.every((s, i) => {
       const stage = pipeline.stages[i];
-      return s.id === stage.id && s.role === stage.role && s.kind === stage.kind &&
-        (!s.verify_seats || (s.verify_seats.length === stage.verify_seats?.length &&
-          s.verify_seats.every((seat, j) => seat.role === stage.verify_seats?.[j].role &&
-            seat.state === pipelineSeatState(pipeline, i, stage.verify_seats[j].state))));
+      if (s.id !== stage.id || s.role !== stage.role || s.kind !== stage.kind) return false;
+      if (!s.verify_seats) return true;
+      if (s.verify_seats.length !== (stage.verify_seats?.length ?? 0)) return false;
+      const effectiveState = rolePipelineEffectiveState(candidate);
+      return s.verify_seats.every((seat, j) => seat.role === stage.verify_seats?.[j].role &&
+        seat.state === pipelineSeatState(pipeline, i, stage.verify_seats[j].state, effectiveState));
     }) ? candidate : undefined;
 }
 

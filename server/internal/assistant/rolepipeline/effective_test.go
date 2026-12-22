@@ -420,3 +420,18 @@ func TestHasActiveSessionChecksBoundStageOnly(t *testing.T) {
 		t.Fatal("idle session counted as active")
 	}
 }
+
+func TestSummaryOfNeedsUserKeepsCurrentStageMarker(t *testing.T) {
+	p := testPipeline(t, 2)
+	p.Current = 1
+	p.State = assistantwire.RolePipelineNeedsUser
+	sum := SummaryOf(p)
+	if sum == nil || len(sum.Stages) != 3 {
+		t.Fatalf("needs_user summary = %+v", sum)
+	}
+	for i, stage := range sum.Stages {
+		if want := i == p.Current; stage.Current != want {
+			t.Fatalf("stage %d Current = %v, want %v", i, stage.Current, want)
+		}
+	}
+}

@@ -124,8 +124,8 @@ func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, l
 		reworking := t.Supervision != nil && t.Supervision.state(t) == reviewRework
 		facts := rolepipeline.TaskFacts{
 			Done: t.DoneAt != nil, Cancelled: t.Cancelled(), StartFailed: t.StartError != "",
-			Waiting: t.WaitingKind != "" || t.WaitState != nil && t.WaitState.WaitingOn != assistantwire.WaitUser ||
-				t.Supervision != nil && t.Supervision.state(t) == reviewParked,
+			Waiting: t.WaitingKind != "" && t.WaitingKind != db.WaitingKindOwnerDecision && t.WaitingKind != db.WaitingKindOwnerAction ||
+				t.WaitState != nil && t.WaitState.WaitingOn != assistantwire.WaitUser || t.Supervision != nil && t.Supervision.state(t) == reviewParked,
 			TakenOver:    externalRunActive(t.ExternalRun),
 			DecisionOpen: decisionOpen, Reworking: reworking,
 			SessionActive: rolepipeline.HasActiveSession(p, agents, now),

@@ -307,7 +307,8 @@ type projectedTodo struct {
 		EffectiveState string `json:"effective_state"`
 		Current        int    `json:"current"`
 		Stages         []struct {
-			Done bool `json:"done"`
+			Done    bool `json:"done"`
+			Current bool `json:"current"`
 		} `json:"stages"`
 	} `json:"role_pipeline"`
 }
@@ -465,6 +466,13 @@ func TestTodoListProjectsNeedsUserOnlyForOpenDecisions(t *testing.T) {
 		{id: "t_needs_rework_blocked", want: "blocked",
 			sup:     &db.TodoSupervisionRow{TodoID: "t_needs_rework_blocked", Supervisor: "conv1", State: "rework", Reviews: json.RawMessage("[]"), UpdatedAt: now},
 			session: proto.Session{State: proto.StateIdle, Status: "idle"}},
+		{id: "t_needs_owner_decision", want: "needs_user",
+			todo:    db.TodoRow{WaitingKind: db.WaitingKindOwnerDecision, WaitingOn: "Choose the rollout"},
+			sup:     &db.TodoSupervisionRow{TodoID: "t_needs_owner_decision", Supervisor: "conv1", State: "needs_user", Reviews: json.RawMessage("[]"), UpdatedAt: now},
+			session: proto.Session{State: proto.StateIdle, Status: "idle"}},
+		{id: "t_needs_owner_action_blocked", want: "blocked",
+			todo:    db.TodoRow{WaitingKind: db.WaitingKindOwnerAction, WaitingOn: "Approve the deploy"},
+			session: proto.Session{State: proto.StateIdle, Status: "idle"}},
 		{id: "t_needs_done", want: "closed", todo: db.TodoRow{DoneAt: &doneAt},
 			session: proto.Session{State: proto.StateIdle, Status: "idle"}},
 	}
@@ -510,6 +518,12 @@ func TestTodoListProjectsNeedsUserOnlyForOpenDecisions(t *testing.T) {
 		projected := listProjectedTodo(t, svc, sd.id)
 		if projected.RolePipeline == nil || projected.RolePipeline.EffectiveState != sd.want {
 			t.Fatalf("%s effective_state = %+v, want %q", sd.id, projected.RolePipeline, sd.want)
+		}
+		if sd.want == "needs_user" || sd.want == "blocked" || sd.want == "rework" {
+			rp := projected.RolePipeline
+			if rp.Current < 0 || rp.Current >= len(rp.Stages) || !rp.Stages[rp.Current].Current {
+				t.Fatalf("%s %s projection lost the current stage marker: %+v", sd.id, sd.want, rp.Stages)
+			}
 		}
 	}
 	detail := todoDetailJSON(t, svc, "t_needs_blocked")

@@ -1163,7 +1163,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		s.markRound(ctx, t.ID, time.Time{}) // reviewed: a new round starts where its links are now
 	}
 	pipelineSync := rolepipeline.TaskReviewSync{}
-	if pipelineCommit != nil {
+	if pipelineCommit != nil && !pipelineSkipped {
 		pipelineSync = pipelineCommit.Plan.Sync
 	}
 	if ledgerChanged && pipelineCommit != nil && !pipelineSkipped {
@@ -1180,10 +1180,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				s.rolePipelines.byTodo[t.ID] = rolepipeline.Clone(saved)
 				s.rolePipelines.mu.Unlock()
 				s.todosChanged(ctx)
-				pipelineErr = s.finishRolePipelineReviewCommit(ctx, t, pipelineCommit, saved)
+				pipelineErr = s.finishRolePipelineReviewCommit(context.WithoutCancel(ctx), t, pipelineCommit, saved)
 			}
 		} else if !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework) {
-			_, pipelineErr = s.syncRolePipelineTaskReviewRequest(ctx, t, verdict, note, checks, "", reviewedAt)
+			pipelineSync, pipelineErr = s.syncRolePipelineTaskReviewRequest(ctx, t, verdict, note, checks, "", reviewedAt)
 		}
 		if pipelineErr == nil && verdict == reviewRework && pipelineCommit.Plan.Sync.Rerouted && !pipelineSync.Rerouted {
 			pipelineErr = errors.New("the collaboration pipeline changed before the rework could be applied; retry task_review")

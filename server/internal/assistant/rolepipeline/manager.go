@@ -198,6 +198,7 @@ func SyncTaskReviewRequest(ctx context.Context, h ManagerHost, todoID, verdict, 
 // FinishReviewCommit releases superseded seats, updates cache after a transactional commit and runs the prepared
 // handoff or send. A routing failure is returned so callers never report an unrouted rework as success.
 func FinishReviewCommit(ctx context.Context, h ManagerHost, todoID string, commit *ReviewCommit, saved *assistantwire.RolePipeline) error {
+	ctx = context.WithoutCancel(ctx)
 	d := h.Delivery(todoID)
 	if commit.Write != nil && saved != nil {
 		if p := commit.Plan.Previous; p != nil && p.State != assistantwire.RolePipelineCancelled && commit.Plan.Sync.Rerouted && p.Current >= 0 && p.Current < len(p.Stages) {
@@ -315,6 +316,7 @@ func RunStageDispatch(ctx context.Context, h ManagerHost, todoID string, p *assi
 
 // StartWorkerAsync starts a fresh worker for an already-persisted handoff claim.
 func StartWorkerAsync(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, plan *DispatchPlan) {
+	ctx = context.WithoutCancel(ctx)
 	cur := Clone(p)
 	op := cur.Delivery
 	stageIndex := plan.StageIndex
@@ -327,6 +329,17 @@ func StartWorkerAsync(ctx context.Context, h ManagerHost, todoID string, p *assi
 				return h.NewWorktree(ctx, todoID, stageIndex, string(prev.MachineID), cwd)
 			})
 			if prepErr != nil {
+				h.Logf("task %s: stage %d prepare handoff workspace: %v", todoID, stageIndex+1, prepErr)
+				if finishErr := FinishDelivery(ctx, h.Delivery(todoID), op, "", "", prepErr, time.Now()); finishErr != nil && !errors.Is(finishErr, ErrConflict) {
+					h.Logf("task %s: stage %d record handoff workspace failure: %v", todoID, stageIndex+1, finishErr)
+					if latest, loadErr := h.Load(ctx, todoID); loadErr != nil {
+						h.Logf("task %s: stage %d reload after workspace failure: %v", todoID, stageIndex+1, loadErr)
+					} else if latest != nil {
+						if blockErr := BlockStage(ctx, h, todoID, latest, stageIndex, prepErr); blockErr != nil {
+							h.Logf("task %s: stage %d blocked receipt: %v", todoID, stageIndex+1, blockErr)
+						}
+					}
+				}
 				return
 			}
 		}

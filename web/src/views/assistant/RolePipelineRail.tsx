@@ -182,8 +182,7 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
   }
   if (!pipeline) { return null; }
 
-  const hydrated = [storeTodo?.role_pipeline, workflow?.summary].find((summary) => summary?.effective_state);
-  const state = rolePipelineEffectiveState(matchedSummary ?? hydrated ?? pipeline)!;
+  const state = rolePipelineEffectiveState(matchedSummary ?? pipeline)!;
   const stoppedState = state === "receipt_missing" || state === "interrupted" || state === "usage_limit" || state === "failed";
   const active = state === "running" || state === "rework" || state === "ready" || stoppedState;
   const rework = state === "rework" || state === "needs_user";
@@ -226,10 +225,10 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
           {pipeline.stages.map((stage, i) => {
             const projected = matchedSummary?.stages[i];
             const accepted = !!projected?.done;
-            const current = (projected?.current ?? (i === pipeline.current && (active || blocked || stopped !== undefined)));
+            const current = projected?.current === true || (i === pipeline.current && (active || attention || stopped !== undefined));
             const sentBack = projected ? !!projected.sent_back : rework && lastRework?.from_stage === i;
             const halted = current && stopped !== undefined;
-            const glyph = sentBack || (blocked && current) || halted ? "!" : accepted ? "✓" : current ? "●" : "○";
+            const glyph = sentBack || (attention && current) || halted ? "!" : accepted ? "✓" : current ? "●" : "○";
             const glyphTone = halted ? (stopped.red ? "text-red" : "text-orange") : sentBack ? "text-orange" : accepted ? "text-green"
               : current ? (attention ? "text-orange" : "text-accent-ink") : "text-ink-3";
             return (

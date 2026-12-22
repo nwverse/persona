@@ -8,7 +8,10 @@ import { getState } from "../../lib/store";
 import { t } from "../../i18n";
 import type { Session } from "../../lib/types";
 import type { Todo } from "../../lib/todos";
-import { useStoppedStage, useStoppedStages, rolePipelineEffectiveState, rolePipelineStateWord, rolePipelineTone, isOpenPipelineState } from "./role-pipeline-status";
+import { useStoppedStage, useStoppedStages, rolePipelineEffectiveState, rolePipelineStateWord, rolePipelineTone, isOpenPipelineState, pipelineSeatState, matchingRolePipelineSummary } from "./role-pipeline-status";
+import type { RolePipeline } from "../../lib/role-pipeline";
+import type { RolePipelineSummary } from "../../lib/task-core-wire";
+import { collaborationRoleSlug, rolePipelineStageID } from "../../lib/task-core-wire";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -125,4 +128,29 @@ it("projects blocked as its own orange attention state, never Needs you", () => 
   expect(out.getAttribute("data-open")).toBe("true");
   act(() => root.render(<EffectiveProbe source={{ state: "needs_user", effective_state: "needs_user" }} />));
   expect(host.querySelector("output")!.getAttribute("data-word")).toBe(t("role-pipeline.state_needs_user"));
+});
+
+it("normalizes stored pipeline seats with the summary's effective state before matching", () => {
+  const doc = {
+    todo_id: "todo_1", title: "Fix", max_rework_rounds: 2, state: "running", current: 0, rework_rounds: 0,
+    revision: 3, created_at: AT, updated_at: AT,
+    stages: [
+      { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), contract: {},
+        verify_seats: [{ role: collaborationRoleSlug("@review"), state: "running" }, { role: collaborationRoleSlug("@qa"), state: "running" }] },
+      { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review"), contract: {} },
+    ],
+  } as unknown as RolePipeline;
+  const summary = {
+    state: "running", effective_state: "blocked", revision: 3, current: 0, total: 2, rework_rounds: 0, max_rework_rounds: 2,
+    updated_at: AT,
+    stages: [
+      { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), current: true,
+        verify_seats: [{ role: collaborationRoleSlug("@review"), state: "running" }, { role: collaborationRoleSlug("@qa"), state: "running" }] },
+      { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review") },
+    ],
+  } as unknown as RolePipelineSummary;
+  expect(pipelineSeatState(doc, 0, "running", "blocked")).toBe("pending");
+  expect(pipelineSeatState(doc, 0, "running", "rework")).toBe("running");
+  const matched = matchingRolePipelineSummary(doc, summary);
+  expect(matched?.stages[0].verify_seats?.map((seat) => seat.state)).toEqual(["pending", "pending"]);
 });

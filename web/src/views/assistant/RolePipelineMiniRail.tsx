@@ -65,7 +65,7 @@ export default function RolePipelineMiniRail({ todo, className }: { todo: RolePi
   const attention = rework || blocked;
   const active = state === "running" || state === "rework" || stopped !== undefined && state !== "task_waiting" && state !== "closed";
   const parallelCurrent = (data.stages[data.current]?.verify_seats?.length ?? 0) > 1;
-  const currentActive = state === "ready" || state === "running" || state === "rework" || blocked || stopped !== undefined;
+  const currentActive = state === "ready" || state === "running" || attention || stopped !== undefined;
   // A review that already passed must not keep painting the old sent-back state orange. The projection clears these
   // while it is not actively reworking, and this guard keeps an older manager's summary from doing it too.
   const finding = rework

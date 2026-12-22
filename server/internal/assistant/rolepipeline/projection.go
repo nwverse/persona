@@ -48,6 +48,7 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 		}
 	}
 	live := p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework || p.State == assistantwire.RolePipelineReady
+	showCurrent := live || p.State == assistantwire.RolePipelineNeedsUser
 	stages := make([]assistantwire.RolePipelineSummaryStage, len(p.Stages))
 	for i, st := range p.Stages {
 		done := false
@@ -75,7 +76,7 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 			runtime = "personal_agent"
 		}
 		stages[i] = assistantwire.RolePipelineSummaryStage{ID: st.ID, Kind: st.Kind, Role: st.Role, Runtime: runtime,
-			Done: done, Current: live && i == p.Current, SentBack: sentBack[i], VerifySeats: seats}
+			Done: done, Current: showCurrent && i == p.Current, SentBack: sentBack[i], VerifySeats: seats}
 	}
 	lastHead := ""
 	for i := len(p.StageHeads) - 1; i >= 0; i-- {

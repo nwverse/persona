@@ -215,8 +215,8 @@ type RolePipelineRework struct {
 	Head        string        `json:"head,omitempty"`
 	ArtifactRef string        `json:"artifact_ref,omitempty"`
 	Summary     string        `json:"summary,omitempty"`
-	// RequestKey identifies the caller's operation so retrying the same owner acceptance round or review request
-	// does not append a second rework round once the first one committed.
+	// RequestKey is a server-internal idempotency key for the owner acceptance round or review request, persisted
+	// with the rework so a retry does not append a second round. Clients may receive it as optional metadata.
 	RequestKey string    `json:"request_key,omitempty"`
 	At         time.Time `json:"at"`
 }

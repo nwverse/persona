@@ -84,6 +84,8 @@ export interface RolePipelineRework {
   findings: string[];
   /** Full structured review checks carried into the stage handoff. */
   checks?: RolePipelineReviewCheck[];
+  /** Server-internal idempotency key persisted with the rework; clients treat it as optional metadata. */
+  request_key?: string;
   head?: string;
   artifact_ref?: string;
   summary?: string;

@@ -70,7 +70,7 @@ bound current-stage session's live state:
 | `effective_state` | Meaning |
 | --- | --- |
 | `ready`, `running`, `rework`, `pending_review`, `needs_user`, `completed`, `cancelled` | The pipeline document's own state, unchanged. `completed` requires a genuine final passing receipt; a legacy document that stored `completed` without one projects as `closed`, never green. |
-| `blocked` | The stored pipeline is `needs_user` (for example a handoff could not start, a workspace is not a Git repository, or the rework budget is exhausted) but no real owner decision is open. `needs_user` is projected only while the task is open and either an unanswered decision card asks the owner or the supervision state is `needs_user`; without an open decision, a pipeline waiting on the owner projects as `blocked` (orange attention, showing `last_finding`) and is never counted as "Needs you". If a bound current-stage session is actively working, it projects as `rework` when the task is reworking and `running` otherwise. |
+| `blocked` | The stored pipeline is `needs_user` (for example a handoff could not start, a workspace is not a Git repository, or the rework budget is exhausted) but no real owner decision is open. `needs_user` is projected only while the task is open and either an unanswered decision card asks the owner or the supervision state is `needs_user`; without an open decision, a pipeline waiting on the owner projects as `blocked` (orange attention, showing `last_finding`) and is never counted as "Needs you". If a bound current-stage session is actively working, it projects as `rework` when the task is reworking and `running` otherwise. Owner-wait kinds (`owner_decision`, `owner_action`) are decision waits, not `task_waiting`; `blocked`, `needs_user` and `rework` keep the current-stage and `!` marker. |
 | `receipt_missing` | The bound current-stage Agent stopped normally without delivering a structured receipt. |
 | `interrupted`, `usage_limit`, `failed` | The bound current-stage Agent stopped with a turn error, is waiting on a provider usage limit, or the task failed to start. |
 | `task_waiting` | The task moved to a temporary external wait the pipeline does not drive (for example waiting on a PR or a parked task). The pipeline document stays active and recoverable: when the wait ends or a watch wakes the task, its stages and receipts continue or can still receive a rework. |
@@ -112,7 +112,9 @@ the task is accepted, cancelled, closed or taken over by a new agent, the server
 `effective_state: task_waiting`. Owner feedback on a `user_check` task reopens it and synchronously applies the same
 pipeline rework, returning the feedback to the writable producing stage instead of relaying it to the review session;
 a persisted round marker and deterministic request key make a failed reopen, pipeline save or feed write retryable in
-the same acceptance round without duplicating the rework round, feed item or Agent delivery. An owner Pass completes
+the same acceptance round without duplicating the rework round, feed item or Agent delivery. The rework's
+`request_key` is a server-internal idempotency field persisted for that recovery; clients receive it only as optional
+metadata alongside `checks` and never derive workflow state from it. An owner Pass completes
 the pipeline as `task_review(accepted)` would, and a pipeline save failure returns an error instead of reporting the
 Pass as successful. Structured checks preserve the full multiline note and each check's `artifacts`; an older manager
 omitting `revision` or the `blocked` state still renders through the documented fallback without ever showing
