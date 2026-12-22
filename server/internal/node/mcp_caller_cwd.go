@@ -58,7 +58,7 @@ func (n *Node) mcpCallerCwdIn(pids []int, session string) string {
 		add(n.spare.id, n.spare)
 	}
 	if n.cursorACPEnabled() {
-		for pid, r := range n.cursorAssistantRoots {
+		for pid, r := range n.cursor.assistantRoots {
 			if pid <= 1 || r.sessionID == "" || r.cwd == "" || r.alive == nil || !r.alive() {
 				continue
 			}

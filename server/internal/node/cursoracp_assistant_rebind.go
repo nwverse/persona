@@ -49,11 +49,26 @@ const (
 	cursorAssistantReclaimWait  = 2 * time.Second
 )
 
-var (
-	cursorAssistantSelfPID      = os.Getpid
-	cursorAssistantParentPID    = parentPID
-	cursorAssistantTerminatePID = terminateCursorAssistantWorkerPID
-)
+func (n *Node) cursorAssistantSelfPID() int {
+	if n != nil && n.cursor.assistantSelfPID != nil {
+		return n.cursor.assistantSelfPID()
+	}
+	return os.Getpid()
+}
+
+func (n *Node) cursorAssistantParentPIDFn() func(int) (int, error) {
+	if n != nil && n.cursor.assistantParentPID != nil {
+		return n.cursor.assistantParentPID
+	}
+	return parentPID
+}
+
+func (n *Node) cursorAssistantTerminatePID(pid int, canonicalStart string) error {
+	if n != nil && n.cursor.assistantTerminatePID != nil {
+		return n.cursor.assistantTerminatePID(pid, canonicalStart)
+	}
+	return terminateCursorAssistantWorkerPID(pid, canonicalStart)
+}
 
 // cursorAssistantRootRecord is persisted under <node-dir>/run/cursor-assistant-roots.json.
 // Disk records are treated strictly as untrusted hints until re-verified against OS facts
@@ -113,13 +128,13 @@ func (n *Node) isAuthoritativeCursorAssistantSession(sessionID string) bool {
 }
 
 func (n *Node) snapshotCursorAssistantRootRecordsLocked() []cursorAssistantRootRecord {
-	if len(n.cursorAssistantRoots) == 0 {
+	if len(n.cursor.assistantRoots) == 0 {
 		return nil
 	}
-	selfPID := cursorAssistantSelfPID()
+	selfPID := n.cursorAssistantSelfPID()
 	now := time.Now().UTC().Format(time.RFC3339)
-	recs := make([]cursorAssistantRootRecord, 0, len(n.cursorAssistantRoots))
-	for pid, r := range n.cursorAssistantRoots {
+	recs := make([]cursorAssistantRootRecord, 0, len(n.cursor.assistantRoots))
+	for pid, r := range n.cursor.assistantRoots {
 		sid := strings.TrimSpace(r.sessionID)
 		if pid <= 1 || sid == "" || strings.HasPrefix(sid, cursorAssistantPendingPrefix) {
 			continue
@@ -155,15 +170,15 @@ func (n *Node) snapshotCursorAssistantRootRecordsLocked() []cursorAssistantRootR
 }
 
 func (n *Node) persistCursorAssistantRoots(recs []cursorAssistantRootRecord) {
-	if n == nil || !n.cursorAssistantAuthorityReady.Load() {
+	if n == nil || !n.cursor.assistantAuthorityReady.Load() {
 		return
 	}
 	path := n.cursorAssistantRootsPath()
 	if path == "" {
 		return
 	}
-	n.cursorAssistantPersistMu.Lock()
-	defer n.cursorAssistantPersistMu.Unlock()
+	n.cursor.assistantPersistMu.Lock()
+	defer n.cursor.assistantPersistMu.Unlock()
 
 	if len(recs) == 0 {
 		_ = os.Remove(path)
@@ -180,7 +195,7 @@ func (n *Node) persistCursorAssistantRoots(recs []cursorAssistantRootRecord) {
 	if err != nil {
 		return
 	}
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, cursorAssistantSelfPID(), time.Now().UnixNano())
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, n.cursorAssistantSelfPID(), time.Now().UnixNano())
 	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
 		return
 	}
@@ -198,10 +213,10 @@ func (n *Node) setCursorAssistantRecovery(sessionID string, st cursorAssistantRe
 		return
 	}
 	n.mu.Lock()
-	if n.cursorAssistantRecovery == nil {
-		n.cursorAssistantRecovery = make(map[string]cursorAssistantRecoveryState)
+	if n.cursor.assistantRecovery == nil {
+		n.cursor.assistantRecovery = make(map[string]cursorAssistantRecoveryState)
 	}
-	n.cursorAssistantRecovery[sessionID] = st
+	n.cursor.assistantRecovery[sessionID] = st
 	n.mu.Unlock()
 }
 
@@ -214,7 +229,7 @@ func (n *Node) cursorAssistantRecoveryOf(sessionID string) (cursorAssistantRecov
 		return cursorAssistantRecoveryState{}, false
 	}
 	n.mu.Lock()
-	st, ok := n.cursorAssistantRecovery[sessionID]
+	st, ok := n.cursor.assistantRecovery[sessionID]
 	n.mu.Unlock()
 	return st, ok && st.Active()
 }
@@ -228,7 +243,7 @@ func (n *Node) clearCursorAssistantRecovery(sessionID string) {
 		return
 	}
 	n.mu.Lock()
-	delete(n.cursorAssistantRecovery, sessionID)
+	delete(n.cursor.assistantRecovery, sessionID)
 	n.mu.Unlock()
 }
 
@@ -315,16 +330,16 @@ func cursorAssistantRecoveryMessage(reason string, pid int) (msg string, canClos
 // It is a no-op until hub session state has been merged (cursorAssistantAuthorityReady) so
 // an early call before state.load never prunes or removes valid persisted bindings.
 func (n *Node) restoreCursorAssistantRoots() {
-	if n == nil || !n.cursorACPEnabled() || !n.cursorAssistantAuthorityReady.Load() {
+	if n == nil || !n.cursorACPEnabled() || !n.cursor.assistantAuthorityReady.Load() {
 		return
 	}
 	path := n.cursorAssistantRootsPath()
 	if path == "" {
 		return
 	}
-	n.cursorAssistantPersistMu.Lock()
+	n.cursor.assistantPersistMu.Lock()
 	raw, err := os.ReadFile(path)
-	n.cursorAssistantPersistMu.Unlock()
+	n.cursor.assistantPersistMu.Unlock()
 	if err != nil {
 		// If new roots were registered in memory before authority became ready, flush them now.
 		n.mu.Lock()
@@ -345,8 +360,8 @@ func (n *Node) restoreCursorAssistantRoots() {
 		return
 	}
 
-	selfPID := cursorAssistantSelfPID()
-	parentFn := cursorAssistantParentPID
+	selfPID := n.cursorAssistantSelfPID()
+	parentFn := n.cursorAssistantParentPIDFn()
 	changed := false
 
 	for _, rec := range snap.Roots {
@@ -374,11 +389,11 @@ func (n *Node) restoreCursorAssistantRoots() {
 		cwd := filepath.Clean(strings.TrimSpace(rec.Cwd))
 
 		n.mu.Lock()
-		if n.cursorAssistantRoots == nil {
-			n.cursorAssistantRoots = make(map[int]cursorAssistantRoot)
+		if n.cursor.assistantRoots == nil {
+			n.cursor.assistantRoots = make(map[int]cursorAssistantRoot)
 		}
-		if existing, exists := n.cursorAssistantRoots[pid]; !exists || existing.adopted {
-			n.cursorAssistantRoots[pid] = cursorAssistantRoot{
+		if existing, exists := n.cursor.assistantRoots[pid]; !exists || existing.adopted {
+			n.cursor.assistantRoots[pid] = cursorAssistantRoot{
 				sessionID: sid,
 				cwd:       cwd,
 				start:     wantStart,
@@ -389,7 +404,7 @@ func (n *Node) restoreCursorAssistantRoots() {
 				adopted: true,
 			}
 		}
-		delete(n.cursorAssistantRecovery, sid)
+		delete(n.cursor.assistantRecovery, sid)
 		n.mu.Unlock()
 	}
 
@@ -416,13 +431,13 @@ func (n *Node) reclaimAdoptedCursorAssistantWorker(sessionID string, extPID int)
 		return false, "not_assistant_session"
 	}
 	n.mu.Lock()
-	root, exists := n.cursorAssistantRoots[extPID]
+	root, exists := n.cursor.assistantRoots[extPID]
 	n.mu.Unlock()
 	if !exists || !root.adopted || root.sessionID != sessionID {
 		return false, "external_worker_unverified"
 	}
 
-	selfPID := cursorAssistantSelfPID()
+	selfPID := n.cursorAssistantSelfPID()
 	rec := cursorAssistantRootRecord{
 		SessionID:          sessionID,
 		AssistantSessionID: sessionID,
@@ -431,7 +446,7 @@ func (n *Node) reclaimAdoptedCursorAssistantWorker(sessionID string, extPID int)
 		NodePID:            selfPID,
 		Cwd:                root.cwd,
 	}
-	canonicalStart, reason, ok := n.verifyCursorAssistantRootRecord(rec, cursorAssistantParentPID, selfPID)
+	canonicalStart, reason, ok := n.verifyCursorAssistantRootRecord(rec, n.cursorAssistantParentPIDFn(), selfPID)
 	if !ok {
 		if reason == "worker_not_alive" {
 			n.unregisterCursorAssistantRoot(extPID)
@@ -441,7 +456,7 @@ func (n *Node) reclaimAdoptedCursorAssistantWorker(sessionID string, extPID int)
 		return false, reason
 	}
 
-	if err := cursorAssistantTerminatePID(extPID, canonicalStart); err != nil {
+	if err := n.cursorAssistantTerminatePID(extPID, canonicalStart); err != nil {
 		return false, "reclaim_failed"
 	}
 	n.unregisterCursorAssistantRoot(extPID)
@@ -461,7 +476,7 @@ func (n *Node) closeAdoptedCursorAssistantWorkers(sessionID string) {
 	}
 	var pids []int
 	n.mu.Lock()
-	for pid, r := range n.cursorAssistantRoots {
+	for pid, r := range n.cursor.assistantRoots {
 		if r.adopted && r.sessionID == sessionID {
 			pids = append(pids, pid)
 		}

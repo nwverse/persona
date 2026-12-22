@@ -460,17 +460,6 @@ type Node struct {
 	cursorPanes cursorPanes
 	// cursorAsk: when each open Cursor approval card was first seen (cursorask.go)
 	cursorAsk cursorAsks
-	// cursorAssistantRoots: live Cursor ACP assistant worker roots (cursoracp_assistant.go); guarded by mu.
-	cursorAssistantRoots map[int]cursorAssistantRoot
-	// cursorAssistantRecovery: post-restart binding failures requiring close+reload or a new session
-	// (cursoracp_assistant_rebind.go); guarded by mu.
-	cursorAssistantRecovery map[string]cursorAssistantRecoveryState
-	// cursorAssistantAuthorityReady becomes true once hub session state has been merged into n.state
-	// (fetchState), gating restoreCursorAssistantRoots and persistence writes so pre-load calls never
-	// destroy valid persisted bindings.
-	cursorAssistantAuthorityReady atomic.Bool
-	// cursorAssistantPersistMu serializes atomic writes to <node-dir>/run/cursor-assistant-roots.json.
-	cursorAssistantPersistMu sync.Mutex
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
@@ -1171,7 +1160,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		}
 	}
 	n.mu.Unlock()
-	n.cursorAssistantAuthorityReady.Store(true)
+	n.cursor.assistantAuthorityReady.Store(true)
 	n.restoreCursorAssistantRoots()
 	return true
 }

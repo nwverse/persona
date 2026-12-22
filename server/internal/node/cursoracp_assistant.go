@@ -21,10 +21,7 @@ const (
 	cursorAssistantPendingPrefix = cursor.AssistantPendingPrefix
 )
 
-var (
-	errCursorAssistantDisabled = cursor.ErrAssistantDisabled
-	errCursorAssistantInvalid  = errors.New("invalid cursor assistant root binding")
-)
+var errCursorAssistantInvalid = errors.New("invalid cursor assistant root binding")
 
 type cursorAssistantRoot struct {
 	sessionID string
@@ -110,7 +107,7 @@ func (n *Node) cursorAssistantRoute(id, launcher string) (*runtimeConn, bool) {
 // assistant conversation session ID in localAssistantRoots before its MCP child connects.
 func (n *Node) registerCursorAssistantRoot(pid int, sessionID, cwd string, alive func() bool) error {
 	if n == nil || !n.cursorACPEnabled() {
-		return errCursorAssistantDisabled
+		return cursor.ErrAssistantDisabled
 	}
 	sessionID = strings.TrimSpace(sessionID)
 	if pid <= 1 || sessionID == "" || alive == nil || !alive() {
@@ -120,27 +117,27 @@ func (n *Node) registerCursorAssistantRoot(pid int, sessionID, cwd string, alive
 	n.mu.Lock()
 	if !n.cursorACPEnabled() {
 		n.mu.Unlock()
-		return errCursorAssistantDisabled
+		return cursor.ErrAssistantDisabled
 	}
 	if !alive() {
 		n.mu.Unlock()
 		return errCursorAssistantInvalid
 	}
-	if prev, exists := n.cursorAssistantRoots[pid]; exists && prev.sessionID != sessionID &&
+	if prev, exists := n.cursor.assistantRoots[pid]; exists && prev.sessionID != sessionID &&
 		prev.alive != nil && prev.alive() && (prev.start == "" || start == "" || prev.start == start) {
 		n.mu.Unlock()
 		return fmt.Errorf("cursor assistant worker pid %d is already bound to session %s", pid, prev.sessionID)
 	}
-	if n.cursorAssistantRoots == nil {
-		n.cursorAssistantRoots = make(map[int]cursorAssistantRoot)
+	if n.cursor.assistantRoots == nil {
+		n.cursor.assistantRoots = make(map[int]cursorAssistantRoot)
 	}
-	n.cursorAssistantRoots[pid] = cursorAssistantRoot{
+	n.cursor.assistantRoots[pid] = cursorAssistantRoot{
 		sessionID: sessionID,
 		cwd:       strings.TrimSpace(cwd),
 		start:     start,
 		alive:     alive,
 	}
-	delete(n.cursorAssistantRecovery, sessionID)
+	delete(n.cursor.assistantRecovery, sessionID)
 	recs := n.snapshotCursorAssistantRootRecordsLocked()
 	n.mu.Unlock()
 	if !strings.HasPrefix(sessionID, cursorAssistantPendingPrefix) {
@@ -154,7 +151,7 @@ func (n *Node) registerCursorAssistantRoot(pid int, sessionID, cwd string, alive
 // immediately after session/new returns, preserving cwd, start mark, and liveness checks.
 func (n *Node) promoteCursorAssistantRoot(pid int, fromSessionID, toSessionID string) error {
 	if n == nil || !n.cursorACPEnabled() {
-		return errCursorAssistantDisabled
+		return cursor.ErrAssistantDisabled
 	}
 	fromSessionID = strings.TrimSpace(fromSessionID)
 	toSessionID = strings.TrimSpace(toSessionID)
@@ -165,23 +162,23 @@ func (n *Node) promoteCursorAssistantRoot(pid int, fromSessionID, toSessionID st
 	n.mu.Lock()
 	if !n.cursorACPEnabled() {
 		n.mu.Unlock()
-		return errCursorAssistantDisabled
+		return cursor.ErrAssistantDisabled
 	}
-	prev, exists := n.cursorAssistantRoots[pid]
+	prev, exists := n.cursor.assistantRoots[pid]
 	if !exists || prev.sessionID != fromSessionID {
 		n.mu.Unlock()
 		return fmt.Errorf("cursor assistant worker pid %d is not bound to pending session %s", pid, fromSessionID)
 	}
 	if prev.alive == nil || !prev.alive() || (prev.start != "" && start != "" && prev.start != start) {
-		delete(n.cursorAssistantRoots, pid)
+		delete(n.cursor.assistantRoots, pid)
 		recs := n.snapshotCursorAssistantRootRecordsLocked()
 		n.mu.Unlock()
 		n.persistCursorAssistantRoots(recs)
 		return errCursorAssistantInvalid
 	}
 	prev.sessionID = toSessionID
-	n.cursorAssistantRoots[pid] = prev
-	delete(n.cursorAssistantRecovery, toSessionID)
+	n.cursor.assistantRoots[pid] = prev
+	delete(n.cursor.assistantRecovery, toSessionID)
 	recs := n.snapshotCursorAssistantRootRecordsLocked()
 	n.mu.Unlock()
 	n.persistCursorAssistantRoots(recs)
@@ -193,8 +190,8 @@ func (n *Node) unregisterCursorAssistantRoot(pid int) {
 		return
 	}
 	n.mu.Lock()
-	_, existed := n.cursorAssistantRoots[pid]
-	delete(n.cursorAssistantRoots, pid)
+	_, existed := n.cursor.assistantRoots[pid]
+	delete(n.cursor.assistantRoots, pid)
 	var recs []cursorAssistantRootRecord
 	if existed {
 		recs = n.snapshotCursorAssistantRootRecordsLocked()
@@ -285,7 +282,7 @@ func (n *Node) assistantSendCursorACP(
 	selected []assistantskills.Entry,
 ) (string, error) {
 	if !n.cursorACPEnabled() {
-		return "", refusal(proto.CodeLauncherIncompatible, errCursorAssistantDisabled.Error(), map[string]any{"retryable": false, "reason": "cursor_assistant_disabled"})
+		return "", refusal(proto.CodeLauncherIncompatible, cursor.ErrAssistantDisabled.Error(), map[string]any{"retryable": false, "reason": "cursor_assistant_disabled"})
 	}
 	if h == nil {
 		return "", refusal(cursor.ECodeCursorACPUnavailable, "Cursor ACP runtime is not connected.", map[string]any{"retryable": true})
@@ -497,7 +494,7 @@ func (n *Node) assistantSendCursorACP(
 // bridge/binding tests and explicit resume).
 func (n *Node) startCursorACPAssistant(ctx context.Context, assistantSessionID string, rp runtimeStartParams) (*proto.Session, error) {
 	if n == nil || !n.cursorACPEnabled() {
-		return nil, errCursorAssistantDisabled
+		return nil, cursor.ErrAssistantDisabled
 	}
 	assistantSessionID = strings.TrimSpace(assistantSessionID)
 	if assistantSessionID == "" {

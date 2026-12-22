@@ -116,14 +116,14 @@ func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
 	b.SetBindAssistantRoot(func(pid int, assistantSessionID, cwd string, alive func() bool) error {
 		n := rh.current()
 		if n == nil {
-			return errCursorAssistantDisabled
+			return cursor.ErrAssistantDisabled
 		}
 		return n.registerCursorAssistantRoot(pid, assistantSessionID, cwd, alive)
 	})
 	b.SetPromoteAssistantRoot(func(pid int, fromSessionID, toSessionID string) error {
 		n := rh.current()
 		if n == nil {
-			return errCursorAssistantDisabled
+			return cursor.ErrAssistantDisabled
 		}
 		return n.promoteCursorAssistantRoot(pid, fromSessionID, toSessionID)
 	})

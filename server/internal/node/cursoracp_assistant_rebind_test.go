@@ -1,3 +1,5 @@
+//go:build !node_shard || node_cursoracp
+
 package node
 
 import (
@@ -116,7 +118,7 @@ func TestCursorAssistantRebindSuccessAfterExecRestart(t *testing.T) {
 
 	// Simulate node memory wipe on in-place exec while the persisted file and child survive.
 	n.mu.Lock()
-	n.cursorAssistantRoots = make(map[int]cursorAssistantRoot)
+	n.cursor.assistantRoots = make(map[int]cursorAssistantRoot)
 	n.mu.Unlock()
 
 	n.restoreCursorAssistantRoots()
@@ -135,17 +137,16 @@ func TestCursorAssistantRebindSuccessAfterExecRestart(t *testing.T) {
 	// 2. Simulate store.db still held by oldPID until oldPID is safely terminated.
 	var oldAlive atomic.Bool
 	oldAlive.Store(true)
-	prevTerm := cursorAssistantTerminatePID
-	cursorAssistantTerminatePID = func(pid int, canonicalStart string) error {
+	n.cursor.assistantTerminatePID = func(pid int, canonicalStart string) error {
 		if pid != oldPID || canonicalStart != oldStart {
 			t.Fatalf("unexpected terminate call pid=%d start=%q, want pid=%d start=%q", pid, canonicalStart, oldPID, oldStart)
 		}
-		err := prevTerm(pid, canonicalStart)
+		err := terminateCursorAssistantWorkerPID(pid, canonicalStart)
 		_ = oldCmd.Wait()
 		oldAlive.Store(false)
 		return err
 	}
-	t.Cleanup(func() { cursorAssistantTerminatePID = prevTerm })
+	t.Cleanup(func() { n.cursor.assistantTerminatePID = nil })
 
 	restoreExt := cursor.ESetCursorACPExternalOpen(func(db string, _ int) (int, bool) {
 		if filepath.Clean(db) == filepath.Clean(storeDB) && oldAlive.Load() {
@@ -334,22 +335,20 @@ func TestCursorAssistantRebindRejectsPIDReuseAndLineageMismatch(t *testing.T) {
 			IsMain:           true,
 		})
 
-		prevParent := cursorAssistantParentPID
-		cursorAssistantParentPID = func(p int) (int, error) {
+		n.cursor.assistantParentPID = func(p int) (int, error) {
 			if p == pid {
 				return 1, nil // reparented to init, outside current node tree
 			}
-			return prevParent(p)
+			return parentPID(p)
 		}
-		t.Cleanup(func() { cursorAssistantParentPID = prevParent })
+		t.Cleanup(func() { n.cursor.assistantParentPID = nil })
 
 		var killed atomic.Bool
-		prevTerm := cursorAssistantTerminatePID
-		cursorAssistantTerminatePID = func(int, string) error {
+		n.cursor.assistantTerminatePID = func(int, string) error {
 			killed.Store(true)
 			return nil
 		}
-		t.Cleanup(func() { cursorAssistantTerminatePID = prevTerm })
+		t.Cleanup(func() { n.cursor.assistantTerminatePID = nil })
 
 		writePersistedCursorAssistantRoots(t, n.dir, cursorAssistantRootsSnapshot{
 			Version: cursorAssistantRootsVersion,
@@ -696,8 +695,8 @@ func TestCursorAssistantRebindRejectsTamperedAndMalformedPersistence(t *testing.
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			n.mu.Lock()
-			n.cursorAssistantRoots = make(map[int]cursorAssistantRoot)
-			n.cursorAssistantRecovery = make(map[string]cursorAssistantRecoveryState)
+			n.cursor.assistantRoots = make(map[int]cursorAssistantRoot)
+			n.cursor.assistantRecovery = make(map[string]cursorAssistantRecoveryState)
 			n.mu.Unlock()
 
 			path := n.cursorAssistantRootsPath()
@@ -711,7 +710,7 @@ func TestCursorAssistantRebindRejectsTamperedAndMalformedPersistence(t *testing.
 			n.restoreCursorAssistantRoots()
 
 			n.mu.Lock()
-			count := len(n.cursorAssistantRoots)
+			count := len(n.cursor.assistantRoots)
 			n.mu.Unlock()
 			if count != 0 {
 				t.Fatalf("case %s admitted %d root(s) into cursorAssistantRoots, want 0", tc.name, count)
@@ -737,7 +736,7 @@ func TestCursorAssistantRestoreWaitsForAuthorityReady(t *testing.T) {
 
 	n, _, _ := setupCursorAssistantSocketNode(t, func(id string) bool { return id == sid })
 	// Simulate pre-fetchState node: hub session state has not been merged yet.
-	n.cursorAssistantAuthorityReady.Store(false)
+	n.cursor.assistantAuthorityReady.Store(false)
 
 	assistantDir := n.assistantDirOf(".persona/assistant")
 	if err := os.MkdirAll(assistantDir, 0o700); err != nil {
@@ -773,7 +772,7 @@ func TestCursorAssistantRestoreWaitsForAuthorityReady(t *testing.T) {
 		t.Fatalf("early restore modified persisted roots file:\ngot:  %s\nwant: %s", gotBytes, wantBytes)
 	}
 	n.mu.Lock()
-	rootCount := len(n.cursorAssistantRoots)
+	rootCount := len(n.cursor.assistantRoots)
 	n.mu.Unlock()
 	if rootCount != 0 {
 		t.Fatalf("early restore admitted %d root(s) before authority ready, want 0", rootCount)
@@ -805,11 +804,11 @@ func TestCursorAssistantRestoreWaitsForAuthorityReady(t *testing.T) {
 		RuntimeAssistant: true,
 		IsMain:           true,
 	})
-	n.cursorAssistantAuthorityReady.Store(true)
+	n.cursor.assistantAuthorityReady.Store(true)
 	n.restoreCursorAssistantRoots()
 
 	n.mu.Lock()
-	root, exists := n.cursorAssistantRoots[pid]
+	root, exists := n.cursor.assistantRoots[pid]
 	n.mu.Unlock()
 	if !exists || !root.adopted || root.sessionID != sid {
 		t.Fatalf("post-authority restore root = (%+v, %v), want adopted root for %s", root, exists, sid)

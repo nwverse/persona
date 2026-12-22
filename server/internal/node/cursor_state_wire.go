@@ -31,6 +31,16 @@ type cursorState struct {
 	hooksMu    sync.Mutex
 	hooksWait  sync.WaitGroup
 	preCompact cursorPreCompactStore
+
+	// Cursor ACP assistant worker root bindings & post-restart recovery (guarded by n.mu).
+	assistantRoots          map[int]cursorAssistantRoot
+	assistantRecovery       map[string]cursorAssistantRecoveryState
+	assistantAuthorityReady atomic.Bool
+	assistantPersistMu      sync.Mutex
+	// Optional per-Node overrides for unit tests (nil falls back to OS helpers).
+	assistantSelfPID      func() int
+	assistantParentPID    func(int) (int, error)
+	assistantTerminatePID func(int, string) error
 }
 
 type cursorPanes struct {

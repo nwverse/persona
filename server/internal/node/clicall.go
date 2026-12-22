@@ -193,7 +193,7 @@ func (n *Node) localAssistantRoots() map[int]string {
 		add(n.spare.id, n.spare)
 	}
 	if n.cursorACPEnabled() {
-		for pid, r := range n.cursorAssistantRoots {
+		for pid, r := range n.cursor.assistantRoots {
 			if pid <= 1 || r.sessionID == "" || r.alive == nil || !r.alive() {
 				continue
 			}
