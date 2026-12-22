@@ -15,7 +15,6 @@ import {
   TaskPermissionPreview
 } from '../core/ExecutionPermission';
 import { IconActions } from '../design/IconActions';
-import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { RuleSuggestionBar } from './RuleSuggestionBar';
 import { SecondOpinionPanel } from './SecondOpinionPanel';
@@ -897,7 +896,7 @@ export struct AssistantPlanCard {
           }
           if (this.permissionModes) this.permissionModes(item, index)
         }.width('100%').padding(Tokens.spaceS).backgroundColor(Colors.codeSurface).borderRadius(Tokens.radiusControl)
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusControl })
+          .border({ width: Tokens.hairline, color: Colors.styleEdge || Colors.hairlineGlass, radius: Tokens.radiusControl })
       }
       if (this.taskGoal(task) || this.taskOutOfBounds(task).length || this.taskDoneWhen(task).length || this.taskBriefSource(task).length)
         Divider().strokeWidth(Tokens.hairline).color(Colors.divider)

@@ -893,7 +893,7 @@ export function trayRowContent(entry: TaskTrayRow, environment: NativeEnvironmen
           .maxFontScale(Tokens.typeMaxScale('caption'))
           .fontFeature(Tokens.tabularNumerals)
           .fontColor(trayColor(entry.bucket)).maxLines(1)
-          .constraintSize({ maxWidth: '38%' }).textOverflow({ overflow: TextOverflow.Ellipsis })
+          .flexShrink(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       }
       if (expandable()) {
         DisclosureChevron({
@@ -905,7 +905,7 @@ export function trayRowContent(entry: TaskTrayRow, environment: NativeEnvironmen
         SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
           .width(Tokens.spaceL).flexShrink(0).accessibilityLevel('no')
       }
-    }.alignItems(VerticalAlign.Center).flexShrink(0)
+    }.alignItems(VerticalAlign.Center).constraintSize({ maxWidth: '38%' }).flexShrink(0)
   }.width('100%').padding({ left: 12, right: 16, top: 7, bottom: 7 }).constraintSize({ minHeight: note() ? 54 : Tokens.touch }).alignItems(VerticalAlign.Center)
 }
 

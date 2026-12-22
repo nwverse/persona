@@ -68,7 +68,7 @@ async function find(driver: Driver, key: string, container: string = '', text: b
           await driver.swipe(midX, view.top + margin, midX, view.bottom - margin, 3200);
           return false;
         }
-        const currentBounds = JSON.stringify(rect);
+        const currentBounds = `${rect.left},${rect.top},${rect.right},${rect.bottom}`;
         if (lastBounds === currentBounds) {
           found = hit;
           return true;

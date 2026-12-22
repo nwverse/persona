@@ -919,7 +919,7 @@ export struct FoldInspectorPanel {
   }
 
   @Builder modelInfo(label: string, value: string) {
-    if (value.length <= 24 && !/\s/.test(value)) {
+    if (value.length <= (this.isCompactPane ? 14 : 20) && !/\s/.test(value)) {
       this.metaRow(label, value, true)
     } else {
       Column({ space: Tokens.spaceXs }) {

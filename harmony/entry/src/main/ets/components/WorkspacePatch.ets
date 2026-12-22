@@ -8,10 +8,10 @@ export function patchScrollCue() {
   Stack({ alignContent: Alignment.Center }) {
     SymbolGlyph($r('sys.symbol.arrow_left_arrow_right')).fontSize('14vp').fontColor([Colors.secondary])
   }
-  .width(Tokens.spaceXl).height(Tokens.controlBar)
+  .width(Tokens.spaceXl).height(Tokens.spaceXl)
   .borderRadius({ topLeft: Tokens.radiusCapsule, bottomLeft: Tokens.radiusCapsule })
   .linearGradient({ direction: GradientDirection.Right,
-    colors: [[Colors.codeSurfaceTransparent, 0], [Colors.codeSurface, 1]] })
+    colors: [[Colors.codeCanvasTransparent, 0], [Colors.codeCanvas, 1]] })
   .hitTestBehavior(HitTestMode.None).accessibilityLevel('no')
 }
 
