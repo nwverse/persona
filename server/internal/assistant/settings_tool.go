@@ -528,7 +528,9 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		s.offByDefaultBoolSetting("assistant.accept_unlanded_followup_required", "assistant-settings_tool.change_accept_unlanded_followup_required", getSet, func(v *Settings) **bool { return &v.AcceptUnlandedFollowupRequired }),
 		s.offByDefaultBoolSetting("assistant.handoff_requires_structure", "assistant-settings_tool.change_handoff_requires_structure", getSet, func(v *Settings) **bool { return &v.HandoffRequiresStructure }),
 		{Setting: settings.ManagerEntry("assistant.memory_dreaming", getSet),
-			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.memoryDreaming(ctx)), nil },
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.memoryDreamingOn(ctx, s.settings(ctx))), nil
+			},
 			set: s.setMemoryDreaming},
 		{Setting: settings.ManagerEntry("assistant.close_ended_terminals", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.closeEndedTerminals(ctx)), nil },
@@ -1527,7 +1529,7 @@ func (s *Service) setNotes(ctx context.Context, v json.RawMessage) (*ownChange, 
 
 func sidebarDerivedNavSetting(s *Service, actions []string) ownSetting {
 	base := s.offByDefaultBoolSetting("assistant.sidebar_derived_nav", "assistant-settings_tool.change_sidebar_derived_nav", actions,
-		func(v *Settings) **bool { return &v.SidebarDerivedNav }, func(v Settings) bool { return settings.BoolDefaultOn(v.SidebarDerivedNav) })
+		func(v *Settings) **bool { return &v.SidebarDerivedNav })
 	origSet := base.set
 	base.set = func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 		ch, err := origSet(ctx, raw)
@@ -1720,10 +1722,10 @@ func (s *Service) setExtensionInstructionsMode(ctx context.Context, raw json.Raw
 	}, nil
 }
 
-func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []string, field func(*Settings) **bool, readers ...func(Settings) bool) ownSetting {
+func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []string, field func(*Settings) **bool) ownSetting {
 	current := func(ctx context.Context) bool {
 		v := s.settings(ctx)
-		return (len(readers) > 0 && readers[0](v)) || (len(readers) == 0 && autonomy.BoolSetting(v.OrchestrationPolicy, key, *field(&v)))
+		return autonomy.BoolSetting(v.OrchestrationPolicy, key, *field(&v))
 	}
 	return ownSetting{
 		Setting: dispatchcatalog.ManagerEntry(key, actions),
@@ -2188,7 +2190,9 @@ func (s *Service) setTaskLessons(ctx context.Context, v json.RawMessage) (*ownCh
 }
 
 func (s *Service) setMemoryDreaming(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	return s.setBoolSetting(ctx, v, s.memoryDreaming, "assistant.memory_dreaming is unchanged", func(l i18n.Lang, before, after string) string {
+	return s.setBoolSetting(ctx, v, func(ctx context.Context) bool {
+		return s.memoryDreamingOn(ctx, s.settings(ctx))
+	}, "assistant.memory_dreaming is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_memory_dreaming", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.MemoryDreaming },
 		"assistant.memory_dreaming is %v from the next idle main-chat check on (existing memory notes stay).")
