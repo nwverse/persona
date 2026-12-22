@@ -28,6 +28,7 @@ import {
   type PanelScope,
   type PanelSection,
   type PanelState,
+  waitingLevel,
 } from "../../lib/model-panel";
 import { launcherSections, launcherSearch, quickPicks } from "../../lib/launcher-column";
 import { modelFirstView, type ModelFirstRecommendation } from "../../lib/model-first";
@@ -1321,7 +1322,7 @@ export function ModelPanel({ anchor, onClose, providers, state, scope, onPick, o
                 )}
               </div>
             </div>
-            {columns && <LevelColumn row={effortRow} showPrice={showPrice} disabled={levelOff(effortRow)} onLevel={(effort) => effortRow && void chooseLevel(effortRow, effort)} />}
+            {columns && <LevelColumn row={effortRow} showPrice={showPrice} waiting={waitingLevel(effortRow, state)} disabled={levelOff(effortRow)} onLevel={(effort) => effortRow && void chooseLevel(effortRow, effort)} />}
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1.5 border-t border-line px-3.5 py-[9px]">
             {columns && levelRow?.model.speeds && levelRow.kind !== "preset" && (
