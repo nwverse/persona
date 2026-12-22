@@ -865,7 +865,7 @@ async function projectCreateUI(origin = 'project_tree', section = 4) {
     newAgentAttachments:{cancelUploads(){},reset(){}},agentReconnectRetry:{disarm(){}},
     machineIntent:0,showSheet:false,chatForward:{clearNew(){}},startWorktree:{close(){}},launchChoices:{clear(){}},
     loadRecentSetups(){},loadAgentLaunchers(){},pushPlace(name,key){routes.push({name,key});this.navigationIntent++;}});
-  route.host = { prepareAgent: (...args) => route.prepareAgent(...args), agentMachineOnline: row => route.agentMachineOnline(row), closeReader: () => { route.readerShown = false; } };
+  route.host = { prepareAgent: (...args) => route.prepareAgent(...args), agentMachineOnline: row => route.agentMachineOnline(row), closeReader: () => { route.readerShown = false; }, navigationIntent: () => route.navigationIntent };
   let settled, currentPage=true;
   const screen=Object.assign(new NativeProjects(),{editedTree:tree,editor:form,editorShown:true,
     onChanged:(tree,change)=>{settled=route.worktreeChanged(tree,change,origin,()=>currentPage);}});
