@@ -1,15 +1,15 @@
 import { useSidebarDerivedNav } from "../../../lib/labs";
 import {
-  resetHighlightsUnsupportedForTest as resetAgentChunkHighlightsUnsupported,
   setAgentReposLoaderForTest as setAgentChunkReposLoader,
   setHighlightsLoaderForTest as setAgentChunkHighlightsLoader,
 } from "../../agents/agent-chunk-loaders";
 import { pendingPlanCounts } from "../../../lib/pending-plan-counts";
 import { loadFeed, useFeed } from "../../../lib/feed";
-import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, shareGrouping, useAgentSort, useAgentsDisplay, useBotmuxHidden, useHideAgentIntroducedUnread, useHubGrouping, useSelectiveOnlyUnread, type AgentSort, type AgentsDisplay } from "../../../lib/agents-display";
+import { chooseAgentRowStyle, chooseAgentSort, useAgentRowStyle, type AgentRowStyle, useAgentSort, useAgentsDisplay, useBotmuxHidden, useHideAgentIntroducedUnread, useSelectiveOnlyUnread, type AgentSort, type AgentsDisplay } from "../../../lib/agents-display";
 import { priorityOrder, priorityTrees, useActivityDates, useActivityPhases, useActivityRanks, useStabilizedActivityOrder } from "../../../lib/agent-sort";
 import { smartAgentOrder, smartPriorityTrees, useSmartFocusRevision } from "../../../lib/smart-agent-sort";
 import { endSplitDrag, startSplitDrag } from "../../../lib/split-drag";
+import { canMoveConversationToAgents, endPlacementDrag, readPlacementDrag, startPlacementDrag, useActivePlacementDrag } from "../../../lib/conversation-placement";
 import { useSpaceOrder } from "../../../lib/space-order";
 import { arrangePageList, SidebarPageList } from "../../SidebarPageList";
 import { SidebarRowDisplayButton } from "../../SidebarDisplayControls";
@@ -19,7 +19,8 @@ import { setChatList, useChatList } from "../../../lib/agent-chat-list";
 import { SectionAdd } from "../../SectionAdd";
 import { AgentsAdd } from "../../agents/AgentsAdd";
 import { isSidebarAgent } from "../../../lib/sidebar-agent";
-import { launchDisplayEngine } from "../../../lib/new-agent";
+import { launchDisplayEngine } from "../../../lib/new-agent-open";
+import { markHighlightsUnsupported, useHighlightsEnabled, useShownGrouping } from "../../../lib/agents-grouping";
 import { storedValue, storeValue } from "../../../lib/compatibility";
 // Beautiful UI's Sidebar Nav: workspace row, quick search, sections, one gliding highlight. Persona's main conversation
 // is the first entry (the app opens on the assistant); a new conversation and a new agent are the "+" of their sections (#1239).
@@ -30,8 +31,7 @@ import { AGENT_FILTERS, agentFilter, applyFilter, arrangeSpaces, extendKept, fil
 import type { AgentDimensionFilters, AgentFacetCounts } from "../../../lib/agent-chatlist-filter";
 import { DEFAULT_DIMENSION_FILTERS, hasActiveDimensionFilters, pagedFilterOf, setAgentListFilters, useAgentListFilters } from "../../../lib/agent-list-filters";
 import { activeFilterCount, agentFilterItem, agentFilterLit, AgentFilterMenuHost, chatListParts, filterChipsShown, type AgentFilterMenuControl, useAgentFilterMenu } from "../../agents/AgentFilterEntry";
-import { agentGrouping, AGENT_GROUPINGS, HIGHLIGHTS_GROUPING, type AgentGrouping, type OrdinaryAgentGrouping, buildAgentGroups, buildSpaces, heldPlace, hostsOf, isHeldSeen, isQuiet, needsSeenOf, sessionHost, splitAgentSessions, type AgentGroup, type Space } from "../../../lib/agent-groups";
-import { onCredentialChange } from "../../../lib/api";
+import { AGENT_GROUPINGS, HIGHLIGHTS_GROUPING, type AgentGrouping, type OrdinaryAgentGrouping, buildAgentGroups, buildSpaces, heldPlace, hostsOf, isHeldSeen, isQuiet, needsSeenOf, sessionHost, splitAgentSessions, type AgentGroup, type Space } from "../../../lib/agent-groups";
 import { isMuted } from "../../../lib/session-actions";
 import { engineName } from "../../../lib/engine-names";
 import { heldOrderFor, holdNotedSeen, noteShownUnseen, releaseAllSeen, releaseSeen, useSeenVisit } from "../../../lib/seen-rows";
@@ -55,6 +55,7 @@ import { activeDirectionId, applyPinnedOrder, useOrderedSidebarDirections, usePi
 import { useDirectionsOrder } from "../../../lib/sidebar-time-sort";
 import { useTagGroupFolds } from "../../../lib/use-tag-group-folds";
 import { countsLabel, conversationDirectionCounts, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../../../lib/direction-names";
+import { useDirectionSessionsOn } from "../../../lib/direction-sessions-gate";
 import { conversationDirections, hasConversationHomes, hasDirectionChildren, secretaryDirection, useDirectionTree } from "../../../lib/direction-tree";
 import { useSidebarConversationTreeEnabled } from "../../../lib/sidebar-conversation-tree";
 import { sidebarConversations, SidebarConversationRow, SidebarDirectionRow, SidebarDirectionsSection, SidebarMainChatTasks, type DirectionDragHeaderProps, type SidebarDirectionEntry } from "../../SidebarDirections";
@@ -96,13 +97,13 @@ import { lazyPage, type LazyPageComponent } from "../../../lib/lazy-page";
 import { onSegmentKey, SegmentedTrack } from "../../../ui/Segmented";
 import { useSidewaysRow } from "../../../ui/use-sideways-row";
 import { FoldScope, LocateGeneration, useFolded } from "../../../lib/use-folded";
-import { AGENTS_FOLD, onGrouping, pagedAgentList, PREVIOUS_GROUPING_KEY } from "../../../lib/sidebar-api";
+import { AGENTS_FOLD, chooseAgentGrouping, leaveHighlights, onGrouping, pagedAgentList } from "../../../lib/sidebar-api";
 import { SidebarLocateContext, useSidebarLocate, useSidebarLocateContext } from "../../../lib/sidebar-locate";
 import { CODE_PROJECTS_GROUPING, setCodeProjectsView, useCodeProjectsEnabled, useCodeProjectsView } from "../../../lib/code-projects-preferences";
 import { projectConversations } from "../../../lib/sidebar-code-projects";
 import { jumpHint, useBindings } from "../../../lib/shortcuts";
 import { markAllSeenLabel, stateCount } from "../../../lib/state-labels";
-import { PagedSessionList, type PagedQuickFilters } from "../../agents/PagedSessionList";
+import { PagedSessionList, usePagedListChunk, type PagedQuickFilters } from "../../agents/paged-list";
 import type { HeldSeenGroups } from "../../agents/GroupedSessions";
 import { ListError, ListLoading } from "../../../ui/ListError";
 import { SESSION_LIST_STYLE } from "../../../ui/list-metrics";
@@ -354,6 +355,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   };
   const listedChats = useMemo(() => allConversations.filter((c) => c.session_id !== assistant?.main && !isBackgroundSupervisor(assistant, c.session_id)), [allConversations, assistant]);
   const chatRoute = useCallback((c: Session) => conversationPage(c.session_id, c.machine_id, c.manager), []);
+  const readOnlySession = useStore((s) => s.readOnlySession);
   const publicPlacements = usePublicUIPlacements();
   const readOnly = Boolean(usePublicUIPlacementsReadOnly());
   const localRecentCount = useRecentCount();
@@ -408,10 +410,14 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const canArrangeRecent = !heldChats.compare;
   const taskChats = useTaskChatFallback(allConversations, assistant?.main, assistant?.background_supervisor);
   useReorderGlide(personaBlock, chatsHeld);
+  // A pinned direction's disclosure lists its filed chats when Direction to-dos is on and the hub serves them
+  // (SidebarDirections.tsx); those chats then leave Recent instead of showing twice.
+  const directionSessionsOn = useDirectionSessionsOn();
+  const filedShown = convPlacement.showDirectionTodos && directionSessionsOn;
   const chatOrder = useMemo(
-    () => personaChatOrder({ assistant, conversations: heldChats.conversations, preview, recentCount, mutes, alwaysOpen, codeProjects, treeRunningIds, treeNeedsYouIds, sections: convPlacement, timeOf: heldChats.timeOf, kindOf: heldChats.kindOf, compareRecent: heldChats.compare, taskChats }),
+    () => personaChatOrder({ assistant, conversations: heldChats.conversations, preview, recentCount, mutes, alwaysOpen, codeProjects, treeRunningIds, treeNeedsYouIds, sections: convPlacement, timeOf: heldChats.timeOf, kindOf: heldChats.kindOf, compareRecent: heldChats.compare, taskChats, directionTree, filedShown }),
     // directionNames and baseCounts re-run when direction tree / leaders metadata refreshes directionExternal.
-    [assistant, heldChats, preview, recentCount, mutes, alwaysOpen, codeProjects, directionNames, baseCounts, treeRunningIds, treeNeedsYouIds, convPlacement, taskChats],
+    [assistant, heldChats, preview, recentCount, mutes, alwaysOpen, codeProjects, directionNames, baseCounts, treeRunningIds, treeNeedsYouIds, convPlacement, taskChats, directionTree, filedShown],
   );
   const { directions: rawDirections, displayedPins: rawPinnedChats, own: ownChats, groupableChats, groupList, tagGroups: pinnedTagGroups, ungrouped: ungroupedChats, plan } = chatOrder;
   const savedPinOrder = usePinnedOrder(manager, orthogonal);
@@ -453,10 +459,10 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
   const activeOffWindow = useStore(() => {
     if (!activeChatId || activeChatId === assistant?.main || activeInDirections || activeInPins || activeInTags || activeInWaiting || activeInRecent || activeInProjects) return;
     const listed = conversationOf(activeChatId);
-    if (listed) return listed;
+    if (listed && !listed.listed_in_agents) return listed;
     const mid = (route.name === "persona" && route.mid) || assistantMachine;
     const chat = mid ? getSession(mid, activeChatId) : undefined;
-    if (chat?.assistant && !chat.space && sameManager(chat.manager, manager) && availableConversation(chat) && !isAside(chat)) return chat;
+    if (chat?.assistant && !chat.space && !chat.listed_in_agents && sameManager(chat.manager, manager) && availableConversation(chat) && !isAside(chat)) return chat;
   });
   // The extra row follows navigation. The ordinary rows and the order editor both keep their original inputs.
   const recent = activeOffWindow ? [activeOffWindow, ...topRecent] : topRecent;
@@ -608,11 +614,23 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     const node = conversationTrees.get(id);
     const label = conversationTitle(c);
     const hint = directionHint(counts.get(id), t) || undefined;
+    const movableToAgents = !isLeader(id) && canMoveConversationToAgents(c, assistant, readOnlySession);
+    const wrappedDragHeader: DirectionDragHeaderProps | undefined = dragHeaderProps && movableToAgents ? {
+      ...dragHeaderProps,
+      onDragStart: (e) => {
+        dragHeaderProps.onDragStart(e);
+        startPlacementDrag({ sid: id, mid: c.machine_id, from: "chats", title: label }, e.dataTransfer);
+      },
+      onDragEnd: () => {
+        dragHeaderProps.onDragEnd();
+        endPlacementDrag();
+      },
+    } : dragHeaderProps;
     const draw = (leading?: React.ReactNode) => {
       const row = (
-        <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={!canArrangeRecent || waiting || temporary || pinned ? undefined : id} directionId={node?.id} workingMark={node?.running} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} background={assistant?.background_supervisor} taskChats={taskChats} />
+        <SessionRow key={id} s={c} k={`j:${id}`} reg={reg} hover={hover} active={activeKey === `j:${id}`} to={to} go={go} label={label} arrangeId={!canArrangeRecent || waiting || temporary || pinned ? undefined : id} directionId={node?.id} workingMark={node?.running} hint={hint} hintFull keepTrailing={Boolean(hint)} showState={false} leading={leading} onMenu={onConvMenu} menuLabel={t("conversation-menu.actions")} noNativeDrag={noNativeDrag} moveToAgents={movableToAgents} background={assistant?.background_supervisor} taskChats={taskChats} />
       );
-      return dragHeaderProps ? <div data-direction-drag-handle={id} {...dragHeaderProps}>{row}</div> : row;
+      return wrappedDragHeader ? <div data-direction-drag-handle={id} {...wrappedDragHeader}>{row}</div> : row;
     };
     return conversationTreeEnabled || reserveSlot ? (
       <SidebarConversationRow key={id} id={id} name={label} node={conversationTreeEnabled ? node : undefined} reserveSlot={reserveSlot} isHiddenFiledSession={isHiddenFiledSession} reg={reg} hover={hover} go={go} onNavigate={onNavigate} row={draw} />
@@ -768,7 +786,8 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
 
         {chats && (
           // a rule over each top-level section (Persona chats, Agents) parts them from what is above
-          <div ref={personaBlock} className="mt-2 border-t border-line pt-2">
+          <PlacementDropZone target="chats" className="mt-2 border-t border-line pt-2">
+          <div ref={personaBlock} data-conv-variant={convPlacement.variant}>
           <Section
             top
             // the rule above gives the room: no section gap over it
@@ -783,8 +802,8 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                 <SidebarMainChatTasks node={secretary} isHiddenFiledSession={isHiddenFiledSession} row={(leading) => <PersonaRow {...mainChat} row leading={leading} />} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
               </div>
             )}
-            // New chat lives with the chats it makes (#3231, after #2303 moved it above the main chat): the compose icon at
-            // the end of the section's title, as on the phone's sidebar, folded or not
+            // New chat lives with the chats it makes (#3231, after #2303 moved it above the main chat): the "+" icon at
+            // the end of the section's title, matching Agents' add button, folded or not
             right={
               <>
                 {/* folded, what the leaders have going stays: the working arc while anything under one runs, and their
@@ -802,7 +821,7 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
                   id === NAV_CONVERSATION_DISPLAY ? (
                     <SidebarRowDisplayButton key={id} placementId={id} />
                   ) : (
-                    <SectionAdd key={id} placementId={id} icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
+                    <SectionAdd key={id} placementId={id} label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} />
                   ),
                 )}
               </>
@@ -929,15 +948,16 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
             </div>
           </Section>
           </div>
+          </PlacementDropZone>
         )}
 
         {/* kept mounted once opened (lazyDialog), so closing plays its way out instead of vanishing */}
-        <AllChatsPopover open={allChats !== null} onClose={closeAllChats} anchor={allChats} chats={listedChats} background={assistant?.background_supervisor} taskChats={taskChats} activeKey={activeKey} routeOf={chatRoute} />
+        <AllChatsPopover open={allChats !== null} onClose={closeAllChats} anchor={allChats} main={mainChat.main} chats={listedChats} background={assistant?.background_supervisor} taskChats={taskChats} activeKey={activeKey} routeOf={chatRoute} />
 
         <PersonalAgents reg={reg} hover={hover} activeKey={activeKey} go={go} />
 
-        {active && agentsPlacement.showSection && (showPending ? <PendingAgents route={route} reg={reg} hover={hover} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} agentsPlacement={agentsPlacement} onShowAgents={workBrowserReady && codeProjectsLabs && !agentsPageInDrawer ? showAgentBrowser : undefined} onCodeProjects={codeProjectsLabs && chats && !agentsPageInDrawer ? () => { setChatList(false); setCodeProjectsView(true); setAgentBrowser(true); } : undefined} />
-          : !agentsPageInDrawer && <div className="mt-4 border-t border-line pt-2"><AgentsBlock reg={reg} hover={hover} activeKey={revealKey} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} workspaceActions={workspaceActions} foldable catalogNow={agentBrowser} showPendingChoice={workBrowserReady && codeProjectsLabs} onShowPending={showPendingBrowser} agentsPlacement={agentsPlacement} conversations={chats ? (codeProjects ? ungroupedChats : NO_CONVERSATIONS) : undefined} renderConversation={(c) => conversationRow(c, false)} arrangeConversationDown={canArrangeRecent ? arrangeDown : undefined} preloadConversationArrange={canArrangeRecent ? preloadHoldArrange : undefined} /></div>)}
+        {active && agentsPlacement.showSection && (showPending ? <PlacementDropZone target="agents"><PendingAgents route={route} reg={reg} hover={hover} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} agentsPlacement={agentsPlacement} onShowAgents={workBrowserReady && codeProjectsLabs && !agentsPageInDrawer ? showAgentBrowser : undefined} onCodeProjects={codeProjectsLabs && chats && !agentsPageInDrawer ? () => { setChatList(false); setCodeProjectsView(true); setAgentBrowser(true); } : undefined} /></PlacementDropZone>
+          : !agentsPageInDrawer && <PlacementDropZone target="agents" className="mt-4 border-t border-line pt-2"><AgentsBlock reg={reg} hover={hover} activeKey={revealKey} go={go} onNewAgent={onNewAgent} onNavigate={onNavigate} workspaceActions={workspaceActions} foldable catalogNow={agentBrowser} showPendingChoice={workBrowserReady && codeProjectsLabs} onShowPending={showPendingBrowser} agentsPlacement={agentsPlacement} conversations={chats ? (codeProjects ? ungroupedChats : NO_CONVERSATIONS) : undefined} renderConversation={(c) => conversationRow(c, false)} arrangeConversationDown={canArrangeRecent ? arrangeDown : undefined} preloadConversationArrange={canArrangeRecent ? preloadHoldArrange : undefined} /></PlacementDropZone>)}
         {active && !agentsPlacement.showSection && showPending && !agentsPageInDrawer && (
           <>
             {agentsPlacement.showHistory && <NavRow k="work:all" placementId={NAV_SIDEBAR_HISTORY} reg={reg} hover={hover} active={false} to={{ name: "terminal" }} go={go} label={t("work-entry.all")} icon={HISTORY_ICON} />}
@@ -987,6 +1007,79 @@ function SidebarDefault({ route, onSearch, onNewAgent, onNavigate, workspaceActi
     </SidebarConversationsPlacementContext.Provider>
     </SidebarLocateContext.Provider>
     </LocateGeneration.Provider>
+  );
+}
+
+/** Drop target wrapping Persona chats or Agents for dragging eligible Lark conversations across sections (#37843). */
+function PlacementDropZone({
+  target,
+  className,
+  children,
+}: {
+  target: "agents" | "chats";
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const drag = useActivePlacementDrag();
+  const [over, setOver] = useState(false);
+  const accepts = Boolean(drag && drag.from !== target);
+  useEffect(() => {
+    if (!accepts) setOver(false);
+  }, [accepts]);
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    const payload = readPlacementDrag(e.dataTransfer);
+    setOver(false);
+    endPlacementDrag();
+    if (!payload || payload.from === target) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const st = getState();
+    const session = (payload.mid ? getSession(payload.mid, payload.sid) : undefined)
+      ?? st.assistant?.conversations.find((c) => c.session_id === payload.sid)
+      ?? {
+        session_id: payload.sid,
+        machine_id: payload.mid || st.assistant?.machine_id || "",
+        listed_in_agents: payload.from === "agents",
+      };
+    void import("../../../lib/conversation-placement-save").then((m) =>
+      m.moveConversationPlacement(session, target),
+    );
+  };
+  return (
+    <div
+      data-sidebar-agents-dropzone={target === "agents" ? "" : undefined}
+      data-sidebar-chats-dropzone={target === "chats" ? "" : undefined}
+      data-placement-over={over ? "true" : undefined}
+      onDragOver={(e) => {
+        const payload = readPlacementDrag(e.dataTransfer);
+        if (!payload || payload.from === target) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        if (!over) setOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false);
+      }}
+      onDrop={handleDrop}
+      className={cx(
+        className,
+        accepts && "rounded-card ring-1 ring-inset ring-accent/40 transition-colors",
+        over && "bg-accent-tint/50 ring-2 ring-accent",
+      )}
+    >
+      {accepts && (
+        <div
+          data-placement-drop-hint={target}
+          className={cx(
+            "mb-1.5 flex items-center justify-center rounded-control border border-dashed px-2 py-1 text-[11px] font-medium transition-colors",
+            over ? "border-accent bg-accent-tint text-accent-ink" : "border-accent/40 bg-surface/60 text-ink-2",
+          )}
+        >
+          {t(target === "agents" ? "sidebar.drop_to_agents" : "sidebar.drop_to_persona_chats")}
+        </div>
+      )}
+      {children}
+    </div>
   );
 }
 
@@ -1163,32 +1256,7 @@ function TodosUnread() {
   return <ListError text={t("sidebar.todos_read_failed")} original={error || undefined} onRetry={() => void refreshTodos()} />;
 }
 
-let highlightsUnsupported = false;
-const highlightsSupportListeners = new Set<() => void>();
-const readHighlightsUnsupported = () => highlightsUnsupported;
-const subHighlightsUnsupported = (f: () => void) => { highlightsSupportListeners.add(f); return () => { highlightsSupportListeners.delete(f); }; };
-function markHighlightsUnsupported() {
-  if (highlightsUnsupported) return;
-  highlightsUnsupported = true;
-  highlightsSupportListeners.forEach((f) => f());
-}
-onCredentialChange(() => {
-  if (!highlightsUnsupported) return;
-  highlightsUnsupported = false;
-  highlightsSupportListeners.forEach((f) => f());
-});
-/** Tests: clear any cached 404 fallback state for the Highlights endpoint. */
-export function resetHighlightsUnsupportedForTest() {
-  highlightsUnsupported = false;
-  highlightsSupportListeners.forEach((f) => f());
-  resetAgentChunkHighlightsUnsupported();
-}
-function useHighlightsEnabled(): boolean {
-  const on = useStore((s) => s.assistant?.agents_highlights === true);
-  const unsupported = useSyncExternalStore(subHighlightsUnsupported, readHighlightsUnsupported, () => false);
-  return on && !unsupported;
-}
-
+export { resetHighlightsUnsupportedForTest } from "../../../lib/agents-grouping";
 type HighlightsMod = typeof import("../../agents/HighlightsList");
 let highlightsLoader: () => Promise<HighlightsMod> = () => import("../../agents/HighlightsList");
 let loadedHighlights: HighlightsMod | null = null;
@@ -1240,22 +1308,13 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
   // paged one would only load), whatever features an earlier login left (audit item 36)
   const hubUnreachable = useHubUnreachable();
   const pins = useStore((s) => s.pins);
-  const highlightsEnabled = useHighlightsEnabled();
   const dimFilters = useAgentListFilters();
   const chatList = useChatList();
   const displayValue = useAgentsDisplay().value;
-  const [local, setGrouping] = useState(() => storedValue("persona.agentGrouping"));
   const codeProjectsEnabled = useCodeProjectsEnabled();
   const storedCodeProjectsView = useCodeProjectsView();
-  useEffect(() => onGrouping((g) => {
-    setCodeProjectsView(false);
-    setGrouping(g);
-  }), []);
-  // the hub's grouping, one arrangement on every device (#18750); one this browser does not offer keeps its own
-  const hubGrouping = useHubGrouping();
-  const stored = hubGrouping && AGENT_GROUPINGS.some((x) => x.key === hubGrouping) ? hubGrouping : local;
-  const fallbackGrouping = agentGrouping(storedValue(PREVIOUS_GROUPING_KEY));
-  const grouping: AgentGrouping = stored === "highlights" ? (highlightsEnabled ? "highlights" : fallbackGrouping) : agentGrouping(stored);
+  useEffect(() => onGrouping(() => void setCodeProjectsView(false)), []);
+  const { grouping, ordinary: fallbackGrouping } = useShownGrouping();
   const display: AgentsDisplayProps = { dimFilters, chatList, displayValue };
   const chooseGrouping = useCallback<ChooseSidebarGrouping>((g) => {
     if (g === CODE_PROJECTS_GROUPING) {
@@ -1269,11 +1328,7 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
       props.hover(null);
       return;
     }
-    setCodeProjectsView(false);
-    if (g !== "highlights") storeValue(PREVIOUS_GROUPING_KEY, g);
-    storeValue("persona.agentGrouping", g);
-    setGrouping(g);
-    if (g !== "highlights") shareGrouping(g);
+    chooseAgentGrouping(g);
     // By to-do while its to-dos cannot be read (shown by status): the tap reads them again, as the note's Retry does
     const { todosError, todos } = getState();
     if (g === "todo" && todosError !== null && todos.length === 0) void refreshTodos();
@@ -1289,7 +1344,25 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
   const several = useScope().several;
   // a reload: the last list this browser showed, at once, until the hub answers (lib/agents-snapshot.ts). By to-do and
   // Highlights need what the hub sends with it, so the snapshot is drawn by machine
-  const snapshot = useAgentsSnapshot();
+  const waiting = useAgentsSnapshot();
+  // A filter or view the hub's paged list cannot ask for (model, pinned, search scope, several computers, the chat list…)
+  // is answered by the complete list, which has every one of them: never a filter that half works
+  const ordinaryShown: OrdinaryAgentGrouping = todosSupported === false && grouping === "todo" ? "machine" : todosUnread && grouping === "todo" ? "state" : grouping === "highlights" ? fallbackGrouping : grouping;
+  // Code projects always uses the complete repository tree, including on a hub whose ordinary grouping would be paged.
+  // a hub without todos shows by machine, a by-todo choice kept for when it has them; to-dos that cannot be read, by
+  // status until they can
+  const shown: OrdinaryAgentGrouping = codeProjectsActive ? "repo" : ordinaryShown;
+  // One set of groupings either way (#6662): the paged list draws them all but By repository, whose worktree level needs
+  // every session, and By to-do only on a hub that lists sessions by to-do; pins need the complete list too.
+  const pageable = shown !== "state" && pagedAgentList({ bounded, byTodo, todosSupported, pins, stored: grouping, several }) && !chatList && pagedFilterOf(dimFilters) !== null;
+  // The paged list is a chunk of its own, asked for as the block shows, before the hub has answered; the last list
+  // stays until it is in.
+  const answered = useStore((s) => s.loaded);
+  const chunk = usePagedListChunk(!answered || pageable);
+  const paged = pageable && chunk !== "failed";
+  const last = useRef(waiting);
+  if (waiting) last.current = waiting;
+  const snapshot = waiting ?? (paged && !hubUnreachable && chunk === "coming" ? last.current : null);
   if (snapshot) {
     const kept: OrdinaryAgentGrouping = effectiveGrouping === CODE_PROJECTS_GROUPING ? "repo" : effectiveGrouping === "highlights" || effectiveGrouping === "todo" ? "machine" : effectiveGrouping;
     return <LegacyAgentsBlock {...props} {...display} codeProjectsActive={effectiveGrouping === CODE_PROJECTS_GROUPING} grouping={kept} hubUnreachable={hubUnreachable} chooseGrouping={chooseGrouping} availableGroupings={availableGroupings} snapshot={snapshot} />;
@@ -1301,22 +1374,11 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
         {...display}
         hubUnreachable={hubUnreachable}
         chooseGrouping={chooseGrouping}
-        fallbackGrouping={fallbackGrouping}
         availableGroupings={availableGroupings}
       />
     );
   }
-  // Code projects always uses the complete repository tree, including on a hub whose ordinary grouping would be paged.
-  // a hub without todos shows by machine, a by-todo choice kept for when it has them; to-dos that cannot be read, by
-  // status until they can
-  const ordinaryShown: OrdinaryAgentGrouping = todosSupported === false && grouping === "todo" ? "machine" : todosUnread && grouping === "todo" ? "state" : grouping === "highlights" ? fallbackGrouping : grouping;
-  const shown: OrdinaryAgentGrouping = codeProjectsActive ? "repo" : ordinaryShown;
   const legacyGrouping: OrdinaryAgentGrouping = codeProjectsActive ? "repo" : grouping === "highlights" ? fallbackGrouping : grouping;
-  // One set of groupings either way (#6662): the paged list draws them all but By repository, whose worktree level needs
-  // every session, and By to-do only on a hub that lists sessions by to-do; pins need the complete list too.
-  // A filter or view the hub's paged list cannot ask for (model, pinned, search scope, several computers, the chat list…)
-  // is answered by the complete list, which has every one of them: never a filter that half works
-  const paged = shown !== "state" && pagedAgentList({ bounded, byTodo, todosSupported, pins, stored, several }) && !chatList && pagedFilterOf(dimFilters) !== null;
   // `shown !== "repo"` only tells TypeScript what pagedAgentList already rules out
   return paged && shown !== "repo" && !hubUnreachable ? <BoundedAgentsBlock {...props} {...display} grouping={shown} todosUnread={todosUnread && grouping === "todo"} chooseGrouping={chooseGrouping} availableGroupings={availableGroupings} />
     : <LegacyAgentsBlock {...props} {...display} codeProjectsActive={codeProjectsActive} grouping={legacyGrouping} hubUnreachable={hubUnreachable} chooseGrouping={chooseGrouping} availableGroupings={availableGroupings} />;
@@ -1324,11 +1386,10 @@ function ChosenAgentsBlock(props: AgentsBlockProps) {
 
 function HighlightsAgentsBlock({
   reg, hover, activeKey, go, onNewAgent, onNavigate, add = true, foldable = false,
-  hubUnreachable, chooseGrouping, fallbackGrouping, dimFilters, displayValue, availableGroupings, agentsPlacement = DEFAULT_SIDEBAR_AGENTS,
+  hubUnreachable, chooseGrouping, dimFilters, displayValue, availableGroupings, agentsPlacement = DEFAULT_SIDEBAR_AGENTS,
 }: AgentsBlockProps & AgentsDisplayProps & {
   hubUnreachable: boolean;
   chooseGrouping: ChooseSidebarGrouping;
-  fallbackGrouping: OrdinaryAgentGrouping;
 }) {
   const locateCtx = useSidebarLocateContext();
   const locateReq = locateCtx.request;
@@ -1350,11 +1411,11 @@ function HighlightsAgentsBlock({
   const foldItem = useGroupFoldItem({ groups: groupsRef, onAction: () => hover(null), block: foldable ? { folded, toggle: toggleBlock } : undefined });
   const listItems = [...(foldItem ? [foldItem] : []), ...agentListItems({ archives, hover, onNavigate, display: { value: displayValue, sort, rowStyle }, grouping: { groupings, selection: "highlights", onChoose: chooseGrouping } })];
   const { mod, error, retry } = useHighlightsModule(!folded);
-  const onViewAll = useCallback(() => chooseGrouping(fallbackGrouping), [chooseGrouping, fallbackGrouping]);
+  const onViewAll = useCallback(() => { leaveHighlights(); hover(null); }, [hover]);
   const onUnsupported = useCallback(() => {
     markHighlightsUnsupported();
-    chooseGrouping(fallbackGrouping);
-  }, [chooseGrouping, fallbackGrouping]);
+    leaveHighlights();
+  }, []);
   const clearQuery = useCallback(() => setAgentListFilters({ ...dimFilters, query: "" }), [dimFilters]);
 
   return (
@@ -1928,19 +1989,20 @@ function BoundedAgentsBlock({ reg, hover, activeKey, go, onNewAgent, onNavigate,
       {launches.length > 0 && <Section title={t("sidebar.launching")} folded={launchesFolded} onToggle={toggleLaunches} right={<GroupCount n={launches.length} label={t("sidebar.launching_count", { count: launches.length })} />}>
         {launches.map((launch) => <NavRow key={launch.id} k={`s:${launch.machineId}/${launch.id}`} reg={reg} hover={hover} active={activeKey === `s:${launch.machineId}/${launch.id}`} to={{ name: "session", mid: launch.machineId, sid: launch.id }} go={go} icon={launch.phase === "failed" ? "retry" : "agent"} agent={launch.phase === "failed" ? undefined : launchDisplayEngine(launch)} label={launch.text || baseName(launch.cwd) || t("sidebar.launch_untitled")} hint={launch.phase === "failed" ? t("sidebar.launch_failed") : t("sidebar.launch_background")} />)}
       </Section>}
-      <PagedSessionList root={runtimeAgents} path={RUNTIME_AGENTS_PATH} identity={runtimeIdentity} compare={runtimeOrder} removeIdentity={runtimeRemoval} parentOf={sideFold ? undefined : runtimeParentIdentity} excludeIdentities={inFlightLaunchIds} event="sessions_list" grouping={pagedGrouping}
-        activeAt={runtimeActiveAt} needsYou={rowNeedsYou} isOpen={(s) => activeKey === `s:${s.machine_id}/${s.session_id}`}
+      {/* the fallback is as tall as the list's own first frame: its count's line, still empty, and the loading line */}
+      <Suspense fallback={<><div className="py-2 text-xs">{"\u00a0"}</div><ListLoading /></>}><PagedSessionList root={runtimeAgents} path={RUNTIME_AGENTS_PATH} identity={runtimeIdentity} compare={runtimeOrder} removeIdentity={runtimeRemoval} parentOf={sideFold ? undefined : runtimeParentIdentity} excludeIdentities={inFlightLaunchIds} event="sessions_list" grouping={pagedGrouping}
+        activeAt={runtimeActiveAt} needsYou={rowNeedsYou} isOpen={(s) => activeKey === rowKey(s)}
         openSession={openPagedSession} locating={Boolean(locateReq?.session) && !pagedHiddenByFilter} onLocateMiss={onPagedLocateMiss}
         catalog={catalog} justFinished={justFinished} placeOf={runtimePlace} holdCounts={holdCounts} noteRows={noteHomeRows}
         machineOrder={machineOrder} label={(dimension, id) => dimension === "machine" ? machineWithHub(id, machines) : id}
         orderMark={(rows) => <SidebarOrderMark sessions={rows} />}
         renderRow={(s, within, group) => {
-          const k = `s:${s.machine_id}/${s.session_id}`;
+          const k = rowKey(s);
           // under a group's heading the row leaves out what the heading says: its computer (a space of the catalog's sits
           // under its computer's heading, or the list has one computer, #13522), its space, its to-do
           const where = [within === "machine" || (within === "group" && group?.places[0]?.machine) ? "" : machineWithHub(s.machine_id, machines), within === "group" ? "" : spaceLabel(s) || baseName(s.cwd)];
           return <SessionRow s={s} k={k} reg={reg} hover={hover} active={activeKey === k} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} onMenu={onRowMenu} hint={where.filter(Boolean).join(" · ")} showTodoTag={within !== "todo"} />;
-        }} />
+        }} /></Suspense>
       </div>
     </Collapse>
     {rowMenu && <AgentRowMenu s={rowMenu.s} readSource={rowMenu.readSource} anchor={rowMenu.anchor} at={rowMenu.at} onClose={() => setRowMenu(null)} onRename={setRenaming} onDelete={setDeleting} onLinkTodo={setLinkTarget} onMoveToDirection={setMoveDirectionTarget} />}

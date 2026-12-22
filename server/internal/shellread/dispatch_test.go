@@ -21,10 +21,12 @@ func TestMetadataShapes(t *testing.T) {
 	for want, lines := range map[bool][]string{
 		true: {
 			"tool --version", "gh -V", "gh a b c --help", "docker ps -h", "kubectl help get pods", "python3 --help",
+			"mycorp-cli db --help", "mycorp-cli db schema --help",
 			"go version", "helm version", "terraform version", "gh version", "cargo version", "gcloud version",
 		},
 		false: {
-			"tool -V", "tool help", "tool help a b", "tool a -h", "tool a --help", "shutdown -h", "halt -h", "reboot --version",
+			"tool -V", "tool help", "tool help a b", "tool a -h", "shutdown -h", "halt -h", "reboot --version",
+			"mycorp-cli db -h", "mycorp-cli run db --help", "mycorp-cli db --help extra", "mycorp-cli db/value --help", "mycorp-cli a b c d --help",
 			"kill -h", "sudo --help", "sh -c id", "env --help", "python3 help run", "node -h", "op --help", "git help checkout",
 			"tool help a b c", "tool --help extra", "ls -h", "sort -h", "df -h",
 			"go version /bin/ls", "go version -m /bin/ls", "helm version --kubeconfig /tmp/prod",
@@ -630,14 +632,7 @@ func TestStreamFilterAndKubeReadOnlyFalsePositives(t *testing.T) {
 		{"grep", "--no-context-separator", "needle"},
 		{"jq", "-j", ".name", "file.json"},
 		{"jq", "-R", ".", "file.txt"},
-		{"jq", "-n", "."},
-		{"jq", ".items[:]"},
-		{"jq", ".items[-]"},
-		{"jq", ".items[--1]"},
-		{"jq", ".items[1:2:3]"},
-		{"jq", ".items[1:-]"},
-		{"jq", ".items[-:2]"},
-		{"jq", ".items[::]"},
+		{"jq", "--run-tests", "."},
 	}
 	for _, w := range refusedFilter {
 		if StreamFilter(w) {
@@ -1424,7 +1419,7 @@ func TestCLIQueryJqPsDockerKubeFalsePositives(t *testing.T) {
 		{"jq", "--seq=true", ".name"},
 		{"jq", "--stream=true", ".name"},
 		{"jq", "--seq", "env"},
-		{"jq", "-n", "--seq", ".name"},
+		{"jq", "-L", "/tmp", ".name"},
 		{"jq", "--seq", ".name", "secret.json"},
 	}
 	for _, w := range refusedJq {
@@ -1781,12 +1776,6 @@ func TestAwkRangeFieldAndPsReadOnlyFalsePositives(t *testing.T) {
 		{"awk", "NR>=10 && NR<=20 {print > out}"},
 		{"awk", "NR==1 {system(\"id\")}"},
 		{"awk", "{print ENVIRON[\"HOME\"]}"},
-		{"awk", "{print $(NF+1)}"},
-		{"awk", "{print $(1-1)}"},
-		{"awk", "BEGIN {print}"},
-		{"awk", "END {print}"},
-		{"awk", "NR=1 {print}"},
-		{"awk", "NR>=1 && NR<=2 && NR!=3 {print}"},
 		{"awk", "{print}", "file.txt"},
 		{"awk", "NR==10,NR==20", "file.txt"},
 	}

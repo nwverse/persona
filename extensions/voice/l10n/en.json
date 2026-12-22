@@ -1,0 +1,141 @@
+{
+  "name": "Realtime voice",
+  "description": "Talk with Persona by voice in the app through a realtime service compatible with the GPT-Live protocol. Enter the service address and key, then turn the extension on; upstreams configured in manager.json keep working.",
+  "configuration": {
+    "url": {
+      "title": "Service address",
+      "description": "Session or chat API address: wss://<host>/v1/live (or ws:// on a trusted LAN) for realtime protocols, or http(s)://<host>/v1 for the STT + Chat LLM + TTS pipeline."
+    },
+    "name": {
+      "title": "Name",
+      "description": "Shown after the model name when several services are configured."
+    },
+    "dialect": {
+      "title": "Protocol",
+      "choices": {
+        "live": "GPT-Live",
+        "codex": "Codex (gpt-live-1-codex)",
+        "realtime": "OpenAI Realtime (gpt-realtime)",
+        "pipeline": "OpenAI-compatible Pipeline (STT + Chat LLM + TTS)"
+      }
+    },
+    "models": {
+      "title": "Models",
+      "description": "Leave empty to read the model list from the service itself."
+    },
+    "default_model": {
+      "title": "Default model"
+    },
+    "input_rate": {
+      "title": "Microphone sample rate",
+      "description": "When empty, GPT-Live uses 16000 and Codex uses 24000."
+    },
+    "owner": {
+      "title": "How the voice addresses you"
+    },
+    "notes": {
+      "title": "Extra instructions for the voice assistant"
+    },
+    "archive_machine": {
+      "title": "Archive calls to which computer",
+      "description": "Pick a computer: after each call hangs up, both sides' words are written in order with timestamps into one Markdown file on that computer; the Persona server does not store them. Leave unset to keep no archive."
+    },
+    "archive_dir": {
+      "title": "Archive directory",
+      "description": "A directory on that computer starting with ~/ or an absolute path; empty defaults to ~/PersonaCalls."
+    },
+    "stt_url": {
+      "title": "STT Endpoint",
+      "description": "OpenAI-compatible speech-to-text address for the pipeline protocol (http:// or https://, base URL or full …/v1/audio/transcriptions)"
+    },
+    "stt_model": {
+      "title": "STT Model",
+      "description": "Model name sent to the STT endpoint; leave empty to send \"whisper-1\""
+    },
+    "stt_format": {
+      "title": "STT API format",
+      "description": "Format of the speech-to-text endpoint; choose deepseek for DeepSeek"
+    },
+    "tts_url": {
+      "title": "TTS Endpoint",
+      "description": "Optional OpenAI-compatible streaming TTS address (http:// or https://, base URL or full …/v1/audio/speech). Leave empty to use the realtime service's own voice"
+    },
+    "tts_model": {
+      "title": "TTS Model",
+      "description": "Model name sent to the TTS endpoint; leave empty to send \"default\""
+    },
+    "tts_format": {
+      "title": "TTS API format",
+      "description": "Format of the speech-synthesis endpoint; choose deepseek for DeepSeek"
+    },
+    "tts_default_voice": {
+      "title": "TTS Default Voice",
+      "description": "Fallback voice ID used when the app picks none or picks one the TTS endpoint does not list"
+    },
+    "tts_sample_rate": {
+      "title": "TTS Sample Rate",
+      "description": "Optional fallback PCM sample rate in Hz (8000–48000) when the TTS endpoint sends no rate header"
+    },
+    "tts_send_language": {
+      "title": "Send Reply Language to TTS",
+      "description": "When on (default), external TTS requests include an optional reply language hint (such as ja or zh) so kanji-only phrases use the right pronunciation. Turn off if your TTS endpoint rejects the language field; applies only when a TTS Endpoint is set"
+    },
+    "avatar_url": {
+      "title": "Avatar service",
+      "description": "Optional talking-head avatar service (http:// or https://) that speaks the replies with a face on the call page. Leave empty for voice only"
+    },
+    "avatar_dialect": {
+      "title": "Avatar service type",
+      "description": "How a call starts and ends its avatar at the service",
+      "choices": {
+        "generic": "LiveKit avatar (generic)"
+      }
+    },
+    "avatar_id": {
+      "title": "Avatar ID",
+      "description": "Which of the service's avatars to use; leave empty for its default"
+    },
+    "avatar_room_url": {
+      "title": "LiveKit server",
+      "description": "The LiveKit server where calls meet the avatar (ws:// or wss://). A cloud avatar service must be able to reach it"
+    },
+    "avatar_video": {
+      "title": "Avatar video",
+      "description": "Video size and frame rate asked of the service: the longest side, such as 720@25 (the default), or width x height in multiples of 16, such as 448x768@25"
+    },
+    "avatar_listen": {
+      "title": "Avatar listening reactions",
+      "description": "While the avatar is on screen, a second session of the same service listens to you and makes the avatar react (a nod, a smile) right after you finish speaking, before the reply starts. It is billed by connected time, about 70% more per call. Off by default, and it only starts for a model listed below."
+    },
+    "avatar_listen_models": {
+      "title": "Models for listening reactions",
+      "description": "The models verified to listen silently, as model or service/model. Listening reactions start only on calls that use one of them."
+    }
+  },
+  "secrets": {
+    "key": {
+      "title": "API Key",
+      "description": "Sent to the service address above as Authorization: Bearer. Optional for keyless local endpoints and the pipeline protocol."
+    },
+    "stt_key": {
+      "title": "STT API Key",
+      "description": "Optional API key, sent to the STT endpoint above as Authorization: Bearer"
+    },
+    "tts_key": {
+      "title": "TTS API Key",
+      "description": "Optional API key, sent to the TTS endpoint above as Authorization: Bearer"
+    },
+    "avatar_key": {
+      "title": "Avatar service key",
+      "description": "Optional key, sent only to the avatar service above as Authorization: Bearer"
+    },
+    "avatar_room_api_key": {
+      "title": "LiveKit API key",
+      "description": "The LiveKit server's API key. It only signs each call's room access on this machine and is never sent"
+    },
+    "avatar_room_api_secret": {
+      "title": "LiveKit API secret",
+      "description": "The LiveKit server's API secret. It only signs each call's room access on this machine and is never sent"
+    }
+  }
+}

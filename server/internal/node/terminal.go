@@ -7,15 +7,15 @@ import (
 	"net"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/termhost"
-	"github.com/nwverse/persona/server/internal/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Terminal watch/control/frame-gate/fit/output orchestration moved to
-// internal/agentexec/termhost (W9-C1). Node keeps the connection-scoped stream
+// internal/node/agentexec/termhost (W9-C1). Node keeps the connection-scoped stream
 // registry (n.terms), the output hub field and wire DTO/RPC shims; the Manager
 // runs the state machines behind termhost.Deps. These aliases keep names/tests.
 
@@ -117,14 +117,6 @@ func (n *Node) stopTermStream(s *termStream) {
 }
 
 func (n *Node) terminalUnwatch(id string) { n.setTermStream(id, nil) }
-
-// endFit lets go of a session driven by a fit.
-func (n *Node) endFit(id string) {
-	s := n.termStreamOf(id)
-	if s != nil && s.IsFit() {
-		n.setTermStream(id, nil)
-	}
-}
 
 func (n *Node) termStreamOf(id string) *termStream {
 	n.mu.Lock()

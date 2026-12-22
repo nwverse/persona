@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/agy"
-	"github.com/nwverse/persona/server/internal/agentexec/agy/usagedir"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/usagedir"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,18 +24,6 @@ const agyUsageCLISample = `{"status":"SUCCESS","command":{"name":"usage","data":
 	`{"name":"Claude and GPT models","buckets":[` +
 	`{"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},` +
 	`{"id":"3p-5h","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}`
-
-func agyWindowSummary(windows []proto.UsageWindow) []string {
-	var out []string
-	for _, w := range windows {
-		reset := "open"
-		if w.ResetsAt != nil {
-			reset = w.ResetsAt.Format(time.RFC3339)
-		}
-		out = append(out, w.Label+"|"+w.Model+"|"+strconv.FormatFloat(w.UsedPercent, 'f', 3, 64)+"|"+reset)
-	}
-	return out
-}
 
 func TestProbeAgyWrapperUsageCLIProcess(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -379,7 +367,7 @@ dd if=/dev/zero bs=1024 count=1050 2>/dev/null | tr '\0' 'x'
 
 // The monotonic-clock TTL cache state machine that backs
 // TestCachedAgyUserStatusRefreshesOnBackwardClockStep moved to
-// agentexec/usagequota/orchestrator (IdentityCache) with a fake loader in
+// node/agentexec/usagequota/orchestrator (IdentityCache) with a fake loader in
 // identity_cache_rules_test.go (W10-1b4, #33387); the root global cache stays
 // for the Node-coupled agy suites below and delegates its freshness edge to
 // usagequota.Fresh.

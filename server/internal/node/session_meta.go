@@ -2,7 +2,6 @@ package node
 
 import (
 	"bytes"
-	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,8 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelretry"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec/transcripttail"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
@@ -35,8 +34,9 @@ type quickMeta struct {
 	loop           *proto.LoopInfo
 	goalTurn       bool // latest Codex turn was a goal continuation (transcript.Meta.GoalTurn)
 	toolLoop       toolLoopScan
-	goal           *proto.GoalInfo        // from backgroundTasks too: a goal is often set at the start of a long transcript
-	plan           *proto.PlanInfo        // from the same scan (bgPlan): a TodoWrite is often far back in a long turn
+	goal           *proto.GoalInfo // from backgroundTasks too: a goal is often set at the start of a long transcript
+	plan           *proto.PlanInfo // from the same scan (bgPlan): a TodoWrite is often far back in a long turn
+	codexPlanAt    time.Time
 	bg             []proto.BackgroundTask // from backgroundTasks: the tail alone misses tasks started earlier in a long turn
 	bgEnded        []proto.BackgroundTask // recent shell / Monitor outcomes from the same scan
 	bgWait         bool                   // bg and loop are not known yet (a big first read is running)
@@ -217,7 +217,7 @@ func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 			m.wf, m.wfScript = n.bgWorkflows(path)
 			m.bgEnded = n.bgEnded(path)
 			m.ultracode, m.ultracodeAt = n.bgUltracode(path)
-			m.plan = n.bgPlan(path)
+			m.plan, m.codexPlanAt = n.bgPlan(path)
 			n.mergeModelFallback(path, &m)
 			n.mergeNamingMetadata(path, &m)
 			n.mu.Lock()
@@ -249,7 +249,7 @@ func (n *Node) metaWithBG(path string, st os.FileInfo, withBG bool) quickMeta {
 		m.wf, m.wfScript = n.bgWorkflows(path)
 		m.bgEnded = n.bgEnded(path)
 		m.ultracode, m.ultracodeAt = n.bgUltracode(path)
-		m.plan = n.bgPlan(path)
+		m.plan, m.codexPlanAt = n.bgPlan(path)
 		n.mergeModelFallback(path, &m)
 		n.mergeNamingMetadata(path, &m)
 	} else {
@@ -617,26 +617,7 @@ func (n *Node) mergeNamingMetadata(path string, m *quickMeta) {
 // transcriptHead reads a transcript's head up to its first prompt, for what belongs to the session's start: the first
 // prompt, and start, the first directory its lines name (head.Cwd moves with every `cd` they record).
 func transcriptHead(f *os.File) (head transcript.Meta, start string, agentIntroduced bool) {
-	// The first prompt is usually in the first 32 KB. A Codex rollout puts its instructions first (the assistant's
-	// AGENTS.md and snapshot: 74 KB in), so up to 256 KB is read while it has not turned up.
-	buf := make([]byte, 32*1024)
-	nr, _ := f.ReadAt(buf, 0)
-	for {
-		head, start, agentIntroduced = parseTranscriptHeadBytes(buf[:nr])
-		if head.FirstUser != "" || nr < len(buf) || len(buf) >= 256*1024 {
-			if !head.Codex && !agentIntroduced && nr == len(buf) && bytes.IndexByte(buf[:nr], '\n') < 0 {
-				big := make([]byte, 2<<20)
-				if bn, _ := f.ReadAt(big, 0); bn > nr {
-					line, _, _ := bytes.Cut(big[:bn], byteNewline)
-					agentIntroduced = claudeLineAgentIntroduced(line)
-				}
-			}
-			break
-		}
-		buf = make([]byte, len(buf)*2)
-		nr, _ = f.ReadAt(buf, 0)
-	}
-	return head, start, agentIntroduced
+	return transcript.ReadHead(f)
 }
 
 func transcriptHeadZst(f *os.File) (head transcript.Meta, start string, agentIntroduced bool) {
@@ -667,43 +648,8 @@ func transcriptHeadZst(f *os.File) (head transcript.Meta, start string, agentInt
 	return head, start, agentIntroduced
 }
 
-var (
-	byteNewline, byteCwdKey, byteTypeUser, byteTypePerm, byteTypeUserMsg = []byte{'\n'}, []byte(`"cwd"`), []byte(`"type":"user"`), []byte(`"type":"permission-mode"`), []byte(`"type":"UserMessage"`)
-	byteIsSidechain, byteTeamName, byteAgentName                         = []byte(`"isSidechain"`), []byte(`"teamName"`), []byte(`"agentName"`)
-)
-
-func claudeLineAgentIntroduced(line []byte) bool {
-	if !bytes.Contains(line, byteIsSidechain) && !bytes.Contains(line, byteTeamName) && !bytes.Contains(line, byteAgentName) {
-		return false
-	}
-	var h struct {
-		IsSidechain         bool
-		TeamName, AgentName string
-	}
-	return json.Unmarshal(line, &h) == nil && (h.IsSidechain || h.TeamName != "" || h.AgentName != "")
-}
-
 func parseTranscriptHeadBytes(b []byte) (head transcript.Meta, start string, agentIntroduced bool) {
-	for len(b) > 0 {
-		var line []byte
-		line, b, _ = bytes.Cut(b, byteNewline)
-		if len(line) == 0 {
-			continue
-		}
-		if bytes.Contains(line, byteCwdKey) || bytes.Contains(line, byteTypeUser) ||
-			bytes.Contains(line, byteTypePerm) || bytes.Contains(line, byteTypeUserMsg) {
-			if !head.Codex && !agentIntroduced && claudeLineAgentIntroduced(line) {
-				agentIntroduced = true
-			}
-			transcript.ParseLine(0, line, &head)
-			if start == "" {
-				start = head.Cwd
-			}
-			if head.FirstUser != "" {
-				break
-			}
-		}
-	}
+	head, start, agentIntroduced, _ = transcript.ParseHeadBytes(b)
 	return head, start, agentIntroduced
 }
 
