@@ -398,6 +398,11 @@ func reopenTaskRework(p *assistantwire.RolePipeline, target int, note string, ch
 	if fullNote != "" {
 		findings = append(findings, fullNote)
 	}
+	for _, finding := range collectManualReworkFindings(p, from, "") {
+		if !slices.Contains(findings, finding) {
+			findings = append(findings, finding)
+		}
+	}
 	for _, c := range checks {
 		if c.Met {
 			continue

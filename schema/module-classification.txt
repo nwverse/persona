@@ -314,7 +314,9 @@ go server/internal/assistant/decisionbrief core
 go server/internal/assistant/decisionformat core
 go server/internal/assistant/delivered core
 go server/internal/assistant/deliveryverify core
-go server/internal/assistant/deploymentwake core
+go server/internal/assistant/deployverify core
+go server/internal/assistant/deployverify/deploymentwake core
+go server/internal/assistant/deployverify/ledger core
 go server/internal/assistant/devicelist core
 go server/internal/assistant/devicelist/integration core
 go server/internal/assistant/devupdate core
@@ -890,7 +892,6 @@ go server/internal/kbwire core
 go server/internal/knowledgeuihost core
 go server/internal/knowledgeuihost/historyadapt knowledge-history
 go server/internal/larkcommentwire core
-go server/internal/larkgate core
 go server/internal/larkhost core
 go server/internal/larkmeetingwire core
 go server/internal/larksyncwire core
@@ -962,6 +963,7 @@ go server/internal/node/execpolicy core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
 go server/internal/node/iphoneport core
+go server/internal/node/larkgate core
 go server/internal/node/larkgateport core
 go server/internal/node/launchhook core
 go server/internal/node/localext core

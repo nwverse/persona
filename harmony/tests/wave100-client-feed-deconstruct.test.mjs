@@ -10,7 +10,7 @@ import { stopClientTimers, testFixture, waitForRequest } from './support/test-re
 // Keep Wave 99's client platform mocks, but load the real feed and its dependencies.
 registerHooks({
   resolve(specifier, context, next) {
-    if (/\/(Assistant(Feed|FeedActions|PlanController|TodoController|Receipt)|BriefRowActions)\.ets$/.test(context.parentURL) && specifier.startsWith('.')) {
+    if (/\/(Assistant(Feed|FeedActions|PlanController|TodoController|Receipt)|BriefRowActions|TodoDomainRead)\.ets$/.test(context.parentURL) && specifier.startsWith('.')) {
       return resolveArkTSImport(specifier, context.parentURL);
     }
     return next(specifier, context);
@@ -39,7 +39,7 @@ function declarations(text) {
   return [trace, api, exports].map(rows => [rows.length, createHash('sha256').update(rows.join('\n')).digest('hex')]);
 }
 
-test('Wave 100: observable façades retain every Wave 99 trace, public declaration and export', () => {
+test('Wave 100: observable façades retain their trace, public API and export fingerprints', () => {
   const client = source('ClientModel'), feed = source('AssistantFeed');
   assert.ok(client.trimEnd().split('\n').length < 6000);
   assert.ok(feed.trimEnd().split('\n').length < 2000);
@@ -47,12 +47,13 @@ test('Wave 100: observable façades retain every Wave 99 trace, public declarati
   assert.match(feed, /@ObservedV2\s+export class AssistantFeedModel/);
   assert.deepEqual(declarations(client), [
     [213, '0b49cecb71fa7f7ebd01a292e1c012cd4f54b085effcda4b5aa385b18e00f3d7'],
-    [446, '5fb40ae6d3c7c0cfc4c556d5a5f258c100f34fccdb9c5a83efd46a319e7db6ee'],
+    // Wave 106: receive, take and stage pass the same share claim through to the draft save.
+    [446, '689d6378dfaed0a495be1fd820cec42fa92563f49bfd6f8af0d68cad36601299'],
     [6, '2cb024e78ef1fae85bdba27cc4d2f9522e75a6e7942e7b4a2f61d5d91799966f']
   ]);
   assert.deepEqual(declarations(feed), [
     [77, '33a3352fa725f2f033306238c231c3683ac39f6aa4e97b3e8726d900398ca762'],
-    [114, '2c8dfc2eae6041778285f374b5804657a9bc65bad228b423e3f6624736f0f617'],
+    [114, '1152ae960dbd557d2c5eeeb9565981d79303f706e3591f352680a6356f079ad7'],
     [13, 'a5d7a8a35124685a8fbedbc8481b8deb79f654c8da65fc5adfbd31281f4998ea']
   ]);
 });
