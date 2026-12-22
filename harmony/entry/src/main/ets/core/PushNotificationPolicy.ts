@@ -318,7 +318,7 @@ export function resolveInvalidationScope(kindRaw: string): PushInvalidationScope
 
 export function classifyPushIntent(input: PushClassificationInput): PushIntentClassification {
   if (input.hasFleet) {
-    return { action: 'fleet', silent: input.channel === 'BACKGROUND', invalidationScope: '' };
+    return { action: 'fleet', silent: input.channel === 'BACKGROUND' || input.silentFlag === true, invalidationScope: '' };
   }
   const scope = resolveInvalidationScope(input.kind);
   const isSilent = input.channel === 'BACKGROUND' || input.silentFlag === true || scope !== '';
@@ -345,15 +345,87 @@ export function classifyPushIntent(input: PushClassificationInput): PushIntentCl
 export function computePushDedupeKey(input: PushDedupeKeyInput): string {
   const msgId = sanitizePushRouteField(input.messageId || '', 128);
   if (msgId) {
-    return `msg:${input.channel}:${input.profile || ''}:${msgId}`;
+    // Route fields may contain colons. Use a separator they cannot contain.
+    return `msg:${input.channel}|${input.profile || ''}|${msgId}`;
   }
   if (input.action === 'silent_invalidate') {
     const rel = sanitizePushRouteField(input.relatedKey || '', 160);
     if (rel) {
-      return `inv:${input.profile || ''}:${input.invalidationScope || 'all'}:${rel}`;
+      return `inv:${input.profile || ''}|${input.invalidationScope || 'all'}|${rel}`;
     }
   }
   return '';
+}
+
+export const PUSH_TOKEN_MAX_RETRIES: number = 4;
+
+/** Equal jitter keeps even the earliest retry away from a failing Hub. Zero means stop. */
+export function pushTokenRetryDelayMs(retryIndex: number, jitter: number = Math.random()): number {
+  if (!Number.isInteger(retryIndex) || retryIndex < 0 || retryIndex >= PUSH_TOKEN_MAX_RETRIES) return 0;
+  const half = 500 * Math.pow(2, retryIndex);
+  const fraction = Number.isFinite(jitter) ? Math.min(1, Math.max(0, jitter)) : 0.5;
+  return half + Math.floor(half * fraction);
+}
+
+/** One bound Hub, one retry budget per device token. Reset also fences queued timer callbacks. */
+export class PushTokenRegistration {
+  readonly registerToken: (token: string) => Promise<boolean>;
+  private readonly notify: (registered: boolean, token: string) => void;
+  private generation: number = 0;
+  private retryIndex: number = 0;
+  private timer: number = -1;
+  private flight: Promise<boolean> | undefined;
+  private acknowledged: boolean = false;
+
+  constructor(registerToken: (token: string) => Promise<boolean>, notify: (registered: boolean, token: string) => void) {
+    this.registerToken = registerToken;
+    this.notify = notify;
+  }
+
+  get registered(): boolean {
+    return this.acknowledged;
+  }
+
+  reset(): void {
+    this.generation++;
+    if (this.timer !== -1) clearTimeout(this.timer);
+    this.timer = -1;
+    this.retryIndex = 0;
+    this.flight = undefined;
+    this.acknowledged = false;
+  }
+
+  register(token: string): Promise<boolean> {
+    if (this.flight) return this.flight;
+    if (!token || this.acknowledged || this.timer !== -1 || this.retryIndex > PUSH_TOKEN_MAX_RETRIES) {
+      return Promise.resolve(this.acknowledged);
+    }
+    const generation = this.generation;
+    // Install the flight before dispatch so a synchronous callback cannot start a second request.
+    this.flight = Promise.resolve().then(async (): Promise<boolean> => {
+      if (generation !== this.generation) return false;
+      let ok = false;
+      try {
+        ok = await this.registerToken(token) === true;
+      } catch (_) {}
+      if (generation !== this.generation) return false;
+      this.flight = undefined;
+      this.acknowledged = ok;
+      if (!ok) {
+        const delay = pushTokenRetryDelayMs(this.retryIndex++);
+        if (delay > 0) {
+          this.timer = setTimeout((): void => {
+            if (generation !== this.generation) return;
+            this.timer = -1;
+            void this.register(token);
+          }, delay) as Object as number;
+        }
+      }
+      this.notify(ok, token);
+      return ok;
+    });
+    return this.flight;
+  }
 }
 
 export const PUSH_DEDUPE_MAX_ENTRIES: number = 128;
@@ -405,10 +477,10 @@ export interface PushInvalidationOwner {
 }
 
 export interface PushInvalidationHost {
-  isActive(): boolean;
-  isReady(): boolean;
-  currentOwner(): PushInvalidationOwner;
-  runRefresh(scope: PushInvalidationScope, owner: PushInvalidationOwner): Promise<boolean>;
+  isActive: () => boolean;
+  isReady: () => boolean;
+  currentOwner: () => PushInvalidationOwner;
+  runRefresh: (scope: PushInvalidationScope, owner: PushInvalidationOwner) => Promise<boolean>;
   nowMs?: () => number;
   scheduleTimer?: (cb: () => void, delayMs: number) => number;
   cancelTimer?: (handle: number) => void;

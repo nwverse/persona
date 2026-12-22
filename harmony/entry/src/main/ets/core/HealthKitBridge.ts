@@ -63,10 +63,41 @@ export interface HealthDailyActivitySampleDelta {
   hasValidMetric: boolean;
 }
 
-export interface HealthWatchedSampleLike {
+export interface HealthSyncCursor {
   id: string;
   endMs: number;
+}
+
+export interface HealthWatchedSampleLike extends HealthSyncCursor {
   json: Record<string, Object>;
+}
+
+function compareHealthCursor(a: HealthSyncCursor, b: HealthSyncCursor): number {
+  if (a.endMs !== b.endMs) return a.endMs - b.endMs;
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
+/** Select an oldest-first page without moving the committed cursor. The ID breaks ties
+ * when a page boundary splits multiple samples at the same millisecond. */
+export function nextHealthSyncBatch<T extends HealthSyncCursor>(
+  samples: readonly T[],
+  cursor: HealthSyncCursor,
+  throughMs: number,
+  limit: number = MAX_WATCHED_SAMPLES_PER_TYPE
+): T[] {
+  if (!Number.isSafeInteger(throughMs) || !Number.isSafeInteger(cursor.endMs) || cursor.endMs < 0 ||
+    typeof cursor.id !== 'string' || throughMs < cursor.endMs || !Number.isSafeInteger(limit) || limit < 1) return [];
+  const byId = new Map<string, T>();
+  for (const sample of samples) {
+    if (!sample || !Number.isSafeInteger(sample.endMs) || sample.endMs <= 0 || sample.endMs > throughMs ||
+      typeof sample.id !== 'string' || !sample.id || sample.id.trim() !== sample.id ||
+      sample.id === cursor.id || compareHealthCursor(sample, cursor) <= 0) continue;
+    const prior = byId.get(sample.id);
+    if (!prior || prior.endMs < sample.endMs) byId.set(sample.id, sample);
+  }
+  const ordered = Array.from(byId.values());
+  ordered.sort((a: T, b: T): number => compareHealthCursor(a, b));
+  return ordered.slice(0, Math.min(limit, MAX_WATCHED_SAMPLES_PER_TYPE));
 }
 
 function clampNonNegative(value: number | undefined, max: number = Number.MAX_SAFE_INTEGER): number {

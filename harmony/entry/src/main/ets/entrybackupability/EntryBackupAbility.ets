@@ -1,6 +1,6 @@
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { bundleManager } from '@kit.AbilityKit';
-import { BackupExtensionAbility, BundleVersion, fileIo } from '@kit.CoreFileKit';
+import { BackupExtensionAbility, type BundleVersion, fileIo } from '@kit.CoreFileKit';
 import { preferences } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
 import {
@@ -8,6 +8,7 @@ import {
   BACKUP_MANIFEST_MAX_BYTES,
   BACKUP_MANIFEST_TMP_FILENAME,
   BACKUP_SAFE_PREF_STORES,
+  type BackupPrimitiveValue,
   buildBackupExtensionResultJson,
   parseAndValidateBackupManifestForRestore,
   resolveSafeBackupFilePath,
@@ -26,12 +27,11 @@ interface ManifestReadResult {
 
 interface StoreReadResult {
   stores: Record<string, Record<string, Object>>;
-  readOk: number;
   failedStores: number;
 }
 
 /**
- * Privacy-safe `BackupExtensionAbility` (Wave 76).
+ * Privacy-safe `BackupExtensionAbility`.
  * Exports and restores ONLY positive-allowlisted UI preference keys from allowlisted stores via
  * a bounded, secret-scrubbed UTF-8 JSON manifest (`<= 64 KiB`). Never backs up credentials,
  * databases, recordings, attachments, or demo/health/widget caches, and never logs pref values.
@@ -41,7 +41,7 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
     try {
       const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_DEFAULT);
       const ver = info?.versionCode;
-      if (typeof ver === 'number' && Number.isInteger(ver) && ver > 0) {
+      if (typeof ver === 'number' && Number.isSafeInteger(ver) && ver > 0) {
         return ver;
       }
     } catch (_) {}
@@ -50,7 +50,6 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
 
   private async readAllowlistedStores(): Promise<StoreReadResult> {
     const out: Record<string, Record<string, Object>> = {};
-    let readOk = 0;
     let failedStores = 0;
     for (let i = 0; i < BACKUP_SAFE_PREF_STORES.length; i++) {
       const storeName = BACKUP_SAFE_PREF_STORES[i];
@@ -59,13 +58,14 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
         const all = await store.getAll();
         if (all && typeof all === 'object' && !Array.isArray(all)) {
           out[storeName] = all as Record<string, Object>;
+        } else {
+          failedStores++;
         }
-        readOk++;
       } catch (_) {
         failedStores++;
       }
     }
-    return { stores: out, readOk: readOk, failedStores: failedStores };
+    return { stores: out, failedStores: failedStores };
   }
 
   private unlinkQuietly(filePath: string): void {
@@ -79,7 +79,7 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
   private writeFileAtomically(targetPath: string, tmpPath: string, content: string): void {
     let file: fileIo.File | undefined = undefined;
     try {
-      // Remove any stale temp file before starting the write (Reviewer B P3).
+      // Remove any stale temp file before starting the write.
       this.unlinkQuietly(tmpPath);
       const encoder = new util.TextEncoder();
       const bytes = encoder.encodeInto(content);
@@ -91,7 +91,7 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
           bytes.byteOffset + bytes.byteLength
         );
         const written = fileIo.writeSync(file.fd, sliceBuf);
-        if (typeof written !== 'number' || !Number.isFinite(written) || written <= 0) {
+        if (typeof written !== 'number' || !Number.isSafeInteger(written) || written <= 0 || written > sliceBuf.byteLength) {
           throw new Error('backup_incomplete_write');
         }
         offset += written;
@@ -101,14 +101,14 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
       file = undefined;
       fileIo.renameSync(tmpPath, targetPath);
       this.unlinkQuietly(tmpPath);
-    } catch (err) {
+    } catch (_) {
       if (file !== undefined) {
         try {
           fileIo.closeSync(file);
         } catch (_) {}
       }
       this.unlinkQuietly(tmpPath);
-      throw new Error(String((err as Error)?.message || 'backup_write_failed'));
+      throw new Error('backup_write_failed');
     }
   }
 
@@ -127,9 +127,12 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
       if (stat.size > BACKUP_MANIFEST_MAX_BYTES) {
         return { status: 'too_large', content: '' };
       }
-      const content = fileIo.readTextSync(targetPath);
+      const content = fileIo.readTextSync(targetPath, { length: stat.size });
       if (typeof content !== 'string' || !content.trim()) {
         return { status: 'empty', content: '' };
+      }
+      if (new util.TextEncoder().encodeInto(content).byteLength !== stat.size || content.includes('\uFFFD')) {
+        return { status: 'io_error', content: '' };
       }
       return { status: 'ok', content: content };
     } catch (_) {
@@ -137,9 +140,21 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
     }
   }
 
+  // Only the named file in application filesDir is in backup_config.includes.
+  // fullBackupOnly unpacks it below backupDir/restore, never over live stores.
+  private manifestDirectory(restoring: boolean): string {
+    const staging = this.context?.backupDir || '';
+    if (!resolveSafeBackupFilePath(staging, BACKUP_MANIFEST_FILENAME)) return '';
+    // Older extension contexts supplied only a staging directory.
+    if (!this.context.getApplicationContext) return staging;
+    const files = this.context.getApplicationContext().filesDir;
+    if (files !== '/data/storage/el2/base/files') return '';
+    return restoring ? staging.replace(/\/+$/, '') + '/restore' + files : files;
+  }
+
   private cleanupTempFiles(): void {
     try {
-      const backupDir = this.context?.backupDir || '';
+      const backupDir = this.manifestDirectory(false);
       const tmpPath = resolveSafeBackupFilePath(backupDir, BACKUP_MANIFEST_TMP_FILENAME);
       this.unlinkQuietly(tmpPath);
     } catch (_) {}
@@ -151,7 +166,7 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
 
   async onBackupEx(_backupInfo: string): Promise<string> {
     try {
-      const backupDir = this.context?.backupDir || '';
+      const backupDir = this.manifestDirectory(false);
       const targetPath = resolveSafeBackupFilePath(backupDir, BACKUP_MANIFEST_FILENAME);
       const tmpPath = resolveSafeBackupFilePath(backupDir, BACKUP_MANIFEST_TMP_FILENAME);
       if (!targetPath || !tmpPath) {
@@ -159,7 +174,7 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
       }
       const readResult = await this.readAllowlistedStores();
       if (readResult.failedStores > 0) {
-        // Never overwrite a known-good manifest with a partial export (Astra P1-07).
+        // Never overwrite a known-good manifest with a partial export.
         return buildBackupExtensionResultJson(-1, 'backup_read_incomplete');
       }
       const installedVer = this.resolveInstalledVersionCode();
@@ -183,13 +198,57 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
     }
   }
 
+  private async applySettings(store: preferences.Preferences, entries: Record<string, BackupPrimitiveValue>): Promise<number> {
+    let before: Record<string, preferences.ValueType>;
+    try {
+      before = await store.getAll() as Record<string, preferences.ValueType>;
+    } catch (_) {
+      throw new Error('restore_read_failed');
+    }
+    if (!before || typeof before !== 'object' || Array.isArray(before)) throw new Error('invalid_preferences');
+    const changed = Object.keys(entries).filter((key: string): boolean => before[key] !== entries[key]);
+    if (changed.length === 0) return 0;
+    let written = 0;
+    try {
+      for (const key of changed) {
+        await store.put(key, entries[key]);
+        written++;
+      }
+      await store.flush();
+      return written;
+    } catch (_) {
+      // A failed flush still mutates the shared Preferences cache. Undo just
+      // this attempt so a retry cannot mistake those values for durable writes.
+      for (let i = 0; i < written; i++) {
+        const key = changed[i];
+        try {
+          if (await store.get(key, '') !== entries[key]) continue;
+          if (before[key] === undefined) await store.delete(key);
+          else await store.put(key, before[key]);
+        } catch (_) {}
+      }
+      throw new Error('restore_write_failed');
+    }
+  }
+
   async onRestore(bundleVersion: BundleVersion): Promise<void> {
     await this.onRestoreEx(bundleVersion, '');
   }
 
-  async onRestoreEx(bundleVersion: BundleVersion, _restoreInfo: string): Promise<string> {
+  // The legacy and extended callbacks can overlap. Serialize the comparisons
+  // with the writes so neither observes a second restore's unflushed cache.
+  private restoreQueue: Promise<void> = Promise.resolve();
+
+  onRestoreEx(bundleVersion: BundleVersion, _restoreInfo: string): Promise<string> {
+    const sourceCode = bundleVersion?.code ?? 0;
+    const result = this.restoreQueue.then((): Promise<string> => this.restoreManifest(sourceCode));
+    this.restoreQueue = result.then((): void => {}, (): void => {});
+    return result;
+  }
+
+  private async restoreManifest(sourceCode: number): Promise<string> {
     try {
-      const backupDir = this.context?.backupDir || '';
+      const backupDir = this.manifestDirectory(true);
       const targetPath = resolveSafeBackupFilePath(backupDir, BACKUP_MANIFEST_FILENAME);
       if (!targetPath) {
         return buildBackupExtensionResultJson(-1, 'invalid_backup_dir');
@@ -217,7 +276,8 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
       const validation = parseAndValidateBackupManifestForRestore(
         readResult.content,
         installedVer,
-        Date.now()
+        Date.now(),
+        sourceCode
       );
       if (!validation.ok) {
         hilog.info(DOMAIN, TAG, 'restore rejected reason=%{public}s', validation.reason);
@@ -231,14 +291,7 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
         const kv = validation.entries[storeName];
         try {
           const store = await preferences.getPreferences(this.context, storeName);
-          const keys = Object.keys(kv);
-          for (let k = 0; k < keys.length; k++) {
-            const key = keys[k];
-            await store.put(key, kv[key]);
-          }
-          await store.flush();
-          // Count applied keys ONLY after flush succeeds (Astra P1-07).
-          appliedKeys += keys.length;
+          appliedKeys += await this.applySettings(store, kv);
         } catch (_) {
           failedStores++;
         }

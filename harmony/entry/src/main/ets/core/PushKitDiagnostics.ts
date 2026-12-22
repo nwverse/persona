@@ -19,21 +19,24 @@ export interface PushKitDiagnosticsSnapshot {
   messageCount: number;
 }
 
-/**
- * Masks a PushKit device token for safe UI display (first 6 + last 4 chars when long enough).
- * Never returns the full raw token.
- */
+// Reject free text, account addresses, phone numbers and pre-masked strings before slicing.
+// This is only a presentation policy: the SDK value used for registration is never rewritten.
+function canPreviewToken(value: string): boolean {
+  return value.length >= 12 && value.length <= 4096 && /^[A-Za-z0-9_-]+$/.test(value) &&
+    /[A-Za-z]/.test(value) && /[0-9]/.test(value) && !/[0-9]{10,}/.test(value);
+}
+
 export function maskPushKitToken(token: string): string {
   const trimmed = typeof token === 'string' ? token.trim() : '';
-  if (!trimmed) return '';
+  if (!trimmed || trimmed === '[redacted]') return '';
+  if (!/^[A-Za-z0-9_-]+$/.test(trimmed)) return '[redacted]';
   if (trimmed.length <= 4) return '*'.repeat(trimmed.length);
   if (trimmed.length <= 10) return trimmed.slice(0, 2) + '...' + trimmed.slice(-2);
+  if (!canPreviewToken(trimmed)) return '[redacted]';
   return trimmed.slice(0, 6) + '...' + trimmed.slice(-4);
 }
 
-/**
- * Computes a short, non-reversible FNV-1a 32-bit hex digest for local diagnostics comparison.
- */
+/** Local comparison only. A short FNV checksum is not a security or identity boundary. */
 export function computePushKitTokenFingerprint(token: string): string {
   const trimmed = typeof token === 'string' ? token.trim() : '';
   if (!trimmed) return '';
@@ -74,7 +77,8 @@ export function normalizePushKitStatus(
 export function buildPushKitDiagnosticsSnapshot(input: PushKitDiagnosticsInput): PushKitDiagnosticsSnapshot {
   const trimmed = typeof input.token === 'string' ? input.token.trim() : '';
   const hasToken = trimmed.length > 0;
-  const registered = Boolean(input.registered && hasToken);
+  const registered = input.registered === true && hasToken;
+  const preview = canPreviewToken(trimmed);
   const status = normalizePushKitStatus(input.status, registered, hasToken);
   const lastCheckedAtMs =
     typeof input.lastCheckedAtMs === 'number' && Number.isFinite(input.lastCheckedAtMs) && input.lastCheckedAtMs > 0
@@ -88,9 +92,9 @@ export function buildPushKitDiagnosticsSnapshot(input: PushKitDiagnosticsInput):
     status,
     registered,
     hasToken,
-    maskedToken: maskPushKitToken(trimmed),
+    maskedToken: preview ? maskPushKitToken(trimmed) : '',
     tokenLength: trimmed.length,
-    tokenFingerprint: computePushKitTokenFingerprint(trimmed),
+    tokenFingerprint: preview ? computePushKitTokenFingerprint(trimmed) : '',
     lastCheckedAtMs,
     messageCount
   };
