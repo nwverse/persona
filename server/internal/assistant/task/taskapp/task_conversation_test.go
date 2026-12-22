@@ -16,13 +16,16 @@ import (
 type conversationTestHost struct {
 	tasks         map[string]ConversationTask
 	delivered     map[string]string
+	supervisor    string
+	supervises    int
+	overviews     int
 	sendErr       error
 	starts, sends int
 	first         func(ConversationTask)
 }
 
 func newConversationHost() *conversationTestHost {
-	return &conversationTestHost{tasks: map[string]ConversationTask{}, delivered: map[string]string{}}
+	return &conversationTestHost{tasks: map[string]ConversationTask{}, delivered: map[string]string{}, supervisor: "main"}
 }
 func (*conversationTestHost) Lang(context.Context) i18n.Lang { return i18n.En }
 func (*conversationTestHost) Load(context.Context) error     { return nil }
@@ -42,13 +45,14 @@ func (h *conversationTestHost) Link(_ context.Context, id string, session proto.
 	return nil
 }
 func (h *conversationTestHost) Supervise(_ context.Context, id, origin string) error {
+	h.supervises++
 	task := h.tasks[id]
 	task.supervised = true
 	h.tasks[id] = task
 	return nil
 }
-func (*conversationTestHost) Supervisor(context.Context, proto.Session) string { return "main" }
-func (*conversationTestHost) Overview(context.Context, string, string)         {}
+func (h *conversationTestHost) Supervisor(context.Context, proto.Session) string { return h.supervisor }
+func (h *conversationTestHost) Overview(context.Context, string, string)         { h.overviews++ }
 func (h *conversationTestHost) Send(_ context.Context, p assistantwire.StartParams, session proto.Session) error {
 	h.sends++
 	if h.first != nil {
@@ -184,5 +188,23 @@ func TestTaskConversationRestoresIdentityAfterLegacyMarkerLoss(t *testing.T) {
 	}
 	if _, isolated := ConversationBinding("todo_00000000000000000000000000000000", links); isolated {
 		t.Fatal("ID shape alone was treated as isolation")
+	}
+}
+
+func TestTaskConversationPrivateSpaceSkipsMainSupervisionAndOverview(t *testing.T) {
+	h := newConversationHost()
+	h.supervisor = ""
+	session := proto.Session{MachineID: "node", SessionID: "private-task"}
+	p := assistantwire.StartParams{Task: true, Space: "private-only", Text: "private work"}
+	got, err := StartConversation(t.Context(), h, p, func(context.Context, assistantwire.StartParams) (proto.Session, error) { return session, nil })
+	if err != nil || got.SessionID != session.SessionID {
+		t.Fatalf("start: %+v %v", got, err)
+	}
+	if err := EnsureConversation(t.Context(), h, p, session); err != nil {
+		t.Fatal(err)
+	}
+	task := h.tasks[ConversationID(session)]
+	if task.supervised || h.supervises != 0 || h.overviews != 0 || len(task.links) != 1 || h.delivered[ConversationMessageID(session)] != "private work" {
+		t.Fatalf("private task gained main supervision or overview: task=%+v supervises=%d overviews=%d", task, h.supervises, h.overviews)
 	}
 }

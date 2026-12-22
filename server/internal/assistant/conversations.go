@@ -2137,7 +2137,10 @@ func (h taskConversationHost) Link(ctx context.Context, id string, session proto
 }
 func (h taskConversationHost) Supervisor(ctx context.Context, session proto.Session) string {
 	space, known := h.s.conversationSpace(ctx, session.SessionID)
-	if !known || driftTrackPolicyBlocked(h.s.trackPolicy(ctx, space)) {
+	if session.SessionID == "" || !known || h.s.privateSupervisor(ctx, space) || driftTrackPolicyBlocked(h.s.trackPolicy(ctx, space)) {
+		return ""
+	}
+	if rs := runSpace(session); rs != "" && rs != space && (h.s.privateSupervisor(ctx, rs) || driftTrackPolicyBlocked(h.s.trackPolicy(ctx, rs))) {
 		return ""
 	}
 	return h.s.settings(ctx).Main
