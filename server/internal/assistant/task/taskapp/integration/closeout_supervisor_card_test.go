@@ -23,6 +23,7 @@ type closeoutSnapshotHub struct {
 	*settleIntegrationHub
 	mu        sync.Mutex
 	workCards []proto.Interaction
+	workDone  <-chan struct{}
 }
 
 func (h *closeoutSnapshotHub) Snapshot(ctx context.Context, snap assistant.Snapshot) (assistant.SnapshotResult, error) {
@@ -50,13 +51,64 @@ func (h *closeoutSnapshotHub) workCardIDs() []string {
 	return ids
 }
 
+func waitCloseoutTriage(t *testing.T, hub *closeoutSnapshotHub) {
+	t.Helper()
+	select {
+	case <-hub.workDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for closeout triage")
+	}
+}
+
+type closeoutWorkStore struct {
+	*dispositionTestStore
+	mu     sync.Mutex
+	rows   map[[2]string]db.SessionWork
+	workCh chan struct{}
+}
+
+func newCloseoutWorkStore() *closeoutWorkStore {
+	return &closeoutWorkStore{
+		dispositionTestStore: newDispositionTestStore(),
+		rows:                 map[[2]string]db.SessionWork{},
+		workCh:               make(chan struct{}, 4),
+	}
+}
+
+func (s *closeoutWorkStore) PutSessionWork(_ context.Context, w db.SessionWork) error {
+	s.mu.Lock()
+	s.rows[[2]string{w.MachineID, w.SessionID}] = w
+	s.mu.Unlock()
+	select {
+	case s.workCh <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (s *closeoutWorkStore) SessionWorks(_ context.Context, _ time.Time) ([]db.SessionWork, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows := make([]db.SessionWork, 0, len(s.rows))
+	for _, row := range s.rows {
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+func (s *closeoutWorkStore) PruneSessionWork(context.Context, time.Time) error { return nil }
+func (s *closeoutWorkStore) AddWorkEvent(context.Context, db.WorkEvent) error  { return nil }
+func (s *closeoutWorkStore) WorkEvents(context.Context, time.Time) ([]db.WorkEvent, error) {
+	return nil, nil
+}
+
 func newCloseoutCardEnv(t *testing.T, supervised, background bool) (*assistant.Service, *closeoutSnapshotHub) {
 	t.Helper()
 	ctx := t.Context()
 	base := newSettleIntegrationHub(t, `{"verdict":"waiting","reason":"supervisor will decide"}`)
 	base.hello.Agents.Triage.SettleSeconds = 1
-	hub := &closeoutSnapshotHub{settleIntegrationHub: base}
-	st := newDispositionTestStore()
+	st := newCloseoutWorkStore()
+	hub := &closeoutSnapshotHub{settleIntegrationHub: base, workDone: st.workCh}
 	if err := st.PutSetting(ctx, "assistant", map[string]any{"machine_id": "server", "main": "owner"}); err != nil {
 		t.Fatal(err)
 	}
@@ -98,13 +150,9 @@ func newCloseoutCardEnv(t *testing.T, supervised, background bool) (*assistant.S
 
 func waitWorkCardCount(t *testing.T, hub *closeoutSnapshotHub, want int) []string {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		if ids := hub.workCardIDs(); len(ids) == want {
-			return ids
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	waitSettleUntil(t, "work card count", 10*time.Second, func() bool {
+		return len(hub.workCardIDs()) == want
+	})
 	return hub.workCardIDs()
 }
 
@@ -114,7 +162,7 @@ func waitWorkCardCount(t *testing.T, hub *closeoutSnapshotHub, want int) []strin
 func TestCloseoutOwnerCardSupervisedGoesToSupervisor(t *testing.T) {
 	svc, hub := newCloseoutCardEnv(t, true, false)
 	svc.TurnEnded(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: "s1"})
-	time.Sleep(2500 * time.Millisecond) // settle window + triage + publish
+	waitCloseoutTriage(t, hub)
 	if ids := hub.workCardIDs(); len(ids) != 0 {
 		t.Fatalf("supervised closeout opened work cards %v", ids)
 	}
@@ -125,7 +173,7 @@ func TestCloseoutOwnerCardSupervisedGoesToSupervisor(t *testing.T) {
 func TestCloseoutOwnerCardBackgroundStillRunning(t *testing.T) {
 	svc, hub := newCloseoutCardEnv(t, false, true)
 	svc.TurnEnded(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: "s1"})
-	time.Sleep(2500 * time.Millisecond)
+	waitCloseoutTriage(t, hub)
 	if ids := hub.workCardIDs(); len(ids) != 0 {
 		t.Fatalf("background closeout opened work cards %v", ids)
 	}
@@ -135,6 +183,7 @@ func TestCloseoutOwnerCardBackgroundStillRunning(t *testing.T) {
 func TestCloseoutOwnerCardBareTerminalOpens(t *testing.T) {
 	svc, hub := newCloseoutCardEnv(t, false, false)
 	svc.TurnEnded(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: "s1"})
+	waitCloseoutTriage(t, hub)
 	if ids := waitWorkCardCount(t, hub, 1); len(ids) != 1 {
 		t.Fatalf("bare terminal closeout cards = %v, want one", ids)
 	}
