@@ -18,7 +18,9 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// Memory-extension source (#13586): extmgr reads memory_sources, memoryExtensionBatchOf maps pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
+// Memory-extension source (#13586): extmgr reads memory_sources, memoryapp validates and merges the pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
+
+// memorySourceReader is the extensions' manager as the memory source reads it.
 type memorySourceReader interface {
 	MemorySourceReads(ctx context.Context, b extmgr.MemoryReadBounds) []extmgr.MemorySourceRead
 	MemorySourcesGeneration() uint64
@@ -34,6 +36,20 @@ const (
 	memoryInboxMax  = 1 << 10
 )
 
+// Bounds of reading one complete memory_sources contribution into the shared cache. Entry validation,
+// applicability and ordering live in memoryapp; these are this manager's read limits for extmgr.
+const (
+	memoryExtensionPageLimit = 200
+	memoryExtensionMaxPages  = 250
+	// Time and byte limits fail the read rather than caching a prefix that hides later targeted-recall entries.
+	memoryExtensionReadTimeout = 2 * time.Minute
+	memoryExtensionTotalMost   = 128 << 20
+	memoryExtensionCallTimeout = 10 * time.Second
+	// Answer bytes; limit only caps entries, and the extension ends a page early to stay within it.
+	memoryExtensionAnswerMost = 1 << 20
+)
+
+// memoryExtensionCache is the memoryExtensionSource of the extensions' manager, delegating stale-while-revalidate caching and bounded retry backoff (10s -> 20s -> 30s, 15m stale cap) to memrecall.BatchCache.
 type memoryExtensionCache struct {
 	r    memorySourceReader
 	now  func() time.Time
@@ -60,7 +76,7 @@ func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatc
 		c.bc = memrecall.NewBatchCache(
 			func(ctx context.Context) (memoryExtensionBatch, bool) {
 				generation := c.r.MemorySourcesGeneration()
-				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, extmgr.DefaultMemoryReadBounds()))
+				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, memoryReadBounds()))
 				if generation != c.r.MemorySourcesGeneration() {
 					return memoryExtensionBatch{}, true
 				}
@@ -86,6 +102,19 @@ func (c *memoryExtensionCache) CachedMemoryExtensionEntries(ctx context.Context)
 	return c.cache().Cached(ctx)
 }
 
+func (c *memoryExtensionCache) MemorySceneConfigured() bool {
+	reader, ok := c.r.(interface{ MemorySceneConfigured() bool })
+	return ok && reader.MemorySceneConfigured()
+}
+
+// memoryReadBounds gives the extensions' manager this manager's limits for one memory_sources read.
+func memoryReadBounds() extmgr.MemoryReadBounds {
+	return extmgr.MemoryReadBounds{PageLimit: memoryExtensionPageLimit, MaxPages: memoryExtensionMaxPages,
+		ReadTimeout: memoryExtensionReadTimeout, TotalMost: memoryExtensionTotalMost,
+		CallTimeout: memoryExtensionCallTimeout, AnswerMost: memoryExtensionAnswerMost}
+}
+
+// memoryExtensionMerge merges sources' reads, dropping duplicate ids (the first wins). A failed source contributes no entries and marks failed; an untagged source's entries move to entryTrackUnknown.
 func memoryExtensionMerge(reads []extmgr.MemorySourceRead) (memoryExtensionBatch, bool) {
 	b, failed, _ := memoryExtensionMergeReported(reads)
 	return b, failed
@@ -128,15 +157,6 @@ func (s *Service) cachedExtensionMemoryBatch(ctx context.Context) memoryExtensio
 	return s.extensionMemoryBatch(ctx)
 }
 
-func (s *Service) memorySceneConfigured() bool {
-	c, ok := s.memoryExtension.(*memoryExtensionCache)
-	if !ok {
-		return false
-	}
-	reader, ok := c.r.(interface{ MemorySceneConfigured() bool })
-	return ok && reader.MemorySceneConfigured()
-}
-
 // Scene reads are bounded separately from the asynchronous full pool refresh.
 func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bool, pool memoryExtensionBatch) memoryExtensionBatch {
 	c, ok := s.memoryExtension.(*memoryExtensionCache)
@@ -155,8 +175,8 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	if pool.sourceGeneration != nil && *pool.sourceGeneration != gen {
 		pool = memoryExtensionBatch{}
 	}
-	configured := s.memorySceneConfigured()
-	reads := reader.MemorySceneReads(ctx, extmgr.DefaultMemoryReadBounds(), scene.Request(auto))
+	configured := memoryapp.SceneConfigured(c)
+	reads := reader.MemorySceneReads(ctx, memoryReadBounds(), scene.Request(auto))
 	if gen != c.r.MemorySourcesGeneration() {
 		return memoryExtensionBatch{}
 	}
@@ -347,7 +367,7 @@ func (s *Service) recallExtensionMemoryFor(ctx context.Context, session string, 
 		f.MemoryPlace[memoryapp.PlaceProject] = slug
 	}
 	b := s.extensionMemoryBatch(ctx)
-	if f.Scene.InSpace() || len(q.Layers()) > 0 || q.Domain() != "" || s.memorySceneConfigured() {
+	if f.Scene.InSpace() || len(q.Layers()) > 0 || q.Domain() != "" || memoryapp.SceneConfigured(s.memoryExtension) {
 		b = s.sceneBatch(ctx, f.Scene, false, b)
 	}
 	a := s.assembleExtension(ctx, f, b)

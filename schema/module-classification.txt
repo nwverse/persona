@@ -201,6 +201,7 @@ go server/internal/archguard/wirecount core
 go server/internal/assistant core
 go server/internal/assistant/a2adirectory core
 go server/internal/assistant/a2ahop core
+go server/internal/assistant/acceptfeedback core
 go server/internal/assistant/acceptgap core
 go server/internal/assistant/acceptlanding core
 go server/internal/assistant/actionbatchhost core
@@ -552,6 +553,7 @@ go server/internal/assistant/reviewgate core
 go server/internal/assistant/reviews core
 go server/internal/assistant/reworkescalation core
 go server/internal/assistant/rolepipeline core
+go server/internal/assistant/rolepipeline/integration core
 go server/internal/assistant/routinecheck core
 go server/internal/assistant/rulebooks core
 go server/internal/assistant/runtimebusy core
@@ -891,7 +893,6 @@ go server/internal/kbwire core
 go server/internal/knowledgeuihost core
 go server/internal/knowledgeuihost/historyadapt knowledge-history
 go server/internal/larkcommentwire core
-go server/internal/larkgate core
 go server/internal/larkhost core
 go server/internal/larkmeetingwire core
 go server/internal/larksyncwire core
@@ -963,6 +964,7 @@ go server/internal/node/execpolicy core
 go server/internal/node/hubwatch core
 go server/internal/node/imessageport core
 go server/internal/node/iphoneport core
+go server/internal/node/larkgate core
 go server/internal/node/larkgateport core
 go server/internal/node/launchhook core
 go server/internal/node/localext core
@@ -985,6 +987,8 @@ go server/internal/node/startreceipt core
 go server/internal/node/steerrest core
 go server/internal/node/subagentlife core
 go server/internal/node/subagentlife/integration core
+go server/internal/node/taskworkspace/local core
+go server/internal/node/taskworkspace/local/managedworkspace core
 go server/internal/node/transcriptindex core
 go server/internal/node/tuisubmit core
 go server/internal/node/turnresume core
@@ -1088,8 +1092,6 @@ go server/internal/supervise core
 go server/internal/supervise/liveness core
 go server/internal/sysmon core
 go server/internal/taskworkspace core
-go server/internal/taskworkspace/local core
-go server/internal/taskworkspace/local/managedworkspace core
 go server/internal/teamdocs core
 go server/internal/telemetry core
 go server/internal/telemetry/webindex core

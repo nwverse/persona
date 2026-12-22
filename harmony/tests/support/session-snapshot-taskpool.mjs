@@ -21,6 +21,9 @@ export const taskpool = {
 export function registerSnapshotTaskpool() {
   registerHooks({
     resolve(specifier, context, next) {
+      if (context.parentURL?.endsWith('/ClientModel.ets') && specifier === './ForwardTransferCleanup' ||
+          context.parentURL?.endsWith('/ForwardTransferCleanup.ets') && specifier.startsWith('.'))
+        return resolveArkTSImport(specifier, context.parentURL);
       // Load the real delegates under the same platform mocks as their owning model.
       if (/\/Client(ConnectionController|SessionStore|InteractionController|ResourceController|MessagingController)\.ets$/.test(context.parentURL))
         context = { ...context, parentURL: new URL('./ClientModel.ets', context.parentURL).href };
@@ -30,7 +33,7 @@ export function registerSnapshotTaskpool() {
           context.parentURL?.endsWith('/ConversationMembership.ets') && specifier === './Wire')
         return resolveArkTSImport(specifier, context.parentURL);
       if (context.parentURL?.endsWith('/ClientModel.ets') &&
-        ['../core/CollaborationRoles', '../core/CollaborationTranscript', '../core/UIPlacementReads',
+        ['../core/ReconnectEpochFence', '../core/CollaborationRoles', '../core/CollaborationTranscript', '../core/UIPlacementReads',
           '../core/UIPlacementsLegacyCompat', '../core/ConversationPlacements', '../core/SecondaryPlacements', '../core/SavedPromptPlacements',
           '../core/SavedPrompts', '../core/ChatDiagnostics', '../core/MentionMenu', '../core/LocalRagEngine'].includes(specifier))
         return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };

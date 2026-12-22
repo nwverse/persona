@@ -135,7 +135,6 @@ type memoryExtensionBatch struct {
 	StandingBytes    int
 	Drops            map[string]int
 	sourceGeneration *uint64
-	// The cache's provider and policy generation is set only for manager-backed batches.
 }
 
 func (b memoryExtensionBatch) standingBudget(owner int) int {
