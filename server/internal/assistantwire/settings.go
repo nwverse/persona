@@ -272,6 +272,9 @@ type StartResult struct {
 // message can carry it; a channel's ids (<channel>-<message>) never begin with it.
 const FirstMessageIDPrefix = "start:"
 
+// FirstReplyAnswerAgainID is the ledger key for the hub's first automatic missing-reply follow-up of a conversation.
+const FirstReplyAnswerAgainID = FirstMessageIDPrefix + "answer-again"
+
 // SendParams is assistant.send_params's params: Params are the node's assistant.send / session.send params. Lang is
 // the app's language, the one a refusal is said in ("": the user's; an older hub sends none).
 type SendParams struct {

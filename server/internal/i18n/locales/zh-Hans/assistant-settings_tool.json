@@ -173,8 +173,6 @@
   "unchanged_empty_turn_nudge_max_attempts": "空回复追问上限未变化。",
   "change_empty_turn_nudge_max_attempts": "“空回复自动追问的最多次数”：{before} → {after}",
   "saved_empty_turn_nudge_max_attempts": "已保存空回复追问上限。",
-  "empty_turn_nudge_unchanged": "空回复自动追问开关未变化。",
-  "empty_turn_nudge_saved": "空回复自动追问已设置为 %v。",
   "title_space_local_review": "私密空间内快速草稿二审",
   "change_space_local_review": "“私密空间内快速草稿二审”：{before} → {after}",
   "title_task_lessons": "从完成的任务里学经验",

@@ -79,6 +79,33 @@ func ValidMaxAttempts(n int) bool {
 	return n >= EmptyNudgeMinAttempts && n <= EmptyNudgeMaxAttemptsCap
 }
 
+// EmptyTurnNudgeMaxKey is the persona_settings key for the per-turn nudge budget (same literal as
+// settings.EmptyTurnNudgeMaxAttemptsKey; kept here so the root binder needs no settings import cycle).
+const EmptyTurnNudgeMaxKey = "assistant.empty_turn_nudge_max_attempts"
+
+// IntNames lists the bounded integer settings intOwnSettings binds for this component.
+var IntNames = []string{"empty_turn_nudge_max_attempts"}
+
+// CatalogKey adapts the single name to intOwnSettings' per-name key function.
+func CatalogKey(string) string { return EmptyTurnNudgeMaxKey }
+
+// Bounds returns the accepted inclusive attempt range.
+func Bounds(string) (int, int) { return EmptyNudgeMinAttempts, EmptyNudgeMaxAttemptsCap }
+
+// Messages names the localized bad/unchanged/change/saved strings for the budget.
+func Messages(string) (bad, unchanged, change, saved string) {
+	return "assistant-settings_tool.bad_empty_turn_nudge_max_attempts",
+		"assistant-settings_tool.unchanged_empty_turn_nudge_max_attempts",
+		"assistant-settings_tool.change_empty_turn_nudge_max_attempts",
+		"assistant-settings_tool.saved_empty_turn_nudge_max_attempts"
+}
+
+// EmptyOn resolves the switch: unset means on (historical single recovery kept working).
+func EmptyOn(v *bool) bool { return v == nil || *v }
+
+// EmptyMax resolves the stored budget into the effective clamped value.
+func EmptyMax(v *int) int { return ResolveEmptyNudge(nil, v).MaxAttempts() }
+
 // LoadEmptyNudgeSettings reads the profile slice. A missing/unreadable document is the shipped default: recovery
 // stays on and a read failure must not block turn settlement.
 func LoadEmptyNudgeSettings(ctx context.Context, st platform.Store) EmptyNudgeSettings {
