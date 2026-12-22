@@ -206,10 +206,7 @@ func (h daemonAlertHost) Deliver(ctx context.Context, target assistantwire.Daemo
 	if !ok || c.IsDeleted() || c.Archived || s.isArchived(targetID) {
 		return assistantwire.DaemonAlertDelivery{}, &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertFailed, Code: "target_not_found", Reason: "active conversation not found"}
 	}
-	msg := relayMsg{
-		From: in.Source, FromTitle: in.SourceTitle, Tool: assistantwire.DaemonAlertTool,
-		Key: in.Key, Title: in.Title, State: in.Severity, Text: in.Text, At: s.relays.clock().UTC(),
-	}
+	msg := relayMsg{From: in.Source, FromTitle: in.SourceTitle, Tool: assistantwire.DaemonAlertTool, Key: in.Key, Title: in.Title, State: in.Severity, Text: in.Text, At: s.relays.clock().UTC()}
 	delivery, err := s.deliverObservedEvent(ctx, targetMachine, targetID, c, msg, observedEventOptions{
 		method: assistantwire.MethodConversationDaemonAlert, logFrom: "daemon alert " + in.Source,
 		goneCode: assistantwire.CodeConversationNotFound, targeted: true, replace: true,
