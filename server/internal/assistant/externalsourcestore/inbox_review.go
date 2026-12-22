@@ -3,7 +3,6 @@ package externalsourcestore
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,6 +17,11 @@ func (s *Store) SaveExternalReviews(ctx context.Context, rows []db.InboxRow, eve
 	alternatives map[[2]string]db.InboxRow) ([][2]string, error) {
 	var duplicates [][2]string
 	err := s.database.Transaction(ctx, func(tx pgx.Tx) error {
+		// Follow SaveExternalInboxItems' lock order. No provisional row is
+		// visible outside the transaction, even if its receipt loses.
+		if err := db.WriteInboxItems(ctx, tx, rows); err != nil {
+			return err
+		}
 		if err := WriteExternalInboxEvents(ctx, tx, events, now); err != nil {
 			return err
 		}
@@ -49,7 +53,7 @@ func (s *Store) SaveExternalReviews(ctx context.Context, rows []db.InboxRow, eve
 		if err := owners.Err(); err != nil {
 			return err
 		}
-		out := slices.Clone(rows)
+		var corrections []db.InboxRow
 		for _, event := range events {
 			key := [2]string{string(event.InboxID), event.Key}
 			alt, ok := alternatives[key]
@@ -57,13 +61,12 @@ func (s *Store) SaveExternalReviews(ctx context.Context, rows []db.InboxRow, eve
 				continue
 			}
 			duplicates = append(duplicates, key)
-			for i := range out {
-				if out[i].ID == alt.ID {
-					out[i] = alt
-				}
-			}
+			corrections = append(corrections, alt)
 		}
-		return db.WriteInboxItems(ctx, tx, out)
+		if len(corrections) == 0 {
+			return nil
+		}
+		return db.WriteInboxItems(ctx, tx, corrections)
 	})
 	return duplicates, err
 }

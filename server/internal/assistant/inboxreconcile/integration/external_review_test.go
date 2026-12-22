@@ -371,3 +371,16 @@ func TestExternalReviewFollowReclaimedAfterRestart(t *testing.T) {
 		})
 	}
 }
+
+func TestExternalReviewFailedOwnerTakeoverKeepsGrant(t *testing.T) {
+	it := externalReviewItem()
+	s, st := reviewService(t, it)
+	st.failPut = errors.New("offline")
+	if rec := slotPost(s, it.ID+"/suggestion", `{"action":"instruct","text":"Let me decide"}`); rec.Code == 200 {
+		t.Fatal("acknowledged an uncommitted owner instruction")
+	}
+	st.failPut = nil
+	if err := submitReview(t, s, "work", map[string]any{"item": it.ID, "processing_turn": inboxreconcile.ReviewTurn(it.ExternalReview), "recap": "Needs review"}); err != nil {
+		t.Fatalf("failed takeover lost the review: %v", err)
+	}
+}

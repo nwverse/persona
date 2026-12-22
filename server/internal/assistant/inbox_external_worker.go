@@ -133,12 +133,11 @@ func (h externalDispatch) Gate(ctx context.Context, work w.ExternalInboxWork, cf
 		}
 	}
 	defer b.mu.Unlock()
-	manual := work.ManualTask != ""
 	if it.VisibilityExcluded ||
 		!s.inboxVisibilityProviderAllowed(cfg, it.Source) || inboxVisibilityWithMembersExcludedLocked(b, it, cfg) {
 		return TierNoise, nil
 	}
-	if manual { // The owner explicitly asked to forward the selected snapshot.
+	if work.ManualTask != "" { // The owner explicitly asked to forward the selected snapshot.
 		return TierAction, nil
 	}
 	if !slices.Equal(it.ExternalPath, work.Path) || b.mutedBy(it) != nil {

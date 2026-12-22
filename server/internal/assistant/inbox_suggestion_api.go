@@ -397,19 +397,23 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 	}
 	if !enabled && !execute {
 		b.releaseInboxAgent(it, HandlingFailed, i18n.T(b.userLang(), "assistant-inbox_agent.disabled"), now, false)
+	}
+	guarded := !execute && (!enabled || w.review != nil)
+	if guarded {
 		b.settle(w)
 	}
+	tell := enabled && it.Agent != nil && len(it.Agent.Pending) > 0
 	last, externalAsked := it.Last, it.ExternalAsked
 	b.mu.Unlock()
 	if !execute || g.Kind == SuggestConclusion {
-		if !enabled && !execute {
+		if guarded {
 			if failed := s.saveWrites(ctx, []*inboxWrite{w}, "its suggestion response"); failed[it.ID] {
 				return InboxItem{}, errInboxNotPersisted
 			}
 		} else {
 			s.saveInbox(ctx, []*InboxItem{it})
 		}
-		if enabled && it.Agent != nil && len(it.Agent.Pending) > 0 {
+		if tell {
 			s.tellSoon(ctx, it)
 		}
 		if execute && g.Kind == SuggestConclusion {
