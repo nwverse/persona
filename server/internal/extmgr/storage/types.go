@@ -144,7 +144,7 @@ func (s *State) Validate() error {
 				return err
 			}
 			total += len(data) + len(id) + len(job.Dedup) + len(job.Lease) + len(job.Run)
-			jsonUpperBound += 6*(len(id)+len(job.Dedup)+len(job.State)+len(job.Lease)+len(job.Run)) + len(job.Data) + 224
+			jsonUpperBound += 6*(2*len(id)+len(job.Dedup)+len(job.State)+len(job.Lease)+len(job.Run)) + len(job.Data) + 224
 		}
 	}
 	if jobs > JobsMost {
@@ -174,7 +174,7 @@ func (s *State) Validate() error {
 			return ErrCorrupt
 		}
 		total += len(id) + len(receipt.Fingerprint) + len(receipt.Result)
-		jsonUpperBound += 6*(len(id)+len(receipt.Fingerprint)) + len(receipt.Result) + 64
+		jsonUpperBound += 6*(len(id)+len(receipt.Fingerprint)) + 6*len(receipt.Result) + 64
 	}
 	if total > DataMost {
 		return ErrQuota

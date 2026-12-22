@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -294,4 +295,102 @@ func TestCloneStateIsolationAndWriteAvoidsDoubleJSONCodec(t *testing.T) {
 	if cloneBytes >= uint64(len(docBytes)/4) {
 		t.Fatalf("cloneState allocated %d bytes for a %d-byte document; expected structural copy without JSON round-trip", cloneBytes, len(docBytes))
 	}
+}
+
+// TestValidateDocumentMostEnforcedUnderHTMLEscaping ensures State.Validate
+// accounts for both duplicate job ID serialization (map key + id field) and
+// 6x HTML escaping (<, >, &) in json.Marshal on Job.ID and Receipt.Result so
+// documents crossing DocumentMost are rejected with ErrQuota without mutating
+// the caller's snapshot.
+func TestValidateDocumentMostEnforcedUnderHTMLEscaping(t *testing.T) {
+	t.Run("JobIDDoubleCountAndEscaping", func(t *testing.T) {
+		// 128 jobs with 9 KiB of '<' in Job.ID:
+		//   raw total ≈ 128 * 9 KiB ≈ 1.15 MiB (well under DataMost = 8 MiB),
+		//   encoded JSON = 2 * 6 * 1.15 MiB ≈ 13.8 MiB (> DocumentMost = 12 MiB).
+		// Under the old 1x id upper bound (6 * 1.15 MiB ≈ 6.9 MiB < 12 MiB),
+		// Validate skipped json.Marshal and erroneously accepted the oversized doc.
+		state := NewState()
+		queue := make(map[string]*Job, JobsMost)
+		suffix := strings.Repeat("<", 9216)
+		for i := range JobsMost {
+			id := fmt.Sprintf("j%03d-%s", i, suffix)
+			queue[id] = &Job{ID: id, Dedup: fmt.Sprintf("d%03d", i), State: "pending"}
+		}
+		state.Queues["queue/escape"] = queue
+
+		raw, err := json.Marshal(&state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) <= DocumentMost {
+			t.Fatalf("fixture JSON size = %d, want > DocumentMost (%d)", len(raw), DocumentMost)
+		}
+		if err := state.Validate(); !errors.Is(err, ErrQuota) {
+			t.Fatalf("Validate() on HTML-escaped Job.ID doc (%d bytes) = %v, want ErrQuota", len(raw), err)
+		}
+	})
+
+	t.Run("ReceiptResultHTMLEscaping", func(t *testing.T) {
+		// 200 receipts each carrying a 12 KiB JSON string of '<':
+		//   raw total ≈ 2.4 MiB (well under DataMost = 8 MiB),
+		//   encoded JSON ≈ 6 * 2.4 MiB ≈ 14.4 MiB (> DocumentMost = 12 MiB).
+		// Under the old 1x receipt.Result upper bound (~2.4 MiB < 12 MiB),
+		// Validate skipped json.Marshal and erroneously accepted the oversized doc.
+		state := NewState()
+		now := time.Now()
+		payload := json.RawMessage(`"` + strings.Repeat("<", 12288) + `"`)
+		for range 200 {
+			state.Receipts[NewRequestID(now)] = Receipt{Fingerprint: "fp", Result: payload}
+		}
+
+		raw, err := json.Marshal(&state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(raw) <= DocumentMost {
+			t.Fatalf("fixture JSON size = %d, want > DocumentMost (%d)", len(raw), DocumentMost)
+		}
+		if err := state.Validate(); !errors.Is(err, ErrQuota) {
+			t.Fatalf("Validate() on HTML-escaped Receipt.Result doc (%d bytes) = %v, want ErrQuota", len(raw), err)
+		}
+
+		// Also verify a failing Execute mutation crossing DocumentMost leaves
+		// the original snapshot completely untouched.
+		base := NewState()
+		basePayload := json.RawMessage(`"` + strings.Repeat("<", 10240) + `"`)
+		for range 204 {
+			base.Receipts[NewRequestID(now)] = Receipt{Fingerprint: "fp", Result: basePayload}
+		}
+		for {
+			b, err := json.Marshal(&base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(b) <= DocumentMost-1024 {
+				break
+			}
+			for k := range base.Receipts {
+				delete(base.Receipts, k)
+				break
+			}
+		}
+		if err := base.Validate(); err != nil {
+			t.Fatalf("base snapshot unexpectedly invalid: %v", err)
+		}
+		beforeEntries := len(base.Entries)
+		beforeReceipts := len(base.Receipts)
+		scope := testScope()
+		ops := make([]Operation, 0, OperationsMost)
+		for i := range OperationsMost {
+			ops = append(ops, Operation{Kind: "put", Key: fmt.Sprintf("state/p%02d", i), Data: encoded(strings.Repeat("a", 4096))})
+		}
+		txParams, _ := json.Marshal(Transaction{RequestID: NewRequestID(now), Operations: ops})
+		if _, changed, err := Execute(&base, scope, "storage.transaction", txParams, now); !errors.Is(err, ErrQuota) || changed {
+			t.Fatalf("Execute crossing DocumentMost = (changed=%v, err=%v), want (false, ErrQuota)", changed, err)
+		}
+		if len(base.Entries) != beforeEntries || len(base.Receipts) != beforeReceipts {
+			t.Fatalf("failed DocumentMost mutation mutated caller snapshot: entries %d->%d receipts %d->%d",
+				beforeEntries, len(base.Entries), beforeReceipts, len(base.Receipts))
+		}
+	})
 }

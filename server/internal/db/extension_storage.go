@@ -202,12 +202,16 @@ func storageRollback(tx pgx.Tx) {
 	_ = tx.Rollback(ctx)
 }
 
-func storageOwner(ctx context.Context, tx pgx.Tx, scope extension.StorageScope) error {
+func storageOwner(ctx context.Context, tx pgx.Tx, scope extension.StorageScope, forUpdate bool) error {
 	var publicID string
 	var installed, updated time.Time
 	var enabled bool
 	var granted json.RawMessage
-	if err := tx.QueryRow(ctx, `SELECT COALESCE(NULLIF(public_id,''),id), installed_at, updated_at, enabled, granted FROM plugins WHERE id=$1 FOR SHARE`, scope.Plugin).Scan(&publicID, &installed, &updated, &enabled, &granted); err != nil {
+	lockClause := `FOR SHARE`
+	if forUpdate {
+		lockClause = `FOR UPDATE`
+	}
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(NULLIF(public_id,''),id), installed_at, updated_at, enabled, granted FROM plugins WHERE id=$1 `+lockClause, scope.Plugin).Scan(&publicID, &installed, &updated, &enabled, &granted); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return extension.ErrStorageScope
 		}
@@ -252,7 +256,10 @@ func (d *DB) ExtensionStorage(ctx context.Context, scope extension.StorageScope,
 	if _, err := tx.Exec(ctx, extensionLockTimeoutSQL); err != nil {
 		return nil, err
 	}
-	if err := storageOwner(ctx, tx, scope); err != nil {
+	// Start (initial space creation and run-epoch replacement) takes FOR UPDATE on
+	// plugins so concurrent initialization cannot collide on unique space creation
+	// or race against OpenManagedSecrets of an old run; steady-state calls take FOR SHARE.
+	if err := storageOwner(ctx, tx, scope, scope.Start); err != nil {
 		return nil, err
 	}
 	var id, previousRun string
@@ -317,7 +324,7 @@ func (d *DB) ExtensionStorageRead(ctx context.Context, scope extension.StorageSc
 	if _, err := tx.Exec(ctx, extensionLockTimeoutSQL); err != nil {
 		return nil, err
 	}
-	if err := storageOwner(ctx, tx, scope); err != nil {
+	if err := storageOwner(ctx, tx, scope, false); err != nil {
 		return nil, err
 	}
 	var previousRun string
@@ -359,7 +366,7 @@ func (d *DB) ExtensionStorageCheckScope(ctx context.Context, scope extension.Sto
 	if _, err := tx.Exec(ctx, extensionLockTimeoutSQL); err != nil {
 		return err
 	}
-	if err := storageOwner(ctx, tx, scope); err != nil {
+	if err := storageOwner(ctx, tx, scope, false); err != nil {
 		return err
 	}
 	var previousRun string
@@ -430,7 +437,10 @@ func (d *DB) RestoreExtensionStorage(ctx context.Context, scope extension.Storag
 		return err
 	}
 	defer storageRollback(tx)
-	if err = storageOwner(ctx, tx, scope); err != nil {
+	// Restore takes FOR UPDATE on plugins before storageBudget so it stays strictly
+	// ordered with ExtensionStorage/OpenManagedSecrets and fences concurrent secret
+	// writes before the pristine check and empty-space replacement.
+	if err = storageOwner(ctx, tx, scope, true); err != nil {
 		return err
 	}
 	if err = storageBudget(ctx, tx); err != nil {

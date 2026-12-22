@@ -23,7 +23,7 @@ func OpenManagedSecrets(ctx context.Context, tx pgx.Tx, scope extension.StorageS
 	if _, err := tx.Exec(ctx, extensionLockTimeoutSQL); err != nil {
 		return nil, err
 	}
-	if err := storageOwner(ctx, tx, scope); err != nil {
+	if err := storageOwner(ctx, tx, scope, false); err != nil {
 		return nil, err
 	}
 	store := ManagedSecrets{tx: tx, scope: scope}

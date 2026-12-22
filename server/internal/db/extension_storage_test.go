@@ -973,6 +973,9 @@ func TestExtensionStorageLockTimeoutReturns55P03AndReusesBackendPID(t *testing.T
 		_, err := d.ExtensionStorageRead(c, scope, fixtureStorageUpdate("read"))
 		return err
 	})
+	checkLockTimeout("ExtensionStorageCheckScope", func(c context.Context) error {
+		return d.ExtensionStorageCheckScope(c, scope)
+	})
 	checkLockTimeout("OpenManagedSecrets", func(c context.Context) error {
 		return d.Transaction(c, func(tx pgx.Tx) error {
 			_, err := OpenManagedSecrets(c, tx, scope)
@@ -982,5 +985,271 @@ func TestExtensionStorageLockTimeoutReturns55P03AndReusesBackendPID(t *testing.T
 
 	if err := btx.Rollback(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestRestoreExtensionStorageStrictlyFencesSecretsAndStorage proves that
+// RestoreExtensionStorage retains FOR UPDATE on plugins before storageBudget:
+//   - an active OpenManagedSecrets writer blocks RestoreExtensionStorage until
+//     commit, after which RestoreExtensionStorage sees the committed secret,
+//     rejects with ErrStorageScope, and never deletes the committed secret via
+//     ON DELETE CASCADE;
+//   - concurrent ExtensionStorage mutations and RestoreExtensionStorage serialize
+//     cleanly on the plugins lock with zero 40P01 deadlocks.
+func TestRestoreExtensionStorageStrictlyFencesSecretsAndStorage(t *testing.T) {
+	d := open(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Seed a retained space from an older installation of the same plugin.
+	oldRow, oldScope := storageAndSecretsFixture(t, d, "fixture-restore-fence")
+	cleanupStorageFixture(t, d, oldRow.ID)
+	if _, err := d.ExtensionStorage(ctx, oldScope, fixtureInitial(), fixtureStorageUpdate("retained-data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteExtensionRecordRetainingData(ctx, oldRow, true); err != nil {
+		t.Fatal(err)
+	}
+	var retainedID string
+	if err := d.pool.QueryRow(ctx, `SELECT id FROM extension_storage_spaces WHERE retained AND extension_key=$1`, oldRow.ID).Scan(&retainedID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reinstall cleanly with pristine initial storage state and secrets grant.
+	at := oldRow.InstalledAt.Add(time.Second)
+	storageGrant := &extension.StoragePermission{Patterns: []string{"state/*"}, Queues: true, Blobs: true}
+	secretsGrant := &extension.SecretsPermission{Keys: []string{"api_key"}}
+	newRow := extension.Record{
+		ID: oldRow.ID, Source: extension.SourceInstalled, Origin: oldRow.Origin, MarketKey: oldRow.MarketKey, Version: oldRow.Version,
+		Manifest: oldRow.Manifest, Granted: extension.Permissions{Storage: storageGrant, Secrets: secretsGrant},
+		Enabled: true, NewInstallation: true, InstalledAt: at, UpdatedAt: at,
+	}
+	if err := d.PrepareExtensionReinstall(ctx, &newRow); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutExtension(ctx, newRow); err != nil {
+		t.Fatal(err)
+	}
+	scope := extension.StorageScope{
+		Plugin: newRow.StorageKey(), PublicID: newRow.ID, InstalledAt: at, UpdatedAt: at, Run: "new-run",
+		Granted: storageGrant, Secrets: secretsGrant, Start: true,
+	}
+	// Create pristine space matching fixtureInitial().
+	if _, err := d.ExtensionStorage(ctx, scope, fixtureInitial(), func(data json.RawMessage, _ string) (json.RawMessage, any, bool, error) {
+		return data, nil, false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scope.Start = false
+
+	// Phase 1: Hold OpenManagedSecrets (FOR SHARE on plugins), start RestoreExtensionStorage
+	// (FOR UPDATE on plugins), write a secret and commit; restore must wait for the secret
+	// tx, fail with ErrStorageScope (not pristine), and preserve the committed secret.
+	secretEntered := make(chan struct{})
+	secretProceed := make(chan struct{})
+	var wg sync.WaitGroup
+	secretErr := make(chan error, 1)
+	wg.Go(func() {
+		secretErr <- d.Transaction(ctx, func(tx pgx.Tx) error {
+			store, err := OpenManagedSecrets(ctx, tx, scope)
+			if err != nil {
+				return err
+			}
+			close(secretEntered)
+			select {
+			case <-secretProceed:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			_, err = store.Put(ctx, "api_key", "sealed-secret-value", false)
+			return err
+		})
+	})
+	<-secretEntered
+
+	ownerScope := scope
+	ownerScope.Owner = true
+	restoreErr := make(chan error, 1)
+	wg.Go(func() {
+		restoreErr <- d.RestoreExtensionStorage(ctx, ownerScope, retainedID, "req-restore-1", "fp-restore-1", fixtureInitial(), fixtureStorageUpdate("read"))
+	})
+
+	waitCheck := time.NewTimer(150 * time.Millisecond)
+	select {
+	case err := <-restoreErr:
+		waitCheck.Stop()
+		close(secretProceed)
+		wg.Wait()
+		t.Fatalf("RestoreExtensionStorage bypassed active OpenManagedSecrets FOR SHARE lock (err=%v)", err)
+	case <-waitCheck.C:
+	}
+
+	close(secretProceed)
+	wg.Wait()
+	if err := <-secretErr; err != nil {
+		t.Fatalf("secret Put failed: %v", err)
+	}
+	if err := <-restoreErr; !errors.Is(err, extension.ErrStorageScope) {
+		t.Fatalf("RestoreExtensionStorage after committed secret = %v, want ErrStorageScope", err)
+	}
+	// Verify the committed secret was NOT silently deleted by ON DELETE CASCADE.
+	var sealed string
+	if err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		store, err := OpenManagedSecrets(ctx, tx, scope)
+		if err != nil {
+			return err
+		}
+		var err2 error
+		sealed, _, err2 = store.Get(ctx, "api_key")
+		return err2
+	}); err != nil || sealed != "sealed-secret-value" {
+		t.Fatalf("committed secret lost after concurrent RestoreExtensionStorage: sealed=%q err=%v", sealed, err)
+	}
+
+	// Phase 2: Stress concurrent ExtensionStorage writes vs RestoreExtensionStorage
+	// to verify lock ordering (plugins FOR UPDATE before storageBudget) causes zero 40P01 deadlocks.
+	var stressWG sync.WaitGroup
+	var deadlockErr atomic.Value
+	for i := range 6 {
+		stressWG.Go(func() {
+			for j := range 5 {
+				var err error
+				if i%2 == 0 {
+					_, err = d.ExtensionStorage(ctx, scope, fixtureInitial(), fixtureStorageUpdate(fmt.Sprintf("v-%d-%d", i, j)))
+				} else {
+					err = d.RestoreExtensionStorage(ctx, ownerScope, retainedID, fmt.Sprintf("req-%d-%d", i, j), "fp", fixtureInitial(), fixtureStorageUpdate("read"))
+				}
+				var pgErr *pgconn.PgError
+				if errors.As(err, &pgErr) && pgErr.Code == "40P01" {
+					deadlockErr.Store(err)
+				}
+			}
+		})
+	}
+	stressWG.Wait()
+	if err := deadlockErr.Load(); err != nil {
+		t.Fatalf("AB-BA deadlock detected between RestoreExtensionStorage and ExtensionStorage: %v", err)
+	}
+}
+
+// TestExtensionStorageConcurrentStartSerializesWithoutUniqueViolation verifies
+// that concurrent ExtensionStorage(scope.Start=true) calls on a freshly installed
+// plugin with no space row yet serialize via FOR UPDATE on plugins and never hit
+// Postgres unique constraint violation (23505), and that a run replacement fences
+// concurrent OpenManagedSecrets callers from the retired run.
+func TestExtensionStorageConcurrentStartSerializesWithoutUniqueViolation(t *testing.T) {
+	d := open(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	storageGrant := &extension.StoragePermission{Patterns: []string{"state/*"}, Queues: true, Blobs: true}
+	secretsGrant := &extension.SecretsPermission{Keys: []string{"api_key"}}
+	row := extension.Record{
+		ID: "fixture-concurrent-start", Source: extension.SourceInstalled, Origin: "market:example/fixture-concurrent-start",
+		MarketKey: "fixture-key", Version: "1.0.0", Manifest: json.RawMessage(`{"id":"fixture-concurrent-start"}`),
+		Granted: extension.Permissions{Storage: storageGrant, Secrets: secretsGrant},
+		Enabled: true, NewInstallation: true, InstalledAt: at, UpdatedAt: at,
+	}
+	cleanupStorageFixture(t, d, row.ID)
+	if err := d.PrepareExtensionReinstall(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutExtension(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := range 8 {
+		wg.Go(func() {
+			<-startGate
+			scope := extension.StorageScope{
+				Plugin: row.StorageKey(), PublicID: row.ID, InstalledAt: at, UpdatedAt: at,
+				Run: fmt.Sprintf("start-run-%d", i), Granted: storageGrant, Secrets: secretsGrant, Start: true,
+			}
+			_, err := d.ExtensionStorage(ctx, scope, fixtureInitial(), func(data json.RawMessage, _ string) (json.RawMessage, any, bool, error) {
+				return data, nil, false, nil
+			})
+			if err != nil {
+				errs <- err
+			}
+		})
+	}
+	close(startGate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent ExtensionStorage(Start=true) failed: %v", err)
+	}
+
+	// Verify run replacement (Start=true) strictly fences an active OpenManagedSecrets
+	// transaction on the old run via FOR UPDATE on plugins.
+	var activeRun string
+	if err := d.pool.QueryRow(ctx, `SELECT runtime FROM extension_storage_spaces WHERE plugin=$1 AND NOT retained`, row.StorageKey()).Scan(&activeRun); err != nil {
+		t.Fatal(err)
+	}
+	oldScope := extension.StorageScope{
+		Plugin: row.StorageKey(), PublicID: row.ID, InstalledAt: at, UpdatedAt: at,
+		Run: activeRun, Granted: storageGrant, Secrets: secretsGrant,
+	}
+	newScope := oldScope
+	newScope.Run = "replacement-run"
+	newScope.Start = true
+
+	secretEntered := make(chan struct{})
+	secretRelease := make(chan struct{})
+	secretErr := make(chan error, 1)
+	wg.Go(func() {
+		secretErr <- d.Transaction(ctx, func(tx pgx.Tx) error {
+			store, err := OpenManagedSecrets(ctx, tx, oldScope)
+			if err != nil {
+				return err
+			}
+			close(secretEntered)
+			select {
+			case <-secretRelease:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			_, err = store.Put(ctx, "api_key", "from-old-run", false)
+			return err
+		})
+	})
+	<-secretEntered
+
+	replaceDone := make(chan error, 1)
+	wg.Go(func() {
+		_, err := d.ExtensionStorage(ctx, newScope, fixtureInitial(), func(data json.RawMessage, _ string) (json.RawMessage, any, bool, error) {
+			return data, nil, false, nil
+		})
+		replaceDone <- err
+	})
+
+	waitCheck := time.NewTimer(150 * time.Millisecond)
+	select {
+	case err := <-replaceDone:
+		waitCheck.Stop()
+		close(secretRelease)
+		wg.Wait()
+		t.Fatalf("Start=true run replacement bypassed active OpenManagedSecrets FOR SHARE lock (err=%v)", err)
+	case <-waitCheck.C:
+	}
+
+	close(secretRelease)
+	wg.Wait()
+	if err := <-secretErr; err != nil {
+		t.Fatalf("old-run secret Put before switch failed: %v", err)
+	}
+	if err := <-replaceDone; err != nil {
+		t.Fatalf("run replacement failed: %v", err)
+	}
+	// After replacement commits, oldScope is fenced out of OpenManagedSecrets.
+	if err := d.Transaction(ctx, func(tx pgx.Tx) error {
+		_, err := OpenManagedSecrets(ctx, tx, oldScope)
+		return err
+	}); !errors.Is(err, extension.ErrStorageScope) {
+		t.Fatalf("retired run OpenManagedSecrets = %v, want ErrStorageScope", err)
 	}
 }
