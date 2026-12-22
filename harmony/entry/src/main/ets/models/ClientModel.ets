@@ -3763,6 +3763,10 @@ export class ClientModel {
   }
 
   async reconcileForwards(checked: Set<string> = new Set<string>()): Promise<void> {
+    await this.reconcileForwardReceipts(checked, []);
+  }
+
+  private async reconcileForwardReceipts(checked: Set<string>, admitted: MutationRecord[]): Promise<void> {
     const generation = this.connectionGeneration(), scope = this.scope(), repo = this.repo();
     const current = (): boolean => this.owns(generation, scope) && this.repository === repo;
     await ForwardTransferCleanup.resume(this.local, scope, async (receipt: ForwardTransferCleanup, target: string, id: string): Promise<void> => {
@@ -3771,14 +3775,28 @@ export class ClientModel {
       if (parts[0] !== scope || parts[1] !== 'session') return;
       const row = new ResourceRow(parts[3], '', parts[1]);
       row.machine = parts[2]; row.group = this.profile.id; row.manager = this.profile.manager;
-      const journal = repo.mutations, record = journal?.record(id);
+      const journal = repo.mutations, staged = receipt.staged();
+      // Only a loaded journal can prove a staged send never reached admission. A crash
+      // after admission can leave the phase behind even though dispatch was possible.
+      if (journal && staged) await journal.load();
+      if (!current() || !receipt.valid()) return;
+      // finish() can prune its own terminal row. Retain the admitted object through this pass.
+      const record = journal?.record(id) || admitted.find((op: MutationRecord): boolean => op.id === id);
+      if (journal && staged) {
+        if (!record) {
+          if (this.canForwardTo(row, true, true, 'recovery')) await this.recoverForward(row, receipt, current);
+          return;
+        }
+        await receipt.submitted(record.id);
+        if (!current() || !receipt.valid()) return;
+      }
       let state = record?.state;
       if (state !== 'done' && state !== 'failed' && !checked.has(id) && this.features.includes('client_ops')) {
         try { state = Wire.text(await repo.call('/api/v1/ops/' + segment(id)), 'state'); }
         catch (_) { return; } // A missing receipt does not prove failure.
         if (journal && record && (state === 'done' || state === 'failed')) {
           await journal.finish(record, state, (): boolean => current() && receipt.valid() && journal.blocked().includes(record));
-          if (!current() || journal.record(id) !== record) return;
+          if (!current() || (journal.record(id) && journal.record(id) !== record)) return;
           this.unresolvedWrites = journal.blocked();
           state = record.state;
         }
@@ -4692,11 +4710,11 @@ export class ClientModel {
         if (!current()) return;
         this.unresolvedWrites = repo.mutations?.blocked() || [];
         await this.restoreOutbox(generation, scope);
-        await this.loadOfflineQueueForCurrentChat(generation, scope, this.target());
+        if (current()) await this.loadOfflineQueueForCurrentChat(generation, scope, this.target());
       }
       return;
     }
-    const records = (repo.mutations?.blocked() || []).slice();
+    const admitted = (repo.mutations?.blocked() || []).slice(), records = admitted.slice();
     for (const entry of await new ChatDraftStore(this.local).list(scope)) if (['pending', 'unknown'].includes(entry.state) && !records.some((record: MutationRecord): boolean => record.id === entry.id) && !this.activeMessages.has(entry.id)) { const record = new MutationRecord(); record.id = entry.id; record.state = entry.state; records.push(record); }
     for (const record of records) {
       if (!current()) return;
@@ -4725,10 +4743,10 @@ export class ClientModel {
         /* A missing receipt never proves that a write did not execute. */
       }
     }
-    if (current()) await this.reconcileForwards(new Set<string>(records.map((record: MutationRecord): string => record.id)));
+    if (current()) await this.reconcileForwardReceipts(new Set<string>(records.map((record: MutationRecord): string => record.id)), admitted);
     if (current()) { this.unresolvedWrites = repo.mutations?.blocked() || [];
       await this.restoreOutbox(generation, scope);
-      await this.loadOfflineQueueForCurrentChat(generation, scope, this.target()); }
+      if (current()) await this.loadOfflineQueueForCurrentChat(generation, scope, this.target()); }
   }
   async acknowledgeWrite(id: string): Promise<void> {
     const repo = this.repo(), generation = this.generation, scope = this.scope();
@@ -4739,7 +4757,7 @@ export class ClientModel {
         const state = Wire.text(result, 'state'), record = repo.mutations?.blocked().find((item: MutationRecord): boolean => item.id === id);
         if (state !== 'unknown') {
           if (record && ['done', 'failed', 'pending'].includes(state)) await repo.mutations?.finish(record, state);
-          if (current() && (state === 'done' || state === 'failed')) await this.reconcileForwards();
+          if (current() && (state === 'done' || state === 'failed')) await this.reconcileForwardReceipts(new Set<string>(), record ? [record] : []);
           if (!current()) return;
           const entry = (await new ChatDraftStore(this.local).list(scope)).find((item: ChatOutboxEntry): boolean => item.id === id);
           if (entry && state === 'done') await this.completeLocalDelivery(entry, scope, repo, generation);

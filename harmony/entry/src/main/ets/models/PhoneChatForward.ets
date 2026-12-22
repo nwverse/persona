@@ -1,6 +1,7 @@
 import type { TranscriptItem } from '../core/Domain';
 import { util } from '@kit.ArkTS';
 import type { ClientModel } from './ClientModel';
+import type { ForwardTransferCleanup } from './ForwardTransferCleanup';
 import { ChatMessage, ResourceRow, Wire } from './Wire';
 import { DraftForwardImage } from './ChatDraftStore';
 import { ChatAttachments } from './ChatAttachments';
@@ -343,7 +344,7 @@ export class PhoneChatForward {
   // An accepted launch may outlive its form. Deliver to that row without selecting
   // it, reading another form's forward tray or replacing the current chat draft.
   private async deliverDetached(owner: ClientModel, row: ResourceRow, ready: CompletedForward, note: string,
-    valid: () => boolean): Promise<void> {
+    receipt: ForwardTransferCleanup, valid: () => boolean): Promise<void> {
     if (!valid()) throw new Error('request_updated');
     const text = note.trim() ? note : tr(ready.refs.length > 1 ? 'chat_forward_several_note' : 'chat_forward_single_note');
     const images = ready.images.map((image: DraftForwardImage): Object => Wire.payload(['mime', 'data'], [image.mime, image.data]));
@@ -351,7 +352,18 @@ export class PhoneChatForward {
     try {
       prompt = withSourceContext(text, JSON.stringify(Wire.payload(['contexts'], [ready.refs])), owner.features);
     } catch (_) { throw new Error('failed'); }
-    await owner.repo().send(row, prompt, ready.transfer, '', images, valid, owner.imageLimits(row).requestBytes);
+    const repo = owner.repo();
+    let submission: Promise<void> = Promise.resolve();
+    // HubRepository calls this synchronous gate after durable journal admission and before dispatch.
+    // If the phase write is interrupted, the matching journal entry still fences recovery.
+    const admit = (): boolean => {
+      if (!valid()) return false;
+      const record = repo.mutations?.record(ready.transfer);
+      if (record) submission = receipt.submitted(record.id).catch((): void => {});
+      return true;
+    };
+    try { await repo.send(row, prompt, ready.transfer, '', images, admit, owner.imageLimits(row).requestBytes); }
+    finally { await submission; }
   }
 
   /** An accepted launch owns its first message even after the user leaves the form. */
@@ -376,7 +388,7 @@ export class PhoneChatForward {
     const receipt = await owner.quarantineForward(row, ready.refs, ready.images, ready.transfer, note, ownsConnection);
     release();
     try {
-      await this.deliverDetached(owner, row, ready, note, (): boolean => valid() && receipt.valid());
+      await this.deliverDetached(owner, row, ready, note, receipt, (): boolean => valid() && receipt.valid());
     } catch (error) {
       const failure = Wire.record(error as Object);
       // pending_action is the journal's local admission veto, not a receipt for this transfer.

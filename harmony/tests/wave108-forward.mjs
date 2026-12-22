@@ -7,6 +7,7 @@ import { stripTypeScriptTypes } from 'node:module';
 import { scopeKey, sessionCapabilities } from '../entry/src/main/ets/core/Domain.ts';
 
 const { MutationStore } = await import('../entry/src/main/ets/models/MutationStore.ets');
+const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 
 // Isolate the receipt registry per fixture so restart tests exercise cold durable reads.
@@ -24,13 +25,13 @@ const client = read('ClientModel');
 function method(name) {
   return client.match(new RegExp(`^  (?:private )?${name}\\([^]*?^  }`, 'm'))[0];
 }
-function fixture() {
-  const timers = [], data = new Map();
+function fixture(data = new Map()) {
+  const timers = [];
   const services = { Wire, ChatDraft, ChatDraftStore, draftForwardRows, setTimeout: fn => timers.push(fn) };
   const { ForwardTransferCleanup } = compile(read('ForwardTransferCleanup'), 'ForwardTransferCleanup', services);
   const { Owner } = compile(`class Owner {${['forwardDirectory', 'composerSession', 'capabilities', 'canForwardTo',
     'async receiveForward', 'suppressForward', 'async quarantineForward', 'async recoverForward', 'async reconcileForwards',
-    'draftContexts', 'async select'].map(method).join('\n')}}`, 'Owner', { ...services, ForwardTransferCleanup, scopeKey, sessionCapabilities, ResourceRow, segment: encodeURIComponent });
+    'async reconcileForwardReceipts', 'async reconcileWrites', 'draftContexts', 'async select'].map(method).join('\n')}}`, 'Owner', { ...services, ForwardTransferCleanup, scopeKey, sessionCapabilities, ResourceRow, segment: encodeURIComponent });
   const local = {
     epoch: 1, revision() { return this.epoch; }, accepts(key, epoch) { return this.epoch === epoch; },
     async get(k) { return data.get(k) || ''; }, async put(k, v) { data.set(k, v); }, async keys(prefix) { return [...data.keys()].filter(k => k.startsWith(prefix)); },
@@ -271,12 +272,18 @@ test('108 forward: visibility loss quarantines before send; pending and unknown 
 });
 
 test('108 forward: failed first receipt write rejects, survives process loss and settles from the original journal', async () => {
-  const { owner, row, ready, run, store, target, local, data, timers, services } = fixture();
+  const { owner, row, ready, run, store, target, local, data, timers } = fixture();
   const put = local.put.bind(local), receive = owner.receiveForward.bind(owner);
   let visible = true, sent = 0;
   owner.selected = row;
   owner.receiveForward = async (...args) => { const ack = await receive(...args); visible = false; return ack; };
-  owner.repository = { async send() { ++sent; } };
+  owner.repository = new HubRepository({ hubId: owner.profile.id, managerId: owner.profile.manager }, local,
+    () => {}, owner.profile.manager, { async request(path, method, payload, operationId) {
+      ++sent;
+      assert.equal(operationId, ready.transfer);
+      assert.equal(owner.repository.mutations.record(operationId).state, 'pending');
+      return '{}';
+    } });
   local.put = async (k, v) => { if (k.includes(':delivered:')) throw Error('receipt unavailable'); await put(k, v); };
   await assert.rejects(run(() => visible), /receipt unavailable/);
   assert.equal(sent, 1); assert.equal(timers.length, 1);
@@ -284,16 +291,129 @@ test('108 forward: failed first receipt write rejects, survives process loss and
   assert.equal((await store.read(target)).context, '');
   const marker = 'draftmedia:' + target + ':delivered:' + ready.transfer;
   assert.equal(JSON.parse(data.get(marker)).pending, true);
-  timers.length = 0;
-  local.put = put;
-  const cold = compile(read('ForwardTransferCleanup'), 'ForwardTransferCleanup', services).ForwardTransferCleanup;
-  const restart = compile(`class Owner {${method('async reconcileForwards')}}`, 'Owner', {
-    ...services, ForwardTransferCleanup: cold, ResourceRow, segment: encodeURIComponent
-  }).Owner;
-  owner.repository.mutations = { record(id) { assert.equal(id, ready.transfer); return { state: 'done' }; } };
-  await restart.prototype.reconcileForwards.call(owner);
+  assert.equal(JSON.parse(data.get(marker)).phase, 'submitted');
+  assert.equal(JSON.parse(data.get(marker)).operationId, ready.transfer);
+  const cold = fixture(data);
+  cold.owner.repository = { mutations: new MutationStore(cold.local, cold.owner.scope()) };
+  await cold.owner.repository.mutations.load();
+  await cold.owner.reconcileForwards();
   assert.ok(![...data.keys()].some(k => k.startsWith('draftmedia:')));
   assert.equal(sent, 1);
+});
+
+test('108 forward: failing the quarantine CAS cannot publish detached refs or orphan photo chunks', async () => {
+  const { owner, ready, run, local, data, store, target, forward } = fixture();
+  const prior = { text: 'keep', context: JSON.stringify({ kind: 'quote', text: 'original' }), revision: 'edit' };
+  await store.save(target, prior);
+  const update = local.updateRecords.bind(local), marker = 'draftmedia:' + target + ':delivered:' + ready.transfer;
+  local.updateRecords = async (key, epoch, values, ...rest) => {
+    if (!values.has(marker)) return update(key, epoch, values, ...rest);
+    assert.deepEqual(JSON.parse(data.get('draft:' + target)), prior);
+    assert.equal(JSON.parse(values.get(marker)).note, 'my note');
+    assert.equal([...values.keys()].filter(k => k.includes(ready.images[0].id)).length, 2);
+    throw Error('request_updated');
+  };
+  owner.repository = { async send() { assert.fail('must not dispatch'); } };
+  await assert.rejects(run(), /request_updated/);
+  assert.equal(forward.newDraft, ready);
+  assert.deepEqual([...data], [['draft:' + target, JSON.stringify(prior)]]);
+});
+
+test('108 forward: restart on either side of admission restores only the never-journaled selection', async () => {
+  for (const admitted of [false, true]) {
+    const { owner, row, local, data, store, target, ready } = fixture();
+    const marker = 'draftmedia:' + target + ':delivered:' + ready.transfer;
+    await store.save(target, { text: 'keep', context: '', revision: 'old' });
+    await owner.quarantineForward(row, ready.refs, ready.images, ready.transfer, 'note', () => true);
+    assert.equal(JSON.parse(data.get(marker)).phase, 'staged');
+    assert.equal((await store.read(target)).context, '');
+    if (admitted) await new MutationStore(local, owner.scope()).begin('/api/v1/sessions/desktop/created/messages', 'POST', '', ready.transfer);
+    const cold = fixture(data), mutations = new MutationStore(cold.local, owner.scope());
+    cold.owner.repository = { mutations };
+    cold.owner.features = [];
+    await cold.owner.reconcileForwards();
+    if (admitted) {
+      assert.equal(JSON.parse(data.get(marker)).phase, 'submitted');
+      assert.equal(JSON.parse(data.get(marker)).operationId, ready.transfer);
+      assert.equal((await store.read(target)).context, '');
+      await mutations.finish(mutations.record(ready.transfer), 'failed');
+    }
+    await cold.owner.reconcileForwards();
+    assert.ok(!data.has(marker));
+    const saved = await store.read(target);
+    assert.equal(saved.text, 'keep\n\nnote');
+    assert.equal(draftForwardRows(saved.context).length, 1);
+    assert.equal((await store.forwardedImages(target, saved.context, 4, () => true))[0].data, ready.images[0].data);
+  }
+});
+
+test('108 forward: settling an interrupted admission cannot expose a delivered transfer when the journal prunes it', async () => {
+  const { owner, row, ready, local, target, store, data } = fixture();
+  const mutations = new MutationStore(local, owner.scope());
+  await owner.quarantineForward(row, ready.refs, ready.images, ready.transfer, 'note', () => true);
+  await mutations.begin('/api/v1/sessions/desktop/created/messages', 'POST', '', ready.transfer);
+  for (let i = 0; i < 100; i++) await mutations.finish(await mutations.begin('/other', 'POST', '', `other-${i}`), 'done');
+  const cold = fixture(data), journal = new MutationStore(cold.local, owner.scope());
+  await journal.load();
+  const paths = [];
+  cold.owner.repository = { mutations: journal, async call(path) { paths.push(path); return { state: 'done' }; } };
+  await cold.owner.reconcileWrites();
+  assert.deepEqual(paths, ['/api/v1/ops/' + ready.transfer]);
+  assert.equal(journal.record(ready.transfer), undefined);
+  assert.equal((await store.read(target)).context, '');
+  assert.equal((await store.read(target)).text, '');
+  assert.deepEqual(await local.keys('draftmedia:'), []);
+});
+
+test('108 forward: missing journal and receipt cannot release submitted or legacy transfers', async () => {
+  for (const legacy of [false, true]) {
+    const { owner, row, ready, target, local, data, store } = fixture();
+    const marker = 'draftmedia:' + target + ':delivered:' + ready.transfer;
+    const receipt = await owner.quarantineForward(row, ready.refs, ready.images, ready.transfer, 'note', () => true);
+    if (legacy) {
+      const saved = JSON.parse(data.get(marker)); delete saved.phase; data.set(marker, JSON.stringify(saved));
+    } else await receipt.submitted(ready.transfer);
+    receipt.release();
+    const mutations = new MutationStore(local, owner.scope());
+    await mutations.load();
+    owner.repository = { mutations, async call() { throw Error('missing'); } };
+    await owner.reconcileForwards();
+    assert.ok(data.has(marker));
+    assert.equal((await store.read(target)).context, '');
+  }
+});
+
+test('108 forward: a conflicting receipt defers only itself, not later drafts, outbox or offline queue', async () => {
+  for (const ops of [false, true]) {
+    const { owner, row, ready, local, data, target, store } = fixture();
+    const mutations = new MutationStore(local, owner.scope()), calls = [];
+    owner.repository = { mutations };
+    owner.features = ops ? ['client_ops'] : [];
+    owner.restoreOutbox = async () => calls.push('outbox');
+    owner.loadOfflineQueueForCurrentChat = async () => calls.push('offline');
+    for (const note of ['first', 'second']) {
+      const id = note === 'first' ? ready.transfer : randomUUID();
+      const receipt = await owner.quarantineForward(row, [{ kind: 'forward', msg: note }], [], id, note, () => true);
+      const op = await mutations.begin('/api/v1/sessions/desktop/created/messages', 'POST', '', id);
+      await receipt.submitted(op.id);
+      await mutations.finish(op, 'failed');
+      receipt.release();
+    }
+    const marker = 'draftmedia:' + target + ':delivered:' + ready.transfer, original = data.get(marker);
+    const update = local.updateRecords.bind(local);
+    local.updateRecords = async (...args) => {
+      if (args[3].includes(marker)) throw Error(ops ? 'request_updated' : 'scope_retired');
+      return update(...args);
+    };
+    await owner.reconcileWrites();
+    assert.deepEqual(calls, ['outbox', 'offline']);
+    assert.equal(data.get(marker), original);
+    assert.equal((await store.read(target)).text, 'second');
+    local.updateRecords = update;
+    await owner.reconcileForwards();
+    assert.equal((await store.read(target)).text, 'second\n\nfirst');
+    assert.ok(!data.has(marker));
+  }
 });
 
 test('108 forward: quarantine commit failure vetoes dispatch even after visible staging', async () => {

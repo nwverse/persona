@@ -53,25 +53,47 @@ export class ForwardTransferCleanup {
     ForwardTransferCleanup.revision++;
   }
 
-  /** Move just this selection into a non-sendable record. Reuse the draft store's bounded photo chunks. */
+  // Use ChatDraftStore's chunk format, but never append a detached selection to a sendable draft.
+  private stageMedia(refs: Record<string, Object>[], images: DraftForwardImage[], values: Map<string, string>): Record<string, Object>[] {
+    if (!refs.length || refs.length > 30 || images.length > 4) throw new Error('request_updated');
+    const chunkSize = 128 * 1024;
+    const moved = refs.map((ref: Record<string, Object>): Record<string, Object> => Wire.parse(JSON.stringify(ref)));
+    for (const ref of moved) ref['local_transfer'] = this.transfer;
+    for (const file of images) {
+      const ref = moved.find((row: Record<string, Object>): boolean => Wire.text(row, 'msg') === file.item);
+      if (!ref || !file.data || !/^[0-9a-f-]{36}$/i.test(file.id) || !['image/jpeg', 'image/png'].includes(file.mime) ||
+        file.data.length > 4 * 1024 * 1024) throw new Error('chat_attachment_request_too_large');
+      const chunks = Math.ceil(file.data.length / chunkSize);
+      for (let i = 0; i < chunks; i++) {
+        values.set('draftmedia:' + this.target + ':' + file.id + ':' + i, file.data.slice(i * chunkSize, (i + 1) * chunkSize));
+      }
+      const photos = Wire.rows(ref, 'local_images');
+      photos.push(Wire.payload(['id', 'mime', 'chunks'], [file.id, file.mime, chunks]));
+      ref['local_images'] = photos;
+    }
+    return moved;
+  }
+
   async stage(refs: Record<string, Object>[], images: DraftForwardImage[], note: string, current: () => boolean): Promise<void> {
     this.acquire();
     try {
       if (await this.local.get(this.key)) throw new Error('pending_action');
-      const store = new ChatDraftStore(this.local);
-      const draft = await store.appendForwards(this.target, refs, images, this.transfer, current);
-      const original = JSON.stringify(draft), key = 'draft:' + this.target;
-      const rows = Wire.rows(Wire.parse(draft.context), 'contexts');
-      const moved = rows.filter((row: Record<string, Object>): boolean => Wire.text(row, 'local_transfer') === this.transfer);
-      if (!moved.length) throw new Error('request_updated');
+      const key = 'draft:' + this.target, original = await this.local.get(key), draft = Wire.parse(original);
+      const doc = Wire.parse(Wire.text(draft, 'context')), rows = Wire.rows(doc, 'contexts');
+      if (!rows.length && Wire.text(doc, 'kind')) rows.push(doc);
       const kept = rows.filter((row: Record<string, Object>): boolean => Wire.text(row, 'local_transfer') !== this.transfer);
-      draft.context = kept.length ? JSON.stringify(Wire.payload(['contexts'], [kept])) : '';
-      if (draft.revision === this.transfer) draft.revision = draft.context || draft.text ? this.transfer + ':settled' : '';
-      this.quarantine = JSON.stringify(Wire.payload(['pending', 'note', 'contexts'], [true, note, moved]));
-      this.media = this.handles(this.quarantine);
       const expected = new Map<string, string>(), values = new Map<string, string>();
       expected.set(key, original); expected.set(this.key, '');
-      values.set(key, JSON.stringify(draft)); values.set(this.key, this.quarantine);
+      if (kept.length !== rows.length) {
+        const context = kept.length ? JSON.stringify(Wire.payload(['contexts'], [kept])) : '';
+        draft['context'] = context;
+        if (Wire.text(draft, 'revision') === this.transfer) draft['revision'] = context || Wire.text(draft, 'text') ? this.transfer + ':settled' : '';
+        values.set(key, JSON.stringify(draft));
+      }
+      const moved = this.stageMedia(refs, images, values);
+      this.quarantine = JSON.stringify(Wire.payload(['pending', 'phase', 'note', 'contexts'], [true, 'staged', note, moved]));
+      this.media = this.handles(this.quarantine);
+      values.set(this.key, this.quarantine);
       await this.local.updateRecords(this.key, this.epoch, values, [], current, expected);
     } catch (error) {
       this.release();
@@ -79,7 +101,19 @@ export class ForwardTransferCleanup {
     }
   }
 
-  /** Only a definitive rejection can atomically release the note and refs into the latest draft. */
+  // Phase-less markers predate the admission fence and may already have been sent.
+  staged(): boolean { return Wire.text(Wire.parse(this.quarantine), 'phase') === 'staged'; }
+
+  async submitted(operationId: string): Promise<void> {
+    const saved = Wire.parse(this.quarantine);
+    saved['phase'] = 'submitted'; saved['operationId'] = operationId;
+    const next = JSON.stringify(saved), expected = new Map<string, string>(), values = new Map<string, string>();
+    expected.set(this.key, this.quarantine); values.set(this.key, next);
+    await this.local.updateRecords(this.key, this.epoch, values, [], (): boolean => this.valid(), expected);
+    this.quarantine = next;
+  }
+
+  /** Release an unsent or definitively rejected transfer into the latest draft. */
   async reject(current: () => boolean): Promise<ChatDraft> {
     const key = 'draft:' + this.target, raw = await this.local.get(key);
     const data = Wire.parse(raw), draft = new ChatDraft();
@@ -143,8 +177,13 @@ export class ForwardTransferCleanup {
       } else if (settle) {
         receipt.quarantine = media;
         receipt.acquire();
-        try { await settle(receipt, target, transfer); }
-        finally { if (!receipt.repairing) receipt.release(); }
+        try { await settle(receipt, target, Wire.text(Wire.parse(media), 'operationId', transfer)); }
+        catch (error) {
+          // LocalStore rejects stale snapshots and live draft edits separately. Leave this
+          // marker for the next reconciliation without blocking other receipts or outboxes.
+          const reason = (error as Error).message;
+          if (reason !== 'request_updated' && reason !== 'scope_retired') throw error as Error;
+        } finally { if (!receipt.repairing) receipt.release(); }
       }
     }
   }
