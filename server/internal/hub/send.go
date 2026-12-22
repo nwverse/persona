@@ -543,7 +543,10 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 		if apply && !asked {
 			return
 		}
+		sent := false // none to its node (a retry its receipt answers, or one none could be claimed for): this one made none
+		defer func() { _ = sent || end(false, "", nil) }()
 		deliver = func(ctx context.Context, m *Machine, p map[string]any) (int, []byte, string) {
+			sent = true
 			status, body, outcome := h.deliverOnce(ctx, m, p)
 			if state, _, _ := clientop.ConvergeSendResult(status, body); state == proto.MessageSendFailed { // nothing typed: none made
 				end(false, "", nil)

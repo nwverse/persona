@@ -481,7 +481,7 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	// names it.
 	fork := func(start assistantwire.StartKey, forks bool) bool {
 		return s.OwnerForks(assistantwire.AgentForksParams{SessionRef: assistantwire.SessionRef{MachineID: "mac", SessionID: "owner-agent"},
-			Start: start}, forks)
+			Start: start}, forks, func(string, string) (proto.Session, bool) { return proto.Session{}, false })
 	}
 	if !fork("", true) || fork("refused", false) {
 		t.Error("agents.forks was not answered as asked")
@@ -504,6 +504,33 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	if err := visitor("after-the-fork"); err != nil {
 		t.Errorf("an answer once the fork was reported: %v", err)
 	}
+	// A waiting row's first message, the hub's (agents.forks) or the manager's own (FirstMessage), is under way until its
+	// answer names the thread it began; after that the row's next message begins none, whoever sends it, even while its
+	// computer still lists it waiting. One its hub answers sent_before (its message id went in before) made none either.
+	waiting := func(string, string) (proto.Session, bool) { return proto.Session{AwaitingFirstMessage: true}, true }
+	row := assistantwire.AgentForksParams{SessionRef: assistantwire.SessionRef{MachineID: "mac", SessionID: "c0de-row"}, Start: "first"}
+	s.OwnerForks(row, true, waiting)
+	if len(s.starts.Owners) != 1 || s.starts.Owners[s.starts.Next].Row != "c0de-row" {
+		t.Errorf("a waiting row's first message, through the hub: under way %v", s.starts.Owners)
+	}
+	s.OwnerStartEnded(assistantwire.StartEnded{MachineID: "mac", OK: true, Start: "first", Result: &assistantwire.AgentStartResult{SessionID: "row-thread"}})
+	row.Start = "second"
+	s.OwnerForks(row, true, waiting)
+	sent := 0
+	send := func(row, answer string) {
+		_, _ = s.FirstMessage("mac", assistantwire.DeviceSessionSendOnce, map[string]any{"session_id": row}, waiting, func() (json.RawMessage, error) {
+			sent++
+			return json.RawMessage(answer), nil
+		})
+	}
+	send("c0de-row", `{"ok":true}`)
+	if send("c0de-other", `{"sent_before":true}`); len(s.starts.Owners) != 0 || sent != 2 || !s.starts.begun(s.host, "mac", "c0de-row") {
+		t.Errorf("messages after a waiting row's thread was begun, and one sent before: under way %v, sent %d", s.starts.Owners, sent)
+	}
+	if send("c0de-other", `{"ok":true}`); len(s.starts.Owners) != 1 || s.starts.begun(s.host, "mac", "c0de-other") {
+		t.Errorf("a first message answered with no thread: under way %v", s.starts.Owners)
+	}
+	s.starts.Owners = nil
 	// A conversation's next segment (assistant.segment.prepare, a call KeepStart does not read) is a start under way
 	// until it answers, under the id it answers; another call is none.
 	s.Starting("mac", "session.send")(nil, nil)

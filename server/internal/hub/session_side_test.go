@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -125,23 +126,49 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 	}
 }
 
-// The phone's first message to a waiting Codex (no to-do), through a manager on Postgres: the thread it began is held
-// as another start's in the manager's book, so a visitor's start answered under it is refused (larkxdm/visitor_starts.go).
+// A waiting Codex's first message (no to-do), through a manager on Postgres: the phone's, or the manager's own
+// (session.send_once, answered as its node answers). The thread it began is held as another start's in the manager's
+// book, so a visitor's start answered under it is refused (larkxdm/visitor_starts.go), and none is left under way on
+// box: not by the same message sent again once the hub forgot it (as after a restart: its receipt answers, nothing is
+// sent), nor by a next one before the row's computer lists the thread. From a node that names none it stays, alone.
 func TestAWaitingCodexsThreadIsHeldAsTheOwnersStart(t *testing.T) {
-	h, srv, _ := newBusHub(t)
-	store, thread := managerDB(t, h), "codex-thread-"+randomHex(8)
-	pipeNodeRPC(t, h, "box", func(context.Context, string, json.RawMessage) (any, error) {
-		return map[string]any{"ok": true, "session": map[string]any{"session_id": thread}}, nil
-	})
-	dialAssistant(t, h, srv.URL, false)
-	rows := []proto.Session{{SessionID: "s1", AwaitingFirstMessage: true}} // a Codex opened with no first message
-	editSessions(h.byID["box"], func([]proto.Session) []proto.Session { return rows })
-	code, body := call(t, h.routes(), "POST", "/api/v1/sessions/box/s1/messages", h.cfg.Token, `{"text":"go","client_msg_id":"`+randomHex(8)+`"}`)
-	requireThat(t, code == 200, "the first message: %d %v", code, body)
-	var book struct{ Given, Owners map[string]any }
-	eventually(t, time.Minute, "the thread held as another start's, none under way on box", func() bool {
-		_, err := store.Setting(t.Context(), "assistant.larkx_dm_owner_starts", &book)
-		under, _ := json.Marshal(book.Owners) // the owner's starts under way, each naming its machine
-		return err == nil && book.Given[thread] != nil && !strings.Contains(string(under), `"box"`)
-	})
+	for _, c := range []struct{ manager, named bool }{{false, true}, {false, false}, {true, true}} {
+		t.Run(fmt.Sprintf("%+v", c), func(t *testing.T) {
+			h, srv, _ := newBusHub(t)
+			store, thread, msg, sent := managerDB(t, h), "codex-thread-"+randomHex(8), randomHex(8), 0
+			clearAssistantSettings(store) // the book outlives a run, and a start whose thread was named none stays under way
+			pipeNodeRPC(t, h, "box", func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+				if method != "session.send" {
+					return map[string]any{"ok": true}, nil
+				} else if sent++; c.named && sent == 1 { // the next goes on to the thread, answered with none named (node.go)
+					return map[string]any{"ok": true, "session": map[string]any{"session_id": thread}}, nil
+				}
+				return map[string]any{"ok": true}, nil
+			})
+			a := dialAssistant(t, h, srv.URL, false)
+			rows := []proto.Session{{SessionID: "s1", AwaitingFirstMessage: true}} // a Codex opened with no first message
+			editSessions(h.byID["box"], func([]proto.Session) []proto.Session { return rows })
+			send := func(id string) {
+				if c.manager {
+					err := a.svc.Call(t.Context(), "box", assistantwire.DeviceSessionSendOnce, map[string]any{"session_id": "s1", "text": "go", "client_msg_id": id}, nil)
+					requireThat(t, err == nil, "the manager's message: %v", err)
+					return
+				}
+				h.sends.mu.Lock()
+				h.sends.flights = nil // the messages being sent, forgotten as after a restart
+				h.sends.mu.Unlock()
+				code, body := call(t, h.routes(), "POST", "/api/v1/sessions/box/s1/messages", h.cfg.Token, `{"text":"go","client_msg_id":"`+id+`"}`)
+				requireThat(t, code == 200, "the phone's message: %d %v", code, body)
+			}
+			for i, id := range []string{msg, msg, randomHex(8)}[:map[bool]int{true: 3, false: 2}[c.named]] {
+				send(id)
+				eventually(t, time.Minute, fmt.Sprintf("message %d: the thread held as another start's, the owner's on box as named", i), func() bool {
+					var book struct{ Given, Owners map[string]any } // each read its own: one with none under way leaves out "owners"
+					_, err := store.Setting(t.Context(), "assistant.larkx_dm_owner_starts", &book)
+					under, _ := json.Marshal(book.Owners) // the owner's starts under way, each naming its machine
+					return err == nil && (book.Given[thread] != nil) == c.named && strings.Count(string(under), `"box"`) == map[bool]int{false: 1}[c.named]
+				})
+			}
+		})
+	}
 }

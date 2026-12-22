@@ -2,6 +2,7 @@ package hub
 
 import (
 	"net/netip"
+	"slices"
 
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 )
@@ -12,16 +13,7 @@ import (
 
 func (h *Hub) adminGateway(ip netip.Addr) bool {
 	if h.admin.gateways != nil {
-		return slicesContainsAddr(h.admin.gateways(), ip.Unmap().WithZone(""))
+		return slices.Contains(h.admin.gateways(), ip.Unmap().WithZone(""))
 	}
 	return httpauth.ContainerGateway(ip, nil)
-}
-
-func slicesContainsAddr(list []netip.Addr, ip netip.Addr) bool {
-	for _, a := range list {
-		if a == ip {
-			return true
-		}
-	}
-	return false
 }

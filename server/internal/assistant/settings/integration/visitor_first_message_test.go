@@ -85,3 +85,22 @@ func TestVisitorStartsAnsweredUnderAWaitingCodexsThreadTheManagerBegan(t *testin
 		})
 	}
 }
+
+// The owner's next message to that row, before its computer lists the thread the first one began, goes on to the
+// thread, and its node names none (node.go): it begins nothing, so it leaves no start of the owner's under way there.
+func TestAWaitingCodexsNextMessageBeginsNone(t *testing.T) {
+	w := newVisitorWorld(t)
+	const row = "c0de0000-1111-4222-8333-777788889999"
+	w.waitingCodex(row, "codex-thread-next")
+	owner := w.on("owner", "owner-main", true)
+	for _, text := range []string{"look into the build", "and the tests"} {
+		if out, refused := owner.Call("agent_send", `{"machine":"server","session_id":"`+row+`","text":"`+text+`"}`); refused {
+			t.Fatalf("the owner's message %q to their waiting Codex: %s", text, out)
+		}
+		w.hub.node("session.send", func(map[string]any) (any, error) { return map[string]any{"ok": true}, nil }) // on to the thread
+	}
+	var book struct{ Given, Owners map[string]any }
+	if _, err := w.db.Setting(t.Context(), "assistant.larkx_dm_owner_starts", &book); err != nil || book.Given["codex-thread-next"] == nil || len(book.Owners) != 0 {
+		t.Errorf("the owner's book after a waiting Codex's first message and the next: %+v %v", book, err)
+	}
+}
