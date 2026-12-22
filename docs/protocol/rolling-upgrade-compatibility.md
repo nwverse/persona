@@ -507,6 +507,7 @@ Agent is starting is still `working`.
 | New manager, new client | The Tasks page can say "Starting the Agent", "Checking the result" or "Approve its plan" instead of the phase alone. |
 | New manager, older client | `working` and `needs` are unknown optional keys and are ignored: the phase alone, as before. A reason or kind this build does not know decodes to its unknown and shows the phase alone. |
 | Older manager, new client | Neither arrives: the phase alone, as before. |
+| Older hub, new manager | The hub's merged list (`internal/hub/federation`) decodes each manager's rows into its own type, so it drops `working` and `needs` until it is updated: the phase alone, as before. |
 | A new ask kind in the To-dos view | The manager leaves `needs` out until `CoreTaskNeedsKind` lists the kind; a test holds the two lists equal. |
 
 ### Searching the Tasks list (#24893)
