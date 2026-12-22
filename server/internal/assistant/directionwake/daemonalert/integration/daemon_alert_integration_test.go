@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,13 +14,17 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -32,15 +37,25 @@ const (
 )
 
 type integrationHub struct {
-	devs     *integrationDevices
-	notifies atomic.Int64
-	mu       sync.Mutex
-	cards    chan proto.Interaction
-	seenCard map[string]bool
+	devs                  *integrationDevices
+	internalFleetAutonomy bool
+	notifies              atomic.Int64
+	mu                    sync.Mutex
+	cards                 chan proto.Interaction
+	seenCard              map[string]bool
 }
 
-func (*integrationHub) Hello(context.Context) (assistant.Hello, error) {
-	return assistant.Hello{Owner: "owner", Locale: "en", Assistant: assistant.Placement{MachineID: "server", AutoApproveReversibleSettings: true}}, nil
+func (h *integrationHub) Hello(context.Context) (assistant.Hello, error) {
+	return assistant.Hello{
+		Owner:  "owner",
+		Locale: "en",
+		Assistant: assistant.Placement{
+			MachineID:                     "server",
+			Machines:                      []string{"server"},
+			AutoApproveReversibleSettings: true,
+			InternalFleetAutonomy:         h.internalFleetAutonomy,
+		},
+	}, nil
 }
 func (*integrationHub) CredentialRevoked(context.Context, string) (bool, error) { return false, nil }
 func (*integrationHub) AppCall(context.Context, assistant.AppCall) (json.RawMessage, error) {
@@ -91,6 +106,7 @@ type integrationDevices struct {
 	mu                sync.Mutex
 	sessions          []proto.Session
 	sends             []map[string]any
+	sendErr           error
 }
 
 func (d *integrationDevices) Has(id string) bool { return id == "server" }
@@ -171,8 +187,14 @@ func (d *integrationDevices) CallNode(_ context.Context, _ string, method string
 		var body map[string]any
 		_ = json.Unmarshal(params, &body)
 		d.mu.Lock()
-		d.sends = append(d.sends, body)
+		err := d.sendErr
+		if err == nil {
+			d.sends = append(d.sends, body)
+		}
 		d.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 		return json.Marshal(map[string]any{"session_id": body["session_id"]})
 	default:
 		return json.RawMessage(`{}`), nil
@@ -181,6 +203,39 @@ func (d *integrationDevices) CallNode(_ context.Context, _ string, method string
 
 type integrationStore struct {
 	*platformtest.MemStore
+	mu          sync.Mutex
+	outside     map[string]db.OutsideDirection
+	failSetting map[string]error
+}
+
+func (s *integrationStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+	s.mu.Lock()
+	err := s.failSetting[key]
+	s.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
+	return s.MemStore.Setting(ctx, key, out)
+}
+
+func (s *integrationStore) OutsideDirections(context.Context) (map[string]db.OutsideDirection, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]db.OutsideDirection, len(s.outside))
+	for k, v := range s.outside {
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (s *integrationStore) CreateOutsideDirection(_ context.Context, id string, ref db.OutsideDirection, _ map[string]any) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.outside == nil {
+		s.outside = map[string]db.OutsideDirection{}
+	}
+	s.outside[id] = ref
+	return nil
 }
 
 func (*integrationStore) InsertResolvedInteraction(context.Context, proto.Interaction, *proto.Resolution) error {
@@ -190,22 +245,46 @@ func (*integrationStore) MarkResolvedInteractionOutcome(context.Context, string,
 	return nil
 }
 
+type integrationOptions struct {
+	sessions              []proto.Session
+	targets               []string
+	background            string
+	orchestrationPolicy   string
+	internalFleetAutonomy bool
+	beforeStart           func(*integrationStore)
+}
+
 func newIntegrationService(t *testing.T, sessions []proto.Session, targets []string, background ...string) (*assistant.Service, *integrationDevices, *integrationStore) {
+	t.Helper()
+	opts := integrationOptions{sessions: sessions, targets: targets}
+	if len(background) > 0 {
+		opts.background = background[0]
+	}
+	return newIntegrationServiceWith(t, opts)
+}
+
+func newIntegrationServiceWith(t *testing.T, opts integrationOptions) (*assistant.Service, *integrationDevices, *integrationStore) {
 	t.Helper()
 	ctx := t.Context()
 	store := &integrationStore{MemStore: &platformtest.MemStore{}}
 	profile := map[string]any{
 		"main":                 integrationMain,
 		"leaders":              []string{integrationDirection, integrationArchived, integrationDenied},
-		"daemon_alert_targets": targets,
+		"daemon_alert_targets": opts.targets,
 	}
-	if len(background) > 0 && background[0] != "" {
-		profile["background_supervisor"] = background[0]
+	if opts.background != "" {
+		profile["background_supervisor"] = opts.background
+	}
+	if opts.orchestrationPolicy != "" {
+		profile["orchestration_policy"] = opts.orchestrationPolicy
 	}
 	if err := store.PutSetting(ctx, "assistant", profile); err != nil {
 		t.Fatal(err)
 	}
-	devs := &integrationDevices{sessions: sessions}
+	if opts.beforeStart != nil {
+		opts.beforeStart(store)
+	}
+	devs := &integrationDevices{sessions: opts.sessions}
 	assistantCwd := identity.StateDirOn("/home/example", "", identity.AssistantDirName(assistantwire.AssistantID))
 	for i := range devs.sessions {
 		devs.sessions[i].MachineID = "server"
@@ -213,7 +292,12 @@ func newIntegrationService(t *testing.T, sessions []proto.Session, targets []str
 			devs.sessions[i].Cwd = assistantCwd
 		}
 	}
-	hub := &integrationHub{devs: devs, cards: make(chan proto.Interaction, 16), seenCard: map[string]bool{}}
+	hub := &integrationHub{
+		devs:                  devs,
+		internalFleetAutonomy: opts.internalFleetAutonomy,
+		cards:                 make(chan proto.Interaction, 16),
+		seenCard:              map[string]bool{},
+	}
 	devs.hub = hub
 	s := assistant.New(assistant.Options{
 		Hub:     hub,
@@ -555,4 +639,233 @@ func TestDaemonAlertQueueCapReplacementAndDrainCooldown(t *testing.T) {
 	if reply := postAlert(t, s, critical); !reply.Status.Kept() || reply.Status == assistantwire.DaemonAlertDeduplicated {
 		t.Fatalf("critical upgrade after delivery did not bypass cooldown: %+v", reply)
 	}
+}
+
+func TestDaemonAlertIntegrationRejectsOutsideAsideGuestAndUnreadableStore(t *testing.T) {
+	baseSession := []proto.Session{{SessionID: integrationDirection, MachineID: "server", Assistant: true, Status: proto.StatusIdle}}
+
+	t.Run("outside", func(t *testing.T) {
+		s, devs, _ := newIntegrationServiceWith(t, integrationOptions{
+			sessions: baseSession,
+			targets:  []string{integrationDirection},
+			beforeStart: func(store *integrationStore) {
+				if err := store.PutSetting(t.Context(), "assistant.directions", map[string]any{
+					integrationDirection: map[string]any{"machine_id": "server", "by": "user", "at": time.Now().UTC()},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				store.outside = map[string]db.OutsideDirection{
+					integrationDirection: {MachineID: "server", SessionID: "outside-agent"},
+				}
+			},
+		})
+		reply := postAlert(t, s, alertRequest(integrationDirection, "outside-key"))
+		if reply.Status != assistantwire.DaemonAlertFailed || reply.Code != "target_not_eligible" {
+			t.Fatalf("outside reply = %+v, want failed/target_not_eligible", reply)
+		}
+		devs.mu.Lock()
+		sends := len(devs.sends)
+		devs.mu.Unlock()
+		if sends != 0 {
+			t.Fatalf("outside alert reached node: sends=%d", sends)
+		}
+	})
+
+	t.Run("aside", func(t *testing.T) {
+		s, devs, _ := newIntegrationServiceWith(t, integrationOptions{
+			sessions: baseSession,
+			targets:  []string{integrationDirection},
+			beforeStart: func(store *integrationStore) {
+				if err := store.PutSetting(t.Context(), "assistant.origins", map[string]any{
+					integrationDirection: map[string]any{
+						"machine_id": "server",
+						"origin":     "aside",
+						"ref":        integrationMain,
+						"at":         time.Now().UTC(),
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		})
+		reply := postAlert(t, s, alertRequest(integrationDirection, "aside-key"))
+		if reply.Status != assistantwire.DaemonAlertFailed || reply.Code != "target_not_eligible" {
+			t.Fatalf("aside reply = %+v, want failed/target_not_eligible", reply)
+		}
+		devs.mu.Lock()
+		sends := len(devs.sends)
+		devs.mu.Unlock()
+		if sends != 0 {
+			t.Fatalf("aside alert reached node: sends=%d", sends)
+		}
+	})
+
+	t.Run("guest", func(t *testing.T) {
+		s, devs, _ := newIntegrationServiceWith(t, integrationOptions{
+			sessions: baseSession,
+			targets:  []string{integrationDirection},
+			beforeStart: func(store *integrationStore) {
+				if err := store.PutSetting(t.Context(), "assistant.guests", map[string]any{
+					integrationDirection: map[string]any{
+						"machine_id": "server",
+						"tools":      []string{"connector_tool"},
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		})
+		reply := postAlert(t, s, alertRequest(integrationDirection, "guest-key"))
+		if reply.Status != assistantwire.DaemonAlertFailed || reply.Code != "target_not_eligible" {
+			t.Fatalf("guest reply = %+v, want failed/target_not_eligible", reply)
+		}
+		devs.mu.Lock()
+		sends := len(devs.sends)
+		devs.mu.Unlock()
+		if sends != 0 {
+			t.Fatalf("guest alert reached node: sends=%d", sends)
+		}
+	})
+
+	for _, failingKey := range []string{"assistant.archived", "assistant.origins", "assistant.directions", "assistant.guests"} {
+		t.Run("unreadable-store/"+failingKey, func(t *testing.T) {
+			s, devs, _ := newIntegrationServiceWith(t, integrationOptions{
+				sessions: baseSession,
+				targets:  []string{integrationDirection},
+				beforeStart: func(store *integrationStore) {
+					store.failSetting = map[string]error{
+						failingKey: errors.New("simulated store read error"),
+					}
+				},
+			})
+			reply := postAlert(t, s, alertRequest(integrationDirection, "unreadable-"+failingKey))
+			if reply.Status != assistantwire.DaemonAlertUnavailable || reply.Code != "target_state_unavailable" {
+				t.Fatalf("unreadable %s reply = %+v, want unavailable/target_state_unavailable", failingKey, reply)
+			}
+			devs.mu.Lock()
+			sends := len(devs.sends)
+			devs.mu.Unlock()
+			if sends != 0 {
+				t.Fatalf("unreadable-store alert reached node: sends=%d", sends)
+			}
+		})
+	}
+}
+
+func TestDaemonAlertTargetsGuidedPolicyRequiresApprovalCard(t *testing.T) {
+	if settings.InternalFleetAutoApproved(daemonalert.SettingKey) {
+		t.Fatalf("%s must not be auto-approved as a fleet setting", daemonalert.SettingKey)
+	}
+	if tier := settings.SettingRiskTier(daemonalert.SettingKey, "set", false, true); tier == settings.Tier1InternalReversible {
+		t.Fatalf("%s risk tier = %v, must not be Tier1InternalReversible", daemonalert.SettingKey, tier)
+	}
+
+	s, devs, _ := newIntegrationServiceWith(t, integrationOptions{
+		sessions: []proto.Session{
+			{SessionID: integrationMain, MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+			{SessionID: integrationDirection, MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+		},
+		orchestrationPolicy:   "guided",
+		internalFleetAutonomy: true,
+	})
+
+	// Prove this trusted caller under guided policy actually triggers Tier1 auto-approval on a fleet setting.
+	fleetArgs, _ := json.Marshal(map[string]any{
+		"action": "set", "key": "assistant.main_tasks_quiet", "value": true,
+	})
+	fleetRes := s.Tool(t.Context(), assistant.ToolCall{
+		Name: "persona_settings", MachineID: "server", SessionID: integrationMain, Arguments: fleetArgs,
+	})
+	if fleetRes.IsError {
+		t.Fatalf("guided fleet setting baseline failed: %+v", fleetRes)
+	}
+	select {
+	case card := <-devs.hub.cards:
+		t.Fatalf("guided baseline fleet setting unexpectedly requested a card: %+v", card)
+	default:
+	}
+
+	// Changing assistant.daemon_alert_targets from the exact same trusted caller MUST still pop an owner approval card.
+	allowArgs, _ := json.Marshal(map[string]any{
+		"action": "set", "key": daemonalert.SettingKey, "value": []string{integrationDirection},
+	})
+	resultCh := make(chan proto.ToolResult, 1)
+	go func() {
+		resultCh <- s.Tool(t.Context(), assistant.ToolCall{
+			Name: "persona_settings", MachineID: "server", SessionID: integrationMain, Arguments: allowArgs,
+		})
+	}()
+
+	var card proto.Interaction
+	select {
+	case card = <-devs.hub.cards:
+	case res := <-resultCh:
+		t.Fatalf("daemon_alert_targets bypassed owner approval card under guided policy: %+v", res)
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for daemon_alert_targets owner approval card under guided policy")
+	}
+
+	// Before owner approval, the allowlist must remain empty.
+	if got := readProfileTargets(t, s); len(got) != 0 {
+		t.Fatalf("allowlist changed before owner approval: %v", got)
+	}
+
+	allow := true
+	answer, _ := json.Marshal(proto.Resolution{Allow: &allow})
+	if _, err := s.Action(t.Context(), assistant.Action{Op: "answer", InteractionID: card.ID, Answer: answer}); err != nil {
+		t.Fatalf("approve guided allowlist card: %v", err)
+	}
+	select {
+	case res := <-resultCh:
+		if res.IsError {
+			t.Fatalf("persona_settings set failed after approval: %+v", res)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for persona_settings after approval")
+	}
+	if got := readProfileTargets(t, s); len(got) != 1 || got[0] != integrationDirection {
+		t.Fatalf("allowlist after guided approval = %v, want [%s]", got, integrationDirection)
+	}
+}
+
+func TestDaemonAlertTerminalRelayRefusalNeverPushes(t *testing.T) {
+	t.Run("direct send terminal refusal", func(t *testing.T) {
+		sessions := []proto.Session{{SessionID: integrationDirection, MachineID: "server", Assistant: true, Status: proto.StatusIdle}}
+		s, devs, _ := newIntegrationService(t, sessions, []string{integrationDirection})
+		devs.mu.Lock()
+		devs.sendErr = &rpc.Error{Code: "input_dismissed", Message: "conversation closed"}
+		devs.mu.Unlock()
+
+		reply := postAlert(t, s, alertRequest(integrationDirection, "direct-refused"))
+		if reply.Status == assistantwire.DaemonAlertDelivered || reply.Status == assistantwire.DaemonAlertQueued {
+			t.Fatalf("terminal refusal unexpectedly succeeded: %+v", reply)
+		}
+		if n := devs.hub.notifies.Load(); n != 0 {
+			t.Fatalf("NotifyRequest calls = %d after direct terminal refusal, want 0", n)
+		}
+	})
+
+	t.Run("queued drain terminal refusal", func(t *testing.T) {
+		sessions := []proto.Session{{SessionID: integrationDirection, MachineID: "server", Assistant: true, Status: proto.StatusWorking}}
+		s, devs, store := newIntegrationService(t, sessions, []string{integrationDirection})
+		if reply := postAlert(t, s, alertRequest(integrationDirection, "queued-refused")); reply.Status != assistantwire.DaemonAlertQueued {
+			t.Fatalf("initial queue reply = %+v, want queued", reply)
+		}
+
+		devs.mu.Lock()
+		devs.sendErr = &rpc.Error{Code: "input_dismissed", Message: "conversation closed"}
+		devs.sessions[0].Status = proto.StatusIdle
+		devs.mu.Unlock()
+		s.NodeEvent("server", "sessions.changed", json.RawMessage(`{"sessions":[]}`))
+
+		if !waitForCondition(8*time.Second, func() bool {
+			snap := readAlertQueue(t, store)
+			return len(snap.Queue[integrationDirection]) == 0
+		}) {
+			t.Fatalf("refused daemon alert remained stuck in relay queue: %+v", readAlertQueue(t, store))
+		}
+		if n := devs.hub.notifies.Load(); n != 0 {
+			t.Fatalf("NotifyRequest calls = %d after queued terminal refusal, want 0", n)
+		}
+	})
 }

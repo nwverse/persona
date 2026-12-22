@@ -85,21 +85,3 @@ type QuietSendReply struct {
 	ExpiresAt      string                 `json:"expires_at,omitempty"`
 	RetryAfter     int                    `json:"retry_after,omitempty"`
 }
-
-// QuietMessageTarget is the read-only destination facts for quiet-message admission.
-type QuietMessageTarget struct {
-	Found               bool
-	Machine             string
-	Assistant           bool
-	Pane                bool
-	Deleted             bool
-	Archived            bool
-	Guest               bool
-	Aside               bool
-	Room                bool
-	Background          bool
-	PlaceholderInactive bool
-	SpaceKnown          bool
-	Space               string
-	Hidden              bool
-}

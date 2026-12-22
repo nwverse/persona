@@ -1,17 +1,17 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/bgjob"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
-	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert/observedevent"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -37,15 +37,20 @@ const (
 	extEventQueueMost = 10
 
 	// The most characters of each field (the schema says the same: schema/extension/assistant.schema.json).
+	extEventKeyMost          = 128
+	extEventTitleMost        = 200
+	extEventBodyMost         = 4000
+	extEventActionMost       = 500
+	extEventStateMost        = 64
 	extEventNameMost         = 100
-	extEventConversationMost = observedevent.ConversationMost
+	extEventConversationMost = 128
 )
 
 // extEventIDRe is an extension id (extension.idPattern).
 var extEventIDRe = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // extEventConversationRe validates an optional target conversation_id (no whitespace or control characters).
-var extEventConversationRe = observedevent.ConversationPattern
+var extEventConversationRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
 
 // extEventBook guards queue admission and binds the live job notification source.
 type extEventBook struct {
@@ -65,16 +70,66 @@ func (s *Service) extensionEventRequest(ctx context.Context, method string, para
 }
 
 // checkedEvent is an event whose fields are within their limits, trimmed, with its severity and replace filled in.
+type checkedEvent struct {
+	assistantwire.AssistantEventParams
+	replace bool
+}
+
 // checkEvent holds raw, an extension's assistant.event params, to the schema's limits (invalid_params otherwise).
+func checkEvent(raw json.RawMessage) (checkedEvent, error) {
+	var p assistantwire.AssistantEventParams
+	if err := strictParams(assistantwire.MethodAssistantEvent, raw, &p); err != nil {
+		return checkedEvent{}, err
+	}
+	bad := func(msg string) error { return conversationsInvalid(assistantwire.MethodAssistantEvent, msg) }
+	p.Key, p.Title = strings.TrimSpace(p.Key), strings.TrimSpace(p.Title)
+	p.Body, p.ActionHint = strings.TrimSpace(p.Body), strings.TrimSpace(p.ActionHint)
+	p.State = assistantwire.AssistantEventState(strings.TrimSpace(string(p.State)))
+	rawConv := string(p.ConversationID)
+	trimmedConv := strings.TrimSpace(rawConv)
+	if rawConv != "" && trimmedConv == "" {
+		return checkedEvent{}, bad("conversation_id must not be blank")
+	}
+	p.ConversationID = assistantwire.AssistantConversationID(trimmedConv)
+	for _, f := range []struct {
+		name  string
+		value string
+		most  int
+		need  bool
+	}{
+		{"key", p.Key, extEventKeyMost, true}, {"title", p.Title, extEventTitleMost, true}, {"body", p.Body, extEventBodyMost, false},
+		{"action_hint", p.ActionHint, extEventActionMost, false}, {"state", string(p.State), extEventStateMost, false},
+		{"conversation_id", string(p.ConversationID), extEventConversationMost, false},
+	} {
+		if f.need && f.value == "" {
+			return checkedEvent{}, bad(f.name + " is required")
+		}
+		if n := utf8.RuneCountInString(f.value); n > f.most {
+			return checkedEvent{}, bad(f.name + " is longer than " + strconv.Itoa(f.most) + " characters")
+		}
+	}
+	if p.ConversationID != "" && !extEventConversationRe.MatchString(string(p.ConversationID)) {
+		return checkedEvent{}, bad("conversation_id has invalid characters")
+	}
+	switch p.Severity {
+	case "":
+		p.Severity = assistantwire.EventSeverityInfo
+	case assistantwire.EventSeverityInfo, assistantwire.EventSeverityWarning, assistantwire.EventSeverityCritical:
+	default:
+		return checkedEvent{}, bad("severity must be info, warning or critical")
+	}
+	return checkedEvent{AssistantEventParams: p, replace: p.Replace.Replaces()}, nil
+}
+
 // extensionEvent delivers one event of extension req.Extension into the main conversation, or into an explicit
 // active owner assistant conversation when ev.ConversationID is set.
 func (s *Service) extensionEvent(ctx context.Context, req assistantwire.ExtensionEvent) (assistantwire.AssistantEventResult, error) {
 	if !extEventIDRe.MatchString(req.Extension) { // the manager's word, but it ends up in the assistant's prompt as it is
 		return assistantwire.AssistantEventResult{}, conversationsInvalid(assistantwire.MethodExtensionEvent, "extension is not an extension id")
 	}
-	ev, replace, err := observedevent.Check(json.RawMessage(req.Params))
+	ev, err := checkEvent(json.RawMessage(req.Params))
 	if err != nil {
-		return assistantwire.AssistantEventResult{}, conversationsInvalid(assistantwire.MethodAssistantEvent, err.Error())
+		return assistantwire.AssistantEventResult{}, err
 	}
 	here := s.settings(ctx)
 	targeted := ev.ConversationID != ""
@@ -136,14 +191,11 @@ func (s *Service) extensionEvent(ctx context.Context, req assistantwire.Extensio
 	if targeted {
 		goneCode = assistantwire.CodeConversationNotFound
 	}
-	delivery, err := s.deliverObservedEvent(ctx, machine, to, c, msg, observedEventOptions{
+	delivery, err := s.deliverObservedEvent(ctx, machine, to, c, ok, msg, observedEventOptions{
 		method: assistantwire.MethodAssistantEvent, logFrom: "extension " + req.Extension, goneCode: goneCode,
-		targeted: targeted, replace: replace, queueMost: extEventQueueMost, countFrom: req.Extension,
+		targeted: targeted, replace: ev.replace, queueMost: extEventQueueMost, countFrom: req.Extension,
 	})
-	if err != nil {
-		return assistantwire.AssistantEventResult{}, err
-	}
-	return assistantwire.AssistantEventResult{Delivery: delivery}, nil
+	return assistantwire.AssistantEventResult{Delivery: delivery}, err
 }
 
 // observedEventOptions adapts the shared direct-or-queued delivery path to extensions and local daemon alerts.
@@ -161,8 +213,8 @@ type observedEventOptions struct {
 // deliverObservedEvent sends an already rendered observed event now when the target is idle and its queue is empty,
 // otherwise persists it in relayState.Queue with replacement and the caller's queue cap. It never starts a turn or a
 // conversation by itself; the existing drain path wakes an active conversation after a queue admission.
-func (s *Service) deliverObservedEvent(ctx context.Context, machine, to string, c proto.Session, msg relayMsg, opts observedEventOptions) (string, error) {
-	idle := c.Assistant && c.Status != proto.StatusWorking && !c.Starting
+func (s *Service) deliverObservedEvent(ctx context.Context, machine, to string, c proto.Session, found bool, msg relayMsg, opts observedEventOptions) (string, error) {
+	idle := found && c.Status != proto.StatusWorking && !c.Starting
 	directFailed, directErr := false, error(nil)
 	if idle && s.queuedFor(to) == 0 {
 		dctx, cancel := context.WithTimeout(ctx, 90*time.Second)
@@ -176,11 +228,7 @@ func (s *Service) deliverObservedEvent(ctx context.Context, machine, to string, 
 		}
 		if relayFailureOf(err) == relayFailedGone {
 			s.logf("%s: event %q: %v; dropped", opts.logFrom, msg.Key, err)
-			code := opts.goneCode
-			if code == "" {
-				code = assistantwire.CodeConversationNotFound
-			}
-			return "", &rpc.Error{Code: code, Message: opts.method + ": " + err.Error()}
+			return "", &rpc.Error{Code: cmp.Or(opts.goneCode, assistantwire.CodeConversationNotFound), Message: opts.method + ": " + err.Error()}
 		}
 		directFailed, directErr = true, err
 		s.logf("%s: event %q: %v; queued", opts.logFrom, msg.Key, err)
@@ -246,16 +294,10 @@ func (s *Service) queueObservedEvent(machine, to string, msg relayMsg, directFai
 		delivery = assistantwire.EventReplaced
 	} else if decision.Full {
 		b.mu.Unlock()
-		targetLabel := "the main conversation"
-		if opts.targeted {
-			targetLabel = "conversation " + to
+		return "", false, &rpc.Error{
+			Code:    assistantwire.CodeQueueFull,
+			Message: daemonalert.QueueFullMessage(opts.method, msg.From, to, opts.countFrom, opts.targeted, opts.queueMost),
 		}
-		limit := opts.queueMost
-		who := msg.From + " already has " + strconv.Itoa(limit) + " events waiting"
-		if opts.countFrom == "" {
-			who = "at most " + strconv.Itoa(limit) + " daemon alerts may wait"
-		}
-		return "", false, &rpc.Error{Code: assistantwire.CodeQueueFull, Message: opts.method + ": " + who + " for " + targetLabel}
 	} else {
 		msg.QueuedAt, msg.Depth = time.Now().UTC(), len(q)+1
 		b.st.Queue[to] = append(q, msg)
@@ -314,7 +356,11 @@ func (s *Service) queuedEvents(to, id string) int {
 	if !s.relayLocked(context.Background()) {
 		return 0
 	}
-	q := slices.Clone(b.st.Queue[to])
-	q = slices.DeleteFunc(q, func(m relayMsg) bool { return m.Tool != extensionEventTool || m.From != id })
-	return len(q)
+	n := 0
+	for _, m := range b.st.Queue[to] {
+		if m.Tool == extensionEventTool && m.From == id {
+			n++
+		}
+	}
+	return n
 }

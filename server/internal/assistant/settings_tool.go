@@ -1673,7 +1673,6 @@ func (s *Service) setDaemonAlertTargets(ctx context.Context, raw json.RawMessage
 			s.settingsChanged(ctx)
 			return change.Applied(), nil
 		},
-		reversible: s.settingsReversible(ctx, change.Before(), targets, func(v Settings) any { return v.DaemonAlertTargets }, assign, change.Applied(), nil),
 	}, nil
 }
 

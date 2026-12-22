@@ -308,8 +308,8 @@ func TestPostQueuedDoesNotMarkDeliveredCooldown(t *testing.T) {
 
 func TestDeliveryRejectionQueueFull(t *testing.T) {
 	err := errors.New("queue full")
-	if r := daemonalert.DeliveryRejection(err); r.Code != "relay_unavailable" {
-		t.Fatalf("generic error mapped to %+v", r)
+	if r := daemonalert.DeliveryRejection(err); r.Status != assistantwire.DaemonAlertUnavailable || r.Code != "relay_unavailable" {
+		t.Fatalf("generic error mapped to %+v, want unavailable/relay_unavailable", r)
 	}
 	full := daemonalert.DeliveryRejection(&rpc.Error{Code: assistantwire.CodeQueueFull, Message: "full"})
 	if full.Status != assistantwire.DaemonAlertRateLimited || full.Code != "queue_full" || full.RetryAfter != 60 {
