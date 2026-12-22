@@ -17,6 +17,13 @@ import SwiftUI
     func open(_ key: SessionKey) { shown = Shown(key: key) }
 
     func close() { shown = nil }
+
+    /// `key`'s terminal as a card's View Terminal sets it: true brings it up over the page.
+    func shows(_ key: SessionKey) -> Binding<Bool> {
+        Binding(get: { self.shown?.key == key }, set: { up in
+            if up { self.open(key) } else if self.shown?.key == key { self.close() }
+        })
+    }
 }
 
 extension EnvironmentValues {
