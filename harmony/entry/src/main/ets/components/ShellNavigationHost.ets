@@ -139,17 +139,25 @@ export struct ShellPeerTitle {
   @Event selectPeer: (index: number) => void = (_index: number): void => {};
   @BuilderParam shellMenu: () => void;
 
+  private colorMetric(color: ResourceColor): ColorMetrics | undefined {
+    try {
+      return ColorMetrics.resourceColor(color);
+    } catch (_) {
+      return undefined;
+    }
+  }
+
   build() {
     Row({ space: this.supportsInspector ? 0 : Tokens.gap }) {
       CapsuleSegmentButtonV2({ items: new SegmentButtonV2Items([
         { symbol: Symbols.persona, accessibilityText: tr('persona') },
         { symbol: Symbols.agents, accessibilityText: tr('agents') }]),
         selectedIndex: this.peer, $selectedIndex: (index: number) => this.selectPeer(index),
-        itemSelectedBackgroundColor: ColorMetrics.resourceColor(Colors.action),
-        itemSymbolFontColor: ColorMetrics.resourceColor(Colors.secondary),
-        itemSelectedSymbolFontColor: ColorMetrics.resourceColor(Colors.onAction),
+        itemSelectedBackgroundColor: this.colorMetric(Colors.action),
+        itemSymbolFontColor: this.colorMetric(Colors.secondary),
+        itemSelectedSymbolFontColor: this.colorMetric(Colors.onAction),
         itemSymbolFontSize: LengthMetrics.vp(18),
-        buttonBackgroundColor: ColorMetrics.resourceColor(Colors.control),
+        buttonBackgroundColor: this.colorMetric(Colors.control),
         itemMinHeight: LengthMetrics.vp(38), buttonMinHeight: LengthMetrics.vp(38) })
         .width(84)
         .flexShrink(0)

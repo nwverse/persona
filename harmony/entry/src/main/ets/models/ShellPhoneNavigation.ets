@@ -1,6 +1,6 @@
 import type { UIContext } from '@kit.ArkUI';
 import { util } from '@kit.ArkTS';
-import { i18n, intl } from '@kit.LocalizationKit';
+import { i18n } from '@kit.LocalizationKit';
 import { shouldYieldPhonePanToChild } from '../core/AssistantStripSwipe';
 import { usesSystemStyleColors } from '../core/DeviceLook';
 import { resolveCompactPeerIndex } from '../core/ShellRouteState';
@@ -230,11 +230,11 @@ export class ShellPhoneNavigation {
     if (!Number.isFinite(seen)) return tr('offline');
     const locale = this.host.model.language === 'default' ? i18n.System.getSystemLanguage() : this.host.model.language;
     const seconds = (seen-now)/1000, elapsed = Math.abs(seconds);
-    const units: string[] = ['second','minute','hour','day','week','month','year'];
+    const units: Intl.RelativeTimeFormatUnit[] = ['second','minute','hour','day','week','month','year'];
     const sizes: number[] = [1,60,3600,86400,7*86400,30.44*86400,365.25*86400];
     const next = sizes.findIndex((duration: number): boolean => elapsed < duration);
     const index = next < 0 ? sizes.length-1 : Math.max(0,next-1);
-    const relative = new intl.RelativeTimeFormat(locale,{numeric:'auto',style:'long'}).format(Math.round(seconds/sizes[index]),units[index]);
+    const relative = new Intl.RelativeTimeFormat(locale,{numeric:'auto',style:'long'}).format(Math.round(seconds/sizes[index]),units[index]);
     return tr('phone_switcher_synced').replace('{time}',relative);
   }
   assistantMenuWidth(): number {
