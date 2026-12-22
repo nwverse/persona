@@ -890,11 +890,16 @@ func (t poolTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.T
 
 func (t poolTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
 	endQuerySpan(ctx, data)
+	t.countLockRefusal(data.Err)
+}
+
+// countLockRefusal counts err when it is Postgres refusing a lock (SQLSTATE 55P03) on a guarded pool.
+func (t poolTracer) countLockRefusal(err error) {
 	if t.rp == nil {
 		return
 	}
 	var pgErr *pgconn.PgError
-	if errors.As(data.Err, &pgErr) && pgErr.Code == "55P03" {
+	if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
 		t.rp.guard.lockNotAvailable.Add(1)
 	}
 }
@@ -909,8 +914,11 @@ func (t poolTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.T
 	return startBatchSpan(ctx, t.start(), data.Batch)
 }
 
+// TraceBatchQuery is also where rows read from a batch end: with a batch tracer pgx no longer calls TraceQueryEnd for
+// them, so their lock refusals are counted here.
 func (t poolTracer) TraceBatchQuery(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchQueryData) {
 	noteBatchQuery(ctx, data)
+	t.countLockRefusal(data.Err)
 }
 
 func (t poolTracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchEndData) {

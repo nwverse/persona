@@ -61,6 +61,8 @@ func TestBatchShapeIsWhatItsStatementsShare(t *testing.T) {
 			"UPDATE todo_runs SET ended = now() WHERE todo = $1"}, "update", "unknown"},
 		{"a literal is never a table", []string{"INSERT INTO notes (body) VALUES ('from secret_table')",
 			"INSERT INTO notes (body) VALUES ($1)"}, "insert", "notes"},
+		{"nothing shared", []string{"INSERT INTO todos (id) VALUES ($1)", "DELETE FROM notes", "INSERT INTO todos (id) VALUES ($1)"},
+			"other", "unknown"},
 		{"back to the first after another", []string{"INSERT INTO todos (id) VALUES ($1)", "SELECT 1 FROM todos",
 			"INSERT INTO todos (id) VALUES ($1)"}, "other", "todos"},
 	} {
@@ -163,12 +165,28 @@ func TestPoolTracerSpansQueriesBatchesAndCopies(t *testing.T) {
 	if err := copyRows(10, 11, 12); err != nil {
 		t.Fatal(err)
 	}
+	// Rows read from a batch, and a batch pgx ends twice because it fails before it is sent: one span each.
+	var read pgx.Batch
+	read.Queue(`SELECT id FROM span_probe WHERE id = 10`)
+	res := conn.SendBatch(ctx, &read)
+	var id int
+	if err := res.QueryRow().Scan(&id); err != nil || id != 10 {
+		t.Fatalf("row read from a batch: %d, %v", id, err)
+	}
+	if err := res.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch(`SELECT * FROM span_probe_missing`); err == nil {
+		t.Fatal("a batch on a missing table did not fail")
+	}
 	want := []spanRecord{
 		{"update", "span_probe", 1, false},
 		{"insert", "span_probe", 3, false},
 		{"other", "span_probe", 2, false},
 		{"insert", "span_probe", 0, true},
 		{"insert", "span_probe", 3, false},
+		{"select", "span_probe", 1, false},
+		{"select", "span_probe_missing", 0, true},
 	}
 	if !slices.Equal(rec.spans, want) {
 		t.Fatalf("spans %v, want %v", rec.spans, want)

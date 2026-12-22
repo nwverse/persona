@@ -59,18 +59,21 @@ type batchSpan struct {
 }
 
 // batchShape is the operation and first table a batch's statements share: "other" and "unknown" once two statements
-// differ, and when there is none. A statement the batch repeats is read once.
+// differ, and when there is none. Each distinct statement is read once, and none after both are given up.
 func batchShape(stmts []string) (operation, table string) {
 	if len(stmts) == 0 {
 		return "other", "unknown"
 	}
 	operation, table = queryShape(stmts[0])
-	last := stmts[0]
+	read := map[string]bool{stmts[0]: true}
 	for _, sql := range stmts[1:] {
-		if sql == last {
+		if operation == "other" && table == "unknown" {
+			break
+		}
+		if read[sql] {
 			continue
 		}
-		last = sql
+		read[sql] = true
 		o, t := queryShape(sql)
 		if o != operation {
 			operation = "other"
@@ -83,7 +86,7 @@ func batchShape(stmts []string) (operation, table string) {
 }
 
 // startBatchSpan is ctx with the span of batch started, when ctx is in a traced request. Its shape is read from the
-// statements queued, not the ones answered: pgx does not report a statement that failed.
+// statements queued, not the ones answered: a pipelined batch (pgx's default) does not report a failed Exec.
 func startBatchSpan(ctx context.Context, start spanStart, batch *pgx.Batch) context.Context {
 	ctx, end := start(ctx)
 	if end == nil {
