@@ -881,22 +881,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       }
     >
       {looking && <DelegatingBanner ix={ix} />}
-      {context.length > 0 && (
-        <div data-delegate-context className="mb-2 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
-          <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-ink-3">
-            <Icon name="sparkles" size={12} stroke={2.2} className="shrink-0" />
-            {t("chat-delegate.context_title")}
-          </div>
-          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12px] leading-snug">
-            {context.map((l) => (
-              <Fragment key={l.key}>
-                <dt className="whitespace-nowrap text-ink-3">{l.label}</dt>
-                <dd className="break-words whitespace-pre-wrap text-ink-2">{l.text}</dd>
-              </Fragment>
-            ))}
-          </dl>
-        </div>
-      )}
+      <DelegateContext lines={context} />
       {q.body?.trim() && <QuestionBodyPreview key={`${ix.id}:${qi}`} text={q.body} markdown={q.body_format?.trim() === "markdown"} />}
       {ix.context_view != null && <ContextView key={ix.id} raw={ix.context_view} />}
       {/* with previews, more room between one option and the next than between an option and its own preview */}
@@ -1382,13 +1367,37 @@ export function CloseBlockedAgent({ ix, disabled }: { ix: Interaction; disabled:
  *  appears, since most chats never show one. Until it is in, the card is the terminal's question as before. */
 const CommandScreenCard = lazyPage(() => import("./CommandScreenCard").then((m) => m.CommandScreenCard));
 
+/** What the assistant filled in on a card it left to the user (`delegate`): what it is about, its recommendation, and why
+ *  it is the user's to decide, as on a question; on an approval, plan or terminal dialog that came up from supervisors
+ *  that could not take it, why it is the user's (#38697). Nothing when there is no line. */
+function DelegateContext({ lines, className }: { lines: ReturnType<typeof delegateLines>; className?: string }) {
+  if (lines.length === 0) return null;
+  return (
+    <div data-delegate-context className={cx("mb-2 rounded-control bg-inset px-2.5 py-2 shadow-hairline", className)}>
+      <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-ink-3">
+        <Icon name="sparkles" size={12} stroke={2.2} className="shrink-0" />
+        {t("chat-delegate.context_title")}
+      </div>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12px] leading-snug">
+        {lines.map((l) => (
+          <Fragment key={l.key}>
+            <dt className="whitespace-nowrap text-ink-3">{l.label}</dt>
+            <dd className="break-words whitespace-pre-wrap text-ink-2">{l.text}</dd>
+          </Fragment>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
 /** A card a task's supervisor holds (lib/supervisor-held.ts): what it asks, read-only, and that the supervisor decides
  *  it and passes it to the user when it needs them. No answer, no hand back: it is not the user's card yet. */
 function SupervisorHeldCard({ ix }: { ix: Interaction }) {
   const about = useContext(CardAbout);
   const title = ix.kind === "screen" ? ix.dialog?.question || t("chat-interactions.screen_title")
     : ix.kind === "plan" ? t("chat-interactions.plan_title")
-    : ix.kind === "permission" ? t("chat-interactions.permission_title", { tool: cardToolName(ix) || ix.tool_name || "" })
+    // a statement of what it asks, not the owner's question "Allow …?": it is not theirs to answer yet (#38758)
+    : ix.kind === "permission" ? t("chat-delegate.supervisor_held_permission", { tool: cardToolName(ix) || ix.tool_name || "" })
     : ix.kind === "elicitation" ? t("chat-interactions.form_title")
     : about || t("chat-interactions.screen_title");
   const detail = ix.kind === "screen" ? [ix.dialog?.detail, ix.dialog?.command].filter(Boolean).join(" · ") : about;
@@ -1792,6 +1801,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, viewSource: undefined, position: undefined, onCollapse: undefined } : decision}>
               <fieldset disabled={disabled} className={canApprove ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
+            {!held && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1 mb-0" />}
             {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
             {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
             {blockedReason && <Suspense fallback={null}><CardBlockedLine ix={ix} block={blockedReason} /></Suspense>}
