@@ -4,9 +4,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assistantEntries } from "./assistant-entries";
 import { homeNeedsYouDecisions } from "./home-needs-you";
-import { getState, refreshTodos, reset } from "./store";
+import { getState, putTodo, refreshTodos, reset } from "./store";
 import { taskInConversation } from "./task-cards";
 import { taskSummaryToTodo } from "./todo-domain-wire";
+import { dismissTaskDecision } from "../features/tasks/api";
+import type { Todo } from "./todos";
 
 const T1 = "2026-12-10T08:00:00Z";
 const T2 = "2026-12-12T09:30:00Z";
@@ -280,5 +282,163 @@ describe("domain backbone needs-you regression (#38519)", () => {
       now: Date.parse(T2) + 1000,
     });
     expect(dirEntries.needsYou.map((i) => i.kind === "task" ? i.todo.id : i.key)).toContain(bareSummary.id);
+  });
+
+  it("does not replay a cached pre-write decision_later when updated_at stays unchanged (#38691 P2)", async () => {
+    const laterSummary = {
+      id: "todo_later_1",
+      manager: "assistant",
+      title: "Defer this decision",
+      phase: "needs_you",
+      ask_pending: true,
+      effective_direction_id: DIR_A,
+      created_at: T1,
+      updated_at: T2, // deliberately unchanged by the decision-later write
+    };
+    let laterValue: unknown = null;
+    const detailCalls: string[] = [];
+    const fetchMock = vi.fn((url: string) => {
+      const u = new URL(url, "http://hub");
+      const path = u.pathname;
+      if (path === "/api/v1/tasks" && u.searchParams.get("filter") === "active") {
+        return json({ tasks: [laterSummary] });
+      }
+      if (path === "/api/v1/tasks") return json({ tasks: [] });
+      if (path.startsWith("/api/v1/tasks/") && !path.includes("/timeline")) {
+        detailCalls.push(path);
+        return json({
+          task: { ...laterSummary, ask: { verdict: "decide", asked_at: T2, outcome: "decide" }, decision_later: laterValue },
+          decisions: [], rounds: [], criteria: [],
+        });
+      }
+      if (path === "/api/v1/todos") return json({ todos: [] });
+      return json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await refreshTodos();
+    const first = getState().todos.find((t) => t.id === laterSummary.id);
+    expect(first?.decision_later).toBeFalsy();
+    expect(detailCalls).toHaveLength(1);
+
+    // The user defers: the write stores decision_later outside the task row, so updated_at stays T2. The local
+    // confirmed-write path (DecisionLater.saved -> putTodo) invalidates the detail cache before refresh.
+    laterValue = { round_at: T2, later_until: "2026-12-23T08:00:00Z", receipt: "later_r1" };
+    putTodo({ id: laterSummary.id, decision_later: laterValue } as Todo);
+    await refreshTodos();
+
+    const after = getState().todos.find((t) => t.id === laterSummary.id);
+    expect(after?.decision_later?.receipt).toBe("later_r1");
+    // The stale cached detail must not be reused: a second detail read happened.
+    expect(detailCalls.length).toBeGreaterThanOrEqual(2);
+
+    // Resume (DELETE decision-later): the server state is gone but the summary timestamp still does not move.
+    laterValue = null;
+    putTodo({ id: laterSummary.id, decision_later: undefined } as Todo);
+    await refreshTodos();
+    const resumed = getState().todos.find((t) => t.id === laterSummary.id);
+    expect(resumed?.decision_later).toBeFalsy();
+  });
+
+  it("invalidates the detail cache when decision-dismiss writes land through the tasks API (#38691 P2)", async () => {
+    const dismissSummary = {
+      id: "todo_dismiss_1",
+      manager: "assistant",
+      title: "Dismissable review",
+      phase: "needs_you",
+      ask_pending: true,
+      effective_direction_id: DIR_A,
+      created_at: T1,
+      updated_at: T2,
+    };
+    let review: unknown = null;
+    const detailCalls: string[] = [];
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      const u = new URL(url, "http://hub");
+      const path = u.pathname;
+      if (path === "/api/v1/tasks" && u.searchParams.get("filter") === "active") {
+        return json({ tasks: [dismissSummary] });
+      }
+      if (path.includes("/decision-dismiss")) {
+        return json({ review_at: T2, dismissal_id: "dismiss_1" });
+      }
+      if (path.includes("/decision-undo-dismiss")) {
+        return json({ review_at: T2 });
+      }
+      if (path === "/api/v1/tasks") return json({ tasks: [] });
+      if (path.startsWith("/api/v1/tasks/") && !path.includes("/timeline")) {
+        detailCalls.push(`${init?.method ?? "GET"} ${path}`);
+        return json({
+          task: { ...dismissSummary, ask: { verdict: "decide", asked_at: T2, outcome: "decide" }, decision_review: review },
+          decisions: [], rounds: [], criteria: [],
+        });
+      }
+      if (path === "/api/v1/todos") return json({ todos: [] });
+      return json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await refreshTodos();
+    expect(detailCalls).toHaveLength(1);
+
+    review = { review_at: T2, dismissal_id: "dismiss_1" };
+    await dismissTaskDecision(dismissSummary.id, T2, "assistant");
+    await refreshTodos();
+
+    const row = getState().todos.find((t) => t.id === dismissSummary.id);
+    expect(row?.decision_review?.dismissal_id).toBe("dismiss_1");
+    expect(detailCalls.filter((c) => c.startsWith("GET"))).toHaveLength(2);
+  });
+
+  it("refetches details on the push-shaped invalidating refresh so cross-device writes are not masked (#38691 P2)", async () => {
+    const remoteSummary = {
+      id: "todo_remote_1",
+      manager: "assistant",
+      title: "Changed on another device",
+      phase: "needs_you",
+      ask_pending: true,
+      effective_direction_id: DIR_A,
+      created_at: T1,
+      updated_at: T2,
+    };
+    let laterValue: unknown = null;
+    const detailCalls: string[] = [];
+    const fetchMock = vi.fn((url: string) => {
+      const u = new URL(url, "http://hub");
+      const path = u.pathname;
+      if (path === "/api/v1/tasks" && u.searchParams.get("filter") === "active") {
+        return json({ tasks: [remoteSummary] });
+      }
+      if (path === "/api/v1/tasks/revision") {
+        return new Response("{}", { status: 404, headers: { "Content-Type": "application/json" } });
+      }
+      if (path === "/api/v1/tasks") return json({ tasks: [] });
+      if (path.startsWith("/api/v1/tasks/") && !path.includes("/timeline")) {
+        detailCalls.push(path);
+        return json({
+          task: { ...remoteSummary, ask: { verdict: "decide", asked_at: T2, outcome: "decide" }, decision_later: laterValue },
+          decisions: [], rounds: [], criteria: [],
+        });
+      }
+      if (path === "/api/v1/todos") return json({ todos: [] });
+      return json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    await refreshTodos();
+    expect(detailCalls).toHaveLength(1);
+
+    // A ordinary refresh still reuses the fresh cache (no N+1 storm).
+    await refreshTodos();
+    expect(detailCalls).toHaveLength(1);
+
+    // Another device defers the decision; this tab only learns via the WS todos push. The push hook wired in
+    // todosPushed calls refreshTodos({ invalidateDetails: true }); that option must drop the cache and refetch.
+    laterValue = { round_at: T2, later_until: "2026-12-23T08:00:00Z", receipt: "later_remote" };
+    await refreshTodos({ invalidateDetails: true });
+
+    const row = getState().todos.find((t) => t.id === remoteSummary.id);
+    expect(row?.decision_later?.receipt).toBe("later_remote");
+    expect(detailCalls.length).toBeGreaterThanOrEqual(2);
   });
 });

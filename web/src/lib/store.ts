@@ -60,6 +60,14 @@ import {
 } from "./todo-domain-wire";
 import { apiTaskTwin, isPreHandlerRouteAbsent, taskOwnerHeaders } from "./task-twin";
 import type { TaskDetailsResponse } from "../features/tasks/types";
+import {
+  domainDetailGeneration,
+  domainDetailGenerationCurrent,
+  domainDetailOwnerCache,
+  invalidateDomainDetailCache,
+  resetDomainDetailCache,
+} from "./domain-detail-cache";
+export { invalidateDomainDetailCache } from "./domain-detail-cache";
 // currentRoster/initialRosterRead are read at call time only; the managers module already imports store, and the cycle
 // is safe because neither side reads the other's binding during module evaluation.
 import { currentRoster, initialRosterRead } from "./managers";
@@ -2371,8 +2379,6 @@ const DOMAIN_DETAIL_ENRICH_CONCURRENCY = 4;
 const DOMAIN_DETAIL_REMEMBER_MS = 60_000;
 /** Total budget for the bounded enrichment batch; rows still pending keep the classification floor this read. */
 const DOMAIN_DETAIL_BUDGET_MS = 8_000;
-/** owner -> task id -> last enriched detail, keyed by the summary's updated_at so a changed round refetches. */
-const domainDetailCache = new Map<string, Map<string, { updatedAt: string; at: number; todo: Todo }>>();
 
 /**
  * Fetch the rich `GET /tasks/{id}` detail for the few waiting rows a narrow summary cannot classify or render. Each
@@ -2388,11 +2394,7 @@ async function enrichDomainWaitingRows(
   const candidates = summaries.filter(taskDetailEnrichmentNeeded).slice(0, DOMAIN_DETAIL_ENRICH_MAX);
   const details = new Map<string, Todo>();
   if (!candidates.length) return details;
-  let cache = domainDetailCache.get(owner);
-  if (!cache) {
-    cache = new Map();
-    domainDetailCache.set(owner, cache);
-  }
+  const cache = domainDetailOwnerCache(owner);
   const now = Date.now();
   const pending: NonNullable<DomainTasksPage["tasks"]> = [];
   for (const summary of candidates) {
@@ -2412,6 +2414,9 @@ async function enrichDomainWaitingRows(
       const summary = pending[cursor++];
       const id = summary.id;
       const current = () => owner === credentialOwner();
+      // Capture the invalidation generation before the request: a decision write landing while this read is in
+      // flight must not let the stale answer repopulate the cache (#38691 P2).
+      const generation = domainDetailGeneration(id);
       const encodedId = enc(id);
       const ownerHeaders = taskOwnerHeaders(encodedId, summary.manager);
       try {
@@ -2426,7 +2431,11 @@ async function enrichDomainWaitingRows(
         const todo = "task" in body ? taskDetailToTodoRow(body.task) : body.todo;
         if (todo && todo.id === id) {
           details.set(id, todo);
-          cache.set(id, { updatedAt: summary.updated_at, at: Date.now(), todo });
+          // Only cache when no write/change invalidated this id during the read. The returned map may still paint
+          // this read; the next read refetches the post-write detail.
+          if (domainDetailGenerationCurrent(id, generation)) {
+            cache.set(id, { updatedAt: summary.updated_at, at: Date.now(), todo });
+          }
         }
       } catch {
         // A failed/missing detail is not fatal: enrichDomainTaskRows applies the conservative classification floor.
@@ -2835,6 +2844,9 @@ export function putTodo(todo: Todo, insert = false) {
   const cache = confirmedTodoCache();
   const before = cache.todos.find((t) => t.id === todo.id && (!todo.manager || sameManager(t.manager, todo.manager)));
   todoReadsChanged({ id: todo.id, manager: todo.manager ?? before?.manager });
+  // A confirmed local write may have changed projections that do not move `updated_at` (decision_later,
+  // decision_review); drop the enriched detail so the next backbone refresh refetches it (#38691 P2).
+  invalidateDomainDetailCache(todo.id);
   if (!before && !insert) return;
   todosAsked.forget();
   if (todo.manager) noteItemManager(`/todos/${encodeURIComponent(todo.id)}`, todo.manager);
@@ -2888,7 +2900,7 @@ export function todosPushed() {
     if (epoch !== pushedEpoch) return;
     pushedHidden = false;
     if (!m) {
-      if (pageInFront()) void refreshTodos();
+      if (pageInFront()) void refreshTodos({ invalidateDetails: true });
       else pushedHidden = true;
       return;
     }
@@ -2903,7 +2915,10 @@ export function todosPushed() {
         if (domainBackbone) return keptTodos.revision;
         return hubHas(state.features, "todo_revision") ? keptTodos.revision : "";
       },
-      refreshTodos,
+      // A push-triggered full read follows an external change (e.g. another device deferred/resumed or dismissed a
+      // decision). Those projections live outside the task row and do not move `updated_at`, so drop the enriched
+      // detail cache before reading; the push loop's 200ms settle + 2s gap still bounds the fan-out (#38691 P2).
+      () => refreshTodos({ invalidateDetails: true }),
       pageInFront,
       api,
       () => todoReadsChanged("detail"),
@@ -2913,16 +2928,19 @@ export function todosPushed() {
   });
 }
 
-export function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean }): Promise<void> {
+export function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean; invalidateDetails?: boolean }): Promise<void> {
   return refreshTodosApplied(opts).then(() => undefined);
 }
 
 /** The read result is for ensureTodo; the public refresh keeps its historical void result. */
-async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boolean }): Promise<boolean> {
+async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boolean; invalidateDetails?: boolean }): Promise<boolean> {
   if (opts?.invalidate) {
     todosAsked.forget();
     keptTodos = null;
   }
+  // Push-triggered or explicit invalidating reads may follow writes to projections that do not move `updated_at`
+  // (decision_later/decision_review); drop the enriched detail cache so the read refetches them (#38691 P2).
+  if (opts?.invalidateDetails || opts?.invalidate) invalidateDomainDetailCache();
   todoRefreshCalls++;
   if (todoRefreshCalls === 1) set({ todoRefreshing: true });
   let applied = false;
@@ -3523,7 +3541,7 @@ export function reset() {
   // a /todos or /assistant answer still on its way belongs to the old login
   todosAsked.forget();
   keptTodos = null; // and its list's validators
-  domainDetailCache.clear(); // and the waiting-row detail cache of the old login
+  resetDomainDetailCache(); // and the waiting-row detail cache of the old login
   clearTodoEnsureTimers();
   todoReadsChanged("reset");
   pendingTodoSeen.clear();
