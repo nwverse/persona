@@ -45,6 +45,7 @@ type runtimeEndpoint interface {
 	setCursorAssistantRecovery(sessionID string, st cursorAssistantRecoveryState)
 	clearCursorAssistantRecovery(sessionID string)
 	restoreCursorAssistantRoots()
+	cursorPreCompactSnapshot(conv string) (cursorPreCompactSnapshot, bool)
 	runtimeAsk(context.Context, *runtimeConn, json.RawMessage) (any, error)
 	runtimeTools(context.Context, *runtimeRegistry, *runtimeConn, json.RawMessage) (any, error)
 	callRuntimeTool(context.Context, *runtimeRegistry, *runtimeConn, runtimeToolCall) (any, error)

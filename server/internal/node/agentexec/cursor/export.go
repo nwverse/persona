@@ -97,6 +97,12 @@ func (b *ACPBridge) SetClearAssistantRecovery(f func(sessionID string)) { b.clea
 func (b *ACPBridge) SetVerifyReadonlyReportCaller(f func(sessionID, assistantSessionID string, workerPID int, dispatchReadonly bool) bool) {
 	b.verifyReadonlyReportCaller = f
 }
+func (b *ACPBridge) SetPreCompactSnapshot(f func(conv string) (PreCompactSnapshot, bool)) {
+	b.preCompactSnapshot = f
+}
+func (b *ACPBridge) SetContextWindowLookup(f func(model string, recorded, used int) int) {
+	b.contextWindowLookup = f
+}
 func (b *ACPBridge) SetDefaultMode(m string) { b.setDefaultMode(m) }
 func (b *ACPBridge) InstanceID() string      { return b.instance }
 func (b *ACPBridge) RunContext(ctx context.Context, version string) error {

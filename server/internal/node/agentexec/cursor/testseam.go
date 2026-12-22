@@ -156,4 +156,18 @@ func NewLiveProcForTest(pid int) *cursorACPProc {
 // UpsertToolCallLockedForTest records a tool call update; the caller holds MuLockForTest.
 func (s *cursorACPSession) UpsertToolCallLockedForTest(u acpSessionUpdate) { s.upsertToolCallLocked(u) }
 
+// Context observation & early-warning test helpers.
+func (s *cursorACPSession) SetModelForTest(m string) { s.model = m }
+func (s *cursorACPSession) AppendItemLockedForTest(it proto.Item) proto.Item {
+	return s.appendItemLocked(it)
+}
+func (s *cursorACPSession) MaybeEmitContextWarningLockedForTest(lookup func(model string, recorded, used int) int) (proto.Item, bool) {
+	return s.maybeEmitContextWarningLocked(lookup)
+}
+func (s *cursorACPSession) ContextTokensForTest() int        { return s.contextTokens }
+func (s *cursorACPSession) ContextWindowForTest() int        { return s.contextWindow }
+func (s *cursorACPSession) ContextWarnedForTest() bool       { return s.contextWarned }
+func (s *cursorACPSession) CompactionsForTest() int          { return s.compactions }
+func (s *cursorACPSession) CalibrationRatioForTest() float64 { return s.calibrationRatio }
+
 func (s *cursorACPSession) RowMapForTest() agentjson.Object { return s.rowMap() }

@@ -175,6 +175,15 @@ func (rh *RuntimeHost) runCursorACPBridge(ctx context.Context) error {
 			n.clearCursorAssistantRecovery(sessionID)
 		}
 	})
+	b.SetPreCompactSnapshot(func(conv string) (cursor.PreCompactSnapshot, bool) {
+		if n := rh.current(); n != nil {
+			if snap, ok := n.cursorPreCompactSnapshot(conv); ok {
+				return snap.toCursor(), true
+			}
+		}
+		return cursor.PreCompactSnapshot{}, false
+	})
+	b.SetContextWindowLookup(contextWindowOf)
 	if n := rh.current(); n != nil {
 		n.restoreCursorAssistantRoots()
 	}

@@ -57,6 +57,8 @@ type cursorACPBridge struct {
 	assistantRecoveryState        func(sessionID string) (cursorAssistantRecoveryState, bool)
 	markAssistantRecovery         func(sessionID string, st cursorAssistantRecoveryState)
 	clearAssistantRecovery        func(sessionID string)
+	preCompactSnapshot            func(conv string) (PreCompactSnapshot, bool)
+	contextWindowLookup           func(model string, recorded, used int) int
 	instance                      string
 	version                       string
 
@@ -169,6 +171,17 @@ type cursorACPSession struct {
 	turnErrorCode      string
 	turnErrorAfterWork bool
 	stopCause          proto.StopCause
+
+	// Estimated context usage, PreCompact ground-truth calibration, and one-shot 75% warning gate.
+	contextTokens    int
+	contextWindow    int
+	recordedWindow   int
+	calibrationRatio float64
+	compactedItemIdx int
+	postCompactBase  int
+	contextWarned    bool
+	compactions      int
+	lastPreCompact   *PreCompactSnapshot
 }
 
 func newCursorACPBridge(home string, conn io.ReadWriteCloser, logf func(string, ...any)) *cursorACPBridge {
@@ -592,6 +605,12 @@ func (s *cursorACPSession) rowMap() agentjson.Object {
 	}
 	if s.turnErrorAfterWork {
 		row["turn_error_after_work"] = true
+	}
+	if s.contextTokens > 0 {
+		row["context_tokens"] = s.contextTokens
+	}
+	if s.contextWindow > 0 {
+		row["context_window"] = s.contextWindow
 	}
 	if queued := s.queuedTextsLocked(); len(queued) > 0 {
 		row["queued"] = queued
@@ -1869,6 +1888,13 @@ func (b *cursorACPBridge) ensureLoaded(ctx context.Context, s *cursorACPSession)
 	if s.status == proto.StatusOffline {
 		s.status = proto.StatusIdle
 	}
+	if b.preCompactSnapshot != nil {
+		if snap, ok := b.preCompactSnapshot(s.uuid); ok {
+			s.syncPreCompactSnapshotLocked(snap)
+		}
+	}
+	s.compactedItemIdx = 0
+	s.updateContextUsageLocked(b.contextWindowLookup)
 	s.mu.Unlock()
 
 	// Re-apply ACP's mode (agent vs plan) if Persona's current mode differs from ACP's restored mode.
@@ -2724,6 +2750,9 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 		s.turnErrorAfterWork = false
 		s.stopCause = proto.StopUnknown
 	}
+	if warn, ok := s.maybeEmitContextWarningLocked(b.contextWindowLookup); ok {
+		flushed = append(flushed, warn)
+	}
 	history := s.historyTokenLocked()
 	s.updatedAt = time.Now().UTC()
 	s.mu.Unlock()
@@ -2734,6 +2763,7 @@ func (b *cursorACPBridge) runOnePrompt(baseCtx context.Context, s *cursorACPSess
 	// Always clear live streaming delta when the prompt turn ends so clients never
 	// retain stale text or a stuck "Generating…" indicator after the reply is finalized.
 	b.pushDelta(s.id, "")
+	b.wakeSoon()
 }
 
 func (b *cursorACPBridge) handleACPNotify(s *cursorACPSession, method string, raw json.RawMessage) {

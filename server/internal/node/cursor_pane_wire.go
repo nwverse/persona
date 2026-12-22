@@ -34,15 +34,44 @@ func (n *Node) noteCursorLaunch(pane, cwd string, at time.Time) {
 	delete(c.procs, pane)
 }
 
+// cursorHookKind handles a cursor.hook request: what the pane's Cursor or a pane-less ACP worker said.
+// Pane events require a non-empty pane; preCompact may arrive without a pane and routes by conversation_id.
 func (n *Node) cursorHookKind(req sockRequest) map[string]any {
 	var rep struct { // nodeclient.CursorReportJSON
-		Event          string `json:"event"`
-		Conversation   string `json:"conversation"`
-		TranscriptPath string `json:"transcript_path"`
-		Command        string `json:"command"`
+		Event               string   `json:"event"`
+		Conversation        string   `json:"conversation"`
+		TranscriptPath      string   `json:"transcript_path"`
+		Command             string   `json:"command"`
+		Trigger             string   `json:"trigger"`
+		ContextUsagePercent *float64 `json:"context_usage_percent"`
+		ContextTokens       int      `json:"context_tokens"`
+		ContextWindowSize   int      `json:"context_window_size"`
+		MessageCount        int      `json:"message_count"`
+		MessagesToCompact   int      `json:"messages_to_compact"`
+		IsFirstCompaction   *bool    `json:"is_first_compaction"`
 	}
-	if len(req.Input) > cursor.ECursorReportBytes || json.Unmarshal(req.Input, &rep) != nil || req.Pane == "" ||
-		!cursor.ECursorUUID.MatchString(rep.Conversation) || !slices.Contains(nodeclient.CursorEvents, rep.Event) {
+	if len(req.Input) > cursor.ECursorReportBytes || json.Unmarshal(req.Input, &rep) != nil || !cursor.ECursorUUID.MatchString(rep.Conversation) {
+		return map[string]any{"ok": false}
+	}
+	canonEvent, known := nodeclient.CanonicalCursorEvent(rep.Event)
+	if !known {
+		return map[string]any{"ok": false}
+	}
+	now := time.Now()
+	conv := strings.ToLower(rep.Conversation)
+	if canonEvent == nodeclient.CursorEventPreCompact {
+		n.recordCursorPreCompact(conv, cursorPreCompactReport{
+			Trigger:             rep.Trigger,
+			ContextUsagePercent: rep.ContextUsagePercent,
+			ContextTokens:       rep.ContextTokens,
+			ContextWindowSize:   rep.ContextWindowSize,
+			MessageCount:        rep.MessageCount,
+			MessagesToCompact:   rep.MessagesToCompact,
+			IsFirstCompaction:   rep.IsFirstCompaction,
+		}, now)
+		return map[string]any{"ok": true}
+	}
+	if req.Pane == "" {
 		return map[string]any{"ok": false}
 	}
 	if rep.TranscriptPath != "" && (!filepath.IsAbs(rep.TranscriptPath) || !pathUnder(cursor.ECursorRoot(n.home), rep.TranscriptPath) ||
@@ -50,8 +79,6 @@ func (n *Node) cursorHookKind(req sockRequest) map[string]any {
 		rep.TranscriptPath = ""
 	}
 	pane := n.ownPane(req.Pane)
-	now := time.Now()
-	conv := strings.ToLower(rep.Conversation)
 	c := &n.cursorPanes
 	c.mu.Lock()
 	if c.reports == nil {
@@ -59,7 +86,7 @@ func (n *Node) cursorHookKind(req sockRequest) map[string]any {
 	}
 	prev, had := c.reports[pane]
 	next := prev
-	switch rep.Event {
+	switch canonEvent {
 	case "sessionStart":
 		next = cursor.NewPaneReport(conv)
 	case "beforeSubmitPrompt":
@@ -75,7 +102,7 @@ func (n *Node) cursorHookKind(req sockRequest) map[string]any {
 			return map[string]any{"ok": true}
 		}
 		next.SetConversation(conv)
-		switch rep.Event {
+		switch canonEvent {
 		case "beforeShellExecution", "beforeMCPExecution":
 			next.SetCommand(rep.Command)
 			next.SetCommandAt(now)
@@ -95,7 +122,7 @@ func (n *Node) cursorHookKind(req sockRequest) map[string]any {
 	if rep.TranscriptPath != "" {
 		next.SetPath(rep.TranscriptPath)
 	}
-	next.SetEvent(rep.Event)
+	next.SetEvent(canonEvent)
 	next.SetAt(now)
 	c.reports[pane] = next
 	delete(c.guesses, pane)

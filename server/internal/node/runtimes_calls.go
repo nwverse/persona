@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -1063,7 +1064,30 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			w, sum := n.agySwarmInfoFor(n.agyRootForRuntime(h, conv), conv)
 			workers, hasWorkers, summary = w, len(w) > 0, sum
 		}
-		return runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.agent(), stopCause, row, mode, h.agent() == agyAgent, workers, hasWorkers, summary), nil, true
+		info := runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.agent(), stopCause, row, mode, h.agent() == agyAgent, workers, hasWorkers, summary)
+		if row != nil && h.agent() == cursorAgent {
+			if row.ContextTokens > 0 {
+				info["context_tokens"] = int(row.ContextTokens)
+				delete(info, "usage_unknown")
+			}
+			if native, ok := cursor.ECursorNativeID(row.SessionID); ok {
+				if snap, has := n.cursorPreCompactSnapshot(native); has {
+					if snap.Compactions > 0 {
+						info["compactions"] = snap.Compactions
+						delete(info, "usage_unknown")
+					}
+					info["last_compaction"] = map[string]any{
+						"trigger":               snap.Trigger,
+						"context_usage_percent": snap.ContextUsagePercent,
+						"context_tokens":        snap.ContextTokens,
+						"context_window_size":   snap.ContextWindowSize,
+						"is_first_compaction":   snap.IsFirstCompaction,
+						"observed_at":           snap.ObservedAt,
+					}
+				}
+			}
+		}
+		return info, nil, true
 	case "session.keys", "session.screen.before", "terminal.watch":
 		return nil, errRuntimeUnsupported(label, "终端"), true
 	case "terminal.unwatch":

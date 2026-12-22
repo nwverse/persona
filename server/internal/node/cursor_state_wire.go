@@ -28,8 +28,9 @@ type cursorState struct {
 	wmu     sync.Mutex
 	watches map[string]*cursorWatchHandle
 
-	hooksMu   sync.Mutex
-	hooksWait sync.WaitGroup
+	hooksMu    sync.Mutex
+	hooksWait  sync.WaitGroup
+	preCompact cursorPreCompactStore
 }
 
 type cursorPanes struct {
