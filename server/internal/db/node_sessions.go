@@ -545,26 +545,45 @@ func (d *DB) OlderPersonaStarts(ctx context.Context, machine string) ([]string, 
 	return ids, rows.Err()
 }
 
-// PersonaStartedSessions returns the (machine_id, session_id) pairs started by
-// Persona (including launch_transcript aliases) active since cutoff (or all
-// when cutoff is zero), mapped to the earliest known started_at timestamp
-// (zero when started_at_unknown is set). External-resume rows and legacy
-// unknown-start observations without a launcher or directory are excluded.
-func (d *DB) PersonaStartedSessions(ctx context.Context, since time.Time) (map[[2]string]time.Time, error) {
-	var cutoff *time.Time
-	if !since.IsZero() {
-		cutoff = &since
-	}
-	rows, err := d.pool.Query(ctx, `SELECT n.machine_id, origin.id, n.started_at,
+// personaStartedSessionRows joins launch aliases only after selecting bounded session candidates.
+const personaStartedSessionRows = `SELECT n.machine_id, origin.id, n.started_at,
 			COALESCE((model.value->>'started_at_unknown') = 'true', false)
-		FROM node_sessions n
-		LEFT JOIN LATERAL (SELECT s.value FROM settings s
-			WHERE s.key = 'node_model.' || n.machine_id || '.' || n.session_id LIMIT 1) model ON true
+		FROM candidates n
+		LEFT JOIN settings model ON model.key = 'node_model.' || n.machine_id || '.' || n.session_id
 		CROSS JOIN LATERAL (VALUES (n.session_id), (model.value->>'launch_transcript')) origin(id)
-		WHERE ($1::timestamptz IS NULL OR n.started_at >= $1 OR n.updated_at >= $1 OR n.creation_id <> '')
-		AND (model.value->>'external_resume') IS DISTINCT FROM 'true'
+		WHERE (model.value->>'external_resume') IS DISTINCT FROM 'true'
 		AND (n.launcher <> '' OR n.cwd <> '' OR (model.value->>'started_at_unknown') IS DISTINCT FROM 'true')
-		AND origin.id <> ''`, cutoff)
+		AND origin.id <> ''`
+
+const personaStartedSessionsRecentSQL = `WITH candidates AS MATERIALIZED (
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND started_at >= $3
+		UNION
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND updated_at >= $3
+		UNION
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND session_id = ANY($2)
+	) ` + personaStartedSessionRows
+
+const personaStartedSessionsAllSQL = `WITH candidates AS MATERIALIZED (
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1)
+	) ` + personaStartedSessionRows
+
+// PersonaStartedSessions returns Persona-started sessions and launch aliases on the batch's machines.
+// Recent starts and updates use machine-leading indexes; older rows are read only for session IDs in the batch.
+// A zero cutoff deliberately reads all sessions on those machines. An empty machine scope reads nothing.
+func (d *DB) PersonaStartedSessions(ctx context.Context, since time.Time, machines, sessions []string) (map[[2]string]time.Time, error) {
+	ctx = Background(ctx)
+	if len(machines) == 0 {
+		return map[[2]string]time.Time{}, nil
+	}
+	query, args := personaStartedSessionsRecentSQL, []any{machines, sessions, since}
+	if since.IsZero() {
+		query, args = personaStartedSessionsAllSQL, []any{machines}
+	}
+	rows, err := d.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -1,7 +1,9 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
+	"github.com/jackc/pgx/v5"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -94,6 +96,17 @@ func TestTodoDirectionInheritanceFromSupervisionChainPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// CreateTodo intentionally writes direction_stored=true. Restore legacy rows
+	// explicitly before the service's first snapshot, using the test's isolated database.
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, `UPDATE todos SET direction_stored = false WHERE id IN ('todo_parent_sup', 'todo_task_leader', 'todo_worker_parent')`); err != nil {
+		t.Fatal(err)
+	}
+
 	postTodo := func(body string) string {
 		t.Helper()
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/todos", strings.NewReader(body))
@@ -153,6 +166,36 @@ func TestTodoDirectionInheritanceFromSupervisionChainPostgres(t *testing.T) {
 		t.Fatalf("nested child direction = (%q, stored=%v), want (%q, true)", nestedRow.DirectionID, nestedRow.DirectionStored, dirLead)
 	}
 
+	// PATCH explicitly clears the same supervised parent after legacy inheritance.
+	req := httptest.NewRequestWithContext(ctx, http.MethodPatch, "/api/v1/todos/todo_parent_sup", strings.NewReader(`{"direction_id":""}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear direction: %d %s", rec.Code, rec.Body.String())
+	}
+	cleared, err := st.GetTodo(ctx, "todo_parent_sup")
+	if err != nil || !cleared.DirectionStored || cleared.DirectionID != "" {
+		t.Fatalf("clear was not stored: %+v %v", cleared, err)
+	}
+	child := createToolTodo("main-chat", `{"title":"Child of cleared parent","part_of":"todo_parent_sup"}`, "Child of cleared parent")
+	if !child.DirectionStored || child.DirectionID != "" {
+		t.Fatalf("cleared parent leaked direction: %+v", child)
+	}
+
+	// A task-leader caller supplies Origin without a parent.
+	_, err = svc.CommitInboxTask(ctx, db.TodoRow{ID: "todo_origin_child", Title: "Child from task leader", Origin: "box/leader-sess-1", CreatedAt: now, UpdatedAt: now}, func(ctx context.Context, row db.TodoRow) error { return st.CreateTodo(ctx, row) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	originChild, err := st.GetTodo(ctx, "todo_origin_child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !originChild.DirectionStored || originChild.DirectionID != dirLead {
+		t.Fatalf("origin fallback: %+v", originChild)
+	}
+
 	// Explicit manual creation without a direction or parent remains unassigned.
 	manualID := postTodo(`{"title":"Manual standalone item"}`)
 	manualRow, err := st.GetTodo(ctx, manualID)
@@ -162,4 +205,53 @@ func TestTodoDirectionInheritanceFromSupervisionChainPostgres(t *testing.T) {
 	if !manualRow.DirectionStored || manualRow.DirectionID != "" {
 		t.Fatalf("manual todo direction = (%q, stored=%v), want (\"\", true)", manualRow.DirectionID, manualRow.DirectionStored)
 	}
+	// Relinking uses exactly the same launch timestamp for the released memory
+	// interval and the persisted interval, including a start in the preceding minute.
+	firstAt := time.Now().UTC().Truncate(time.Microsecond).Add(-70 * time.Second)
+	secondAt := firstAt.Add(60 * time.Second)
+	if err := svc.LinkTodoAgent(managerhost.WithAgentStartTime(ctx, firstAt), manualID, "box", "moving-session", "Worker", "/repo", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.LinkTodoAgent(managerhost.WithAgentStartTime(ctx, secondAt), childRow.ID, "box", "moving-session", "Worker", "/repo", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	agents, err := st.ListAllTodoAgents(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var storedRelease *time.Time
+	for _, agent := range agents {
+		if agent.TodoID == manualID && agent.SessionID == "moving-session" {
+			storedRelease = agent.ReleasedAt
+		}
+		if agent.TodoID == childRow.ID && agent.SessionID == "moving-session" && !agent.LinkedAt.Equal(secondAt) {
+			t.Fatalf("stored linked_at: %v", agent.LinkedAt)
+		}
+	}
+	if storedRelease == nil || !storedRelease.Equal(secondAt) {
+		t.Fatalf("stored released_at: %v", storedRelease)
+	}
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/todos", nil))
+	var listed struct {
+		Todos []assistant.Todo `json:"todos"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &listed) != nil {
+		t.Fatalf("list linked todos: %d %s", rec.Code, rec.Body.String())
+	}
+	var memoryRelease *time.Time
+	for _, todo := range listed.Todos {
+		if todo.ID != manualID {
+			continue
+		}
+		for _, agent := range todo.Agents {
+			if agent.SessionID == "moving-session" {
+				memoryRelease = agent.ReleasedAt
+			}
+		}
+	}
+	if memoryRelease == nil || !memoryRelease.Equal(*storedRelease) {
+		t.Fatalf("memory/Postgres released_at diverged: %v vs %v", memoryRelease, storedRelease)
+	}
+
 }

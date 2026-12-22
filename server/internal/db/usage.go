@@ -94,6 +94,8 @@ type UsageWrite struct {
 	// OwnerLookup resolves a session's direction and role for per-session delta
 	// attribution during shard-aware replay. Nil disables shard delta replay.
 	OwnerLookup func(machine, session string, minute int64) devicewire.UsageOwner
+	// DeferOwnership preserves the last confirmed parts and shard checkpoint on a lookup error.
+	DeferOwnership bool
 }
 
 const putUsageSessionShardSQL = `INSERT INTO usage_session_shards (machine_id, ts, model, launcher, agent, dir,
@@ -133,11 +135,13 @@ func queueUsage(b *pgx.Batch, w UsageWrite, prior usageSnapshot) {
 			key := usageKeyOf(x)
 			total := devicewire.UsageTokens{Input: x.Input, CacheWrite: x.CacheWrite, CacheRead: x.CacheRead, Output: x.Output, Requests: x.Requests}
 			old, exists := prior[key]
-			if exists || moved[x.Minute] {
+			if w.DeferOwnership {
+				parts, shards = old.parts, nil
+			} else if exists || moved[x.Minute] {
 				parts = old.reconcileWithShards(w.Machine, x.Minute, total, parts, shards, w.OwnerLookup, moved[x.Minute])
 			}
 			nextShards := old.shards
-			if shards != nil {
+			if len(shards) > 0 {
 				for session := range old.shards {
 					if _, ok := shards[session]; !ok {
 						b.Queue(`DELETE FROM usage_session_shards WHERE machine_id = $1 AND ts = to_timestamp($2)

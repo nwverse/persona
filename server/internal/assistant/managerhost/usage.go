@@ -2,6 +2,8 @@ package managerhost
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -30,10 +32,10 @@ func WithAgentStartTime(ctx context.Context, at time.Time) context.Context {
 }
 
 // EffectiveLinkTime returns the pre-launch timestamp carried on ctx when it is
-// non-zero and no later than now; otherwise it returns now.
+// non-zero, no later than now and within the launch slack; otherwise it returns now.
 func EffectiveLinkTime(ctx context.Context, now time.Time) time.Time {
 	if ctx != nil {
-		if at, ok := ctx.Value(agentStartTimeKey{}).(time.Time); ok && !at.IsZero() && at.Before(now) {
+		if at, ok := ctx.Value(agentStartTimeKey{}).(time.Time); ok && !at.IsZero() && !at.After(now) && now.Sub(at) <= usageLaunchMinuteSlack {
 			return at.UTC()
 		}
 	}
@@ -73,12 +75,25 @@ func NewUsageMembership(main string, special map[[2]string]bool, known map[strin
 // exposes PersonaStartedSessions, loads the recent Persona-started sessions so
 // unassigned usage distinguishes platform-started sessions (unknown) from
 // standalone terminal sessions (manual).
-func NewUsageMembershipWithStore(ctx context.Context, store any, main string, special map[[2]string]bool, known map[string]bool) (*UsageMembership, error) {
+func NewUsageMembershipWithStore(ctx context.Context, store any, main string, special map[[2]string]bool, known map[string]bool, scope map[string][]string, aliases func(string) []string) (*UsageMembership, error) {
 	m := NewUsageMembership(main, special, known)
 	if reader, ok := store.(interface {
-		PersonaStartedSessions(context.Context, time.Time) (map[[2]string]time.Time, error)
+		PersonaStartedSessions(context.Context, time.Time, []string, []string) (map[[2]string]time.Time, error)
 	}); ok {
-		sessions, err := reader.PersonaStartedSessions(ctx, time.Now().UTC().Add(-usagePersonaSessionWindow))
+		machines, ids := map[string]bool{"server": true}, map[string]bool{}
+		for machine, sessions := range scope {
+			machines[machine] = true
+			for _, session := range sessions {
+				ids[session] = true
+			}
+		}
+		for _, machine := range slices.Sorted(maps.Keys(machines)) {
+			for _, alias := range aliases(machine) {
+				machines[alias] = true
+			}
+		}
+		sessions, err := reader.PersonaStartedSessions(ctx, time.Now().UTC().Add(-usagePersonaSessionWindow),
+			slices.Sorted(maps.Keys(machines)), slices.Sorted(maps.Keys(ids)))
 		if err != nil {
 			return nil, err
 		}

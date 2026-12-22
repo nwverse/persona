@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 )
@@ -17,7 +18,8 @@ import (
 // todoProject is the slug of the live knowledge-base project name names (its slug, name or an alias); "" for "". An
 // error when the knowledge base can't be read or has no such project.
 func (s *Service) todoProject(ctx context.Context, name string) (string, error) {
-	if name = strings.TrimSpace(name); name == "" {
+	name = strings.TrimSpace(name)
+	if name == "" {
 		return "", nil
 	}
 	e, err := s.knowledge.Get(ctx)
@@ -49,28 +51,20 @@ func ownProject(e *kb.Engine, t Todo) *kb.Project {
 	if t.Project == "" {
 		return nil
 	}
-	if p := e.FindProject(t.Project); p != nil && p.Live() && p.Status != "ignored" {
-		return p
+	p := e.FindProject(t.Project)
+	if p == nil || !p.Live() || p.Status == "ignored" {
+		return nil
 	}
-	return nil
+	return p
 }
 
 // setCreatedDirection resolves creation context once and stores even an unassigned direction.
 func (s *Service) setCreatedDirection(ctx context.Context, row *db.TodoRow) {
-	row.DirectionID = strings.TrimSpace(row.DirectionID)
-	if row.DirectionID == "" && !row.DirectionStored {
-		if s.isLeader(ctx, row.Origin) {
-			row.DirectionID = row.Origin
-		} else if parent, ok := s.todoNow(row.PartOf); ok && parent.DirectionID != "" {
-			row.DirectionID = parent.DirectionID
-		} else if ok {
-			row.DirectionID, _, _ = s.directionForTodo(ctx, parent)
-		}
-		if row.DirectionID == "" && row.Origin != "" {
-			row.DirectionID, _, _ = s.directionForTodo(ctx, Todo{Supervision: &Supervision{Supervisor: row.Origin}})
-		}
-	}
-	row.DirectionStored = true
+	tododir.SetCreatedDirection(row, s.todoNow,
+		func(t Todo) (string, bool) { return t.DirectionID, t.directionStored },
+		func(t Todo) string { id, _, _ := s.directionForTodo(ctx, t); return id },
+		Todo{Supervision: &Supervision{Supervisor: row.Origin}},
+		func(id string) bool { return s.isLeader(ctx, id) })
 }
 
 // directionForTodo resolves the one current direction above a todo. A worker supervised by a task-leader Agent first
@@ -117,11 +111,17 @@ func (s *Service) uniqueLeaderSupervisorAbove(t Todo) (string, bool) {
 	defer s.todos.mu.RUnlock()
 	for _, lead := range s.todos.todos {
 		for _, a := range lead.Agents {
-			if a.MachineID != machine || a.SessionID != session || a.Source != sourceLeader || lead.Supervision == nil || lead.Supervision.Supervisor == "" {
+			if a.MachineID != machine || a.SessionID != session || a.Source != sourceLeader {
+				continue
+			}
+			if lead.Supervision == nil || lead.Supervision.Supervisor == "" {
 				continue
 			}
 			supervisor := lead.Supervision.Supervisor
-			if _, _, ref := parseLeaderRef(supervisor); ref || (candidate != "" && candidate != supervisor) {
+			if _, _, ref := parseLeaderRef(supervisor); ref {
+				return "", false
+			}
+			if candidate != "" && candidate != supervisor {
 				return "", false
 			}
 			candidate = supervisor

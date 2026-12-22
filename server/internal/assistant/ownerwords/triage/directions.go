@@ -163,7 +163,7 @@ func LineOriginDirection(ctx context.Context, st settingReader, line db.OwnerUtt
 	if err != nil {
 		return origin, ""
 	}
-	if slices.Contains(book.led, line.SessionID) {
+	if line.Channel == string(modapi.OwnerUtteranceChannelPersona) && slices.Contains(book.led, line.SessionID) {
 		return origin, line.SessionID
 	}
 	return origin, book.of(line.MachineID, line.SessionID)

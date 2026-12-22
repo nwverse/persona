@@ -1719,9 +1719,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			startOrigin = OriginInbox
 		}
 		startTaint := s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, s.canonical(machine), []string{self}, task.InboxItem, startOrigin, a.Prompt, params, time.Now())
-		ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 		sctx = context.WithValue(sctx, placementBindKey{}, decision)
 		start := func() error {
+			ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 			return s.startWithCodexRouteNotice(sctx, task.ID, fit.Agent, params, func() error { return s.call(sctx, am.ID, DeviceSessionStart, params, &res) })
 		}
 		err = start()

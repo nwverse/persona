@@ -57,4 +57,12 @@ func TestLineOriginDirection(t *testing.T) {
 	if origin != "" || dir != "" {
 		t.Fatalf("unfiled utterance = (%q, %q), want (\"\", \"\")", origin, dir)
 	}
+	// A terminal's local identifier can collide with a Persona leader ID.
+	origin, dir = triage.LineOriginDirection(ctx, st, db.OwnerUtteranceRow{
+		Channel: string(modapi.OwnerUtteranceChannelTerminal), MachineID: "box", SessionID: "lead-a",
+	})
+	if origin != "" || dir != "" {
+		t.Fatalf("terminal ID collision invented ownership: (%q, %q)", origin, dir)
+	}
+
 }

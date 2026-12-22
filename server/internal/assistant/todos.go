@@ -2755,7 +2755,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		if oid != todoID {
 			for i := range other.Agents {
 				if other.Agents[i].MachineID == mid && other.Agents[i].SessionID == sid && other.Agents[i].ReleasedAt == nil {
-					other.Agents[i].ReleasedAt = &now
+					other.Agents[i].ReleasedAt = &linkedAt
 					other.UpdatedAt = now
 				}
 			}

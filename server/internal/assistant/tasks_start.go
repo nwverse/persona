@@ -1699,6 +1699,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), t.planStartTimeout())
 		defer rcancel()
 		ctx = rctx
+		ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 		mid, sid, err = s.startTaskAgent(ctx, &t, retry)
 	} else if !t.reconnectReplay && t.startAttempt == nil && !t.startWithoutReplay() && err != nil && ctx.Err() == nil && !models.StartStalled(err) &&
 		!errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) && !workflowbudget.IsPaused(err) && !stoploss.IsBlocked(err) {
@@ -1725,12 +1726,14 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 				s.waitMachineBack(ctx, t.Machine)
 			}
 			if ctx.Err() == nil {
+				ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 				mid, sid, err = s.startTaskAgent(ctx, &t, retry)
 			}
 		} else if shouldRetry {
 			s.logf("task %s: start: %v; retrying", t.TodoID, err)
 			select {
 			case <-time.After(s.taskStartRetry()):
+				ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 				mid, sid, err = s.startTaskAgent(ctx, &t, retry)
 			case <-ctx.Done():
 			}

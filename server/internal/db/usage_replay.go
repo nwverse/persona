@@ -207,6 +207,24 @@ func (old usageCredit) reconcileWithShards(
 	if remTotal != (devicewire.UsageTokens{}) {
 		return old.reconcile(total, incoming, true)
 	}
+	observedDelta := total
+	if !observedDelta.Take(old.total) {
+		return old.reconcile(total, incoming, true)
+	}
+	// A failed owner lookup stores the new metered total but retains the last
+	// confirmed parts and shards. Recover only when both checkpoints agree;
+	// malformed or regressing evidence still follows the fail-closed path.
+	var checkpoint, credited devicewire.UsageTokens
+	for _, counts := range old.shards {
+		checkpoint = addUsageTokens(checkpoint, counts)
+	}
+	for _, part := range old.parts {
+		credited = addUsageTokens(credited, part.UsageTokens)
+	}
+	remaining := old.total
+	if len(old.shards) > 0 && checkpoint == credited && remaining.Take(checkpoint) {
+		old.total = checkpoint
+	}
 	expectedDelta := total
 	if !expectedDelta.Take(old.total) {
 		return old.reconcile(total, incoming, true)
@@ -218,7 +236,11 @@ func (old usageCredit) reconcileWithShards(
 			if sid == "" || t == (devicewire.UsageTokens{}) {
 				continue
 			}
-			parts = mergeUsageAllocation(parts, devicewire.UsageAllocation{UsageOwner: resolveOwner(sid), UsageTokens: t})
+			owner := resolveOwner(sid)
+			parts = mergeUsageAllocation(parts, devicewire.UsageAllocation{
+				UsageOwner: owner, UsageTokens: t, Mixed: len(newShards) > 1,
+				Locked: len(newShards) > 1 && owner.DirectionID == devicewire.UsageUnassigned && owner.Role == devicewire.UsageUnknown,
+			})
 		}
 		return parts
 	}
@@ -352,4 +374,13 @@ func (old usageCredit) reconcile(total devicewire.UsageTokens, incoming []device
 		}
 	}
 	return append(keep, next)
+}
+
+func addUsageTokens(a, b devicewire.UsageTokens) devicewire.UsageTokens {
+	a.Input += b.Input
+	a.Output += b.Output
+	a.CacheRead += b.CacheRead
+	a.CacheWrite += b.CacheWrite
+	a.Requests += b.Requests
+	return a
 }

@@ -464,12 +464,12 @@ func TestPersonaStartedSessionsPostgres(t *testing.T) {
 	mustPut("box", "old-plain", NodeSession{
 		Launcher: "default", Cwd: "/repo/app", StartedAt: old,
 	})
-	// Backdate old-plain updated_at so it falls strictly before the 60-day cutoff.
-	if _, err := d.pool.Exec(ctx, `UPDATE node_sessions SET updated_at = $1 WHERE machine_id = 'box' AND session_id = 'old-plain'`, old); err != nil {
+	// Backdate both old rows so only the batch session ID can recover their provenance.
+	if _, err := d.pool.Exec(ctx, `UPDATE node_sessions SET updated_at = $1 WHERE machine_id = 'box' AND session_id IN ('old-plain', 'old-with-creation')`, old); err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := d.PersonaStartedSessions(ctx, now.Add(-60*24*time.Hour))
+	got, err := d.PersonaStartedSessions(ctx, now.Add(-60*24*time.Hour), []string{"box"}, []string{"old-with-creation"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -490,5 +490,20 @@ func TestPersonaStartedSessionsPostgres(t *testing.T) {
 	}
 	if _, ok := got[[2]string{"box", "old-plain"}]; ok {
 		t.Fatal("plain session older than cutoff should be excluded")
+	}
+	all, err := d.PersonaStartedSessions(ctx, time.Time{}, []string{"box"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := all[[2]string{"box", "old-plain"}]; !ok {
+		t.Fatal("zero cutoff lost the scoped old session")
+	}
+	empty, err := d.PersonaStartedSessions(ctx, time.Time{}, nil, nil)
+	if err != nil || len(empty) != 0 {
+		t.Fatalf("empty scope: %+v %v", empty, err)
+	}
+	other, err := d.PersonaStartedSessions(ctx, time.Time{}, []string{"other-box"}, []string{"persona-1"})
+	if err != nil || len(other) != 0 {
+		t.Fatalf("cross-machine session leak: %+v %v", other, err)
 	}
 }

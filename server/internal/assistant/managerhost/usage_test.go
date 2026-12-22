@@ -123,6 +123,9 @@ func TestUsageOwnersManualVsUnknownAndLaunchWindow(t *testing.T) {
 		t.Fatalf("EffectiveLinkTime(after now) = %v, want now", got)
 	}
 
+	if got := EffectiveLinkTime(ctx, launchAt.Add(2*time.Minute+time.Nanosecond)); !got.Equal(launchAt.Add(2*time.Minute + time.Nanosecond)) {
+		t.Fatal("stale launch time escaped the two-minute bound")
+	}
 	m := NewUsageMembership("main-chat", map[[2]string]bool{
 		{"server", dirA}: true,
 	}, map[string]bool{dirA: true})
