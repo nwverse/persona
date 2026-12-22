@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,7 +33,7 @@ func (s *Service) sessionReviewComp() *sessionreview.Component {
 	if c := s.sessionReviews.component.Load(); c != nil {
 		return c
 	}
-	s.sessionReviews.component.CompareAndSwap(nil, sessionreview.New(sessionReviewHost{s, s, s}))
+	s.sessionReviews.component.CompareAndSwap(nil, sessionreview.New(sessionReviewHost{s, s, s, s}))
 	return s.sessionReviews.component.Load()
 }
 
@@ -124,6 +123,7 @@ func (s *Service) startListedReviewWaiter(ctx context.Context, id string) (*aske
 type sessionReviewHost struct {
 	platform.Base
 	platform.Routes
+	platform.ModelSource
 	s *Service
 }
 
@@ -156,9 +156,6 @@ func (h sessionReviewHost) AwaitListed(ctx context.Context, id string) error {
 func (h sessionReviewHost) CodeReviewCoord() *codereview.Coordinator { return h.s.codeReviewCoord() }
 
 func (h sessionReviewHost) CodeReviewHost() codereview.RunnerHost { return h.s.codeReviewHost() }
-func (h sessionReviewHost) ConversationModelSource(ctx context.Context, machine, sid string) modelhttp.Source {
-	return h.s.conversationModelSource(ctx, machine, sid)
-}
 
 func (h sessionReviewHost) FleetMachine(id string) (string, bool) {
 	m, ok := h.s.fleetMachine(id)

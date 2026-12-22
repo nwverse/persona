@@ -6,7 +6,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/checkpointfork"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/modelhttp"
 )
 
 // The checkpoint list and worktree fork routes live in internal/assistant/checkpointfork (Labs:
@@ -15,9 +14,6 @@ type checkpointForkHost struct{ *Service }
 
 func (h checkpointForkHost) CheckStopLossStart(ctx context.Context, todoID, machine, launcher, model string) error {
 	return checkStopLossStart(h.Service, ctx, todoID, machine, launcher, model)
-}
-func (h checkpointForkHost) ConversationModelSource(ctx context.Context, machine, id string) modelhttp.Source {
-	return h.conversationModelSource(ctx, machine, id)
 }
 
 func (s *Service) sessionCheckpointRoutes() { checkpointfork.Routes(s.handle, checkpointForkHost{s}) }

@@ -20,7 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/modelhttp"
 )
 
 // Host is what the component takes from the rest of the assistant: the platform base and routes, the Labs switches,
@@ -28,6 +27,7 @@ import (
 type Host interface {
 	platform.Base
 	platform.Routes
+	platform.ModelSource
 
 	LabsOn(ctx context.Context) (rewind, roles bool)
 	ResolveRoleLaunch(ctx context.Context, machine, role string) (RoleLaunch, error)
@@ -36,8 +36,6 @@ type Host interface {
 	// Forks says of machine's session whether it may fork with workspace_fork (a Main or Direction conversation), and
 	// whether it may be forked: not while it is in a private-chat visitor's tree, or whose tree cannot be told.
 	Forks(ctx context.Context, machine, session string) (tool, forkable bool)
-	// ConversationModelSource resolves the attribution source of machine's conversation so forks inherit task ownership.
-	ConversationModelSource(ctx context.Context, machine, session string) modelhttp.Source
 }
 
 // RoleLaunch is the concrete launch a fork role resolves to through the unified /model-roles catalog.
