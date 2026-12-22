@@ -17,6 +17,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // guardedPool is DB.pool (#18578): the pgxpool.Pool methods the package calls, with three guards in front of
@@ -70,7 +72,7 @@ type rolePool struct {
 	p     *pgxpool.Pool
 	guard *poolGuard
 	// sem has a slot per connection the pool may open: a slot is taken before pgxpool's Acquire and given back when
-	// the connection is released (releaseTracer), so the wait for a full pool happens here, where it is bounded and
+	// the connection is released (poolTracer), so the wait for a full pool happens here, where it is bounded and
 	// reported, and an acquire that finds a slot costs no timer. nil (a pool wrapPool guards, without the tracer):
 	// pgxpool waits, under a bounded ctx.
 	sem chan struct{}
@@ -377,7 +379,15 @@ func (g *guardedPool) pick(ctx context.Context) *rolePool {
 }
 
 // acquire borrows a connection from the pool ctx picks, under the guards.
+// acquire is acquireConn, inside a traced request a span for the wait (telemetry.DBAcquire).
 func (g *guardedPool) acquire(ctx context.Context) (*pgxpool.Conn, *rolePool, error) {
+	_, end := telemetry.DBAcquire(ctx)
+	c, rp, err := g.acquireConn(ctx)
+	end(err != nil)
+	return c, rp, err
+}
+
+func (g *guardedPool) acquireConn(ctx context.Context) (*pgxpool.Conn, *rolePool, error) {
 	rp := g.pick(ctx)
 	if g.guard.off {
 		c, err := rp.p.Acquire(ctx)
@@ -668,16 +678,17 @@ func scoped(ctx context.Context, rp *rolePool, pcs []uintptr) (context.Context, 
 	return context.WithValue(ctx, txScopeKey{}, s), func() { s.done.Store(true) }
 }
 
-// releaseTracer counts lock refusals and forgets a holder when its connection goes back
-// (pgxpool calls TraceRelease on every Release). As the pool's ConnConfig.Tracer it also
-// observes SQLSTATE 55P03 from both NOWAIT failures and lock_timeout.
-type releaseTracer struct{ rp *rolePool }
+// poolTracer is every pool's ConnConfig.Tracer: a query inside a traced request is a span (query_spans.go). For a
+// guarded pool (rp) it also counts lock refusals and forgets a holder when its connection goes back (pgxpool calls
+// TraceRelease on every Release), and observes SQLSTATE 55P03 from both NOWAIT failures and lock_timeout.
+type poolTracer struct{ rp *rolePool }
 
-func (t releaseTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
-	return ctx
+func (t poolTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	return startQuerySpan(ctx, data.SQL)
 }
 
-func (t releaseTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+func (t poolTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
+	endQuerySpan(ctx, data)
 	if t.rp == nil {
 		return
 	}
@@ -687,7 +698,7 @@ func (t releaseTracer) TraceQueryEnd(_ context.Context, _ *pgx.Conn, data pgx.Tr
 	}
 }
 
-func (t releaseTracer) TraceRelease(_ *pgxpool.Pool, data pgxpool.TraceReleaseData) {
+func (t poolTracer) TraceRelease(_ *pgxpool.Pool, data pgxpool.TraceReleaseData) {
 	if t.rp != nil && data.Conn != nil {
 		t.rp.released(data.Conn)
 	}
