@@ -236,12 +236,12 @@ func TestHistoryResumeLegacyStatusJSONAndRestart(t *testing.T) {
 	// Restart restoration keeps the hard pause while the cleared local track starts at the base interval.
 	now := time.Now().UTC()
 	remote := newHistoryPacer(historyProfile(historyProfileStandard), ht.d.rng, time.UTC, now, time.Time{})
-	remote.restore(current.Pace, now)
+	remote.restore(*current.Pace, now)
 	if remote.mult != 1 || !remote.notBefore.Equal(pausedUntil) || remote.waiting != "paused" {
 		t.Fatalf("restored hard pause = mult %v, not_before %v, waiting %q", remote.mult, remote.notBefore, remote.waiting)
 	}
 	local := newHistoryPacer(historyProfile(historyProfileLocal), ht.d.rng, time.UTC, now, time.Time{})
-	local.restore(current.LocalPace, now)
+	local.restore(*current.LocalPace, now)
 	if local.mult != 1 || !local.notBefore.IsZero() || local.waiting != "" {
 		t.Fatalf("restored local reset = mult %v, not_before %v, waiting %q", local.mult, local.notBefore, local.waiting)
 	}
