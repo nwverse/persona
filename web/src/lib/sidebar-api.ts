@@ -3,7 +3,8 @@ import { browserStorage, storedValue, storeValue } from "./compatibility";
 // grouped, walk the rows. The sidebar's groups subscribe through useFolded (`onFoldAll`), Sidebar.tsx subscribes to
 // `onGrouping` and marks its list `data-sidebar-rows`, and the shortcuts call the rest. Kept out of the sidebar's views
 // so they only gain the few lines that listen.
-import { AGENT_GROUPINGS, agentGrouping, HIGHLIGHTS_GROUPING, type AgentGrouping } from "./agent-groups";
+import { AGENT_GROUPINGS, agentGrouping, HIGHLIGHTS_GROUPING, type AgentGrouping, type OrdinaryAgentGrouping } from "./agent-groups";
+import { currentHubGrouping, shareGrouping } from "./agents-display";
 import { noteFoldAll } from "./fold-all";
 import { noteSidebarWalk } from "./sidebar-engaged";
 
@@ -82,6 +83,20 @@ export function agentsFoldAction({ blockFolded, flat = false, groups, open }: { 
 
 // ── how Agents are grouped ───────────────────────────────
 
+/** `grouping`: what the list shows; `ordinary`: the same without Highlights, what leaving Highlights goes back to. */
+export interface ShownGrouping { grouping: AgentGrouping; ordinary: OrdinaryAgentGrouping }
+
+/** The one rule for how the Agents list is grouped (#38983). The hub keeps one ordinary grouping for every device
+ *  (`hub`, #18750), which wins over this browser's (`local`). Highlights is this browser's alone, as the hub has no word
+ *  for it: chosen here and offered (`highlights`), it stays until this browser chooses another, whatever the hub's
+ *  becomes. Not offered (off in Labs, or a 404), the list is the hub's grouping, else the last ordinary one chosen here
+ *  (`previous`); so is one the hub names that this browser does not offer. */
+export function shownGrouping({ hub, local, previous, highlights }: { hub: string | undefined; local: string | null; previous: string | null; highlights: boolean }): ShownGrouping {
+  const chosen = local === "highlights";
+  const ordinary = AGENT_GROUPINGS.find((g) => g.key === hub)?.key ?? agentGrouping(chosen ? previous : local);
+  return { grouping: chosen && highlights ? "highlights" : ordinary, ordinary };
+}
+
 const groupingListeners = new Set<(g: AgentGrouping) => void>();
 
 export function onGrouping(listener: (g: AgentGrouping) => void): () => void {
@@ -96,18 +111,22 @@ export function nextGrouping(current: AgentGrouping, offered: readonly AgentGrou
   return offered[(i + 1) % offered.length] ?? current;
 }
 
-/** Choose a grouping from another navigation surface, keeping mounted sidebar and phone views in sync. */
+/** Chooses a grouping, from a list's menu or another navigation surface: kept in this browser, shown by every mounted
+ *  list, and shared through the hub unless it is Highlights, which the hub has no word for. */
 export function setAgentGrouping(grouping: AgentGrouping): void {
   if (grouping !== "highlights") storeValue(PREVIOUS_GROUPING_KEY, grouping);
   storeValue(GROUPING_KEY, grouping);
   groupingListeners.forEach((listener) => listener(grouping));
+  if (grouping !== "highlights") shareGrouping(grouping);
 }
 
-/** Switches the sidebar to its next grouping (kept in this browser, as the menu's choice is); returns it. */
+/** Switches the list to the grouping after the one it shows, as the menu's choice would; returns it. */
 export function cycleGrouping(offered?: readonly AgentGrouping[]): AgentGrouping {
-  const stored = storedValue(GROUPING_KEY);
-  const current: AgentGrouping = stored === "highlights" && offered?.includes("highlights") ? "highlights" : agentGrouping(stored);
-  const next = nextGrouping(current, offered);
+  const { grouping } = shownGrouping({
+    hub: currentHubGrouping(), local: storedValue(GROUPING_KEY), previous: storedValue(PREVIOUS_GROUPING_KEY),
+    highlights: offered?.includes("highlights") ?? false,
+  });
+  const next = nextGrouping(grouping, offered);
   setAgentGrouping(next);
   return next;
 }
