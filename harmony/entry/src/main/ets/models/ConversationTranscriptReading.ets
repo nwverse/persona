@@ -426,9 +426,9 @@ export class ConversationTranscriptReading {
       const after = this.readingProgress();
       const stalled = results[0] && !pages.finish(page, owner.oldestTranscriptSeq,
         page.readItems && this.addedOlderMessage(page.before, prior), owner.hasMoreMessages);
-      // The guard parks stalled items, but the next feed page may still contain the anchor.
-      const canContinueFeed = !!cursor && !!this.feed.nextCursor && !this.readingCursors.has(this.feed.nextCursor);
-      if ((stalled && !canContinueFeed) || before === after || results.some((ok: boolean): boolean => !ok)) this.readingFailed = true;
+      // The guard parks stalled items, but the feed page that just landed (or a follow-up feed page) may hold the anchor.
+      const feedProgressed = !!cursor && results[1] && this.feed.nextCursor !== cursor;
+      if ((stalled && !feedProgressed) || before === after || results.some((ok: boolean): boolean => !ok)) this.readingFailed = true;
     } finally {
       pages.cancel(page);
       if (epoch === this.readingEpoch) {

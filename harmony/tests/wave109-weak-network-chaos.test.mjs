@@ -380,6 +380,39 @@ test('restore finds an anchor on the next feed page without retrying stalled ite
   assert.equal(reader.readingRestoring, false);
 });
 
+test('restore finds an anchor on the terminal feed page even when items stall on the same fetch', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 100 });
+  for (const suppliesAnchor of [true, false]) {
+    const { reader, model, requests, jumps, flush } = readerFixture();
+    model.selected.kind = 'conversation';
+    model.loadOlder = async () => { requests.push(model.oldestTranscriptSeq); return true; };
+    const cursors = [];
+    const feed = { hasLoaded: true, nextCursor: 'only', async loadMore() {
+      cursors.push(this.nextCursor);
+      if (suppliesAnchor) reader.host.lines().unshift({ readingId: 'activity-terminal' });
+      this.nextCursor = '';
+      return true;
+    } };
+    reader.host.feedKey = () => 'room';
+    reader.host.feed = () => feed;
+    reader.host.showWelcome = () => false;
+    reader.readingRestoring = reader.readingAnchorReady = true;
+    reader.anchor = { id: 'activity-terminal', offset: 0, atEnd: false };
+    await reader.restoreReading();
+    flush(); await settle();
+    assert.deepEqual(cursors, ['only']);
+    assert.deepEqual(requests, [10]);
+    if (suppliesAnchor) {
+      assert.deepEqual(jumps, [reader.readingPrefix()]);
+      assert.equal(reader.readingFailed, false);
+      assert.equal(reader.readingRestoring, false);
+    } else {
+      assert.deepEqual(jumps, []);
+      assert.equal(reader.readingFailed, true);
+    }
+  }
+});
+
 test('scope, conversation, and history replacement retire previous stalls and pending completions', () => {
   const guard = new TranscriptPaginationGuard();
   let page = guard.begin('a/room/h', 10);
