@@ -80,6 +80,8 @@ export interface LarkSyncView {
   accounts: LarkSyncAccount[];
   bots: LarkSyncBot[];
   bindings: LarkSyncBinding[];
+  /** Present on POST /oauth completion when the grant was for calendar access ("calendar") rather than daily sync. */
+  oauth_purpose?: string;
 }
 
 /** How the hub lets the owner authorize: a browser redirect, a code on screen (device flow), or the redirect URL to add
@@ -105,6 +107,7 @@ export function asSyncView(raw: unknown): LarkSyncView | null {
     accounts: Array.isArray(v.accounts) ? v.accounts : [],
     bots: v.bots,
     bindings: v.bindings,
+    ...(typeof v.oauth_purpose === "string" && v.oauth_purpose ? { oauth_purpose: v.oauth_purpose } : {}),
   };
 }
 
@@ -274,17 +277,21 @@ export function oauthReturn(search: string): { code: string; state: string; erro
 // Where the return page goes back to, and which manager the authorization began on: kept in this tab's session storage
 // across the trip to the open platform (another tab, or none kept, goes to the Lark settings on the default manager).
 const RETURN_KEY = `persona.larkSyncReturn${BASE ? `:${BASE}` : ""}`;
-export function rememberReturn(back = stripBase(location.pathname) + location.search, manager = managerHeaderFor(SYNC)) {
+export function rememberReturn(
+  back = stripBase(location.pathname) + location.search,
+  manager = managerHeaderFor(SYNC),
+  purpose?: "calendar",
+) {
   try {
-    sessionStorage.setItem(RETURN_KEY, JSON.stringify({ back, manager: manager ?? "" }));
+    sessionStorage.setItem(RETURN_KEY, JSON.stringify({ back, manager: manager ?? "", ...(purpose ? { purpose } : {}) }));
   } catch {
     // no storage (a private window): the return page goes to the Lark settings
   }
 }
 
-/** What rememberReturn kept: the page to go back to (an app path, never another origin) and the manager. Reading
- *  leaves it in place (a page may draw twice); forgetReturn drops it once the authorization is through. */
-export function readReturn(): { back?: string; manager?: string } {
+/** What rememberReturn kept: the page to go back to (an app path, never another origin), the manager, and optional
+ *  grant purpose. Reading leaves it in place (a page may draw twice); forgetReturn drops it once complete. */
+export function readReturn(): { back?: string; manager?: string; purpose?: "calendar" } {
   let raw: string | null = null;
   try {
     raw = sessionStorage.getItem(RETURN_KEY);
@@ -292,10 +299,11 @@ export function readReturn(): { back?: string; manager?: string } {
     // no storage
   }
   try {
-    const v = raw ? (JSON.parse(raw) as { back?: unknown; manager?: unknown }) : {};
+    const v = raw ? (JSON.parse(raw) as { back?: unknown; manager?: unknown; purpose?: unknown }) : {};
     const back = typeof v.back === "string" && v.back.startsWith("/") && !v.back.startsWith("//") && !/[\\\t\r\n]/.test(v.back)
       ? v.back : undefined;
-    return { back, manager: typeof v.manager === "string" && v.manager ? v.manager : undefined };
+    const purpose = v.purpose === "calendar" ? "calendar" : undefined;
+    return { back, manager: typeof v.manager === "string" && v.manager ? v.manager : undefined, ...(purpose ? { purpose } : {}) };
   } catch {
     return {};
   }

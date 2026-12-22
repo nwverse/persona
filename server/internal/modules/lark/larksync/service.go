@@ -263,31 +263,25 @@ type syncState struct {
 	accounts []syncAccount
 }
 
-func (st *syncState) bot(id string) *syncBot {
-	for i := range st.bots {
-		if st.bots[i].BotID == id {
-			return &st.bots[i]
+func findPtr[T any](items []T, match func(*T) bool) *T {
+	for i := range items {
+		if match(&items[i]) {
+			return &items[i]
 		}
 	}
 	return nil
+}
+
+func (st *syncState) bot(id string) *syncBot {
+	return findPtr(st.bots, func(b *syncBot) bool { return b.BotID == id })
 }
 
 func (st *syncState) binding(key string) *syncBinding {
-	for i := range st.bindings {
-		if st.bindings[i].Key == key {
-			return &st.bindings[i]
-		}
-	}
-	return nil
+	return findPtr(st.bindings, func(b *syncBinding) bool { return b.Key == key })
 }
 
 func (st *syncState) account(id string) *syncAccount {
-	for i := range st.accounts {
-		if st.accounts[i].AccountID == id {
-			return &st.accounts[i]
-		}
-	}
-	return nil
+	return findPtr(st.accounts, func(a *syncAccount) bool { return a.AccountID == id })
 }
 
 // primaryTier is the tier of the primary app.
@@ -325,11 +319,7 @@ func (st *syncState) botScopesVerified(botID string) bool {
 		if len(b.GrantedScopes) == 0 || b.Health == larksyncwire.HealthScopeMissing || len(b.SkippedScopes) > 0 {
 			return false
 		}
-		tier := b.Tier
-		if !larksyncwire.ValidTier(tier) {
-			tier = st.tierOf(botID)
-		}
-		if len(larksyncwire.MissingScopes(tier, b.GrantedScopes)) > 0 {
+		if len(larksyncwire.MissingScopes(st.effectiveTier(b), b.GrantedScopes)) > 0 {
 			return false
 		}
 	}

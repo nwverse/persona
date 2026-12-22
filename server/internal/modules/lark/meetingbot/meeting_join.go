@@ -1515,11 +1515,17 @@ func (s *Service) needsGrant(ctx context.Context, grants calendarGrantHost, caus
 func (s *Service) logCalendarState(state, detail string) {
 	key := state + ":" + detail
 	s.joins.mu.Lock()
-	changed := s.joins.calState != key
+	prev := s.joins.calState
+	changed := prev != key
 	s.joins.calState = key
 	s.joins.mu.Unlock()
-	if changed && detail != "" && s.host != nil {
+	if !changed || s.host == nil {
+		return
+	}
+	if detail != "" {
 		s.host.Logf("meetingbot: calendar %s: %s", state, detail)
+	} else if prev != "" {
+		s.host.Logf("meetingbot: calendar %s", state)
 	}
 }
 
@@ -1612,6 +1618,9 @@ func (s *Service) AskCalendarGrant(ctx context.Context) (larkmeetingwire.LarkCal
 	link, err := grants.AskOwnerCalendarGrant(waitCtx, cancel)
 	if err != nil {
 		cancel()
+		if errors.Is(err, meetingwire.ErrBadInput) {
+			return larkmeetingwire.LarkCalendarGrant{}, err
+		}
 		return larkmeetingwire.LarkCalendarGrant{}, fmt.Errorf("%w: %w", larkmeetingwire.ErrCalendarGrantUnavailable, err)
 	}
 	return larkmeetingwire.LarkCalendarGrant{Link: link}, nil

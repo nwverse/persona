@@ -420,10 +420,14 @@ func (a larkMeetingHost) OwnerCalendarGrantLink(ctx context.Context) (string, bo
 	return g.OwnerAskLink(ctx, owner, larkCalendarAskScope)
 }
 
-// CanAskOwnerCalendar reports whether the owner's calendar authorization (device flow or browser OAuth) can be asked for here.
+// CanAskOwnerCalendar reports whether the owner's calendar authorization (device flow, or browser OAuth when the hub
+// has a public web base so native and chat callers can complete it) can be asked for here.
 func (a larkMeetingHost) CanAskOwnerCalendar(ctx context.Context) bool {
 	g, owner := a.pairedGrants()
-	return g != nil && owner != "" && (g.CanAskOwner(ctx) || g.CanAskOwnerInBrowser(ctx))
+	if g == nil || owner == "" {
+		return false
+	}
+	return g.CanAskOwner(ctx) || (g.CanAskOwnerInBrowser(ctx) && a.WebBase() != "")
 }
 
 // CalendarGrantReason explains why CanAskOwnerCalendar returned false, for state-transition logging.
@@ -431,6 +435,9 @@ func (a larkMeetingHost) CalendarGrantReason(ctx context.Context) string {
 	g, owner := a.pairedGrants()
 	if g == nil || owner == "" {
 		return "owner authorization unavailable on this server"
+	}
+	if !g.CanAskOwner(ctx) && g.CanAskOwnerInBrowser(ctx) && a.WebBase() == "" {
+		return "device flow not offered (tokens from an extension); hub public_url not set"
 	}
 	if !g.CanAskOwner(ctx) && !g.CanAskOwnerInBrowser(ctx) {
 		return "device flow and browser authorization not offered"
@@ -450,6 +457,9 @@ func (a larkMeetingHost) AskOwnerCalendarGrant(ctx context.Context, done func())
 	}
 	if g.CanAskOwnerInBrowser(ctx) {
 		redirect := meetingwire.CalendarGrantRedirect(ctx)
+		if redirect != "" && !validLarkOAuthRedirect(redirect) {
+			return "", meetingwire.ErrBadInput
+		}
 		if redirect == "" {
 			if base := a.WebBase(); base != "" {
 				redirect = base + "/lark-oauth"

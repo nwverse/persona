@@ -318,11 +318,40 @@ func TestLarkMeetingHostCalendarGrantBrowserFallback(t *testing.T) {
 	if g.gotRedirect != "https://hub.example.com/lark-oauth" {
 		t.Fatalf("fallback redirect = %q, want https://hub.example.com/lark-oauth", g.gotRedirect)
 	}
+	// Non-/lark-oauth redirect is refused with meetingwire.ErrBadInput (N1).
+	badCtx := meetingwire.WithCalendarGrantRedirect(t.Context(), "https://evil.example/steal")
+	if _, err := host.AskOwnerCalendarGrant(badCtx, nil); !errors.Is(err, meetingwire.ErrBadInput) {
+		t.Fatalf("AskOwnerCalendarGrant(non-lark redirect) err = %v, want ErrBadInput", err)
+	}
 	if larkCalendarAskScope != "calendar:calendar:readonly" {
 		t.Fatalf("larkCalendarAskScope = %q, want calendar:calendar:readonly", larkCalendarAskScope)
 	}
 }
 
+// ADV-6 (N2): in browser mode, CanAskOwnerCalendar requires WebBase() != "" so native/chat callers without a
+// redirect_uri never see a grant button that would fail to start.
+func TestLarkMeetingHostCalendarGrantRequiresPublicURLInBrowserMode(t *testing.T) {
+	w := newBotWorld(t)
+	w.pair(t)
+	w.h.opts.PublicURL = func() string { return "" }
+	if w.h.cfg != nil {
+		w.h.cfg.PublicURL = ""
+	}
+	g := &scopeGrants{canDevice: false, canBrowser: true, browserLink: "https://accounts.example.com/authorize"}
+	w.h.bots.syncMu.Lock()
+	w.h.bots.sync = g
+	w.h.bots.syncMu.Unlock()
+
+	host := larkMeetingHost{w.h}
+	if host.CanAskOwnerCalendar(t.Context()) {
+		t.Fatal("CanAskOwnerCalendar = true with empty public_url in browser mode, want false")
+	}
+	if why := host.CalendarGrantReason(t.Context()); !strings.Contains(why, "public_url") {
+		t.Fatalf("CalendarGrantReason = %q, want mention of public_url", why)
+	}
+}
+
+// ADV-7 (N5): legacy calendar-grant route accepts valid /lark-oauth redirect, rejects bad redirects with 400 invalid_request.
 func TestLarkCalendarGrantRouteWithRedirect(t *testing.T) {
 	w := newBotWorld(t)
 	w.h.larkMeetingJoinRoutes(w.mux.(*http.ServeMux))
@@ -332,7 +361,9 @@ func TestLarkCalendarGrantRouteWithRedirect(t *testing.T) {
 	w.h.bots.mu.Unlock()
 	svc := installFakeMeetingService(w.h)
 	var gotRedirect string
+	var calls int
 	svc.calendarGrant = func(ctx context.Context) (larkmeetingwire.LarkCalendarGrant, error) {
+		calls++
 		gotRedirect = meetingwire.CalendarGrantRedirect(ctx)
 		return larkmeetingwire.LarkCalendarGrant{Link: "https://accounts.example.com/authorize"}, nil
 	}
@@ -341,9 +372,23 @@ func TestLarkCalendarGrantRouteWithRedirect(t *testing.T) {
 	if code != http.StatusOK || out["link"] != "https://accounts.example.com/authorize" || gotRedirect != "https://web.example.com/persona/lark-oauth" {
 		t.Fatalf("with redirect: %d %v redirect=%q", code, out, gotRedirect)
 	}
-	code, out = w.doAsCaller(t, ownApp, "POST", "/api/v1/meetings/lark/calendar-grant",
-		`{"redirect_uri":"https://evil.example.com/steal"}`)
-	if code != http.StatusBadRequest || out["code"] != codeInvalidMeetingNo {
-		t.Fatalf("invalid redirect: %d %v, want 400", code, out)
+	beforeBad := calls
+	for _, bad := range []string{
+		"https://evil.example/steal",
+		"https://hub.example/lark-oauth?next=x",
+		"https://hub.example/lark-oauth#f",
+		"https://u:p@hub.example/lark-oauth",
+		"javascript:alert(1)//lark-oauth",
+		"/lark-oauth",
+		"ftp://hub.example/lark-oauth",
+		"https://hub.example/a/../lark-oauth",
+	} {
+		code, out = w.doAsCaller(t, ownApp, "POST", "/api/v1/meetings/lark/calendar-grant", `{"redirect_uri":"`+bad+`"}`)
+		if code != http.StatusBadRequest || out["code"] != codeLarkMeetingInvalidRequest {
+			t.Fatalf("invalid redirect %q: %d %v, want 400 %s", bad, code, out, codeLarkMeetingInvalidRequest)
+		}
+	}
+	if calls != beforeBad {
+		t.Fatalf("meeting service called %d times for invalid redirects", calls-beforeBad)
 	}
 }

@@ -350,6 +350,15 @@ describe("the calendar grant", () => {
     await open();
     expect(q('[data-testid="meetings-calendar-unavailable"]')?.textContent).toBe(t("recording.meetings_calendar_unavailable", { provider: t("recording.meetings_provider_feishu") }));
   });
+
+  it("does not send Feishu's /lark-oauth redirect_uri for non-Feishu providers", async () => {
+    answer("GET /meetings/upcoming", { providers: [{ provider: "zoom", calendar: "needs_grant" }], events: [], until: at(14 * DAY) });
+    answer("POST /meetings/calendar-grant", { link: "https://zoom.example.com/verify?code=1" });
+    await open();
+    await click('[data-testid="meetings-grant-allow"]');
+    await flush();
+    expect(calls("POST", "/meetings/calendar-grant")[0].body).toEqual({ provider: "zoom" });
+  });
 });
 
 describe("a pasted meeting", () => {

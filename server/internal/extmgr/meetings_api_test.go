@@ -394,9 +394,19 @@ func TestMeetingsCalendarGrantRedirect(t *testing.T) {
 	if code != http.StatusOK || got != "" {
 		t.Fatalf("calendar-grant without redirect: %d %v redirect=%q", code, out, got)
 	}
-	code, out = w.doAsCaller(t, ownApp, "POST", "/api/v1/meetings/calendar-grant",
-		`{"provider":"fake","redirect_uri":"https://evil.example.com/other"}`)
-	if code != http.StatusBadRequest || out["code"] != codeMeetingsInvalid {
-		t.Fatalf("calendar-grant invalid redirect: %d %v, want 400 invalid_request", code, out)
+	for _, bad := range []string{
+		"javascript:alert(1)",
+		"ftp://hub.example.com/cb",
+		"/relative-path",
+		"https://hub.example.com/cb?next=evil",
+		"https://hub.example.com/cb#frag",
+		"https://user:pass@hub.example.com/cb",
+		"https://hub.example.com/a/../cb",
+	} {
+		code, out = w.doAsCaller(t, ownApp, "POST", "/api/v1/meetings/calendar-grant",
+			`{"provider":"fake","redirect_uri":"`+bad+`"}`)
+		if code != http.StatusBadRequest || out["code"] != codeMeetingsInvalid {
+			t.Fatalf("calendar-grant invalid redirect %q: %d %v, want 400 invalid_request", bad, code, out)
+		}
 	}
 }

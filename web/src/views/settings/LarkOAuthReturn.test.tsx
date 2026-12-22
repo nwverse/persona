@@ -95,4 +95,35 @@ describe("Lark authorization return page", () => {
     expect(finish).not.toHaveBeenCalled();
     expect(text()).toContain(t("settings-larksync.return_missing_title"));
   });
+
+  it("shows calendar-specific copy and returns to Meetings when oauth_purpose is calendar", async () => {
+    at("/lark-oauth?code=c-cal&state=s-cal");
+    finish.mockResolvedValue({ available: true, schedule_hour: 3, accounts: [], bots: [], bindings: [], oauth_purpose: "calendar" });
+    await draw();
+    expect(text()).toContain(t("settings-larksync.return_calendar_done_title"));
+    expect(text()).toContain(t("settings-larksync.return_calendar_done_detail"));
+    const btn = [...host.querySelectorAll("button")].find((b) => b.textContent === t("settings-larksync.return_back_meetings"));
+    expect(btn).toBeTruthy();
+    await act(async () => {
+      btn!.click();
+      await vi.dynamicImportSettled();
+    });
+    expect(location.pathname).toBe("/meetings");
+  });
+
+  it("shows calendar-specific declined copy and returns to Meetings when declined from a calendar grant", async () => {
+    rememberReturn("/meetings", undefined, "calendar");
+    at("/lark-oauth?error=access_denied&state=s-cal-deny");
+    await draw();
+    expect(finish).not.toHaveBeenCalled();
+    expect(text()).toContain(t("settings-larksync.return_calendar_declined_title"));
+    expect(text()).toContain(t("settings-larksync.return_calendar_declined_detail"));
+    const btn = [...host.querySelectorAll("button")].find((b) => b.textContent === t("settings-larksync.return_back_meetings"));
+    expect(btn).toBeTruthy();
+    await act(async () => {
+      btn!.click();
+      await vi.dynamicImportSettled();
+    });
+    expect(location.pathname).toBe("/meetings");
+  });
 });

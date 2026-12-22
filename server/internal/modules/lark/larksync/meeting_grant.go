@@ -103,16 +103,10 @@ func (s *Service) OwnerToken(ctx context.Context, ownerOpenID, scope, refused st
 
 // ownerBinding is the primary bot's binding for the account whose open id is ownerOpenID, nil when there is none.
 func (st *syncState) ownerBinding(ownerOpenID string) *syncBinding {
-	for i := range st.bindings {
-		b := &st.bindings[i]
-		if b.BotID != larksyncwire.PrimaryBot || b.pending() {
-			continue
-		}
-		if a := st.account(b.AccountID); a != nil && a.OpenID == ownerOpenID {
-			return b
-		}
-	}
-	return nil
+	return findPtr(st.bindings, func(b *syncBinding) bool {
+		a := st.account(b.AccountID)
+		return b.BotID == larksyncwire.PrimaryBot && !b.pending() && a != nil && a.OpenID == ownerOpenID
+	})
 }
 
 // AskOwner starts the owner's authorization of the primary bot's app for scope, or joins the one under way when it asks
@@ -144,19 +138,12 @@ func (s *Service) AskOwner(ctx context.Context, ownerOpenID, scope string, done 
 	// owner's to ask for), and what an authorization of the owner still under way asks for (the calendar's while a
 	// meeting's runs, say), so whichever of the two completes last leaves both granted.
 	scopes := []string{scope, scopeOffline}
-	add := func(more []string) {
-		for _, sc := range more {
-			if !slices.Contains(scopes, sc) {
-				scopes = append(scopes, sc)
-			}
-		}
-	}
 	if b := st.ownerBinding(ownerOpenID); b != nil && b.authorized() {
-		add(b.GrantedScopes)
+		scopes = appendUnique(scopes, b.GrantedScopes)
 	}
 	s.ownerMu.Lock()
 	if a := s.ownerAsk; a != nil && a.owner == ownerOpenID {
-		add(a.scopes)
+		scopes = appendUnique(scopes, a.scopes)
 	}
 	s.ownerMu.Unlock()
 	if app.Tokens != nil {
@@ -169,10 +156,7 @@ func (s *Service) AskOwner(ctx context.Context, ownerOpenID, scope string, done 
 		return "", err
 	}
 	now := s.clock()
-	expires := time.Duration(ch.ExpiresIn) * time.Second
-	if expires <= 0 {
-		expires = authFor
-	}
+	expires := deviceExpiry(ch.ExpiresIn, authFor)
 	interval := max(ch.Interval, registerInterval)
 	sealedCode, err := s.seal(ch.DeviceCode)
 	if err != nil {
@@ -217,6 +201,7 @@ func (s *Service) AskOwner(ctx context.Context, ownerOpenID, scope string, done 
 	return a.link, nil
 }
 
+// coversScopes reports whether have holds every scope of want.
 func coversScopes(have, want []string) bool {
 	return !slices.ContainsFunc(want, func(sc string) bool { return !slices.Contains(have, sc) })
 }
@@ -280,8 +265,9 @@ func (s *Service) CanAskOwnerInBrowser(ctx context.Context) bool {
 	return ok && app.Tokens != nil
 }
 
-// AskOwnerInBrowser starts the primary bot's browser authorization asking for scope on top of what the owner's grant
-// already holds, and returns the URL to open; /lark-oauth completes it via callback.
+// AskOwnerInBrowser starts the primary bot's browser authorization asking only for scope, offline_access, and the
+// scopes the owner's grant already holds (without enabling daily sync or changing binding tier), and returns the URL
+// to open; /lark-oauth completes it via callback.
 func (s *Service) AskOwnerInBrowser(ctx context.Context, redirect, scope string) (string, error) {
 	if !s.CanAskOwnerInBrowser(ctx) {
 		return "", errUnavailable
@@ -293,6 +279,9 @@ func (s *Service) AskOwnerInBrowser(ctx context.Context, redirect, scope string)
 	return out.URL, nil
 }
 
+// AwaitOwner joins the owner's authorization for the meeting's scope under way without starting one: the meeting
+// recovered after a restart, or a second session of a meeting that already asked, waits for the page it was sent.
+// false when none is under way.
 func (s *Service) AwaitOwner(ctx context.Context, ownerOpenID string, done func()) bool {
 	if !s.available() || s.getUserAuth() == nil || strings.TrimSpace(ownerOpenID) == "" {
 		return false
@@ -301,6 +290,8 @@ func (s *Service) AwaitOwner(ctx context.Context, ownerOpenID string, done func(
 	return ok
 }
 
+// askedScopes are the scopes a kept authorization asks for: one an older hub kept names none, and asked for the
+// meeting's scope only.
 func askedScopes(p *syncBinding) []string {
 	if len(p.AuthScopes) == 0 {
 		return []string{MeetingScope}
