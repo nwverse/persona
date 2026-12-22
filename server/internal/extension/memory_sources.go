@@ -129,7 +129,7 @@ func DeclaresMemorySources(p *Extension) bool {
 // MemorySources are every installed memory_sources contribution, on or off, by extension id.
 func (r *Registry) MemorySources() []MemorySource {
 	var out []MemorySource
-	for _, p := range r.List() {
+	for _, p := range r.Snapshots() {
 		full := p.Full
 		if full == nil {
 			full = p.Manifest

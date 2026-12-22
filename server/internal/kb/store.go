@@ -292,6 +292,7 @@ type Store struct {
 	mu          sync.Mutex
 	metaMu      sync.Mutex // acquire before mu when both are needed (projectInput reads Log under metaMu)
 	applyMu     sync.Mutex
+	purgeEpoch  atomic.Uint64 // invalidates derived jobs that read before Forget
 
 	recMu      sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
 	recFilesMu sync.RWMutex // acquire before metaMu for recording snapshots and recovery

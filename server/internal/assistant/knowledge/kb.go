@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -83,8 +84,10 @@ type kbState struct {
 
 	// sourceWrites lets deletion finish after already running connector reads and writes.
 	sourceWrites     sync.Mutex
-	postWrites       sync.Mutex // separate: a connector read may synchronously submit posts
-	itemWrites       sync.Mutex // serializes the unified item ingestion core (pull CollectItems and push PutItems) and Forget's item deletion; lock order is sourceWrites → postWrites → itemWrites
+	purgeWork        sync.RWMutex // drain legacy derivation lanes before local deletion
+	purgeRequests    sync.Mutex   // one local settlement of an intent at a time
+	postWrites       sync.Mutex   // separate: a connector read may synchronously submit posts
+	itemWrites       sync.Mutex   // serializes the unified item ingestion core (pull CollectItems and push PutItems) and Forget's item deletion; lock order is sourceWrites → postWrites → itemWrites
 	archiveCleanupMu sync.Mutex
 	archiveCleanup   map[string]archiveReservation
 	mu               sync.Mutex
@@ -132,6 +135,28 @@ func (c *Component) On(ctx context.Context) bool {
 // it cannot open yet.
 func (c *Component) Get(ctx context.Context) (*kb.Engine, error) {
 	set := c.Settings(ctx)
+	if set == nil {
+		return nil, ErrKBNotOpen
+	}
+	if set.Off {
+		return nil, ErrKBOff
+	}
+	if st := memorypurge.StoreOf(c.host.Store()); st != nil {
+		ledger, err := memorypurge.Load(ctx, st)
+		if err != nil || memorypurge.ArchiveBlocked(ledger) {
+			return nil, ErrKBNotOpen
+		}
+	}
+	return c.getWithSettings(ctx, set)
+}
+
+// getForPurge retains the owner's KB settings while allowing local cleanup
+// to open the archive behind its read fence.
+func (c *Component) getForPurge(ctx context.Context) (*kb.Engine, error) {
+	return c.getWithSettings(ctx, c.Settings(ctx))
+}
+
+func (c *Component) getWithSettings(ctx context.Context, set *assistantwire.KBSettings) (*kb.Engine, error) {
 	switch {
 	case set == nil:
 		return nil, ErrKBNotOpen

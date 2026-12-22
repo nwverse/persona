@@ -153,9 +153,6 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 		entity.CommunicationStyle = SanitizeCommunicationStyle(entity.CommunicationStyle)
 	}
 	incoming := protectedEntity(v, t, current, manual)
-	if overlay != nil {
-		overlay(incoming, current)
-	}
 	if item, ok := v.(*Item); ok && item.contentOmitted {
 		// A list copy has no Content by design. Preserve the body and every field that identifies its revision from the
 		// current file, not just Content: a body update may have landed after the list read, and pairing the new body
@@ -211,6 +208,9 @@ func (s *Store) putEntityOverlay(kind, id string, v any, t *Tagging, manual bool
 				delete(incoming, key)
 			}
 		}
+	}
+	if overlay != nil {
+		overlay(incoming, current)
 	}
 	if replayEdit.opID != "" {
 		summaryChanged, err = s.prepareReplayMetadata(kind, id, replayEdit, incoming)

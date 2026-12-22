@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -246,7 +247,7 @@ func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kb
 				c.host.Logf("kb: merged %d duplicate project(s)", n)
 			}
 			if n := e.LinkMoments(ctx, 3); n > 0 {
-				c.host.Logf("kb: linked %d 公司圈 post(s) to projects", n)
+				c.host.Logf("kb: linked %d Moments post(s) to projects", n)
 			}
 		})
 	}
@@ -373,6 +374,15 @@ func kbIndexCause(err error) string {
 // model set up for it is none of these: the lane says once for each model use that it has no model, and once that one
 // answered it again.
 func (c *Component) RunLane(ctx context.Context, e *kb.Engine, l *Lane) {
+	c.kb.purgeWork.RLock()
+	defer c.kb.purgeWork.RUnlock()
+	if st := memorypurge.StoreOf(c.host.Store()); st != nil {
+		ledger, err := memorypurge.Load(ctx, st)
+		if err != nil || memorypurge.ArchiveBlocked(ledger) {
+			return
+		}
+		ctx = memorypurge.WithEpoch(ctx, st, ledger.Epoch)
+	}
 	st := &kbLaneStats{observe: func(use, failure string) { c.observeKBModel(ctx, use, failure) }}
 	start := time.Now()
 	c.guarded(ctx, func() { l.run(context.WithValue(ctx, kbLaneStatsKey{}, st), e) })
