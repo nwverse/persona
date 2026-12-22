@@ -1371,10 +1371,10 @@ const CommandScreenCard = lazyPage(() => import("./CommandScreenCard").then((m) 
 /** What the assistant filled in on a card it left to the user (`delegate`): what it is about, its recommendation, and why
  *  it is the user's to decide, as on a question; on an approval, plan or terminal dialog that came up from supervisors
  *  that could not take it, why it is the user's (#38697). Nothing when there is no line. */
-function DelegateContext({ lines, className }: { lines: ReturnType<typeof delegateLines>; className?: string }) {
+function DelegateContext({ lines, className = "mb-2" }: { lines: ReturnType<typeof delegateLines>; className?: string }) {
   if (lines.length === 0) return null;
   return (
-    <div data-delegate-context className={cx("mb-2 rounded-control bg-inset px-2.5 py-2 shadow-hairline", className)}>
+    <div data-delegate-context className={cx("rounded-control bg-inset px-2.5 py-2 shadow-hairline", className)}>
       <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-ink-3">
         <Icon name="sparkles" size={12} stroke={2.2} className="shrink-0" />
         {t("chat-delegate.context_title")}
@@ -1802,7 +1802,7 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, viewSource: undefined, position: undefined, onCollapse: undefined } : decision}>
               <fieldset disabled={disabled} className={canApprove ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
-            {!held && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1 mb-0" />}
+            {!held && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1" />}
             {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
             {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
             {blockedReason && <Suspense fallback={null}><CardBlockedLine ix={ix} block={blockedReason} /></Suspense>}
