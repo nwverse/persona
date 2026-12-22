@@ -438,7 +438,8 @@ steady typing.
 - `LazyVGrid` sizes a row to its tallest cell but leaves every cell at its own height, at the row's top (`GridItem`'s
   alignment). More's cards ended up 5 pt apart in a row at the default size and 6 pt at xxxLarge.
 - SF Symbols at one font are not one height: Meetings' people were 5 pt taller than Overview's grid at `Font.title`. A
-  count's capsule (`CountBadge`) also hangs a little below a title's line in a first-baseline `HStack`.
+  count's capsule (`CountBadge`) hangs below a title's line in a first-baseline `HStack`: with the symbols in one
+  frame, the cards with a count were still 1 pt taller.
 - Equal rows: a layout that offers each cell its row's height (`ExtensionColumnsLayout`, `EqualColumns`), and a cell
   that fills it (`.frame(maxHeight: .infinity)`, a `Spacer` between head and foot). Equal cards across rows: a symbol in
   a fixed `scaledFrame`, a capsule that hangs over its line (negative vertical padding as big as its own).
