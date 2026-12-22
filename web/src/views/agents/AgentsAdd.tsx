@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { navigate } from "../../lib/router";
+import { useStagedNewAgentLab } from "../../lib/staged-new-agent-lab";
 import { useHomeShells } from "../../lib/shell-entry";
 import { useStore } from "../../lib/store";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
@@ -16,10 +17,12 @@ import {
 } from "./agents-directory-placements";
 const NewTerminal = lazyDialog(() => import("../terminal/NewTerminalDialog").then(m => m.NewTerminalDialog));
 
-/** Agent and shell creation share the section's +; the terminal inventory is an explicit destination. `className`: the
+/** The staged composer owns + directly. The classic launcher keeps its projected menu. `className`: the
  *  section's + (SectionAdd's), not the header's. */
 export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, placementId }: { onNewAgent: () => void; onNavigate?: () => void; header?: boolean; className?: string; placementId?: string }) {
-  const menu = useMenu();
+  const staged = useStagedNewAgentLab();
+  const classicMenu = useMenu();
+  const menu = staged ? { open: onNewAgent, anchor: null, close: classicMenu.close } : classicMenu;
   const [terminal, setTerminal] = useState(false);
   const panes = useStore(s => s.features.includes("terminal_panes"));
   const home = useHomeShells();
@@ -30,6 +33,7 @@ export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, p
   const items = useMemo<MenuItem[]>(() => {
     const out: MenuItem[] = [];
     for (const id of projected.addMenuOrder) {
+      if (staged && id !== AGENTS_DIR_NEW_AGENT) continue;
       if (id === AGENTS_DIR_NEW_AGENT) {
         out.push(
           // projected core/agents.directory-new-agent menu row
@@ -56,7 +60,7 @@ export function AgentsAdd({ onNewAgent, onNavigate, header = false, className, p
       }
     }
     return out;
-  }, [projected.addMenuOrder, onNewAgent, panes, home, onNavigate]);
+  }, [projected.addMenuOrder, staged, onNewAgent, panes, home, onNavigate]);
 
   return <>
     {items.length > 0 && (header
