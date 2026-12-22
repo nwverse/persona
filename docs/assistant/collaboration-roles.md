@@ -153,7 +153,7 @@ reaches only the launched Codex process and its reporting helper, never argv or 
 prepared shared-daemon threads (thread-scoped: the token rides in that thread's `thread/start` config, not the TUI
 or daemon process environment), so stage reports reach the supervisor without writing the sandboxed report outbox.
 For a direct terminal start, `codex-start` injects `PERSONA_HOME` and the token into the launched Codex process
-environment, `mcpServers.persona_reports.env_vars` inherits those two variables into the helper only, and
+environment, `mcp_servers.persona_reports.env_vars` inherits those two variables into the helper only, and
 `shell_environment_policy.set` clears the token for model shell commands. A prepared shared-daemon thread cannot
 inherit the pane's process environment, so its `thread/start` config carries `PERSONA_HOME`, the token and the
 reporting tool-set variables literally in `mcp_servers.persona_reports.env`. Both routes enable the same eight-tool
