@@ -234,9 +234,10 @@ features:
     audience: assistant
     scope: manager
     clients: [web]
+    kind: replaces
     stored: {field: sidebar_derived_nav}
     beta_since: 2026-12-17
-    refs: [25221, 29552]
+    refs: [25221, 29552, 38646]
   - id: intelligent_ui_v1
     summary: Visual answers in a borderless container that takes the chat's theme colors.
     stage: beta

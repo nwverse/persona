@@ -6,7 +6,7 @@ import (
 	"sort"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -14,7 +14,7 @@ import (
 
 // Outside-Persona-terminal question cards (docs/integrations/claude-integration.md
 // "Question cards outside Persona's terminals"). The transcript walk, cache
-// driver, answer builder and card projection live in agentexec/claude
+// driver, answer builder and card projection live in node/agentexec/claude
 // (askflow_w9b.go); this file keeps the node process/peer/card drivers.
 
 // outsideAskPrefix starts a clq_ card id; codex.answer tells it from a Codex card by it.

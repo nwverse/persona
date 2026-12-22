@@ -827,7 +827,7 @@ describe("Settings › Labs", () => {
       expect(preview().getAttribute("data-preview-value")).toBe("on");
       expect(preview().querySelector('[data-preview-side="current"]')?.getAttribute("data-preview-option")).toBe("after");
       expect(row.textContent).toContain(t("settings-labs.sidebar_derived_nav_saved"));
-      expect(localStorage.getItem("persona.labs.sidebar_derived_nav")).toBeNull();
+      expect(localStorage.getItem("persona.labs.sidebar_derived_nav")).toBe("1");
       await click(toggle);
       expect(toggle.getAttribute("aria-checked")).toBe("false");
       expect(preview().getAttribute("data-preview-value")).toBe("off");
@@ -842,14 +842,18 @@ describe("Settings › Labs", () => {
   });
 
   it("shows the sidebar_derived_nav preview at the pending choice before the save completes", async () => {
+    let enabled = false;
     let resolvePut!: (response: Response) => void;
     const pending = new Promise<Response>((resolve) => { resolvePut = resolve; });
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
-      if (init?.method === "PUT") return pending;
-      return Response.json({ manager: "example", sidebar_derived_nav: false });
+      if (init?.method === "PUT") {
+        enabled = true;
+        return pending;
+      }
+      return Response.json({ manager: "example", sidebar_derived_nav: enabled });
     });
     chooseManager("example");
     try {

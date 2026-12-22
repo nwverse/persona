@@ -167,6 +167,38 @@ func TestExecutionSharedDependenciesCheckedForEveryRoot(t *testing.T) {
 	}
 }
 
+// A legacy domain keeps its pre-W10 cross-domain edges when the dependency's new
+// home moves under internal/node; the node prefix alone must not make that edge illegal.
+func TestExecutionLegacyDomainAllowsMovedExecutionHome(t *testing.T) {
+	files := []goFile{{
+		pkg:     "internal/agentexec/modelswitch",
+		imports: []string{modulePath + "internal/node/agentexec/claude"},
+	}}
+	if got := executionImportProblems(files); len(got) != 0 {
+		t.Fatalf("legacy domain to moved node home = %v, want none", got)
+	}
+}
+
+// The visited set belongs to one root: two execution homes that share a package
+// must each report the package's forbidden node dependency.
+func TestExecutionVisitedSetIsPerRoot(t *testing.T) {
+	const shared = "internal/shared"
+	files := []goFile{
+		{pkg: "internal/node/execpolicy", imports: []string{modulePath + shared}},
+		{pkg: "internal/node/sessionexec", imports: []string{modulePath + shared}},
+		{pkg: shared, imports: []string{modulePath + "internal/node/nodekit"}},
+	}
+	got := executionImportProblems(files)
+	want := []string{
+		"internal/node/execpolicy -> " + shared + " -> internal/node/nodekit",
+		"internal/node/sessionexec -> " + shared + " -> internal/node/nodekit",
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Fatalf("problems = %v, want %v", got, want)
+	}
+}
+
 // Check signatures, aliases and literals as well as the contract fields counted
 // by the wire ratchet, including in adapter subpackages.
 func executionUntypedMaps(file *ast.File) []token.Pos {

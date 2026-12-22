@@ -1751,8 +1751,7 @@ func (s *Service) conversationTopicsAutoOn(ctx context.Context) bool {
 const approvalPlainExplainKey = "assistant.approval_plain_explain"
 
 func (s *Service) approvalPlainExplainOn(ctx context.Context) bool {
-	on := s.settings(ctx).ApprovalPlainExplain
-	return on != nil && *on
+	return settings.BoolOn(s.settings(ctx).ApprovalPlainExplain)
 }
 
 func (s *Service) promptWorkerSlimOn(ctx context.Context) bool {
