@@ -323,11 +323,8 @@ func (e *Engine) Find(query string, limit int) []Result {
 				known[k+"/"+en.ID] = en
 			}
 		}
-		for id, files := range recording {
-			var r Recording
-			if raw := files["meta.json"]; raw != nil && json.Unmarshal(raw, &r) == nil {
-				known[KindRecording+"/"+id] = recordingEntry(&r)
-			}
+		for id, r := range e.Store.recordingSearchMetas() {
+			known[KindRecording+"/"+id] = recordingEntry(r)
 		}
 		return known
 	})

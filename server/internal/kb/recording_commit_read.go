@@ -247,30 +247,12 @@ func (s *Store) lockRecordingRead(ctx context.Context) bool {
 
 // recordingSearchFiles reads one recording's accepted revision. The caller holds recFilesMu for reading.
 func (s *Store) recordingSearchFiles(id string) map[string][]byte {
-	groupUndo, err := s.readKBDocCommitUndo(id)
-	if err != nil {
-		return nil
-	}
-	undo, err := s.readRecordingUndo(id)
-	if err != nil {
+	groupUndo, undo, ok := s.recordingSearchOverlays(id)
+	if !ok {
 		return nil
 	}
 	readFile := func(name string) ([]byte, bool) {
-		if groupUndo != nil {
-			if raw, ok := groupUndo.Files[name]; ok {
-				return raw, raw != nil
-			}
-		}
-		if undo != nil {
-			if raw, ok := undo.Files[name]; ok {
-				return raw, raw != nil
-			}
-		}
-		raw, err := os.ReadFile(s.path(KindRecording, id, name))
-		if err != nil {
-			return nil, false
-		}
-		return raw, true
+		return s.acceptedRecordingFile(id, name, groupUndo, undo)
 	}
 	files := map[string][]byte{}
 	for _, name := range []string{"meta.json", "transcript.md"} {
@@ -285,6 +267,63 @@ func (s *Store) recordingSearchFiles(id string) map[string][]byte {
 		}
 	}
 	return files
+}
+
+// recordingSearchOverlays reads the pending commit journals that define the accepted revision. The caller holds
+// recFilesMu for reading.
+func (s *Store) recordingSearchOverlays(id string) (*kbdocCommitUndo, *recordingUndo, bool) {
+	groupUndo, err := s.readKBDocCommitUndo(id)
+	if err != nil {
+		return nil, nil, false
+	}
+	undo, err := s.readRecordingUndo(id)
+	if err != nil {
+		return nil, nil, false
+	}
+	return groupUndo, undo, true
+}
+
+// acceptedRecordingFile returns name from the newest pending journal, else from disk. The caller holds recFilesMu.
+func (s *Store) acceptedRecordingFile(id, name string, groupUndo *kbdocCommitUndo, undo *recordingUndo) ([]byte, bool) {
+	if groupUndo != nil {
+		if raw, ok := groupUndo.Files[name]; ok {
+			return raw, raw != nil
+		}
+	}
+	if undo != nil {
+		if raw, ok := undo.Files[name]; ok {
+			return raw, raw != nil
+		}
+	}
+	raw, err := os.ReadFile(s.path(KindRecording, id, name))
+	if err != nil {
+		return nil, false
+	}
+	return raw, true
+}
+
+// recordingSearchMetas freezes every recording's metadata for Find's entry list. Unlike the full text snapshot this
+// reads only meta.json, one recording at a time; the transcripts stay lazy until a search reaches them.
+func (s *Store) recordingSearchMetas() map[string]*Recording {
+	out := map[string]*Recording{}
+	for _, id := range s.IDs(KindRecording) {
+		s.recFilesMu.RLock()
+		groupUndo, undo, ok := s.recordingSearchOverlays(id)
+		var raw []byte
+		var valid bool
+		if ok {
+			raw, valid = s.acceptedRecordingFile(id, "meta.json", groupUndo, undo)
+		}
+		s.recFilesMu.RUnlock()
+		if !valid {
+			continue
+		}
+		var r Recording
+		if json.Unmarshal(raw, &r) == nil {
+			out[id] = &r
+		}
+	}
+	return out
 }
 
 func (s *Store) recordingDiskSnapshot(id string) (map[string][]byte, error) {
