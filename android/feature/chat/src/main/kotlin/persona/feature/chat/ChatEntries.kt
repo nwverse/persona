@@ -99,6 +99,8 @@ data class ChatAppBindings(
     val artifacts: ArtifactsApi? = null,
     /** Normalized Hub origins (primary + alternates) belonging to this hub group for preview origin isolation. */
     val artifactsHubOrigins: () -> Set<String> = { emptySet() },
+    /** Health space API scoped to this hub group's connection; null when unavailable. */
+    val health: HealthApi? = null,
 )
 
 interface ChatWiringSource {

@@ -45,6 +45,14 @@ data class AssistantHostBindings(
     val agentShares: persona.core.contracts.api.AgentSharesProvider? = null,
     /** The selected hub's knowledge-base connection, used by conversation-project binding. */
     val knowledge: persona.core.contracts.api.KnowledgeConnection? = null,
+    /** Health space API scoped to the active hub group; null in demo/minimal hosts. */
+    val healthApi: persona.core.contracts.api.HealthApi? = null,
+    /** On-device Health Connect trends source; null when unavailable. */
+    val healthTrends: persona.core.contracts.api.HealthTrendsSource? = null,
+    /** Composable Health Connect permission consent launcher factory. */
+    val healthPermissionRequester: (@Composable (onResult: () -> Unit) -> () -> Unit)? = null,
+    /** Opens the Health Connect install/update flow on Android 13 and older. */
+    val openHealthConnectInstall: (() -> Unit)? = null,
     /** Read-only Live Swarm Board API scoped to the selected hub group. */
     val swarmBoard: persona.core.contracts.api.SwarmBoardApi? = null,
 )

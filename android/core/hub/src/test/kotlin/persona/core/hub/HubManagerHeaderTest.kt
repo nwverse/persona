@@ -114,9 +114,13 @@ class HubManagerHeaderTest {
         val base = "https://example.com/api/v1/"
         assertEquals("m-3", managerHeaderFor("${base}kb/projects".toHttpUrl(), "hub"))
         assertEquals("m-3", managerHeaderFor("${base}todos".toHttpUrl(), "hub", "POST"))
-        // the health space is the default manager's (docs/assistant/health.md): its list and new chats name none
+        // the health space is the default manager's (docs/assistant/health.md): its routes name no secondary manager
         assertNull(managerHeaderFor("${base}assistant?space=health".toHttpUrl(), "hub"))
         assertNull(managerHeaderFor("${base}assistant/conversations?space=health".toHttpUrl(), "hub", "POST"))
+        assertNull(managerHeaderFor("${base}assistant/health/items?space=health".toHttpUrl(), "hub"))
+        assertNull(managerHeaderFor("${base}assistant/health/intake?space=health".toHttpUrl(), "hub", "POST"))
+        assertNull(managerHeaderFor("${base}assistant/health/workouts".toHttpUrl(), "hub", "POST"))
+        assertNull(managerHeaderFor("${base}assistant/memory?space=health".toHttpUrl(), "hub"))
         assertNull(managerHeaderFor("${base}todos".toHttpUrl(), "hub"))
         assertNull(managerHeaderFor("${base}kb/projects".toHttpUrl(), "another-hub"))
         // a to-do the list showed as another manager's names that one, whichever is current

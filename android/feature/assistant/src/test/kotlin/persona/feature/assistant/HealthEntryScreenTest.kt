@@ -9,6 +9,7 @@ import androidx.navigation3.runtime.NavKey
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancel
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Before
@@ -59,20 +60,61 @@ class HealthEntryScreenTest {
             historyReady?.await()
             return health
         }
+        var startGate: CompletableDeferred<Unit>? = null
         override suspend fun startConversationIn(space: String): SessionKey {
+            startGate?.await()
             spaceStarts += space
             return SessionKey("mac", "h-${spaceStarts.size}")
         }
         override suspend fun sendToMain(text: String, clientMessageId: String, draft: DraftSnapshot?) { toMain += text }
-        override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?) { targets += session }
+        val sent = mutableListOf<String>()
+        override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?) {
+            targets += session
+            sent += text
+        }
     }
 
-    private fun mount(hub: Hub): AssistantSidebarHost {
+    /** A host that offers only on-device Health trends, so the Health home is the full space with its quick questions. */
+    private fun healthHost(hub: Hub) = AssistantHostBindings(
+        identity = "test",
+        management = java.lang.reflect.Proxy.newProxyInstance(
+            AssistantManagement::class.java.classLoader, arrayOf(AssistantManagement::class.java),
+        ) { proxy, method, args ->
+            when (method.name) {
+                "hashCode" -> System.identityHashCode(proxy)
+                "equals" -> proxy === args?.getOrNull(0)
+                "toString" -> "unused management"
+                else -> error("Unexpected ${method.name}")
+            }
+        } as AssistantManagement,
+        drafts = object : DraftRepository {
+            override fun observe(key: DraftKey) = kotlinx.coroutines.flow.flowOf(DraftSnapshot(persona.core.contracts.HubScope("hub", "gen"), key))
+            override suspend fun read(key: DraftKey) = DraftSnapshot(persona.core.contracts.HubScope("hub", "gen"), key)
+            override suspend fun save(key: DraftKey, text: String, expectedVersion: Long) =
+                DraftSnapshot(persona.core.contracts.HubScope("hub", "gen"), key, text, expectedVersion + 1)
+        },
+        coroutineScope = hostScope,
+        phoneToolsAvailable = null,
+        machines = emptyList(),
+        conversations = hub,
+        mainSender = hub,
+        chatContent = { _, _ -> },
+        healthTrends = object : HealthTrendsSource {
+            override val permissions = emptySet<String>()
+            override suspend fun read(days: Int): HealthTrendsSnapshot = kotlinx.coroutines.awaitCancellation()
+        },
+    )
+    private val hostScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Main)
+    @After fun stopHost() { hostScope.cancel() }
+
+    private fun mount(hub: Hub, host: AssistantHostBindings? = null): AssistantSidebarHost {
         val sidebar = AssistantSidebarHost()
         rule.setContent {
             PersonaTheme(reduceMotion = true) {
-                CompositionLocalProvider(LocalAssistantSidebarHost provides sidebar) {
+                CompositionLocalProvider(LocalAssistantSidebarHost provides sidebar, LocalAssistantHost provides host) {
                     AssistantScreen(navigator, hub, hub, hub::startConversation, composerService = null, mainConversationSender = hub,
+                        // The same as without a host: a host would otherwise bring the app's Hilt wiring in.
+                        management = null, draftRepository = null, draftScope = null, mentionFiles = null,
                         assistantChatContent = { key, options ->
                             hub.embeddedHealth[key] = options.healthChat
                             Text("chat:${key.sessionId}")
@@ -143,6 +185,26 @@ class HealthEntryScreenTest {
         rule.runOnIdle { ready.complete(Unit) }
         waitFor("Health newest")
         rule.onAllNodesWithText("chat:newest").assertCountEquals(0)
+    }
+
+    @Test fun aQuickQuestionIsSentWithoutTakingTheDraftBeingTyped() {
+        val gate = CompletableDeferred<Unit>()
+        val hub = Hub(emptyList()).apply { startGate = gate }
+        val sidebar = mount(hub, healthHost(hub))
+        health(sidebar)
+        waitFor("Ask about your health")
+        rule.onNode(hasSetTextAction()).performTextReplacement("Remind me about my vitamins")
+        rule.waitForIdle()
+        waitFor("How was my sleep this week?")
+        rule.onNodeWithText("How was my sleep this week?").performScrollTo().performClick()
+        rule.waitForIdle()
+        // The question is on its way (the composer waits, disabled); what was being typed is neither replaced nor cleared.
+        rule.onNode(hasText("Remind me about my vitamins"), useUnmergedTree = true).assertExists()
+        rule.runOnIdle { gate.complete(Unit) }
+        waitFor("chat:h-1")
+        assertEquals(listOf("How was my sleep this week?"), hub.sent)
+        assertEquals(listOf(SessionKey("mac", "h-1")), hub.targets)
+        assertEquals(emptyList<String>(), hub.toMain)
     }
 
     @Test fun noHealthChatOpensTheHealthNewPage() {
