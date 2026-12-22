@@ -195,8 +195,12 @@ func (old usageCredit) reconcileWithShards(
 		return owner
 	}
 	remTotal := total
-	for _, c := range newShards {
-		if !remTotal.Take(devicewire.UsageTokens(c)) {
+	for sid, c := range newShards {
+		t := devicewire.UsageTokens(c)
+		if sid == "" && t != (devicewire.UsageTokens{}) {
+			return old.reconcile(total, incoming, true)
+		}
+		if !remTotal.Take(t) {
 			return old.reconcile(total, incoming, true)
 		}
 	}
@@ -237,6 +241,9 @@ func (old usageCredit) reconcileWithShards(
 		if !remOldParts.Take(p.UsageTokens) {
 			return old.reconcile(total, incoming, true)
 		}
+	}
+	if remOldParts != (devicewire.UsageTokens{}) {
+		return old.reconcile(total, incoming, moved)
 	}
 	for sid, prev := range old.shards {
 		if prev == (devicewire.UsageTokens{}) {
