@@ -20,6 +20,12 @@ func localExecutor(pkg string) bool {
 	return slices.ContainsFunc(localExecutors, func(root string) bool { return under(pkg, root) })
 }
 
+// taskWorkspaceLocalExecutor is the original scope of the typed-payload ratchet.
+// Other local executors have separate legacy allowances and must not be pulled in.
+func taskWorkspaceLocalExecutor(pkg string) bool {
+	return under(pkg, "internal/taskworkspace/local") || under(pkg, "internal/node/taskworkspace/local")
+}
+
 // Inspect the local import graph across build tags and platforms. Domain tests
 // must stand alone too. Tests of unrelated dependencies do not enter the graph.
 func executionImportProblems(files []goFile) []string {
@@ -100,6 +106,13 @@ func TestExecutionAllowsRegisteredNodeHomes(t *testing.T) {
 			{pkg: "internal/node/execpolicy", test: true, imports: []string{modulePath + "internal/node/execpolicy"}},
 			{pkg: "internal/node/execpolicy", imports: []string{modulePath + "internal/node/execpolicy/rules"}},
 		},
+		"taskworkspace local own subtree": {
+			{pkg: "internal/node/taskworkspace/local", test: true, imports: []string{modulePath + "internal/node/taskworkspace/local"}},
+			{pkg: "internal/node/taskworkspace/local", imports: []string{modulePath + "internal/node/taskworkspace/local/managedworkspace"}},
+		},
+		"execpolicy to shared taskworkspace local": {
+			{pkg: "internal/node/execpolicy", imports: []string{modulePath + "internal/node/taskworkspace/local"}},
+		},
 		"agentexec to local preview executor": {
 			{pkg: "internal/agentexec", imports: []string{modulePath + "internal/node/preview/local"}},
 		},
@@ -117,6 +130,8 @@ func TestExecutionAllowsRegisteredNodeHomes(t *testing.T) {
 		"internal/node/nodekit",
 		"internal/node/secgate",
 		"internal/node/larkgate",       // ordinary node policy domain, not a strict execution home
+		"internal/node/workspace",      // ordinary node domain
+		"internal/node/taskworkspace",  // the contract parent, not the registered local executor
 		"internal/node/agentexecutive", // segment look-alike of an execution home
 		"internal/nodecmd/localrpc",
 		"internal/hub",
@@ -166,7 +181,7 @@ func executionUntypedMaps(file *ast.File) []token.Pos {
 
 func TestExecutionDomainsKeepPayloadsTyped(t *testing.T) {
 	for _, f := range serverGoFiles(t) {
-		if f.test || !(executionDomain(f.pkg) || under(f.pkg, "internal/taskworkspace/local")) {
+		if f.test || !(executionDomain(f.pkg) || taskWorkspaceLocalExecutor(f.pkg)) {
 			continue
 		}
 		set := token.NewFileSet()
