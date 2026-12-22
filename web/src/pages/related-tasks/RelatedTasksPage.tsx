@@ -100,42 +100,80 @@ export function withLive(read: Todo, live: Todo): Todo {
 
 /** How long the store's task list has to stay still before the page reads its own list again. */
 export const REREAD_AFTER_MS = 800;
+/** The longest the page waits after the first change it has not read: a store that keeps changing cannot hold it off. */
+export const REREAD_WITHIN_MS = 5_000;
 
 /** The related read kept current (#38994). A narrow Core summary in the store carries no origin, conversation or
  *  supervision, so the store alone cannot tell the page that the conversation started a task, nor that one was
  *  deleted: a store list missing a row may only have failed to read a page or a manager's closed window. So whenever
- *  the store's task list changes the page reads its own list again, silently: debounced, never while the page is
- *  hidden (once when it shows again), the rows shown kept until the new ones arrive, and a failed re-read keeping them. */
+ *  the store's task list changes the page reads its own list again, silently. One read at a time: a change while a
+ *  read is out does not cancel it (its rows are used) but asks for one more read after it; only a new list (another
+ *  conversation) or leaving the page cancels one. Changes are batched: a read starts once the store has been still for
+ *  REREAD_AFTER_MS, and at most REREAD_WITHIN_MS after the first change it has not read. Never while the page is
+ *  hidden (once when it shows again). The rows shown stay until the new ones arrive, and a failed read keeps them. */
 function useFreshRead(read: readonly Todo[], reread: ((signal: AbortSignal) => Promise<Todo[]>) | undefined): readonly Todo[] {
   const todos = useStore((s) => s.todos);
   // the store's list as the page opened: the read that opened it already reflects it
   const opened = useRef(todos);
+  // how a store change reaches the reader of the current list; unset while there is no reader
+  const changed = useRef<() => void>(undefined);
   const [fresh, setFresh] = useState<{ base: readonly Todo[]; rows: readonly Todo[] }>();
   useEffect(() => {
-    if (!reread || todos === opened.current) return;
+    if (!reread) return;
     const controller = new AbortController();
-    const run = () => {
+    let still: ReturnType<typeof setTimeout> | undefined;
+    let latest: ReturnType<typeof setTimeout> | undefined;
+    let out = false;
+    let again = false;
+    const start = () => {
+      clearTimeout(still);
+      clearTimeout(latest);
+      still = latest = undefined;
       if (document.visibilityState === "hidden") {
         document.addEventListener("visibilitychange", onShow);
         return;
       }
-      reread(controller.signal).then(
-        (rows) => { if (!controller.signal.aborted) setFresh({ base: read, rows }); },
-        () => {}, // a failed re-read keeps the rows shown
-      );
+      document.removeEventListener("visibilitychange", onShow);
+      // one read at a time, whichever way this one was asked for (a timer, or the page showing again)
+      if (out) {
+        again = true;
+        return;
+      }
+      out = true;
+      reread(controller.signal)
+        .then((rows) => { if (!controller.signal.aborted) setFresh({ base: read, rows }); }, () => {}) // a failed read keeps the rows
+        .finally(() => {
+          out = false;
+          if (controller.signal.aborted || !again) return;
+          again = false;
+          schedule();
+        });
+    };
+    const schedule = () => {
+      clearTimeout(still);
+      still = setTimeout(start, REREAD_AFTER_MS);
+      latest ??= setTimeout(start, REREAD_WITHIN_MS);
     };
     const onShow = () => {
       if (document.visibilityState === "hidden") return;
       document.removeEventListener("visibilitychange", onShow);
-      run();
+      start();
     };
-    const timer = setTimeout(run, REREAD_AFTER_MS);
+    changed.current = () => {
+      if (out) again = true;
+      else schedule();
+    };
     return () => {
-      clearTimeout(timer);
+      changed.current = undefined;
+      clearTimeout(still);
+      clearTimeout(latest);
       controller.abort();
       document.removeEventListener("visibilitychange", onShow);
     };
-  }, [todos, read, reread]);
+  }, [read, reread]);
+  useEffect(() => {
+    if (todos !== opened.current) changed.current?.();
+  }, [todos]);
   return fresh && fresh.base === read ? fresh.rows : read;
 }
 

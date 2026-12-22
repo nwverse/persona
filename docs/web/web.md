@@ -161,8 +161,9 @@ The hub files each row: its Core phase, through the Tasks page's own predicates 
 that read returns, because the counts `GET /api/v1/todos` answers cover the manager's whole list, not one conversation.
 The store's narrow Core copies update only the fields a summary carries, so a row keeps the read's view, Agents and
 progress (#38938). Those copies name no conversation and a store list can miss a row it failed to read, so whenever the
-store's task list changes the page re-reads its own list, silently (debounced, not while hidden, the old rows kept until
-the new ones arrive): new tasks join and deleted ones leave with it, or at once on a 404 (#38994).
+store's task list changes the page re-reads its own list, silently: one read at a time (a change while one is out asks
+for one more after it), once the store is still for 800 ms but within 5 s of the first change, not while hidden, the old
+rows kept until the new ones arrive. New tasks join and deleted ones leave with it, or at once on a 404 (#38994).
 The main chat opens the full Tasks list so items from its other directions remain reachable.
 `python3 web/e2e/assistant-tray-room.py <preview URL> --shots <output directory>` checks synthetic data at wide (1280×900)
 and phone (390×844) widths, in light and dark: half-height dock, separate chat and tray, pinned header, reachable approval

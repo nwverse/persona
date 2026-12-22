@@ -12,7 +12,7 @@ import type { TaskSummary } from "../../lib/task-core-wire";
 import { taskSummaryToTodo } from "../../lib/todo-domain-wire";
 import type { Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
-import { RelatedTasksPage, REREAD_AFTER_MS, withLive } from "./RelatedTasksPage";
+import { RelatedTasksPage, REREAD_AFTER_MS, REREAD_WITHIN_MS, withLive } from "./RelatedTasksPage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 beforeAll(() => loadPages(), 60_000);
@@ -234,6 +234,91 @@ describe("a conversation's All tasks page (#32798)", () => {
     await waitOut();
     expect(filter("active").textContent).toBe(`${t("tasks-core.filter_active")}0`);
     expect(titles()).toEqual(["shipped"]);
+  });
+
+  it("still reads, within REREAD_WITHIN_MS, while the store's list changes every 300 ms for 10 s", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const shipped = todo("shipped", "Ship the build", { view: working(0) });
+    const started = todo("started", "Write the notes", { view: working(1) });
+    const read = [shipped];
+    const reread = vi.fn(async () => [shipped, started]);
+    getState().todos = [summary("shipped", "Ship the build", "working")];
+    await drawWith(read, reread);
+    let joinedAt = -1;
+    for (let ms = 300; ms <= 10_000; ms += 300) {
+      getState().todos = [summary("shipped", "Ship the build", "working", { updated_at: new Date(Date.UTC(2026, 11, 1, 9, 0, 0, ms)).toISOString() })];
+      await drawWith(read, reread);
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      if (joinedAt < 0 && titles().includes("started")) joinedAt = ms;
+    }
+    expect(reread).toHaveBeenCalled();
+    expect(joinedAt).toBeGreaterThan(0);
+    expect(joinedAt).toBeLessThanOrEqual(300 + REREAD_WITHIN_MS);
+  });
+
+  it("lets a slow read finish when the store changes meanwhile, shows its rows, then reads once more", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const shipped = todo("shipped", "Ship the build", { view: working(0) });
+    const started = todo("started", "Write the notes", { view: working(1) });
+    const third = todo("third", "Book the venue", { view: working(2) });
+    const read = [shipped];
+    let answer: Todo[] = [shipped, started];
+    // each read answers what the hub had when it was asked, 3 s later
+    const reread = vi.fn((signal: AbortSignal) => {
+      void signal;
+      const rows = answer;
+      return new Promise<Todo[]>((resolve) => setTimeout(() => resolve(rows), 3_000));
+    });
+    getState().todos = [summary("shipped", "Ship the build", "working")];
+    await drawWith(read, reread);
+    getState().todos = [summary("shipped", "Ship the build", "working"), summary("started", "Write the notes", "working")];
+    await drawWith(read, reread);
+    await waitOut();
+    expect(reread).toHaveBeenCalledTimes(1);
+
+    // the store changes again while that read is out: it is not cancelled, and no second read starts yet
+    answer = [shipped, started, third];
+    getState().todos = [...getState().todos, summary("third", "Book the venue", "working")];
+    await drawWith(read, reread);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(reread).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+    expect(titles()).toEqual(["shipped", "started"]);
+    expect(reread.mock.calls[0][0].aborted).toBe(false);
+
+    // then one more read for the change it missed
+    await waitOut();
+    expect(reread).toHaveBeenCalledTimes(2);
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+    expect(titles()).toEqual(["shipped", "started", "third"]);
+  });
+
+  it("sends one read at a time when the page shows again while a read it asked for is out", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const shipped = todo("shipped", "Ship the build", { view: working(0) });
+    const read = [shipped];
+    const reread = vi.fn((signal: AbortSignal) => {
+      void signal;
+      return new Promise<Todo[]>((resolve) => setTimeout(() => resolve([shipped]), 3_000));
+    });
+    getState().todos = [summary("shipped", "Ship the build", "working")];
+    await drawWith(read, reread);
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    try {
+      getState().todos = [];
+      await drawWith(read, reread);
+      await waitOut(); // hidden: waits for the page to show
+      expect(reread).not.toHaveBeenCalled();
+    } finally {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+    // visible again, and a change's timer fires before the page hears it is shown
+    getState().todos = [summary("shipped", "Ship the build", "working")];
+    await drawWith(read, reread);
+    await waitOut();
+    expect(reread).toHaveBeenCalledTimes(1);
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(reread).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the rows shown when a re-read fails, and does not re-read while the page is hidden", async () => {
