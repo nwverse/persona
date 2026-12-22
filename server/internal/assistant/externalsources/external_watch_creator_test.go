@@ -2,21 +2,24 @@ package externalsources
 
 import (
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	w "github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// Creating a watch records the creator's non-owner/visitor role on the rule, server-derived from the calling
-// conversation rather than the client arguments. The stored input is what the store persists and the wake replays.
+// Creating a watch records the caller's #34993 visitor mark from the dispatch context on the rule, server-derived and
+// never from the client arguments. The stored input is what the store persists and the wake replays.
 func TestWatchSourceCreateRecordsCreatorRole(t *testing.T) {
-	args := `{"action":"create","external_ref":{"provider":"lark","container":{"kind":"chat","id":"oc_group"}},"on_match":"wake","new_conversation":true,"user_requested":true}`
+	args := []byte(`{"action":"create","external_ref":{"provider":"lark","container":{"kind":"chat","id":"oc_group"}},"on_match":"wake","new_conversation":true,"user_requested":true}`)
 
 	t.Run("visitor tree", func(t *testing.T) {
 		store := newWatchFakeStore()
 		h := newWatchHost(t, store)
 		h.fleetOK = true
-		h.creatorVisitor = true
-		h.creatorDM = "visitor-full-session"
+		ctx := requestrole.WithVisitor(requestrole.WithNotOwner(t.Context(), true), "visitor-full-session")
+		call := w.ToolCall{Name: WatchTool, MachineID: "server", SessionID: "main"}
 
-		res := runWatchTool(t, h, args)
+		res := New(h).RunWatchTool(ctx, call, args)
 		if res.IsError {
 			t.Fatalf("create failed: %+v", res)
 		}
@@ -32,9 +35,9 @@ func TestWatchSourceCreateRecordsCreatorRole(t *testing.T) {
 	t.Run("owner", func(t *testing.T) {
 		store := newWatchFakeStore()
 		h := newWatchHost(t, store)
-		h.fleetOK = true // CreatorRole defaults to the owner zero pair.
+		h.fleetOK = true
 
-		res := runWatchTool(t, h, args)
+		res := runWatchTool(t, h, string(args))
 		if res.IsError {
 			t.Fatalf("create failed: %+v", res)
 		}

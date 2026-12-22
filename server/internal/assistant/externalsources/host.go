@@ -34,10 +34,6 @@ type Host interface {
 	AuditFleetAutonomy(ctx context.Context, machine string, session string, toolName string, op string, setting string, summary string, before json.RawMessage, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, class proto.DecisionClass, save func(context.Context) error) error
 	// CardWait is how long a change's approval card waits for the user before it expires (3 uses).
 	CardWait() time.Duration
-	// CreatorRole says whether the conversation/Agent that asks to create a watch is not the owner's, and, when it is a
-	// private-DM visitor's tree (#34993), the root whose tree it is. The component records this on the rule so a wake opens
-	// the same tree; an owner's call returns false and "".
-	CreatorRole(ctx context.Context, machine string, session string) (visitor bool, dmVisitor string)
 	// Direction is the direction id in the direction book: its name, whether the book has it, and whether the book
 	// could be read (2 uses).
 	Direction(ctx context.Context, id string) (name string, exists, loaded bool)

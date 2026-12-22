@@ -7,7 +7,6 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/externalsources"
-	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -123,21 +122,6 @@ func (h externalSourcesHost) InternalFleetAutonomyCallerOK(ctx context.Context, 
 
 func (h externalSourcesHost) IsGuest(ctx context.Context, machine string, session string) bool {
 	return h.s.isGuest(ctx, machine, session)
-}
-
-// CreatorRole records who asked for a watch rule (#34993): the generic not-owner mark and, for a private-DM visitor's
-// tree, its root. While whose tree it is cannot be told (larkxdm.Unsure), it is treated as a non-owner so the wake never
-// opens an owner-privileged conversation; no "?" sentinel is stored as a tree root.
-func (h externalSourcesHost) CreatorRole(ctx context.Context, machine string, session string) (bool, string) {
-	notOwner, known := h.s.notOwnerSession(ctx, machine, session)
-	root := h.s.visitor(ctx, machine, session)
-	if root == larkxdm.Unsure {
-		return true, ""
-	}
-	if root != "" {
-		return true, root
-	}
-	return notOwner && known, ""
 }
 
 func (h externalSourcesHost) IsPageRoutineConversation(ctx context.Context, machine string, session string) bool {

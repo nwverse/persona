@@ -21,13 +21,11 @@ import (
 // no to-dos and no tracks behind it, unless a test sets the field that says otherwise.
 type fakeHost struct {
 	*platformtest.FakeBase
-	main           [2]string // the main conversation's machine and session
-	directions     map[string]string
-	unloaded       bool // the direction book cannot be read
-	leaders        []string
-	named          []string // the tool names ToolsNamed was asked for
-	creatorVisitor bool     // CreatorRole's non-owner answer
-	creatorDM      string   // CreatorRole's visitor-tree root
+	main       [2]string // the main conversation's machine and session
+	directions map[string]string
+	unloaded   bool // the direction book cannot be read
+	leaders    []string
+	named      []string // the tool names ToolsNamed was asked for
 }
 
 func (*fakeHost) AuditFleetAutonomy(context.Context, string, string, string, string, string, string, json.RawMessage, json.RawMessage, string, json.RawMessage, proto.DecisionClass, func(context.Context) error) error {
@@ -51,10 +49,6 @@ func (*fakeHost) EnsureTodosLoaded(context.Context) error { return nil }
 func (*fakeHost) InternalFleetAutonomyCallerOK(context.Context, string, string) bool { return false }
 
 func (*fakeHost) IsGuest(context.Context, string, string) bool { return false }
-
-func (h *fakeHost) CreatorRole(context.Context, string, string) (bool, string) {
-	return h.creatorVisitor, h.creatorDM
-}
 
 func (*fakeHost) IsPageRoutineConversation(context.Context, string, string) bool { return false }
 
