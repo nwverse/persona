@@ -65,9 +65,10 @@ func queryShape(sql string) (string, string) {
 	return operation, "unknown"
 }
 
-// sqlWords are sql's words, lowercase, outside quoted strings and comments: runs of letters, digits, '_', '.' and '"'
-// (so a schema-qualified or quoted name is one word), and "(" on its own (so FROM (SELECT …) names no table); every
-// other character ends a word and is dropped.
+// sqlWords are sql's words, lowercase, outside quoted strings ('…', E'…' with its backslash escapes, $$…$$ and
+// $tag$…$tag$) and comments: runs of letters, digits, '_', '.' and '"' (so a schema-qualified or quoted name is one
+// word), and "(" on its own (so FROM (SELECT …) names no table); every other character ends a word and is dropped. A
+// string or comment left open ends the words there.
 func sqlWords(sql string) []string {
 	var words []string
 	start := -1
@@ -81,8 +82,16 @@ func sqlWords(sql string) []string {
 		c := sql[i]
 		switch {
 		case c == '\'':
+			escapes := start >= 0 && i-start == 1 && (sql[start] == 'e' || sql[start] == 'E') // E'…': backslash escapes
+			if escapes {
+				start = -1 // the E is the string's prefix, not a word
+			}
 			flush(i)
 			for i++; i < len(sql); i++ {
+				if escapes && sql[i] == '\\' {
+					i++
+					continue
+				}
 				if sql[i] != '\'' {
 					continue
 				}
@@ -92,6 +101,17 @@ func sqlWords(sql string) []string {
 				}
 				break
 			}
+			if i >= len(sql) {
+				return words
+			}
+		case c == '$' && dollarTag(sql[i:]) != "":
+			flush(i)
+			tag := dollarTag(sql[i:])
+			end := strings.Index(sql[i+len(tag):], tag)
+			if end < 0 {
+				return words
+			}
+			i += len(tag) + end + len(tag) - 1
 		case c == '-' && i+1 < len(sql) && sql[i+1] == '-':
 			flush(i)
 			for i < len(sql) && sql[i] != '\n' {
@@ -135,4 +155,18 @@ func plainTable(word string) (string, bool) {
 		}
 	}
 	return word, true
+}
+
+// dollarTag is the dollar quote s starts with ("$$", "$tag$"); "" when it starts none (a parameter such as $1).
+func dollarTag(s string) string {
+	for i := 1; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '$':
+			return s[:i+1]
+		case c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 1 && c >= '0' && c <= '9':
+		default:
+			return ""
+		}
+	}
+	return ""
 }

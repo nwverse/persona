@@ -24,6 +24,12 @@ func TestQueryShapeNamesTheOperationAndFirstTableOnly(t *testing.T) {
 		{"", "other", "unknown"},
 		{"SELECT * FROM 'quoted'", "select", "unknown"},
 		{"SELECT * FROM _hidden", "select", "unknown"},
+		{"SELECT $$ from secret $$ FROM t", "select", "t"},
+		{"SELECT $body$ from secret $body$ FROM t WHERE id = $1", "select", "t"},
+		{`SELECT E'it\' from secret' FROM t`, "select", "t"},
+		{"SELECT e'x' FROM t", "select", "t"},
+		{"SELECT $$ from secret", "select", "unknown"},
+		{"SELECT 'open from secret", "select", "unknown"},
 	} {
 		if operation, table := queryShape(c.sql); operation != c.operation || table != c.table {
 			t.Errorf("%q: %s %s, want %s %s", c.sql, operation, table, c.operation, c.table)
