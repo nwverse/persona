@@ -258,11 +258,12 @@ export function Card({ title, titleContent, subtitle, subtitleRole, subtitleTone
           data-chat-cards-position
           onClick={queue.onToggle}
           aria-expanded={queue.open}
-          aria-label={queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position_label", { position: queue.position, total: queue.total })}
+          aria-label={queue.open ? t("chat-interactions.first_only") : queue.total ? t("chat-interactions.queue_position_label", { position: queue.position, total: queue.total }) : t("chat-interactions.queue_show_all")}
           title={queue.open ? undefined : t("chat-interactions.queue_show_all")}
           className="touch-hit shrink-0 rounded-full bg-inset px-2 py-0.5 text-submeta font-medium whitespace-nowrap text-ink-2 tabular-nums shadow-hairline transition-colors hover:text-ink"
         >
-          {queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position", { position: queue.position, total: queue.total })}
+          {/* every card held by a supervisor: none of them counts, the chip only opens the stack */}
+          {queue.open ? t("chat-interactions.first_only") : queue.total ? t("chat-interactions.queue_position", { position: queue.position, total: queue.total }) : t("chat-interactions.queue_show_all")}
         </button>
       )}
       {decision?.position}
@@ -1892,7 +1893,11 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
     else next.delete(key);
     return next;
   }), []);
-  const ids = interactions.map((ix) => ix.id).join("\n");
+  // a card its task's supervisor holds is listed but not counted: it is not the user's yet (#38758); the run and the
+  // numbers below are the user's cards only
+  const owedIDs = interactions.filter((ix) => !supervisorHeld(ix)).map((ix) => ix.id);
+  const owed = owedIDs.length;
+  const ids = owedIDs.join("\n");
   const run = useRun(ids);
   const slot = useSlotFocus(interactions[0]?.id);
   const { full, summary } = cardFold(count, { narrow, keyboard, open: open || (short && reveal === true), short });
@@ -1909,11 +1914,11 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
   // the cut-off count only while all the cards are opened: a stack folded to its first says where it stands instead (the
   // position chip). Each card has its own keyed provider, so a card moving up to first as the one above it goes keeps
   // its node, its typed answer and its focus.
-  const stack = count > 1 && cutCards.size > 0 && full > 1 ? count : 0;
+  const stack = owed > 1 && cutCards.size > 0 && full > 1 ? owed : 0;
   // opened, the same chip folds them back: no line of its own under the cards, which would take a line of the dock's room
   // (a tall card's title then went out of view above the box) and put the control away from where it was opened
   const queue = count > 1 && (full === 1 || (open && !short && full > 1))
-    ? { ...runPosition(run, count), open: full > 1, onToggle: () => setOpen(full === 1) }
+    ? { ...runPosition(run, owed), open: full > 1, onToggle: () => setOpen(full === 1) }
     : null;
   const cards = interactions.map((ix, i) => (
     <CutReport.Provider key={ix.id} value={report}>

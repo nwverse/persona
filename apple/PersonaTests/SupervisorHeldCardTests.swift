@@ -78,6 +78,14 @@ struct SupervisorHeldCardTests {
         #expect(Set(QuestionDock.cards(own: [handed, mine], conversation: "no-such-conversation").map(\.id)) == ["ix-perm", "ix-mine"])
     }
 
+    @Test func anAgentsPageListsHeldCardsWithoutCountingThem() throws {
+        let cards = [PendingCards.Card(interaction: try card("ix-q", session: "s", kind: "question"), enabled: true),
+                     PendingCards.Card(interaction: try card("ix-held", session: "s", kind: "permission", delegating: true), enabled: true),
+                     PendingCards.Card(interaction: try card("ix-plan", session: "s", kind: "plan", minute: 1), enabled: true)]
+        #expect(PendingCards.owed(cards) == 2)
+        #expect(PendingCards.owed([cards[1]]) == 0)
+    }
+
     /// The same open card, its supervisors having handed it over (#38697): the model's card the views read changes in
     /// place, from the held title and note to the user's title and answers, with why it is theirs.
     @Test func anOpenCardBecomesTheUsersInPlaceWhenHandedOver() throws {
