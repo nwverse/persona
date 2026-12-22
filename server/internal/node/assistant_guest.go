@@ -992,7 +992,7 @@ func (n *Node) findGuestRoomSession(roomID string) string {
 // explicitly requests web_read=true; ordinary guests always keep --tools empty, and local shell, file, edit,
 // agent, and skill tools always remain stripped.
 func (n *Node) guestMCPAndTools(id, kind string, tools []string, webRead bool, legacyMCP bool) []string {
-	return nodekit.GuestMCPFlags(n.bin, assistantMCPEnv(id, n.dir), kind, meetingGuestDefaultBuiltinTools, meetingGuestWebReadBuiltinTools, tools, webRead, kind == guestMeeting, legacyMCP)
+	return nodekit.GuestMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), kind, meetingGuestDefaultBuiltinTools, meetingGuestWebReadBuiltinTools, tools, webRead, kind == guestMeeting, legacyMCP)
 }
 
 // assistantDirOf is where a directory the hub names relative to HOME for the assistant (".persona/assistant",

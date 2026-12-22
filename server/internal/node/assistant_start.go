@@ -300,7 +300,7 @@ func (n *Node) claudeAssistantMCPFlags(id, cwd string, legacyMCP bool, toolSet s
 		return n.visitorMCPAndTools(id, legacyMCP), false
 	}
 	// Per-process MCP config: the assistant-only tools (ask_user, agents_*, lark_*…) and the conversation they act for.
-	env := assistantMCPEnv(id, n.dir)
+	env := nodekit.AssistantMCPEnv(id, n.dir)
 	if toolSet != "" {
 		env["PERSONA_TOOL_SET"] = toolSet
 	}
