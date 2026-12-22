@@ -600,13 +600,14 @@ function noteAcpDefaultModel(acp,rawId){
   const loaded=acp?.loadedSessions?.get(rawId),current=loaded?.acpModel||sessionModels.get(rawId);
   if(current)sessionModels.set(rawId,current);
   if(loaded){loaded.modelReady=!0;if(current)loaded.appliedModel=current}
+  return current;
 }
-function warnUnknownSettingsModel(model,refreshed=!1){log(`agy: unknown settings.json model "${model}"${refreshed?" after catalog refresh":""}; falling back to the ACP default model`)}
-function resolveSettingsModel(acp,spec,rawId){const value=readAgySettings().model;if(typeof value!="string"||!value.trim())return{};const model=value.trim(),entries=sessionModelEntries(acp,spec),match=findModelEntry(entries,model);return match?{model:match.id}:entries.length?(warnUnknownSettingsModel(model),noteAcpDefaultModel(acp,rawId),{unknown:!0}):{model}}
+function warnUnknownSettingsModel(acp,rawId,model,reason,refreshed=!1){const actualModel=noteAcpDefaultModel(acp,rawId)||"unknown";log(`agy: unknown settings.json model "${model}"${refreshed?" after catalog refresh":""}; falling back to the ACP default model; ${JSON.stringify({conversation_id:toPersonaId(rawId)||"unknown",channel_id:acp?.channelSpec?.id||defaultChannel.id,requested_model:model,actual_model:actualModel,reason})}`)}
+function resolveSettingsModel(acp,spec,rawId){const value=readAgySettings().model;if(typeof value!="string"||!value.trim())return{};const model=value.trim(),entries=sessionModelEntries(acp,spec),match=findModelEntry(entries,model);return match?{model:match.id}:entries.length?(warnUnknownSettingsModel(acp,rawId,model,"not_in_catalog"),{unknown:!0}):{model}}
 function isSignInError(err){return!!(err&&(err.code===SIGNIN_TIMEOUT||err.authRequired||SIGNED_OUT.test(`${err.message||""}`)))}
 async function refreshSettingsModel(acp,model){const spec=acp.channelSpec,isDefault=!spec||spec.key===defaultChannel.key,channel=isDefault?{}:{channel:spec},lastError=(isDefault?defaultCatalog:channelCatalogs.get(spec.key))?.error;try{const result=await models(catalogFor(spec).length||isSignInError(lastError)?{...channel,refresh:!0}:channel);return findModelEntry(result?.models?.length?result.models:catalogFor(spec),model)?.id}catch(err){if(log(`agy model discovery error: ${err.message}`),isSignInError(err))throw err}}
-async function settingsCatalogModel(acp,rawId,model){const listed=findModelEntry(sessionModelEntries(acp,acp.channelSpec),model)?.id;if(listed)return listed;const resolved=await refreshSettingsModel(acp,model);return resolved||(warnUnknownSettingsModel(model,!0),noteAcpDefaultModel(acp,rawId)),resolved}
-async function applySettingsModel(acp,rawId,model,apply,signal){const listed=findModelEntry(sessionModelEntries(acp,acp.channelSpec),model)?.id;if(listed)try{return await apply(listed),listed}catch(err){if(signal?.aborted||!isUnknownModelError(err))throw err}const resolved=await refreshSettingsModel(acp,model);if(resolved&&resolved!==listed)try{return await apply(resolved),resolved}catch(again){if(signal?.aborted||!isUnknownModelError(again))throw again}warnUnknownSettingsModel(model,!0),noteAcpDefaultModel(acp,rawId)}function configuredMode(){const cfg=readAgySettings();return cfg.toolPermission==="always-proceed"||cfg.agentMode==="bypassPermissions"?"bypassPermissions":cfg.agentMode==="auto"?"auto":cfg.agentMode==="accept-edits"?"acceptEdits":cfg.agentMode==="plan"?"plan":"default"}function shouldBypassPermission(rawId){return!isReadonlySession(rawId)&&effectiveModeOf(rawId)==="bypassPermissions"}function permissionCommandCwd(tc,baseCwd){for(const raw of[tc?.rawInput?.Cwd,tc?.rawInput?.cwd,tc?.input?.Cwd,tc?.input?.cwd]){if(typeof raw!="string")continue;const s=raw.trim();if(s)return s.startsWith("~")?s==="~"?home:s.startsWith("~/")||s.startsWith("~\\")?resolve(home,s.slice(2)):"":resolve(baseCwd,s)}return""}function rawPermissionCommand(tc,fallback){for(const raw of[tc?.rawInput?.CommandLine,tc?.rawInput?.command,tc?.input?.CommandLine,tc?.input?.command,fallback])if(typeof raw=="string"&&raw)return raw;return""}
+async function settingsCatalogModel(acp,rawId,model){const listed=findModelEntry(sessionModelEntries(acp,acp.channelSpec),model)?.id;if(listed)return listed;const resolved=await refreshSettingsModel(acp,model);return resolved||(warnUnknownSettingsModel(acp,rawId,model,"unresolved_after_refresh",!0)),resolved}
+async function applySettingsModel(acp,rawId,model,apply,signal){const listed=findModelEntry(sessionModelEntries(acp,acp.channelSpec),model)?.id;if(listed)try{return await apply(listed),listed}catch(err){if(signal?.aborted||!isUnknownModelError(err))throw err}const resolved=await refreshSettingsModel(acp,model);if(resolved&&resolved!==listed)try{return await apply(resolved),resolved}catch(again){if(signal?.aborted||!isUnknownModelError(again))throw again}warnUnknownSettingsModel(acp,rawId,model,"rejected_after_refresh",!0)}function configuredMode(){const cfg=readAgySettings();return cfg.toolPermission==="always-proceed"||cfg.agentMode==="bypassPermissions"?"bypassPermissions":cfg.agentMode==="auto"?"auto":cfg.agentMode==="accept-edits"?"acceptEdits":cfg.agentMode==="plan"?"plan":"default"}function shouldBypassPermission(rawId){return!isReadonlySession(rawId)&&effectiveModeOf(rawId)==="bypassPermissions"}function permissionCommandCwd(tc,baseCwd){for(const raw of[tc?.rawInput?.Cwd,tc?.rawInput?.cwd,tc?.input?.Cwd,tc?.input?.cwd]){if(typeof raw!="string")continue;const s=raw.trim();if(s)return s.startsWith("~")?s==="~"?home:s.startsWith("~/")||s.startsWith("~\\")?resolve(home,s.slice(2)):"":resolve(baseCwd,s)}return""}function rawPermissionCommand(tc,fallback){for(const raw of[tc?.rawInput?.CommandLine,tc?.rawInput?.command,tc?.input?.CommandLine,tc?.input?.command,fallback])if(typeof raw=="string"&&raw)return raw;return""}
 async function askPermissionAnswer(rawId, live, interaction, signal) {
   let paused = false;
   let approvalId;
@@ -5167,7 +5168,9 @@ function clearMemory(rawId) {
 }
 function applyMemory(acp, rawId, params, dirs) {
   const previous = memorySessions.get(rawId);
-  const eligible = acp.isAsst && !acp.guest && !acp.inbox && !options.remoteAgent &&
+  // Standing memory is optional on older CLIs. Supervision still requires
+  // directory support at both call sites, before reaching this function.
+  const eligible = acp.supportsAdditionalDirectories && acp.isAsst && !acp.guest && !acp.inbox && !options.remoteAgent &&
     !params.guest_policy && params.origin !== INBOX_ORIGIN && params.assistant !== false &&
     !isGuestSession(rawId) && !isInboxSession(rawId);
   const memory = params.memory_dir === undefined ? previous : params.assistant === true &&
@@ -5175,9 +5178,9 @@ function applyMemory(acp, rawId, params, dirs) {
   const text = eligible && memory && memoryPrompt(memory.dir, memory.instructions, AGY_RULE_MAX_BYTES);
   if (!text) {
     if (previous || params.memory_dir === "") clearMemory(rawId);
+    if (previous && !acp.supportsAdditionalDirectories) acp.evictSession(rawId);
     return;
   }
-  requireAdditionalDirectories(acp);
   dirs.push(syncPolicy(memoryRoot, rawId, text));
   // ACP caches session/resume by directory names. Refresh the cached rules when
   // the index changes in place, even if the policy and directory list are stable.
