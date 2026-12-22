@@ -5,7 +5,7 @@ import { PersonaSectionLabel, PersonaSheetHeader } from '../design/NormalizedPri
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
-import { filterShortcutCatalog, groupedShortcutCatalog } from '../core/KeyboardShortcuts';
+import { filterShortcutCatalog, groupedShortcutCatalog, shortcutHint, shortcutTitle } from '../core/KeyboardShortcuts';
 import type { ShortcutCatalogGroup, ShortcutCatalogItem } from '../core/KeyboardShortcuts';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
@@ -23,8 +23,19 @@ export struct ShortcutCheatSheetHud {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private query: string = '';
 
+  private filterFocused: boolean = false;
+
+  private setFilterFocus(focused: boolean): void {
+    if (this.filterFocused === focused) return;
+    this.filterFocused = focused;
+    if (focused) this.env.enterTextInput();
+    else this.env.leaveTextInput();
+  }
+
+  aboutToDisappear(): void { this.setFilterFocus(false); }
+
   @Computed get catalogGroups(): ShortcutCatalogGroup[] {
-    return groupedShortcutCatalog(this.supportsInspector);
+    return groupedShortcutCatalog(this.supportsInspector, this.isWide);
   }
 
   @Computed get filteredGroups(): ShortcutCatalogGroup[] {
@@ -33,7 +44,9 @@ export struct ShortcutCheatSheetHud {
 
   @Builder keycapBadge(label: string) {
     Text(label)
-      .fontSize(Tokens.cappedFontVp('label', this.env.fontScale, this.env.isCompactSlab))
+      .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+      .minFontScale(Tokens.typeMinScale('label'))
+      .maxFontScale(Tokens.typeMaxScale('label'))
       .fontFamily('monospace')
       .fontFeature(Tokens.tabularNumerals)
       .fontWeight(FontWeight.Medium)
@@ -50,30 +63,34 @@ export struct ShortcutCheatSheetHud {
   }
 
   @Builder shortcutRow(item: ShortcutCatalogItem) {
-    Row({ space: Tokens.spaceM }) {
-      Text(tr(item.titleKey))
+    Flex({
+      wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, justifyContent: FlexAlign.SpaceBetween,
+      space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+    }) {
+      Text(shortcutTitle(item, tr))
         .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('secondary'))
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor(Colors.ink)
-        .maxLines(2)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .layoutWeight(1)
-
-      Row({ space: Tokens.spaceXs }) {
-        ForEach(item.keys.slice(), (keyLabel: string, index: number) => {
-          this.keycapBadge(keyLabel)
-        }, (keyLabel: string, index: number) => item.id + ':k:' + String(index) + ':' + keyLabel)
+      if (item.hintKeys) {
+        Text(shortcutHint(item, tr))
+          .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontColor(Colors.secondary)
+      } else {
+        Row({ space: Tokens.spaceXs }) {
+          ForEach(item.keys.slice(), (keyLabel: string, index: number) => {
+            this.keycapBadge(keyLabel)
+          }, (keyLabel: string, index: number) => item.id + ':k:' + String(index) + ':' + keyLabel)
+        }
       }
-      .alignItems(VerticalAlign.Center)
-      .flexShrink(0)
     }
     .width('100%')
-    .constraintSize({ minHeight: Tokens.controlCompact })
+    .constraintSize({ minHeight: Tokens.controlTouch })
     .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
-    .alignItems(VerticalAlign.Center)
     .accessibilityGroup(true)
-    .accessibilityText(tr(item.titleKey) + ' · ' + item.keys.join(' + '))
+    .accessibilityText(shortcutTitle(item, tr) + ' · ' + shortcutHint(item, tr))
     .id('shortcut.hud.item.' + item.id)
   }
 
@@ -99,7 +116,7 @@ export struct ShortcutCheatSheetHud {
       .shadow(PhoneStyle.cardElevation(this.env.dark))
       .clip(true)
     }
-    .width(this.isWide && this.env.morphMetrics.allowMultiColumnCards ? '48.5%' : '100%')
+    .width(this.isWide && this.env.fontScale <= 1.3 && this.env.morphMetrics.allowMultiColumnCards ? '48.5%' : '100%')
     .alignItems(HorizontalAlign.Start)
     .id('shortcut.hud.group.' + group.category)
   }
@@ -148,6 +165,8 @@ export struct ShortcutCheatSheetHud {
             .caretStyle({ color: Colors.action })
             .cancelButton({ style: this.query.length > 0 ? CancelButtonStyle.INPUT : CancelButtonStyle.INVISIBLE })
             .accessibilityText(tr('workstation_shortcuts_filter_placeholder'))
+            .onFocus((): void => this.setFilterFocus(true))
+            .onBlur((): void => this.setFilterFocus(false))
             .onChange((value: string): void => {
               this.query = value;
             })
