@@ -276,11 +276,14 @@ export class MeetingHubAudio {
     if(!ended)this.delay=Math.min(15000,this.delay*2);
   }
   private updateSpeakState(s:number,data:Fields):void {
+    if(!s || s!==this.feed.activeFeedId)return;
     const room=Wire.object(data,'room');
-    const fields=Wire.has(room,'can_speak') || Wire.has(room,'speak_unavailable') ? room : data;
-    if(!Wire.has(fields,'can_speak') && !Wire.has(fields,'speak_unavailable'))return;
-    if(this.feed.setSpeakState(s,Wire.bool(fields,'can_speak'),Wire.text(fields,'speak_unavailable'))){
-      this.roomRevision++;
+    const permission=Wire.has(room,'can_speak') ? room : data;
+    const refusal=Wire.has(room,'speak_unavailable') ? room : data;
+    if(!Wire.has(permission,'can_speak') && !Wire.has(refusal,'speak_unavailable'))return;
+    // Even an unchanged socket decision supersedes a poll that started before it.
+    this.roomRevision++;
+    if(this.feed.setSpeakState(s,Wire.bool(permission,'can_speak'),Wire.text(refusal,'speak_unavailable'))){
       this.publishFeed();
     }
   }

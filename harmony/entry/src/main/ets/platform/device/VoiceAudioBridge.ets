@@ -173,7 +173,7 @@ export class VoiceAudioBridge {
         await output.start();
       }
       if (!current()) return;
-      if ((this.focus.capturing || this.focus.canReacquire) && input.state !== audio.AudioState.STATE_RUNNING) {
+      if (this.focus.canStartCapture && input.state !== audio.AudioState.STATE_RUNNING) {
         await input.start();
       }
       if (current() && this.focus.streamsStarted()) this.holdListener?.(false, false);
@@ -343,14 +343,13 @@ export class VoiceAudioBridge {
   }
 
   setMuted(muted: boolean): void {
+    const unmuting = this.muted && !muted;
     this.muted = muted;
     this.barge.setMuted(muted);
     const held = this.focus.interrupted;
     this.focus.setMuted(muted);
-    if (held) {
-      if (!this.focus.interrupted) this.holdListener?.(false, false);
-      this.reconcile();
-    }
+    if (held && !this.focus.interrupted) this.holdListener?.(false, false);
+    if (held || unmuting) this.reconcile();
   }
 
   enqueue(payload: ArrayBuffer): void {

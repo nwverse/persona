@@ -283,7 +283,6 @@ test('metadata-only ready, room and live responses preserve explicit speak state
   await hub.readLive();
   assert.ok(hub.fallbackActive && !hub.canSpeak);
   assert.equal(hub.speakRefusalReason, 'realtime_refused');
-  emit({ type: 'room', room: { count: 2 }, speak_unavailable: 'realtime_refused' });
   assert.equal(hub.roomRevision, revision);
   await hub.readLive();
   emit({ type: 'room' });
@@ -291,6 +290,32 @@ test('metadata-only ready, room and live responses preserve explicit speak state
   assert.equal(hub.roomRevision, revision + 1);
   emit({ type: 'room', room: { count: 3 }, speak_unavailable: 'realtime_refused' });
   assert.ok(hub.fallbackActive && !hub.canSpeak);
+});
+
+test('a repeated socket refusal supersedes an older live poll without dropping its lines', async t => {
+  const live = Promise.withResolvers();
+  const { hub, pipes } = await meeting(t, () => live.promise);
+  const emit = pipes[0].emit;
+  emit({ type: 'ready', from: 0, next: 0, can_speak: false, speak_unavailable: 'realtime_refused' });
+  assert.ok(hub.fallbackActive);
+  const poll = hub.readLive();
+  emit({ type: 'room', room: { count: 2 }, speak_unavailable: 'realtime_refused' });
+  live.resolve({ can_speak: true, lines: [{ n: 0, text: 'backfilled' }] });
+  await poll;
+  assert.equal(hub.latestLine, 'backfilled');
+  assert.deepEqual([hub.canSpeak, hub.speakRefusalReason, hub.fallbackActive], [false, 'realtime_refused', true]);
+});
+
+test('room speak fields independently prefer nested values and fall back to the envelope', async t => {
+  const { hub, pipes } = await meeting(t, async () => ({}));
+  const emit = pipes[0].emit;
+  emit({ type: 'room', room: { can_speak: false }, speak_unavailable: 'realtime_refused' });
+  assert.deepEqual([hub.canSpeak, hub.speakRefusalReason, hub.fallbackActive], [false, 'realtime_refused', true]);
+  emit({ type: 'room', can_speak: true, room: { speak_unavailable: '' } });
+  assert.deepEqual([hub.canSpeak, hub.speakRefusalReason, hub.fallbackActive], [true, '', false]);
+  emit({ type: 'room', can_speak: true, speak_unavailable: 'realtime_refused',
+    room: { can_speak: false, speak_unavailable: '' } });
+  assert.deepEqual([hub.canSpeak, hub.speakRefusalReason, hub.fallbackActive], [false, '', false]);
 });
 
 test('socket replacement retires stale close, caption, refusal and pending HTTP finalization', async t => {
@@ -465,6 +490,33 @@ test('replacement starts recover a grant lost in the gap, but not mute, stop or 
     assert.deepEqual([held, input.state, output.state, sent], [false, 'running', 'running', 1]);
     await bridge.stop();
   }
+});
+
+test('a listener muted before focus loss hears replacement playback without restarting capture', async t => {
+  native.reset();
+  installAudioEvents(t);
+  const bridge = new VoiceAudioBridge();
+  t.after(() => bridge.stop());
+  let held, sent = 0;
+  bridge.setHoldListener(value => { held = value; });
+  const start = () => bridge.start(16000, 24000, () => sent++);
+  await start();
+  bridge.setMuted(true);
+  audioHarness.renderers[0].events.get('audioInterrupt')({ hintType: 2, forceType: 0 });
+  assert.equal(held, true);
+  await bridge.stop(true);
+  await start();
+  const input = audioHarness.capturers[1], output = audioHarness.renderers[1];
+  assert.deepEqual([held, output.state, input.state], [false, 'running', 'stopped']);
+  bridge.enqueue(pcm(480, 5000));
+  assert.equal(new Int16Array(output.drain(960).data.buffer)[0], 5000);
+  input.emitRead(pcm(320, 1000));
+  assert.equal(sent, 0);
+  bridge.setMuted(false);
+  await flush();
+  assert.equal(input.state, 'running');
+  input.emitRead(pcm(320, 1000));
+  assert.equal(sent, 1);
 });
 
 test('a fresh pause during reconnect needs a fresh grant; stop cancels route recovery', async t => {

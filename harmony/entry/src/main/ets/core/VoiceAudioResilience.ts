@@ -204,6 +204,7 @@ export class AudioInterruptionGuard {
   stopped: boolean = true;
   private readonly duckedSources: Set<AudioFocusSource> = new Set<AudioFocusSource>();
   private replacing: boolean = false;
+  private captureRequested: boolean = false;
 
   get ducked(): boolean { return this.duckedSources.size > 0; }
   capturing: boolean = false;
@@ -226,10 +227,18 @@ export class AudioInterruptionGuard {
     this.paused.clear();
     this.duckedSources.clear();
     this.replacing = this.interrupted;
+    if (this.muted) this.capturing = false;
   }
 
+  // A new mute during the hold vetoes automatic recovery. An already muted mic
+  // only keeps the replacement capturer off; the listener still needs playback.
   get canReacquire(): boolean {
-    return this.replacing && !this.stopped && !this.muted && this.paused.size === 0;
+    return this.replacing && !this.stopped && !this.userMutedDuringInterrupt && this.paused.size === 0;
+  }
+
+  get canStartCapture(): boolean {
+    // A running muted stream can send silence, but never start a new one while muted.
+    return !this.muted && (this.capturing || (this.canReacquire && this.captureRequested));
   }
 
   streamsStarted(): boolean {
@@ -242,7 +251,8 @@ export class AudioInterruptionGuard {
     this.interrupted = false;
     this.replaceStreams();
     this.stopped = false;
-    this.capturing = capturing;
+    this.captureRequested = capturing;
+    this.capturing = capturing && !muted;
     this.playing = playing;
     this.muted = muted;
     this.wasCapturing = false;
@@ -253,8 +263,12 @@ export class AudioInterruptionGuard {
   }
 
   setMuted(muted: boolean): void {
+    if (muted === this.muted) return;
     this.muted = muted;
-    if (!this.interrupted) return;
+    if (!this.interrupted) {
+      if (!muted && !this.stopped) this.capturing = this.captureRequested;
+      return;
+    }
     this.userMutedDuringInterrupt = muted;
     // Explicit unmute after the last focus grant is a user restart, not an automatic resume.
     if (!muted && !this.paused.size && !this.replacing) this.restore();
@@ -263,7 +277,7 @@ export class AudioInterruptionGuard {
   private restore(): void {
     this.replacing = false;
     this.interrupted = false;
-    this.capturing = this.wasCapturing;
+    this.capturing = this.captureRequested && !this.muted;
     this.playing = this.wasPlaying;
   }
 
