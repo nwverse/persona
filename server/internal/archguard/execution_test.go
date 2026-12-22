@@ -116,6 +116,7 @@ func TestExecutionAllowsRegisteredNodeHomes(t *testing.T) {
 		"internal/node",
 		"internal/node/nodekit",
 		"internal/node/secgate",
+		"internal/node/larkgate",       // ordinary node policy domain, not a strict execution home
 		"internal/node/agentexecutive", // segment look-alike of an execution home
 		"internal/nodecmd/localrpc",
 		"internal/hub",
