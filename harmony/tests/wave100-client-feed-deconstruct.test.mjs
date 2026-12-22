@@ -1000,12 +1000,18 @@ test('Wave 100: failed withdrawal journal writes leave claims and the draft retr
   assert.equal(client.messaging.ownSends.hasHandled(target, 'message'), false);
   assert.equal(await client.local.get(key), raw);
   await retry();
+  // Wait for the chained persistDraft -> clearPendingRestore journal cleanup to finish.
+  await new Promise(resolve => setImmediate(resolve));
+  await client.messaging.restoreOwnSendsForScope(scope);
+  const settledWrites = writes;
   await retry();
-  assert.equal(writes, 2);
+  assert.equal(settledWrites, 3);
+  assert.equal(writes, settledWrites);
   assert.equal(client.draft, 'restore\nexisting');
   assert.equal(client.withdrawnNoticeId, 'message');
   assert.equal(client.messaging.ownSends.hasHandled(target, 'message'), true);
   assert.deepEqual(JSON.parse(await client.local.get(key)).handled, [target + '\nmessage']);
+  assert.equal(JSON.parse(await client.local.get(key)).pending, undefined);
 });
 
 test('Wave 100: superseded legacy, tail, pending and older pages cannot publish items or cursors', async () => {
@@ -1108,5 +1114,89 @@ test('Wave 100: a superseded lookup cannot publish a late plan detail or failure
     assert.equal(feed.error, '');
     assert.equal(feed.plans.p.title, undefined);
     assert.deepEqual(feed.loadingPlanIds, []);
+  }
+});
+
+test('Wave 100: switching conversations during a pending withdrawal write recovers draft once on reopen', async () => {
+  const client = queueClient();
+  const scope = client.scope();
+  const rowA = client.selected;
+  const targetA = client.target();
+  const rowB = Object.assign(new ResourceRow(), { kind: 'session', id: 'chat-b', machine: 'mac', session: 'chat-b', title: 'Chat B' });
+  client.updateDraft('recover me after switch');
+  assert.equal(await client.send(), true);
+  const id = JSON.parse(await client.local.get('own-sends:' + scope)).entries.at(-1).id;
+  client.draft = '';
+  client.draftRevision = '';
+
+  const putStarted = Promise.withResolvers();
+  const releasePut = Promise.withResolvers();
+  const origPut = client.local.put.bind(client.local);
+  let intercepted = false;
+  client.local.put = async (key, value, epoch) => {
+    if (!intercepted && key === 'own-sends:' + scope) {
+      intercepted = true;
+      putStarted.resolve();
+      await releasePut.promise;
+    }
+    return origPut(key, value, epoch);
+  };
+
+  client.messaging.scheduleWithdrawnRestore(scope, targetA, [{ client_msg_id: id, withdrawn: true }], [id]);
+  await putStarted.promise;
+
+  // Switch away to conversation B while own-sends persistence is still pending.
+  client.selected = rowB;
+  client.draft = 'chat b draft';
+  releasePut.resolve();
+  await client.messaging.restoreOwnSendsForScope(scope);
+
+  // Conversation B must remain untouched while A's pending restore stays durable.
+  assert.equal(client.draft, 'chat b draft');
+  assert.equal(client.withdrawnNoticeId, '');
+
+  // Reopen A: A recovers its withdrawn text exactly once and clears the pending restore after persisting.
+  client.selected = rowA;
+  client.draft = '';
+  client.messaging.clearAppliedPendingRestores();
+  await client.messaging.replayPendingWithdrawnRestore(scope, targetA);
+  // Allow the chained persistDraft -> clearPendingRestore write to settle.
+  await new Promise(resolve => setTimeout(resolve, 20));
+  await client.messaging.restoreOwnSendsForScope(scope);
+  assert.equal(client.draft, 'recover me after switch');
+  assert.equal(client.withdrawnNoticeId, id);
+
+  // Reopening A again must not duplicate the recovered text.
+  client.messaging.clearAppliedPendingRestores();
+  await client.messaging.replayPendingWithdrawnRestore(scope, targetA);
+  assert.equal(client.draft, 'recover me after switch');
+  const persisted = JSON.parse(await client.local.get('own-sends:' + scope));
+  assert.equal(persisted.pending, undefined);
+});
+
+test('Wave 100: capped pending history still searches older pages before reporting error', async () => {
+  for (const matchOlder of [true, false]) {
+    let pendingPages = 0;
+    let olderReads = 0;
+    const { feed, client } = await openFeed(async path => {
+      if (!path.includes('/feed')) return { todos: [] };
+      if (path.includes('pending_cursor=')) {
+        pendingPages++;
+        return { pending_items: [], pending_cursor: 'page-' + pendingPages };
+      }
+      if (path.includes('older_cursor=older-1')) {
+        olderReads++;
+        return matchOlder
+          ? { items: [{ id: 'older-hit', kind: 'message' }] }
+          : { items: [] };
+      }
+      return { pending_items: [], pending_cursor: 'page-0', older_cursor: 'older-1' };
+    });
+    client.managers = [{ id: 'work', feed_tail: true }];
+    const expected = matchOlder ? 'found' : 'error';
+    assert.equal(await feed.locateItem('older-hit', 'message'), expected);
+    assert.equal(feed.itemLookupStatus, expected);
+    assert.equal(pendingPages, 20);
+    assert.equal(olderReads, 1);
   }
 });

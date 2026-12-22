@@ -75,6 +75,7 @@ export class ClientMessagingController {
   private drainingRepository: HubRepository | undefined;
   private offlineOperation: number = 0;
   private readonly stagingDrafts: Set<string> = new Set<string>();
+  private readonly appliedPendingRestores: Set<string> = new Set<string>();
 
   constructor(model: ClientModel, host: ClientMessagingHost) {
     this.model = model;
@@ -898,7 +899,13 @@ export class ClientMessagingController {
         this.ownSendsLane = lane;
         this.ownSendsVersion = lane.version;
       }
-      if (!prepare) return;
+      if (!prepare) {
+        const activeTarget = this.model.target();
+        if (activeTarget && this.ownSends.peekPendingRestore(activeTarget)) {
+          this.applyPendingWithdrawnRestore(scope, activeTarget);
+        }
+        return;
+      }
       // Stage only the durable projection. The live book also holds memory-only images,
       // which must survive both a rejected write and unrelated successful claims.
       const staged = new OwnSendsBook(), snapshot = this.ownSends.exportJson();
@@ -914,6 +921,53 @@ export class ClientMessagingController {
     });
     lane.tail = task.catch(failed);
     await lane.tail;
+  }
+
+  clearAppliedPendingRestores(): void {
+    this.appliedPendingRestores.clear();
+  }
+
+  async replayPendingWithdrawnRestore(scope: string, target: string): Promise<void> {
+    if (!scope || !target || this.model.scope() !== scope) return;
+    await this.restoreOwnSendsForScope(scope);
+    this.applyPendingWithdrawnRestore(scope, target);
+  }
+
+  private applyPendingWithdrawnRestore(scope: string, target: string): void {
+    if (!scope || !target || this.model.scope() !== scope || target !== this.model.target() || this.model.draftLoading) return;
+    const restored = this.ownSends.peekPendingRestore(target);
+    if (!restored) return;
+    const applyKey = scope + '\n' + target + '\n' + restored.id.trim().toLowerCase();
+    if (this.appliedPendingRestores.has(applyKey)) return;
+    this.appliedPendingRestores.add(applyKey);
+    if (restored.text.trim()) {
+      this.model.updateDraft(ClientMessagingController.mergeWithdrawnDraft(this.model.draft, restored.text));
+    }
+    if (restored.context) {
+      this.model.sourceContext = this.model.sourceContext.trim()
+        ? this.host.appendContextEntries(this.model.sourceContext, restored.context)
+        : restored.context;
+    }
+    this.model.withdrawnRestoreImages = restored.images.slice();
+    const agent = this.agentLabelForWithdrawn();
+    this.model.withdrawnNoticeId = restored.id;
+    this.model.withdrawnNoticeText = tr('chat_withdrawn_restored').replace('{agent}', agent);
+    const generation = this.model.connectionGeneration();
+    if (!this.model.profile.id || !this.model.selected.id) {
+      this.appliedPendingRestores.delete(applyKey);
+      return;
+    }
+    void this.model.persistDraft().then((): Promise<void> => {
+      if (!this.model.owns(generation, scope)) return Promise.resolve();
+      return this.restoreOwnSendsForScope(scope, (staged: OwnSendsBook): (() => void) | undefined => {
+        if (!staged.clearPendingRestore(target, restored.id)) return undefined;
+        return (): void => {
+          this.ownSends.clearPendingRestore(target, restored.id);
+        };
+      });
+    }).catch((): void => {
+      // Keep the durable pending restore intact so reopening the conversation can retry.
+    });
   }
 
   private agentLabelForWithdrawn(): string {
@@ -942,11 +996,19 @@ export class ClientMessagingController {
   }
 
   scheduleWithdrawnRestore(scope: string, target: string, rawItems: readonly TranscriptItem[], withdrawnIds: readonly string[]): void {
-    void this.restoreOwnSendsForScope(scope, (staged: OwnSendsBook): (() => void) | undefined =>
-      this.processWithdrawnMessages(staged, target, rawItems, withdrawnIds));
+    let replayAfterHydrate = false;
+    void this.restoreOwnSendsForScope(scope, (staged: OwnSendsBook): (() => void) | undefined => {
+      const publish = this.processWithdrawnMessages(scope, staged, target, rawItems, withdrawnIds);
+      if (!publish && target === this.model.target() && staged.peekPendingRestore(target)) {
+        replayAfterHydrate = true;
+      }
+      return publish;
+    }).then((): void => {
+      if (replayAfterHydrate) this.applyPendingWithdrawnRestore(scope, target);
+    });
   }
 
-  private processWithdrawnMessages(staged: OwnSendsBook, target: string, rawItems: readonly TranscriptItem[],
+  private processWithdrawnMessages(scope: string, staged: OwnSendsBook, target: string, rawItems: readonly TranscriptItem[],
     withdrawnIds: readonly string[]): (() => void) | undefined {
     if (target !== this.model.target()) return undefined;
     const pending: WithdrawnPendingRef[] = this.localMessages
@@ -962,23 +1024,11 @@ export class ClientMessagingController {
     );
     if (target !== this.model.target() || !plan.handledIds.length) return undefined;
     staged.commitRestoreClaim(target, plan.handledIds);
+    if (plan.candidate) staged.stagePendingRestore(target, plan.candidate);
     return (): void => {
       this.ownSends.commitRestoreClaim(target, plan.handledIds);
-      const restored = plan.candidate;
-      if (!restored || target !== this.model.target()) return;
-      if (restored.text.trim()) {
-        this.model.updateDraft(ClientMessagingController.mergeWithdrawnDraft(this.model.draft, restored.text));
-      }
-      if (restored.context) {
-        this.model.sourceContext = this.model.sourceContext.trim()
-          ? this.host.appendContextEntries(this.model.sourceContext, restored.context)
-          : restored.context;
-      }
-      this.model.withdrawnRestoreImages = restored.images.slice();
-      void this.model.persistDraft().catch((): void => {});
-      const agent = this.agentLabelForWithdrawn();
-      this.model.withdrawnNoticeId = restored.id;
-      this.model.withdrawnNoticeText = tr('chat_withdrawn_restored').replace('{agent}', agent);
+      if (plan.candidate) this.ownSends.stagePendingRestore(target, plan.candidate);
+      this.applyPendingWithdrawnRestore(scope, target);
     };
   }
 

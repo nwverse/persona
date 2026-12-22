@@ -1099,6 +1099,7 @@ export class AssistantFeedModel {
   private async findFeedItem(itemId: string, kind: string, run: number, publish: () => boolean): Promise<string> {
     const seen = new Set<string>(), seenPending = new Set<string>();
     let tail = this.supportsTailRead(), cursor = '', pendingCursor = '';
+    let pendingIncomplete = false;
     let lane: TailPageLane = 'initial';
     if (tail && publish()) this.tailState = createInitialTailReadState(true);
     while (publish()) {
@@ -1130,14 +1131,25 @@ export class AssistantFeedModel {
       this.nextCursor = cursor;
       if (found) return this.completeLocateMatch(itemId, kind, found, run, publish);
       if (pendingCursor) {
-        if (seenPending.size >= 20 || seenPending.has(pendingCursor)) throw new Error('failed');
-        seenPending.add(pendingCursor);
-        lane = 'pending';
+        if (seenPending.size >= 20 || seenPending.has(pendingCursor)) {
+          pendingIncomplete = true;
+          pendingCursor = '';
+          if (cursor && !seen.has(cursor)) {
+            seen.add(cursor);
+            lane = 'older';
+          } else {
+            return 'error';
+          }
+        } else {
+          seenPending.add(pendingCursor);
+          lane = 'pending';
+        }
       } else if (cursor) {
         if (seen.has(cursor)) throw new Error('failed');
         seen.add(cursor);
         lane = 'older';
       } else {
+        if (pendingIncomplete) return 'error';
         await this.readTodos(run, publish);
         return 'missing';
       }
