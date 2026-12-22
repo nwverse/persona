@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1638,16 +1638,6 @@ func (b *runtimeRegistry) abortGuestStartIfUnattested(rec *pendingGuestStart) (s
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return runtimereg.AbortIfUnattested(b.guestStarts, rec)
-}
-
-func (b *runtimeRegistry) releaseGuestStartForCall(token string, queued bool, err error) {
-	if b == nil || token == "" {
-		return
-	}
-	b.mu.Lock()
-	rec := b.guestStarts[token]
-	b.mu.Unlock()
-	b.releaseGuestStartRecForCall(rec, queued, err)
 }
 
 func (b *runtimeRegistry) releaseGuestStartRecForCall(rec *pendingGuestStart, queued bool, err error) {
@@ -3359,15 +3349,6 @@ func (b *runtimeRegistry) unlistedDesktopByPrefixLocked(id string) (runtimeID st
 	return "", false, false
 }
 
-func (b *runtimeRegistry) listedDesktopPeersByPrefix(id string) []runtimePeerGen {
-	if b == nil || id == "" {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.listedDesktopPeersByPrefixLocked(id)
-}
-
 func (b *runtimeRegistry) listedDesktopPeersByPrefixLocked(id string) []runtimePeerGen {
 	var out []runtimePeerGen
 	for _, h := range b.conns {
@@ -3410,15 +3391,6 @@ func (b *runtimeRegistry) desktopPeerSummary(id string) (hasPreHello, unlistedSi
 		}
 	}
 	return hasPreHello, total == 1 && unlistedSingle, total > 1, unlistedLabel
-}
-
-func (b *runtimeRegistry) desktopMemRev() uint64 {
-	if b == nil {
-		return 0
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.desktopMembershipRev
 }
 
 func (b *runtimeRegistry) desktopProbeSnapshot(id string) (peers []runtimePeerGen, memRev uint64, awayLabel string, ok bool) {

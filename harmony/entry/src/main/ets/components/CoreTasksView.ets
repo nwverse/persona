@@ -68,6 +68,8 @@ import {
   resolveProgressNoNewKey,
   resolveTasksCapability,
   safePullRequestBlockerUrl,
+  taskOptionEffect,
+  taskStructuredQuestion,
   shouldContinueCoreTaskPaging,
   supportsCoreTasksSearch,
   TASKS_KERNEL_GATE_KINDS
@@ -184,7 +186,17 @@ export struct CoreTasksView {
     return rec;
   }
 
+  private closeDetailSheet(): void {
+    if (this.detailSheetOpen) {
+      this.detailSheetDismissing = true;
+      this.detailSheetOpen = false;
+    }
+    this.pendingDetailReopen = false;
+  }
+
   private openTaskLink(address: string, manager: string): void {
+    if (!address.trim()) return;
+    this.closeDetailSheet();
     if (this.onScopedLink) {
       this.onScopedLink(address, manager);
       return;
@@ -228,11 +240,14 @@ export struct CoreTasksView {
   @Local private selectedTaskId: string = '';
   @Local private selectedTaskManager: string = '';
   @Local private detail: TasksKernelDetailResponse | undefined = undefined;
+  @Local private detailVersion: number = 0;
   @Local private rolePipeline: RolePipelineDocument | undefined = undefined;
   @Local private detailLoading: boolean = false;
   @Local private detailError: string = '';
   @Local private detailNotFound: boolean = false;
   @Local private detailSheetOpen: boolean = false;
+  private detailSheetDismissing: boolean = false;
+  private pendingDetailReopen: boolean = false;
   @Local private actionBusy: boolean = false;
 
   @Local private composerOpen: boolean = false;
@@ -548,6 +563,8 @@ export struct CoreTasksView {
     this.detailError = '';
     this.detailNotFound = false;
     this.detailSheetOpen = false;
+    this.detailSheetDismissing = false;
+    this.pendingDetailReopen = false;
     this.composerOpen = false;
     this.creating = false;
     this.handOffSheetOpen = false;
@@ -849,7 +866,12 @@ export struct CoreTasksView {
     this.selectedTaskId = cleanId;
     this.selectedTaskManager = (manager || '').trim() || this.activeManagerId();
     if (!this.directDetailOnly && !this.showSplitDetail) {
-      this.detailSheetOpen = true;
+      if (this.detailSheetDismissing) {
+        this.pendingDetailReopen = true;
+      } else {
+        this.pendingDetailReopen = false;
+        this.detailSheetOpen = true;
+      }
     }
     await this.loadTaskDetail(cleanId, this.selectedTaskManager);
   }
@@ -1042,6 +1064,7 @@ export struct CoreTasksView {
       const parsed = parseCoreTaskDetailResponse(raw);
       if (parsed) {
         this.detail = parsed;
+        this.detailVersion += 1;
         if (parsed.task.title) {
           this.onTitle(parsed.task.title);
         }
@@ -1248,7 +1271,7 @@ export struct CoreTasksView {
       this.detail = undefined;
       this.selectedTaskId = '';
       this.selectedTaskManager = '';
-      this.detailSheetOpen = false;
+      this.closeDetailSheet();
       if (!this.directDetailOnly) {
         await this.loadList(true);
       }
@@ -1446,7 +1469,7 @@ export struct CoreTasksView {
   }
 
   @Builder taskRow(row: RepeatItem<TasksKernelItemSummary>) {
-    Row() {
+    Row({ space: Tokens.spaceS }) {
       Button({ type: ButtonType.Normal }) {
         Column({ space: Tokens.spaceXs }) {
           Row({ space: Tokens.spaceS }) {
@@ -1742,6 +1765,7 @@ export struct CoreTasksView {
             }
           }
         }
+        .contentEndOffset(Tokens.spaceXl)
         .cachedCount(this.model.listCachedCount('core_tasks', this.env.activePaneCount))
         .width('100%')
         .height('100%')
@@ -1975,7 +1999,7 @@ export struct CoreTasksView {
                 .width('100%')
             }
 
-            Text(d.task.ask.question || d.task.ask.verdict || d.task.ask.summary)
+            Text(taskStructuredQuestion(d.task.ask))
               .fontSize(Tokens.typeSize('bodyUi', this.isCompact))
               .minFontScale(Tokens.typeMinScale('bodyUi'))
               .maxFontScale(Tokens.typeMaxScale('bodyUi'))
@@ -2006,8 +2030,18 @@ export struct CoreTasksView {
                           .fontColor(Colors.ink)
                           .width('100%')
                           .textAlign(TextAlign.Start)
-                        if (opt.leads_to && !this.execChoice(opt)) {
-                          Text(opt.leads_to)
+                        if (opt.drops_findings && opt.drops_findings.length > 0) {
+                          Text(tr('core_tasks_findings_to_drop') + '\n' + opt.drops_findings.join('\n'))
+                            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                            .minFontScale(Tokens.typeMinScale('secondary'))
+                            .maxFontScale(Tokens.typeMaxScale('secondary'))
+                            .wordBreak(WordBreak.BREAK_ALL)
+                            .fontColor(Colors.ink)
+                            .width('100%')
+                            .textAlign(TextAlign.Start)
+                        }
+                        if (taskOptionEffect(opt) && !this.execChoice(opt)) {
+                          Text(taskOptionEffect(opt))
                             .fontSize(Tokens.typeSize('caption', this.isCompact))
                             .minFontScale(Tokens.typeMinScale('caption'))
                             .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -2108,7 +2142,7 @@ export struct CoreTasksView {
                       }.width('100%').padding(Tokens.spaceS).backgroundColor(Colors.surface).borderRadius(Tokens.radiusControl)
                     }
                   }.width('100%')
-                }, (opt: TasksKernelAskOption) => opt.label + '|' + opt.leads_to)
+                }, (opt: TasksKernelAskOption) => opt.label + '|' + opt.leads_to + '|' + (opt.drops_findings || []).join(','))
               }
               .width('100%')
             }
@@ -2378,6 +2412,7 @@ export struct CoreTasksView {
     }
     .width('100%')
     .layoutWeight(1)
+    .id('core_tasks.detail.scroll')
   }
 
   @Builder detailPane() {
@@ -2400,7 +2435,9 @@ export struct CoreTasksView {
           }
         })
       } else if (this.detail) {
-        this.detailBody(this.detail)
+        ForEach([this.detail], (current: TasksKernelDetailResponse) => {
+          this.detailBody(current)
+        }, (current: TasksKernelDetailResponse) => current.task.id + '|' + String(this.detailVersion))
       } else {
         PersonaEmptyState({
           symbol: $r('sys.symbol.list_checkmark'),
@@ -2421,7 +2458,7 @@ export struct CoreTasksView {
         title: this.detail?.task.title || tr('core_tasks_tab_label'),
         closeIdentity: 'core_tasks.detail.close',
         showDivider: true,
-        onClose: () => { this.detailSheetOpen = false; }
+        onClose: () => { this.closeDetailSheet(); }
       })
       Column() {
         this.detailPane()
@@ -3284,7 +3321,20 @@ export struct CoreTasksView {
           dragBar: true,
           showClose: false,
           backgroundColor: Colors.sheetBackground,
-          onDisappear: () => { this.detailSheetOpen = false; }
+          onWillDismiss: (dismissSheetAction: DismissSheetAction) => {
+            this.detailSheetDismissing = true;
+            this.pendingDetailReopen = false;
+            dismissSheetAction.dismiss();
+          },
+          onDisappear: () => {
+            this.detailSheetDismissing = false;
+            if (this.pendingDetailReopen) {
+              this.pendingDetailReopen = false;
+              this.detailSheetOpen = true;
+            } else {
+              this.detailSheetOpen = false;
+            }
+          }
         })
 
       Column().width(0).height(0)

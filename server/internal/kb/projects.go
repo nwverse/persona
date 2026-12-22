@@ -394,15 +394,15 @@ func (e *Engine) knownProjects() []prompts.KnownProject {
 	return out
 }
 
-// evolveProject merges a mention into its project (creating it), links the chat and its people when link says so, and
-// logs the update.
-func (e *Engine) evolveProject(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, now time.Time) string {
+// evolveProject merges a mention into its project (creating it at now), links the chat and its people when link says
+// so, and logs the update dated at, when the messages it tells of were written (timelineAt).
+func (e *Engine) evolveProject(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, at, now time.Time) string {
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
-	return e.evolveProjectLocked(name, kind, aliases, myRole, c, link, update, now)
+	return e.evolveProjectLocked(name, kind, aliases, myRole, c, link, update, at, now)
 }
 
-func (e *Engine) evolveProjectLocked(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, now time.Time) string {
+func (e *Engine) evolveProjectLocked(name, kind string, aliases []string, myRole string, c *Chat, link bool, update string, at, now time.Time) string {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return ""
@@ -463,7 +463,7 @@ func (e *Engine) evolveProjectLocked(name, kind string, aliases []string, myRole
 		p.People = addUnique(p.People, people...)
 	}
 	if strings.TrimSpace(update) != "" {
-		if err := e.Store.AppendLog(p.Slug, now, c.Name, update); err != nil {
+		if err := e.Store.AppendLog(p.Slug, at, c.Name, update); err != nil {
 			e.logf("project %s: %v", p.Slug, err)
 		} else {
 			p.markDirty()
