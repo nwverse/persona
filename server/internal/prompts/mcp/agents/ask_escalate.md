@@ -1,4 +1,4 @@
-{{if .Sota}}Escalate card to owner (secrets/spend/delete/outward/irreversible/goal). Pass todo_id or interaction_id.{{else}}Escalate routed cards only for owner decisions (secrets, spend, delete, outward, irreversible, goal changes); else use interaction_answer. Pass todo_id or interaction_id. Decisions need recommend, prior_decision, new_context (personal/secret/form exempt). Ask once.{{template "shared/mcp_language" .}}{{end}}
+{{if .Sota}}Escalate card to owner (secrets/spend/delete/outward/irreversible/goal). Pass todo_id or interaction_id.{{else}}Hand routed cards to the owner only for owner-only decisions (secrets, spending, deletion, outward messages, irreversible or goal changes); otherwise use interaction_answer. Exactly one of todo_id or interaction_id. Ordinary owner decisions need recommend, prior_decision and new_context; personal action, secret and form cards are exempt. Do not ask twice.{{template "shared/mcp_language" .}}{{end}}
 
 ```json
 {
@@ -33,28 +33,28 @@
     },
     "reason": {
       "type": "string"{{if not .Sota}},
-      "description": "owner decision and why"{{end}}
+      "description": "what the user must decide and why, in their language"{{end}}
     },
     "recommend": {
       "type": "string"{{if not .Sota}},
-      "description": "recommendation"{{end}}
+      "description": "recommended choice"{{end}}
     },
     "prior_decision": {
       "type": "string"{{if not .Sota}},
-      "description": "prior stance/date or none"{{end}}
+      "description": "earlier owner position and date, or \"none\""{{end}}
     },
     "new_context": {
       "type": "string"{{if not .Sota}},
-      "description": "change/gap since prior"{{end}}
+      "description": "what changed or why the prior decision does not cover this"{{end}}
     },
     "why_owner": {
       "type": "string",
       "enum": ["irreversible", "visible_to_others", "priority", "acceptance", "only_owner_knows"]{{if not .Sota}},
-      "description": "irreversible/visible_to_others/only_owner_knows push; others wait"{{end}}
+      "description": "with push grading, irreversible, visible_to_others and only_owner_knows push; others wait in Needs you"{{end}}
     },
     "p0": {
       "type": "boolean"{{if not .Sota}},
-      "description": "urgent; pushes under grading"{{end}}
+      "description": "true if the user must act now; pushes even with push grading"{{end}}
     }
   }
 }

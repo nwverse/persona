@@ -82,7 +82,7 @@ func TestSceneCoreByteBudgets(t *testing.T) {
 		budget  int
 		wantMax int // reviewed measurement bound in bytes, independent of the runtime cap
 	}{
-		{SceneMain, MainCoreBudget, 44_194},
+		{SceneMain, MainCoreBudget, 44_946},
 		{SceneLeader, LeaderCoreBudget, 58_000},
 		{SceneOrdinary, OrdinaryCoreBudget, 30_054},
 		{SceneSpace, SpaceCoreBudget, 31_292},

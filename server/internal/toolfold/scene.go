@@ -77,7 +77,7 @@ var (
 // fit within that baseline; the difference from the earlier estimate is upstream task_plan/task_review schema
 // content, not a change to the core list. The cap still blocks growth.
 const (
-	MainCoreBudget     = 44_194
+	MainCoreBudget     = 44_946
 	LeaderCoreBudget   = 60 * 1024
 	OrdinaryCoreBudget = 30_054
 	SpaceCoreBudget    = 31_292
@@ -87,11 +87,10 @@ const (
 	AgentCoreBudget       = 13 * 1024
 	AgentLeaderCoreBudget = 28 * 1024
 	// SupervisingSupplementBudget is what the supervising supplement (SupervisingCoreTools) may add to the Ordinary
-	// and Space cores (#36518): the six tools' measured compact definitions (en render), nothing more: agent_read
-	// 1,000 + agent_send 4,726 + agents_list 1,523 + ask_escalate 1,531 + interaction_answer 1,606 +
-	// supervision_finish 955 = 11,341 B (tightened by 752 B across ask_escalate/interaction_answer/supervision_finish
-	// so the cap stays below the pre-#38282 baseline + added tools without absorbing unrelated agent_send growth).
-	SupervisingSupplementBudget = 11_341
+	// and Space cores (#36518): the original four-tool baseline (7,812 B at 4e8b8c2070: agent_read 1,000 + agent_send
+	// 4,062 + agents_list 1,523 + supervision_finish 1,227) plus ask_escalate (1,781 B) and interaction_answer
+	// (1,836 B) = 11,429 B, intentionally excluding unrelated agent_send (+664 B from #38282) growth.
+	SupervisingSupplementBudget = 11_429
 )
 
 // SupervisingCoreBudget is scene's core budget with the supervising supplement, or SceneBudget for a scene that does
