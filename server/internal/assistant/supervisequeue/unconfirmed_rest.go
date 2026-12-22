@@ -12,7 +12,7 @@ import (
 
 // InputUnconfirmed is the code SetupHeldNotice takes for a conversation that rests with a message in its own runtime
 // queue whose delivery is unconfirmed (QueuedUnconfirmed): the runtime does not send it again, so the owner is asked
-// to look at the conversation and send it again or delete it (#38466).
+// to look at the conversation and send it again or delete it (#38479).
 const InputUnconfirmed = "input_unconfirmed"
 
 // UnconfirmedRestAfter is how long a conversation rests with such a message before its owner hears about it.

@@ -15,7 +15,7 @@ func restingWith(status string, queued []string, relayed uint16, unconfirmed ...
 }
 
 // A conversation that rests 30 minutes with a message whose delivery is unconfirmed is told about once; work starts
-// the rest over, another message starts over untold, and none forgets it (#38466).
+// the rest over, another message starts over untold, and none forgets it (#38479).
 func TestUnconfirmedRestDueTellsOncePerMessage(t *testing.T) {
 	var tr SetupTracker
 	at := time.Date(2026, 12, 22, 5, 0, 0, 0, time.UTC)
