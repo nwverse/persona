@@ -422,7 +422,9 @@ export class ShellAgentLaunch {
     if (this.sheetKind === 'newagent') this.showSheet = false;
     this.clearFormTransientState();
     const revision = ++this.agentFormRevision, generation = this.model.connectionGeneration(), scope = this.model.scope();
-    const current = (): boolean => revision === this.agentFormRevision && this.model.owns(generation,scope) && (!atDestination || atDestination());
+    const navigation = this.host.navigationIntent();
+    const current = (): boolean => revision === this.agentFormRevision && navigation === this.host.navigationIntent() &&
+      this.model.owns(generation,scope) && (!atDestination || atDestination());
     this.focusedAgentField = ''; this.agentTabName = '';
     this.startTreeSource = undefined; this.startWorktree.close(); this.startFailure = ''; this.startFailureUncertain = false; this.startFailureDesktopSetup = false; this.startFailureDefinitive = false; this.agentPanel = '';
     this.launchChoices.clear(); this.recentSetups = []; this.recentAgentDirectories = []; this.agentModelId = ''; this.agentEffort = ''; this.agentPermissionMode = ''; this.loadingLaunchers = false;
@@ -452,13 +454,12 @@ export class ShellAgentLaunch {
         if (!target || !this.agentOwnsMachine(target)) throw new Error('request_updated');
         this.agentMachineKey = this.machineKey(target);
       } else if (!tree) {
-        const local = this.agentMachines().filter((row: ResourceRow): boolean => this.agentOwnsMachine(row));
-        const target = local.find((row: ResourceRow): boolean => row.id === savedMachine) ||
-          local.find((row: ResourceRow): boolean => this.agentMachineOnline(row));
+        const local = this.agentMachines().filter((row: ResourceRow): boolean => this.agentOwnsMachine(row) && this.agentMachineOnline(row));
+        const target = local.find((row: ResourceRow): boolean => row.id === savedMachine) || local[0];
         if (target) this.agentMachineKey = this.machineKey(target);
       }
-      // The prompt can travel to an explicit target, but launch settings belong to its machine.
-      if (!computer || savedMachine === this.chosenAgentMachine()?.id) {
+      // Only the prompt follows a fallback or an explicit switch to another computer.
+      if (savedMachine && savedMachine === this.chosenAgentMachine()?.id) {
         if (!tree) {
           this.pickedAgentTree = Wire.text(saved, 'tree');
           this.directory = usableProjectFolder(Wire.text(saved, 'directory')) || '';
@@ -686,14 +687,7 @@ export class ShellAgentLaunch {
       // A replacement form owns its own UI, not the accepted session's first message.
       try {
         if (batch) await batch.deliverAfterCreate(owner, row, hasForwardImages ? '' : prompt, ownsConnection);
-        if (forwarded && ownsConnection()) {
-          if (hasForwardImages && !canNavigate()) {
-            await this.chatForward.deliverDetached(owner, row, forwarded, note, ownsConnection);
-          } else if (currentForm() && this.chatForward.newFor(owner) === forwarded) {
-            if (hasForwardImages) await this.chatForward.afterNew(owner, row, note, canNavigate);
-            else this.chatForward.clearNew();
-          }
-        }
+        if (forwarded) await this.chatForward.afterNew(owner, row, forwarded, note, ownsConnection, canNavigate);
       } catch (deliveryError) {
         if (ownsConnection()) owner.reportError(deliveryError as Error);
       }

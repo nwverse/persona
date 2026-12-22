@@ -3638,7 +3638,7 @@ export class ClientModel {
     const machine=endpoints.machines.find((m:ResourceRow): boolean => m.id===row.machine && (!m.group || m.group===this.profile.id));
     return !!machine && Wire.bool(machine.data(),'online') && (ended || current.state.toLowerCase()!=='offline');
   }
-  async receiveForward(target:ResourceRow,refs:Record<string,Object>[],images:DraftForwardImage[],transfer:string,admit:()=>boolean,allowSelected:boolean=false):Promise<void> {
+  async receiveForward(target:ResourceRow,refs:Record<string,Object>[],images:DraftForwardImage[],transfer:string,admit:()=>boolean,allowSelected:boolean=false):Promise<(() => Promise<boolean>) | undefined> {
     const generation=this.connectionGeneration(),scope=this.scope();
     const key=JSON.stringify([scopeKey({groupId:this.profile.id,managerId:target.manager || this.profile.manager}),target.kind,target.machine,target.id]);
     const current=():boolean=>admit() && this.owns(generation,scope) && this.canForwardTo(target,true,allowSelected);
@@ -3659,6 +3659,10 @@ export class ClientModel {
       if(!current() || v.target()!==key || v.retired)continue;
       v.draft=merged.text;v.sourceContext=merged.context;v.draftRevision=merged.revision;
     }
+    // A detached first send bypasses the outbox. Retire only its unedited, unmerged draft on success.
+    if (merged.text || this.draftContexts(merged.context).some((ref: Record<string, Object>): boolean =>
+      Wire.text(ref, 'local_transfer') !== transfer)) return undefined;
+    return (): Promise<boolean> => store.acknowledge(key, transfer);
   }
   async removeForward(item:string,url:string):Promise<void> {
     const before=this.sourceContext,key=this.target(),old=this.draftRevision;

@@ -787,7 +787,19 @@ export class ShellRoutes {
     const row = new ResourceRow(extensionId, title || extensionId, 'extension'); row.group = owner.profile.id; row.manager = owner.profile.manager;
     let instance: string;
     try { instance = util.generateRandomUUID(); }
-    catch (_) { instance = 'local-' + String(++this.extensionInstanceSequence); }
+    catch (_) {
+      const used = new Set<string>();
+      const collect = (stack: NavPathStack): void => {
+        stack.getAllPathName().forEach((name: string, index: number): void => {
+          if (name !== 'extension') return;
+          try { used.add(Wire.text(this.routeRow(stack.getParamByIndex(index) as string).data(), 'instance')); }
+          catch (_) { /* A malformed route has no usable identity. */ }
+        });
+      };
+      collect(this.stack);
+      this.paths.forEach((stack: NavPathStack): void => { if (stack !== this.stack) collect(stack); });
+      do { instance = 'local-' + String(++this.extensionInstanceSequence); } while (used.has(instance));
+    }
     let param: string;
     try {
       row.raw = JSON.stringify(Wire.payload(['ui', 'state', 'context', 'instance', 'navigation_extension', 'navigation_ui'],

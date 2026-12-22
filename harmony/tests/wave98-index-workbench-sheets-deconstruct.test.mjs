@@ -499,16 +499,21 @@ test('accepted delivery retains only the submitted batch and cannot clear, dismi
   }
 });
 
-test('the submitted forward goes to its accepted row even when the sheet is replaced before the reply', async () => {
+function forwardFixture() {
   const { form, owner, host, events } = launchFixture();
   const Forward = nativeClass(read('models/PhoneChatForward'), 'PhoneChatForward', {
     Wire, util, withSourceContext: (note, refs) => JSON.parse(refs).contexts[0].msg + ':' + note
   });
   const forward = Object.assign(new Forward(), { source: owner, group: owner.profile.id, generation: owner.generation,
-    scope: owner.scope(), newDraft: { refs: [{ msg: 'original' }], images: [{ mime: 'image/png', data: 'first' }] } });
+    scope: owner.scope(), newDraft: { transfer: 'transfer', refs: [{ msg: 'original' }], images: [{ mime: 'image/png', data: 'first' }] } });
   host.chatForward = () => forward;
   owner.canForwardTo = row => row.id === 'accepted';
   owner.repo = () => ({ send: async (row, text, _op, _context, images, valid) => events.push([row.id, text, images[0].data, valid()]) });
+  return { form, owner, host, events, forward };
+}
+
+test('the submitted forward goes to its accepted row even when the sheet is replaced before the reply', async () => {
+  const { form, owner, host, events, forward } = forwardFixture();
   owner.createAgent = async prompt => {
     assert.equal(prompt, '');
     form.agentFormRevision++; form.sheetKind = 'connect'; host.intent++;
@@ -519,6 +524,76 @@ test('the submitted forward goes to its accepted row even when the sheet is repl
   assert.deepEqual(events, [['accepted', 'original:first', 'first', true]]);
   assert.equal(forward.newDraft.images[0].data, 'next');
   assert.equal(form.showSheet, true);
+});
+
+test('navigation during receiveForward sends once without selecting or editing the new destination', async () => {
+  const { form, owner, host, events, forward } = forwardFixture();
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers(), acknowledged = [];
+  const client = read('models/ClientModel');
+  const methods = instance(method(client, 'async receiveForward') + '\n' + method(client, 'draftContexts'), {
+    Wire, scopeKey: () => owner.scope(), ChatDraftStore: class {
+      async appendForwards(key, _refs, _images, transfer, admit) {
+        entered.resolve(admit);
+        await resume.promise;
+        return { context: JSON.stringify({ contexts: [{ local_transfer: transfer }] }), revision: transfer };
+      }
+      async acknowledge(key, revision) { acknowledged.push([JSON.parse(key), revision]); return true; }
+    }
+  });
+  Object.assign(owner, { selected: {}, views: new Map(), receiveForward: methods.receiveForward, draftContexts: methods.draftContexts });
+  owner.createAgent = async () => ({ id: 'accepted', machine: 'a', kind: 'session' });
+  owner.select = async row => { events.push('select'); owner.selected = row; };
+  owner.updateDraft = () => events.push('edit');
+  owner.send = async () => events.push('send from selection');
+  const pending = form.createAgent();
+  const admit = await entered.promise;
+  host.intent++;
+  owner.selected = { id: 'elsewhere' };
+  resume.resolve();
+  await pending;
+  assert.equal(admit(), true);
+  assert.deepEqual(events, [['accepted', 'original:first', 'first', true]]);
+  assert.deepEqual(acknowledged, [[[owner.scope(), 'session', 'a', 'accepted'], 'transfer']]);
+  assert.equal(owner.selected.id, 'elsewhere');
+  assert.equal(forward.newDraft, undefined);
+  assert.deepEqual(owner.errors, []);
+});
+
+test('opening a different sheet while the agent draft loads supersedes the pending form', async () => {
+  const { form, host, owner } = launchFixture(), draft = Promise.withResolvers();
+  form.sheetKind = ''; form.showSheet = false;
+  const page = instance(method(index, 'openSheet'), {});
+  page.routes = { navigationIntent: 0 };
+  host.navigationIntent = () => page.routes.navigationIntent;
+  for (const key of ['sheetKind', 'showSheet']) {
+    Object.defineProperty(page, key, { get: () => form[key], set: value => { form[key] = value; } });
+  }
+  owner.loadView = () => draft.promise;
+  const pending = form.prepareAgent();
+  page.openSheet('tour');
+  draft.resolve(JSON.stringify({ task: 'late' }));
+  await pending;
+  assert.equal(form.sheetKind, 'tour');
+  assert.equal(form.showSheet, true);
+  assert.equal(form.newTask, '');
+  assert.deepEqual(owner.errors, []);
+});
+
+test('automatic fallback keeps the prompt but uses the available computer’s own folder and settings', async () => {
+  for (const reason of ['offline', 'removed']) {
+    const { form, owner } = launchFixture();
+    if (reason === 'offline') owner.directoryMachines[0].state = 'offline';
+    else owner.directoryMachines.shift();
+    owner.loadView = async () => JSON.stringify({ machine: 'a', task: 'note', directory: '/a/project', tree: 'tree-a',
+      launcher: 'custom', preset: 'saved', model: 'model', effort: 'high' });
+    owner.repo = () => ({ call: async () => ({}) });
+    await form.prepareAgent();
+    await form.loadInitialAgentDirectory();
+    assert.equal(form.chosenAgentMachine()?.id, 'b', reason);
+    assert.equal(form.newTask, 'note');
+    assert.deepEqual([form.directory, form.pickedAgentTree, form.launcher, form.agentPreset, form.agentModelId, form.agentEffort],
+      ['/home/b', '', '', '', '', '']);
+  }
 });
 
 test('explicit computer lookup cannot publish a fallback or inherit a different machine setup', async () => {
@@ -567,7 +642,8 @@ class NavPathStack {
 const ShellRoutes = nativeClass(routes, 'ShellRoutes', {
   Wire, ResourceRow, NavPathStack, client: { windowModel: account }, nativeMeetingServices: {},
   ExtensionNavigation: class {}, InboxSourcesNavigation: class {}, ProjectCatalog: class {}, AgentWorkspace: class {},
-  NavigationContext: { destination: row => row.kind }, SideLandingTarget: class {
+  NavigationContext: { destination: row => row.kind, rowFrom: param => ({ data: () => Wire.parse(Wire.parse(param).raw) }) },
+  SideLandingTarget: class {
     constructor(parent, side) { Object.assign(this, { parent, side }); }
   }, util: { generateRandomUUID() { throw Error('unavailable'); } }
 }, routes.match(/^const sectionSpaces:.*;$/m)[0]);
@@ -665,6 +741,19 @@ test('Overview and Resources round-trip their active section and independent sta
     for (const section of [12, 13]) assert.deepEqual(restored.state.paths.get(`${owner.scope()}:${section}`).rows,
       state.paths.get(`${owner.scope()}:${section}`).rows);
   }
+});
+
+test('UUID fallback skips persisted extension instances after restoring navigation', async () => {
+  const { owner, state } = routeFixture();
+  owner.section = 0;
+  const param = JSON.stringify({ id: 'extension', kind: 'extension', raw: JSON.stringify({ ui: 'view', instance: 'local-1' }) });
+  owner.loadView = async () => JSON.stringify({ section: 1, tabs: [{ index: 1, routes: [{ name: 'extension', param }] }] });
+  await state.restoreScope();
+  assert.equal(state.stack.getParamByIndex(0), param);
+  state.openExtension(owner, 'extension', 'view', 'title');
+  const next = JSON.parse(JSON.parse(state.stack.getParamByIndex(1)).raw).instance;
+  assert.ok(next);
+  assert.notEqual(next, 'local-1');
 });
 
 test('UUID failure still opens distinct extension instances and bad tools data cannot push a broken route', () => {
