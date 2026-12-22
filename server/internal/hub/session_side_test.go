@@ -129,19 +129,19 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 // as another start's in the manager's book, so a visitor's start answered under it is refused (larkxdm/visitor_starts.go).
 func TestAWaitingCodexsThreadIsHeldAsTheOwnersStart(t *testing.T) {
 	h, srv, _ := newBusHub(t)
-	store := managerDB(t, h)
+	store, thread := managerDB(t, h), "codex-thread-"+randomHex(8)
 	pipeNodeRPC(t, h, "box", func(context.Context, string, json.RawMessage) (any, error) {
-		return map[string]any{"ok": true, "session": map[string]any{"session_id": "codex-thread-1"}}, nil
+		return map[string]any{"ok": true, "session": map[string]any{"session_id": thread}}, nil
 	})
 	dialAssistant(t, h, srv.URL, false)
-	editSessions(h.byID["box"], func([]proto.Session) []proto.Session {
-		return []proto.Session{{SessionID: "s1", AwaitingFirstMessage: true}}
-	})
-	code, body := call(t, h.routes(), "POST", "/api/v1/sessions/box/s1/messages", h.cfg.Token, `{"text":"go","client_msg_id":"m1"}`)
+	rows := []proto.Session{{SessionID: "s1", AwaitingFirstMessage: true}} // a Codex opened with no first message
+	editSessions(h.byID["box"], func([]proto.Session) []proto.Session { return rows })
+	code, body := call(t, h.routes(), "POST", "/api/v1/sessions/box/s1/messages", h.cfg.Token, `{"text":"go","client_msg_id":"`+randomHex(8)+`"}`)
 	requireThat(t, code == 200, "the first message: %d %v", code, body)
 	var book struct{ Given, Owners map[string]any }
-	eventually(t, time.Minute, "the thread held as another start's, none under way", func() bool {
+	eventually(t, time.Minute, "the thread held as another start's, none under way on box", func() bool {
 		_, err := store.Setting(t.Context(), "assistant.larkx_dm_owner_starts", &book)
-		return err == nil && book.Given["codex-thread-1"] != nil && len(book.Owners) == 0
+		under, _ := json.Marshal(book.Owners) // the owner's starts under way, each naming its machine
+		return err == nil && book.Given[thread] != nil && !strings.Contains(string(under), `"box"`)
 	})
 }
