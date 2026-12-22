@@ -88,25 +88,17 @@ globalThis.__w35aSdk = sdkMock;
 
 const {
   buildPushKitDiagnosticsSnapshot,
-  computePushKitTokenFingerprint,
   maskPushKitToken,
   normalizePushKitStatus
 } = await import('../entry/src/main/ets/core/PushKitDiagnostics.ts');
 
 const { NativePushKit } = await import('../entry/src/main/ets/platform/NativePushKit.ets');
 
-test('1. PushKitDiagnostics pure core masks tokens and builds local FNV-1a fingerprints', () => {
+test('1. PushKitDiagnostics masks tokens without distinguishing equal-length values', () => {
   assert.equal(maskPushKitToken(''), '');
   assert.equal(maskPushKitToken('ab'), '[redacted]');
   assert.equal(maskPushKitToken('abcd1234'), '[redacted]');
   assert.equal(maskPushKitToken('A1B2C3MNO9W9X0'), '[redacted]');
-
-  const fpA = computePushKitTokenFingerprint('A1B2C3MNO9W9X0');
-  const fpB = computePushKitTokenFingerprint('A1B2C3MNO9W9X1');
-  assert.match(fpA, /^[0-9a-f]{8}$/);
-  assert.match(fpB, /^[0-9a-f]{8}$/);
-  assert.notEqual(fpA, fpB);
-  assert.equal(computePushKitTokenFingerprint(''), '');
 
   const idleSnap = buildPushKitDiagnosticsSnapshot({ status: 'idle', registered: false, token: '' });
   assert.equal(idleSnap.status, 'idle');
@@ -127,7 +119,9 @@ test('1. PushKitDiagnostics pure core masks tokens and builds local FNV-1a finge
   assert.equal(readySnap.registered, false);
   assert.equal(readySnap.maskedToken, '[redacted]');
   assert.equal(readySnap.tokenLength, 14);
-  assert.equal(readySnap.tokenFingerprint, fpA);
+  assert.deepEqual(readySnap, buildPushKitDiagnosticsSnapshot({
+    registered: false, token: 'A1B2C3MNO9W9X1', lastCheckedAtMs: 12345, messageCount: 3
+  }));
   assert.equal(readySnap.lastCheckedAtMs, 12345);
   assert.equal(readySnap.messageCount, 3);
 
@@ -268,7 +262,12 @@ test('3. SettingsPage & ClientModel PushKit Diagnostics obey privacy, a11y >=44v
   assert.ok(pushUiStart > 0 && pushUiEnd > pushUiStart);
   const pushUiBlock = settingsSrc.slice(pushUiStart, pushUiEnd);
   assert.match(pushUiBlock, /maskedToken/);
-  assert.match(pushUiBlock, /tokenFingerprint/);
+  assert.doesNotMatch(pushUiBlock, /fingerprint/i);
+  for (const locale of ['base', 'en_US', 'zh_CN', 'ja_JP']) {
+    const path = resolve(mainRoot, 'resources', locale, 'element/pushkit_diagnostics.json');
+    const preview = JSON.parse(readFileSync(path, 'utf8')).string.find(s => s.name === 'pushkit_diag_token_preview');
+    assert.deepEqual(preview.value.match(/\{\w+\}/g), ['{masked}', '{length}', '{messages}']);
+  }
   assert.doesNotMatch(pushUiBlock, /getPushKitTokenForCopy/);
 
   // Zero hilog calls in NativePushKit.ets or PushKitDiagnostics.ts

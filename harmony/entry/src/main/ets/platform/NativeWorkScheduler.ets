@@ -157,7 +157,7 @@ export class NativeWorkSchedulerController {
   }
 
   // A persisted ID can outlive this controller. Never replace or cancel a foreign registration.
-  private async refreshRegistration(context: common.Context, gen: number, cancelling: boolean = false): Promise<boolean> {
+  private async refreshRegistration(context: common.Context, gen: number): Promise<boolean> {
     try {
       let work: workScheduler.WorkInfo;
       if (typeof workScheduler.obtainAllWorks === 'function') {
@@ -169,9 +169,11 @@ export class NativeWorkSchedulerController {
         if (matching.length !== 1) return false;
         work = matching[0];
       } else {
-        // An empty process cache does not prove a persisted job was cancelled.
-        if (!cancelling) return true;
-        if (typeof workScheduler.getWorkStatus !== 'function') return this.registered !== undefined;
+        // Without inventory neither the cache nor a failed lookup proves the ID is free.
+        if (typeof workScheduler.getWorkStatus !== 'function') {
+          this.registered = undefined;
+          return false;
+        }
         work = await workScheduler.getWorkStatus(WIDGET_REFRESH_WORK_ID);
         if (gen !== this.scheduleGeneration) return false;
         this.registered = undefined;
@@ -181,21 +183,20 @@ export class NativeWorkSchedulerController {
       this.registered = work;
       return true;
     } catch (_) {
+      if (gen === this.scheduleGeneration) this.registered = undefined;
       return false;
     }
   }
 
-  schedulePeriodicRefresh(
+  async schedulePeriodicRefresh(
     context: common.Context,
     cycleMs: number = DEFAULT_WORK_SCHEDULER_CYCLE_MS,
     options?: ScheduleRefreshOptions
-  ): boolean | Promise<boolean> {
+  ): Promise<boolean> {
     if (!isWorkSchedulerSupported()) return false;
     const gen = ++this.scheduleGeneration;
-    // Legacy hosts without a persisted job inventory have a synchronous start API.
-    if (typeof workScheduler.obtainAllWorks !== 'function') return this.installRefresh(context, cycleMs, options);
-    return this.refreshRegistration(context, gen).then((owned: boolean): boolean =>
-      owned && gen === this.scheduleGeneration && this.installRefresh(context, cycleMs, options));
+    const owned = await this.refreshRegistration(context, gen);
+    return owned && gen === this.scheduleGeneration && this.installRefresh(context, cycleMs, options);
   }
 
   private installRefresh(context: common.Context, cycleMs: number, options?: ScheduleRefreshOptions): boolean {
@@ -271,7 +272,7 @@ export class NativeWorkSchedulerController {
   async cancelPeriodicRefresh(context: common.Context): Promise<boolean> {
     const gen = ++this.scheduleGeneration;
     if (!isWorkSchedulerSupported()) return false;
-    const owned = await this.refreshRegistration(context, gen, true);
+    const owned = await this.refreshRegistration(context, gen);
     if (!owned || gen !== this.scheduleGeneration) return false;
     const previous = this.registered;
     if (!previous) return true;

@@ -102,6 +102,7 @@ const moduleMap = new Map([
       ChargingType: { CHARGING_PLUGGED_ANY: 0 },
       BatteryStatus: { BATTERY_STATUS_LOW: 0, BATTERY_STATUS_OKAY: 1, BATTERY_STATUS_LOW_OR_OKAY: 2 },
       StorageRequest: { STORAGE_LEVEL_LOW: 0, STORAGE_LEVEL_OKAY: 1, STORAGE_LEVEL_LOW_OR_OKAY: 2 },
+      async obtainAllWorks() { return s.workStarted; },
       startWork(info) { s.workStarted.push(structuredClone(info)); },
       stopWork(info, cancel) { s.workStopped.push({ info: structuredClone(info), cancel }); },
       stopAndClearWorks() { s.workStopped.push({ clearAll: true }); }

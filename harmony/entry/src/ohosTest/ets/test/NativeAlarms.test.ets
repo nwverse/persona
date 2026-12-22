@@ -36,7 +36,7 @@ export default function nativeAlarmsTests():void {
       expect(pushTokenRetryDelayMs(PUSH_TOKEN_MAX_RETRIES, 1)).assertEqual(0);
       const token = 'me@example.com';
       const snapshot = buildPushKitDiagnosticsSnapshot({ token: token, registered: false, status: token });
-      expect(snapshot.maskedToken).assertEqual('');
+      expect(snapshot.maskedToken).assertEqual('[redacted]');
       expect(JSON.stringify(snapshot).includes(token)).assertFalse();
     });
     it('respects_work_ownership_power_gates_and_failure_backoff', 0, (): void => {

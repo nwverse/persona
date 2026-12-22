@@ -190,6 +190,7 @@ export class NativePushKit {
   private initialized: boolean = false;
   private lifecycle: number = 0;
   private tokenSeq: number = 0;
+  private inspectSeq: number = 0;
   private refreshFlight: Promise<boolean> | undefined;
   private inspectedToken: string = '';
   private readonly hubWrites: Map<string, Promise<boolean>> = new Map<string, Promise<boolean>>();
@@ -248,9 +249,10 @@ export class NativePushKit {
    */
   async inspectToken(): Promise<PushKitDiagnosticsSnapshot> {
     const seq = this.tokenSeq;
+    const inspection = ++this.inspectSeq;
     this.lastCheckedAtMs = Date.now();
     const next = await this.readDeviceToken();
-    if (seq !== this.tokenSeq) return this.diagnosticsSnapshot();
+    if (seq !== this.tokenSeq || inspection !== this.inspectSeq) return this.diagnosticsSnapshot();
     // Diagnostics may observe a different device token, but only the refresh and
     // tokenUpdate paths own the Hub bindings, retries and registration sequence.
     if (next) this.inspectedToken = next;

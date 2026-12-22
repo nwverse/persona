@@ -452,7 +452,7 @@ class NativeHealthSyncController {
     }
     const cursor = parsed.cursor;
     if (!cursor || typeof cursor.id !== 'string' || cursor.id.length === 0 ||
-      !Number.isSafeInteger(cursor.endMs) || cursor.endMs < 0) {
+      !Number.isSafeInteger(cursor.endMs) || cursor.endMs < 0 || cursor.endMs > parsed.asOfMs) {
       parsed.cursor = undefined;
     }
     return parsed;

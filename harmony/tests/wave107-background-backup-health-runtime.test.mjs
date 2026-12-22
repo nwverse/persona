@@ -198,6 +198,26 @@ test('backup snapshots every target first and durably undoes an earlier flush wh
   assert.equal(disk[last].grouping, 'time');
 });
 
+test('restore rolls back only its own writes when an earlier flush races a later preference edit', async t => {
+  const ability = backupFixture();
+  t.after(() => { sdk.flushStore = undefined; });
+  const first = 'persona_inbox', last = 'persona_dictation';
+  sdk.prefs.set(first, new Map([['grouping', 'source']]));
+  sdk.prefs.set(last, new Map([['lastLocale', 'en-US']]));
+  sdk.files.set(staging, encoded({ [first]: { grouping: 'time' }, [last]: { choice: 'auto', lastLocale: 'ja-JP' } }));
+  const flushes = [];
+  sdk.flushStore = (name, values) => {
+    flushes.push([name, values]);
+    if (flushes.length === 1) sdk.prefs.get(last).set('lastLocale', 'zh-CN');
+  };
+  const result = JSON.parse(await ability.onRestoreEx({ code: 10 }, ''))[0];
+  assert.equal(result.errorCode, '-1');
+  assert.equal(result.errorInfo, 'restore_conflict');
+  assert.deepEqual(flushes, [[first, { grouping: 'time' }], [first, { grouping: 'source' }]]);
+  assert.equal(sdk.writes, 2);
+  assert.deepEqual(Object.fromEntries(sdk.prefs.get(last)), { lastLocale: 'zh-CN' });
+});
+
 test('backup reports unverified or unflushed undo, continues rollback and flushes a cached retry', async t => {
   t.after(() => { sdk.ignoreDelete = sdk.flushStore = undefined; });
   const first = 'persona_phone_text_size', last = 'persona_inbox';
@@ -306,8 +326,15 @@ test('inspection during a pending SDK refresh cannot invalidate its read or rese
   await pk.initialize({}, { registerToken: async token => { writes.push(token); return true; } });
   sdk.push.getToken = () => gate.promise;
   const pending = pk.refreshToken();
+  const slow = Promise.withResolvers();
+  sdk.push.getToken = () => slow.promise;
+  const older = pk.inspectToken();
   sdk.push.getToken = async () => 'observed';
-  assert.equal((await pk.inspectToken()).registered, false);
+  const newer = await pk.inspectToken();
+  assert.equal(newer.registered, false);
+  slow.resolve('stale');
+  assert.deepEqual(await older, newer);
+  assert.equal(pk.getTokenForCopy(), 'observed');
   assert.equal(pk.refreshToken(), pending);
   assert.equal(pk.isRegisteredForHub(''), true);
   assert.equal(pk.token, 'before');
@@ -318,12 +345,13 @@ test('inspection during a pending SDK refresh cannot invalidate its read or rese
   assert.equal(pk.diagnosticsSnapshot().registered, true);
 });
 
-test('diagnostic masking never includes raw slices, even for token-shaped personal data', () => {
-  for (const token of ['1234567890', 'Alice_Smith1984', 'abc123', 'A1B2C3MNO9W9X0', '1234567890123456']) {
+test('diagnostics expose no identifying data for token-shaped names or device tokens', () => {
+  for (const token of ['1234567890', 'Alice_Smith1984', 'Alice-Smith-1984', 'abc123', 'A1B2C3MNO9W9X0', '1234567890123456']) {
     assert.equal(maskPushKitToken(token), '[redacted]');
-    const snap = buildPushKitDiagnosticsSnapshot({ token, registered: true });
-    assert.ok(snap.maskedToken === '' || snap.maskedToken === '[redacted]');
-    if (token !== 'A1B2C3MNO9W9X0') assert.equal(snap.tokenFingerprint, '');
+    assert.deepEqual(buildPushKitDiagnosticsSnapshot({ token, registered: true }), {
+      status: 'registered', registered: true, hasToken: true, maskedToken: '[redacted]',
+      tokenLength: token.length, lastCheckedAtMs: 0, messageCount: 0
+    });
   }
 });
 
@@ -339,7 +367,7 @@ test('diagnostics do not echo tokens, contact details, status text or unexpected
     const snap = buildPushKitDiagnosticsSnapshot({ token, registered: false, status: 'me@example.com', extra: token });
     assert.ok(!JSON.stringify(snap).includes(token));
     assert.ok(!JSON.stringify(snap).includes('me@example.com'));
-    if (token !== 'A1B2C3MNO9W9X0') assert.equal(snap.maskedToken, '');
+    assert.equal(snap.maskedToken, '[redacted]');
   }
   const remote = new Remote();
   const msg = { data: JSON.stringify({ message_id: 'notice-1', title: 'Update', body: 'Done' }) };
@@ -393,24 +421,33 @@ test('scheduler refuses unavailable required enums without disturbing the previo
   assert.deepEqual(sdk.work.jobs, [job]);
 });
 
-test('scheduler verifies a persisted job by ID before cancellation without inventory', async t => {
-  const controller = new NativeWorkSchedulerController();
+test('without inventory every schedule and cancel must verify current ownership, even with a warm cache', async t => {
   const ctx = { applicationInfo: { name: job.bundleName } };
   const { obtainAllWorks } = sdk.work;
   t.after(() => { sdk.work.obtainAllWorks = obtainAllWorks; delete sdk.work.getWorkStatus; });
-  Object.assign(sdk.work, { obtainAllWorks: undefined, stops: 0, jobs: [job] });
-  const cancel = () => controller.cancelPeriodicRefresh(ctx);
-  assert.equal(await cancel(), false);
-  sdk.work.getWorkStatus = async () => { throw Error('unavailable'); };
-  assert.equal(await cancel(), false);
-  for (const status of [undefined, { ...job, bundleName: 'other' }, { ...job, workId: job.workId + 1 }]) {
-    sdk.work.getWorkStatus = async () => status;
-    assert.equal(await cancel(), false);
+  Object.assign(sdk.work, { obtainAllWorks: undefined, starts: 0, stops: 0, jobs: [job] });
+  const lookup = async id => sdk.work.jobs.find(j => j.workId === id);
+  for (const method of ['cancelPeriodicRefresh', 'schedulePeriodicRefresh', 'scheduleAdaptiveRefresh']) {
+    const controller = new NativeWorkSchedulerController();
+    for (const unavailable of [undefined, async () => { throw Error('unavailable'); }, async () => undefined,
+      async () => ({ ...job, bundleName: 'other' }), async () => ({ ...job, workId: job.workId + 1 }),
+      async () => ({ ...job, abilityName: 'Other' })]) {
+      sdk.work.getWorkStatus = lookup;
+      assert.equal(await controller.schedulePeriodicRefresh(ctx), true);
+      const { starts, stops } = sdk.work;
+      sdk.work.getWorkStatus = unavailable;
+      assert.equal(await controller[method](ctx), false, method);
+      assert.equal(sdk.work.starts, starts);
+      assert.equal(sdk.work.stops, stops);
+    }
   }
-  assert.equal(sdk.work.stops, 0);
-  sdk.work.getWorkStatus = async id => sdk.work.jobs.find(j => j.workId === id);
-  assert.equal(await cancel(), true);
+  assert.equal(sdk.work.starts, 1);
   assert.equal(sdk.work.stops, 1);
+  sdk.work.getWorkStatus = lookup;
+  const controller = new NativeWorkSchedulerController();
+  assert.equal(await controller.scheduleAdaptiveRefresh(ctx), true);
+  assert.equal(await controller.cancelPeriodicRefresh(ctx), true);
+  assert.equal(sdk.work.stops, 2);
   assert.deepEqual(sdk.work.jobs, []);
 });
 
@@ -529,7 +566,8 @@ test('malformed persisted cursors recover from retained samples without losing l
   await save(high);
   const [[key, raw]] = backing.data;
   for (const cursor of [null, {}, { id: '', endMs: now }, { id: 42, endMs: now }, { id: 'bad', endMs: -1 },
-    { id: 'bad', endMs: 1.5 }, { id: 'bad', endMs: '0' }, { id: 'bad', endMs: Number.MAX_SAFE_INTEGER + 1 }]) {
+    { id: 'bad', endMs: 1.5 }, { id: 'bad', endMs: '0' }, { id: 'bad', endMs: now + 1 },
+    { id: 'bad', endMs: Number.MAX_SAFE_INTEGER }, { id: 'bad', endMs: Number.MAX_SAFE_INTEGER + 1 }]) {
     backing.data.set(key, JSON.stringify({ ...JSON.parse(raw), cursor }));
     assert.equal((await load()).cursor, undefined);
     const late = sample('late', now - 86400000), tie = sample('a', high.endMs);
