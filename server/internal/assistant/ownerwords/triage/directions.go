@@ -82,8 +82,9 @@ func (d directionRecord) name() string {
 
 // directionBook is which direction each filed session is under, and the directions' names: only directions that have
 // not ended and have a name. led are those of them a standing instruction may name (#29466): a leader's, whose id is its
-// leader conversation's (assistant.leaders), ordered by name. active and leaders keep the name-independent facts:
-// active is every direction that has not ended, and leaders are the current leader conversations among them.
+// leader conversation's (assistant.leaders), ordered by name.
+// active and leaders keep the name-independent facts: active is every direction that has not ended, and leaders are
+// the current leader conversations among them.
 type directionBook struct {
 	filed     map[[2]string]string // computer, session → direction id
 	bySession map[string]string    // session → direction id, when every filing of that session id agrees
@@ -187,8 +188,9 @@ func readDirections(ctx context.Context, st settingReader) (directionBook, error
 }
 
 // LineOriginDirection resolves the deterministic Persona conversation origin
-// and direction ID for an owner utterance from settings (assistant.origins,
-// assistant.directions, assistant.leaders, and assistant.direction_sessions).
+// and direction ID for an owner utterance from settings (assistant.directions,
+// assistant.leaders, and assistant.direction_sessions).
+// The origin membership check also reads assistant.origins.
 // Only a session recorded as an assistant conversation can be the origin: the persona channel also carries messages
 // sent to ordinary coding Agents.
 func LineOriginDirection(ctx context.Context, st settingReader, line db.OwnerUtteranceRow) (origin, directionID string) {
