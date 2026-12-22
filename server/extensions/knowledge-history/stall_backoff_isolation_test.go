@@ -538,3 +538,197 @@ func TestHistoryGlobalOverloadProtectionUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// A slow empty history_cursor_unknown page that advances the cursor (page.Advances(q) == true) clears
+// page.Deferred and keeps stepping immediately without per-chat cooldown, so it must stay under full
+// global remotePacer slow protection instead of being isolated as slow_deferred_chat.
+func TestHistorySlowAdvancingCursorUnknownKeepsGlobalBackoff(t *testing.T) {
+	src := &fakeHistory{
+		chats: []history.HistoryChat{{ID: "advancing", Kind: "dm"}},
+	}
+	calls := 0
+	src.hook = func(_ int, q history.HistoryQuery) (history.HistoryPage, error, bool) {
+		calls++
+		if calls == 1 {
+			src.clock.Advance(3 * time.Second) // > 2s careful SlowFloor, < 5s VerySlow
+			return history.HistoryPage{
+				Deferred:       true,
+				DeferredReason: "history_cursor_unknown",
+				More:           true,
+				Older:          "10",
+			}, nil, true
+		}
+		if q.Before != "10" {
+			t.Fatalf("expected second query to advance cursor to 10, got %+v", q)
+		}
+		src.clock.Advance(200 * time.Millisecond)
+		return history.HistoryPage{More: false}, nil, true
+	}
+	ht := newHistoryTest(t, src)
+	ht.cfg.Sources[0].Profile = historyProfileCareful
+	ht.plan(true, nil)
+	ht.run()
+
+	if st := ht.state("advancing"); st.State != history.HistoryDone || calls != 2 {
+		t.Fatalf("advancing calls=%d state=%+v", calls, st)
+	}
+	ss := readStatus(ht.data)[testSource]
+	if ss.Pace == nil || ss.Pace.Mult != 2 {
+		t.Fatalf("slow advancing history_cursor_unknown bypassed global pacer: %+v", ss.Pace)
+	}
+	if ss.RemoteLastSlow == nil || ss.RemoteLastSlow.Code != "slow" {
+		t.Fatalf("expected global slow reason, got %+v", ss.RemoteLastSlow)
+	}
+}
+
+// A slow certified around-proof page (provedAround) covers the deleted range directly without entering
+// deferred/retry cooldown, so it must remain under full global remotePacer slow protection.
+func TestHistorySlowProvedAroundKeepsGlobalBackoff(t *testing.T) {
+	ht, w, st := proofFixture(t)
+	ht.cfg.Sources[0].Profile = historyProfileCareful
+	ht.d.remotePacer = newHistoryPacer(historyProfile(historyProfileCareful), ht.d.rng, time.UTC, ht.clock.Now(), time.Time{})
+	ht.src.hook = func(_ int, q history.HistoryQuery) (history.HistoryPage, error, bool) {
+		if q.Around != "100" {
+			t.Fatalf("unexpected query %+v", q)
+		}
+		ht.clock.Advance(3 * time.Second) // > 2s careful SlowFloor, < 5s VerySlow
+		return history.HistoryPage{
+			Deferred:       true,
+			DeferredReason: "history_around_incomplete",
+			ProvenLo:       proofBound(0),
+			ProvenHi:       proofBound(200),
+		}, nil, true
+	}
+
+	if _, err := ht.d.stepPositional(context.Background(), ht.e, w, st); err != nil {
+		t.Fatal(err)
+	}
+	if st.State != history.HistoryRunning || !slices.Equal(st.Positions.Have, [][2]int64{{50, 150}}) {
+		t.Fatalf("provedAround did not cover range cleanly: st=%+v pos=%+v", st, st.Positions)
+	}
+	if ht.d.remotePacer.mult != 2 {
+		t.Fatalf("slow provedAround bypassed global pacer: mult=%v", ht.d.remotePacer.mult)
+	}
+	ss := readStatus(ht.data)[testSource]
+	if ss.RemoteLastSlow == nil || ss.RemoteLastSlow.Code != "slow" {
+		t.Fatalf("expected global slow reason for provedAround, got %+v", ss.RemoteLastSlow)
+	}
+}
+
+// A slow connector error whose wire code happens to be "deferred" (err != nil) must never be
+// misclassified as an isolated deferred history page and must trigger global remotePacer backoff.
+func TestHistorySlowErrorWithDeferredCodeKeepsGlobalBackoff(t *testing.T) {
+	src := &fakeHistory{
+		chats: []history.HistoryChat{{ID: "err-chat", Kind: "dm"}},
+	}
+	calls := 0
+	src.hook = func(_ int, _ history.HistoryQuery) (history.HistoryPage, error, bool) {
+		calls++
+		if calls == 1 {
+			src.clock.Advance(3 * time.Second) // > 2s careful SlowFloor, < 5s VerySlow
+			return history.HistoryPage{}, &testWireError{Code: "deferred", Message: "wire deferred error"}, true
+		}
+		src.clock.Advance(200 * time.Millisecond)
+		return history.HistoryPage{More: false}, nil, true
+	}
+	ht := newHistoryTest(t, src)
+	ht.cfg.Sources[0].Profile = historyProfileCareful
+	ht.plan(true, nil)
+	ht.run()
+
+	if calls < 1 {
+		t.Fatalf("expected at least 1 call, got %d", calls)
+	}
+	ss := readStatus(ht.data)[testSource]
+	if ss.Pace == nil || ss.Pace.Mult < 2 {
+		t.Fatalf("slow wire error with code 'deferred' bypassed global pacer: %+v", ss.Pace)
+	}
+	if ss.RemoteLastSlow == nil || ss.RemoteLastSlow.Code != "slow" {
+		t.Fatalf("expected global slow reason for error call, got %+v", ss.RemoteLastSlow)
+	}
+}
+
+// Completing a chat via stepFallback (empty terminal page after deferred retries or empty fallback
+// list after Start pruning) or syncPositions (zero anchors and zero fallback years) must clear
+// ZeroYieldRetries and all retry fields before marking HistoryDone.
+func TestHistoryFallbackAndSyncPositionsDoneClearsZeroYieldRetries(t *testing.T) {
+	t.Run("stepFallback_empty_terminal_page", func(t *testing.T) {
+		ht, w, st := proofFixture(t)
+		year := ht.clock.Now().UTC().Year()
+		st.Cursor = "50"
+		st.Positions = &history.PositionState{
+			WindowsDone: true,
+			Probed:      true,
+			Year:        year,
+		}
+		calls := 0
+		ht.src.hook = func(_ int, _ history.HistoryQuery) (history.HistoryPage, error, bool) {
+			calls++
+			if calls <= 2 {
+				return retryPage(int64(50 - calls)), nil, true
+			}
+			// Empty terminal page: answered() keeps ZeroYieldRetries via clearRetryKeepZeroYield,
+			// then stepFallback finishes the year/chat and must clear ZeroYieldRetries.
+			return history.HistoryPage{More: false}, nil, true
+		}
+		for range 2 {
+			done, err := ht.d.stepFallback(context.Background(), ht.e, w, st)
+			if err != nil || done {
+				t.Fatalf("retry step done=%v err=%v st=%+v", done, err, st)
+			}
+		}
+		if st.ZeroYieldRetries != 2 {
+			t.Fatalf("expected ZeroYieldRetries=2 after two deferred retries, got %+v", st)
+		}
+		done, err := ht.d.stepFallback(context.Background(), ht.e, w, st)
+		if err != nil || !done {
+			t.Fatalf("terminal stepFallback done=%v err=%v st=%+v", done, err, st)
+		}
+		if st.State != history.HistoryDone || st.ZeroYieldRetries != 0 || st.Retries != 0 || st.Stalls != 0 || !st.RetryAt.IsZero() {
+			t.Fatalf("stepFallback terminal page left stale retry fields: %+v", st)
+		}
+	})
+
+	t.Run("stepFallback_pruned_empty_fallback", func(t *testing.T) {
+		ht, w, st := proofFixture(t)
+		now := ht.clock.Now().UTC()
+		st.ZeroYieldRetries = 3
+		st.Retries = 2
+		st.Stalls = 1
+		st.RetryAt = now.Add(time.Minute)
+		st.Positions = &history.PositionState{
+			WindowsDone: true,
+			Probed:      true,
+			Start:       time.Date(now.Year(), 1, 1, 0, 0, 0, 0, time.UTC),
+			Fallback:    []int{now.Year() - 1},
+		}
+		done, err := ht.d.stepFallback(context.Background(), ht.e, w, st)
+		if err != nil || !done {
+			t.Fatalf("pruned stepFallback done=%v err=%v st=%+v", done, err, st)
+		}
+		if st.State != history.HistoryDone || st.ZeroYieldRetries != 0 || st.Retries != 0 || st.Stalls != 0 || !st.RetryAt.IsZero() {
+			t.Fatalf("pruned stepFallback left stale retry fields: %+v", st)
+		}
+	})
+
+	t.Run("syncPositions_zero_anchors_done", func(t *testing.T) {
+		ht, w, st := proofFixture(t)
+		now := ht.clock.Now().UTC()
+		st.ZeroYieldRetries = 4
+		st.Retries = 3
+		st.Stalls = 1
+		st.RetryAt = now.Add(time.Minute)
+		st.Positions = nil
+		cache := &historyAnchorsCache{
+			Source: testSource,
+			Done:   true,
+		}
+		changed, nonNumeric, err := cache.syncPositions(ht.e, w, st, nil)
+		if err != nil || nonNumeric || !changed {
+			t.Fatalf("syncPositions changed=%v nonNumeric=%v err=%v st=%+v", changed, nonNumeric, err, st)
+		}
+		if st.State != history.HistoryDone || st.ZeroYieldRetries != 0 || st.Retries != 0 || st.Stalls != 0 || !st.RetryAt.IsZero() {
+			t.Fatalf("syncPositions done left stale retry fields: %+v", st)
+		}
+	})
+}

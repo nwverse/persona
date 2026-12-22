@@ -443,7 +443,11 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 		d.pausedSince = time.Time{}
 	}
 	singlePoint := details.query != nil && details.query.Limit == 1
-	v := pc.observeCallForChat(hash, method, result, n, singlePoint, took, d.now())
+	isolateChat := ""
+	if canIsolateDeferredSlow(method, err, details) {
+		isolateChat = hash
+	}
+	v := pc.observeCallForChat(isolateChat, method, result, n, singlePoint, took, d.now())
 	if v.stop.Code == "very_slow_twice" && err == nil && (chatReadTimeout(details.page) || anchorSearchTimeout(details.anchors)) {
 		// A connector's coded read timeout (a single chat's page deferred with retry, or an anchor search
 		// paced with read_timeout) is not the source slowing down for good: the chat backs off on its own
@@ -479,6 +483,27 @@ func (d *historyDriver) callWithDetails(ctx context.Context, pc *historyPacer, m
 		d.log(logLine{Event: "slow", historyReason: v.note})
 	}
 	return out, nil
+}
+
+// canIsolateDeferredSlow reports whether a history response will actually enter the per-chat
+// deferred/retry cooldown path rather than continuing immediately or handling a call error.
+// Call errors (even with wire code "deferred"), advancing history_cursor_unknown pages (which
+// page() clears back to non-deferred), and certified around-proof pages (which stepPositionalMode
+// covers without calling answered()) keep full global pacing protection.
+func canIsolateDeferredSlow(method string, err error, details callDetails) bool {
+	if err != nil || method != "history" || details.page == nil {
+		return false
+	}
+	p := details.page
+	if !p.Deferred || p.Pace != nil || p.Unreadable || len(p.Messages) != 0 {
+		return false
+	}
+	if details.query != nil {
+		if p.Advances(*details.query) || isAroundProofPage(*details.query, *p) {
+			return false
+		}
+	}
+	return true
 }
 
 // chatReadTimeout says a history page is a connector's coded single-chat read timeout: deferred with retry and

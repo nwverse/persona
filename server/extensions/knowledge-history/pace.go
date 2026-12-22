@@ -416,10 +416,13 @@ func (pc *historyPacer) observeCall(method, result string, items int, singlePoin
 	return pc.observeCallForChat("", method, result, items, singlePoint, d, now)
 }
 
-// observeCallForChat is observeCall with the hashed chat reference when known. Slow (non-very-slow) empty
-// deferred history responses from fewer than historyDeferredGlobalChats distinct chats within the sliding window
-// back off per chat instead of locking the global pacer multiplier; cross-chat slowness, normal slow calls,
-// errors, source pace hints and every very_slow call keep full global protection.
+// observeCallForChat records a call's duration for a specific chat hash. Callers pass a non-empty
+// chat only when an empty deferred history response (err == nil) will actually enter the per-chat
+// deferred/retry cooldown path; slow (non-very_slow) responses from fewer than
+// historyDeferredGlobalChats distinct chats within the sliding window back off per chat instead of
+// locking the global pacer multiplier. Advancing cursor-unknown pages, around-proof pages,
+// cross-chat slowness, normal slow calls, errors, source pace hints and every very_slow call keep
+// full global protection.
 func (pc *historyPacer) observeCallForChat(chat, method, result string, items int, singlePoint bool, d time.Duration, now time.Time) historyVerdict {
 	pc.lastCall = now
 	pc.batchLeft--
