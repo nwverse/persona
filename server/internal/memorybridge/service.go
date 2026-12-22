@@ -71,7 +71,8 @@ type Service struct {
 	logf      func(format string, args ...any)
 	now       func() time.Time
 
-	locks [32]sync.Mutex
+	gatesMu sync.Mutex
+	gates   map[string]*sessionGate
 }
 
 // New builds a bridge. A nil receipt store makes feedback fail closed before
@@ -97,6 +98,7 @@ func New(memory MemorySource, receipts ReceiptStore, logf func(format string, ar
 		authorize: cfg.authorize,
 		logf:      logf,
 		now:       now,
+		gates:     map[string]*sessionGate{},
 	}
 }
 

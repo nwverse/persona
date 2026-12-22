@@ -4,15 +4,17 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/memorybridge"
 )
 
 // tensionBriefRoutes is the owner-only, read-only card surface. It takes the
-// space from the resolved logical conversation; an optional query binding may
-// only agree with it. Every refusal is the same not-found answer.
+// space and domain from the resolved logical conversation; an optional query
+// binding may only agree with the slug. Every refusal is the same not-found.
 func (c *Component) tensionBriefRoutes() {
 	c.host.Handle("GET /api/v1/assistant/conversations/{id}/topics/items/{item_id}/tension-brief", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.OwnFullDevice(r) {
@@ -25,7 +27,9 @@ func (c *Component) tensionBriefRoutes() {
 			WriteError(w, err)
 			return
 		}
-		if c.resolvedGuest(ctx, resolved) {
+		guest := c.resolvedGuest(ctx, resolved)
+		background := c.resolvedBackground(ctx, resolved)
+		if guest || background {
 			WriteError(w, errConversationTopicsNotFound)
 			return
 		}
@@ -40,7 +44,9 @@ func (c *Component) tensionBriefRoutes() {
 			value := values[0]
 			requestedSpace = &value
 		}
-		grant, err := memorybridge.AuthorizeRead(requestedSpace, resolved.Key.Space, resolved.Key.LogicalConversationID, true, true, false)
+		outward := c.resolvedOutward(ctx, resolved)
+		grant, err := memorybridge.AuthorizeRead(requestedSpace, resolved.Key.Space, c.resolvedDomain(ctx, resolved.Key.Space),
+			resolved.Key.LogicalConversationID, true, true, guest, background, outward)
 		if err != nil {
 			WriteError(w, errConversationTopicsNotFound)
 			return
@@ -55,18 +61,17 @@ func (c *Component) tensionBriefRoutes() {
 			WriteError(w, errConversationTopicsNotFound)
 			return
 		}
-		title := ""
+		var topic db.AssistantConversationTopicRow
 		found := false
-		for _, topic := range snapshot.Topics {
-			if topic.ID != r.PathValue("item_id") {
+		for _, row := range snapshot.Topics {
+			if row.ID != r.PathValue("item_id") {
 				continue
 			}
-			if topic.DeletedAt != nil {
+			if row.DeletedAt != nil {
 				WriteError(w, errConversationTopicsNotFound)
 				return
 			}
-			title = topic.Title
-			found = true
+			topic, found = row, true
 			break
 		}
 		if !found {
@@ -74,16 +79,26 @@ func (c *Component) tensionBriefRoutes() {
 			return
 		}
 
-		fork := ""
+		fork, forkGiven := "", false
 		if values, present := query["fork"]; present {
 			if len(values) != 1 {
 				WriteError(w, errors.New("invalid fork"))
 				return
 			}
 			fork = values[0]
+			forkGiven = strings.TrimSpace(fork) != ""
 		}
-		if strings.TrimSpace(fork) == "" {
-			fork = title
+		if !forkGiven {
+			fork = topic.Title
+			if utf8.RuneCountInString(strings.TrimSpace(fork)) < 4 {
+				fork = strings.TrimSpace(topic.Title + " " + topic.Resolution)
+			}
+			if utf8.RuneCountInString(strings.TrimSpace(fork)) < 4 {
+				fork = snapshot.Board.Goal
+			}
+			if utf8.RuneCountInString(strings.TrimSpace(fork)) < 4 {
+				fork = "Discussion topic"
+			}
 		}
 		if c.bridge == nil {
 			apierr.WriteJSON(w, map[string]any{"capability": memorybridge.BriefDisabled})

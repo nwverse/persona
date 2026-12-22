@@ -20,6 +20,7 @@ type fakeMemory struct {
 	feedbackErr   error
 	briefResult   wire.MemoryTensionBriefResult
 	feedbackMode  string
+	zeroReceipt   bool
 	feedback      []wire.MemoryLedgerFeedbackParams
 	briefParams   []wire.MemoryTensionBriefParams
 }
@@ -43,6 +44,9 @@ func (f *fakeMemory) MemoryLedgerFeedback(_ context.Context, _ string, p wire.Me
 	mode := f.feedbackMode
 	if mode == "" {
 		mode = "shadow"
+	}
+	if f.zeroReceipt {
+		return wire.MemoryLedgerFeedbackResult{BatchID: p.BatchID, Mode: "on"}, nil
 	}
 	return wire.MemoryLedgerFeedbackResult{
 		BatchID:  p.BatchID,
@@ -126,9 +130,20 @@ func newTestService(mem Memory, store ReceiptStore, opts ...Option) *Service {
 	return New(func() Memory { return mem }, store, nil, base...)
 }
 
+func testDomain(space string) string {
+	switch space {
+	case "":
+		return "general"
+	case "health", "life":
+		return space
+	default:
+		return "work"
+	}
+}
+
 func readGrant(t *testing.T, space, conversation string) SpaceGrant {
 	t.Helper()
-	grant, err := AuthorizeRead(nil, space, conversation, true, true, false)
+	grant, err := AuthorizeRead(nil, space, testDomain(space), conversation, true, true, false, false, false)
 	if err != nil {
 		t.Fatalf("authorize read: %v", err)
 	}
@@ -136,7 +151,7 @@ func readGrant(t *testing.T, space, conversation string) SpaceGrant {
 }
 
 func testGrant(space, conversation string, private bool) SpaceGrant {
-	return SpaceGrant{space: space, conversationID: conversation, ownerPrivate: private, valid: true}
+	return SpaceGrant{space: space, domain: testDomain(space), conversationID: conversation, ownerPrivate: private, valid: true}
 }
 
 func testDecision(t *testing.T, grant SpaceGrant, resolution string, verified bool) Decision {
@@ -159,27 +174,43 @@ func TestAuthorizeReadFailClosed(t *testing.T) {
 		name         string
 		requested    *string
 		space        string
+		domain       string
 		conversation string
 		known        bool
 		ownerDevice  bool
 		guest        bool
+		background   bool
+		outward      bool
 		wantAllowed  bool
+		wantPrivate  bool
 	}{
-		{name: "owner main", space: "", conversation: "conv-main", known: true, ownerDevice: true, wantAllowed: true},
-		{name: "matching space", requested: stringPointer("work"), space: "work", conversation: "conv-1", known: true, ownerDevice: true, wantAllowed: true},
+		{name: "owner main", space: "", conversation: "conv-main", known: true, ownerDevice: true, wantAllowed: true, wantPrivate: true},
+		{name: "matching work space", requested: stringPointer("work"), space: "work", conversation: "conv-1", known: true, ownerDevice: true, wantAllowed: true},
+		{name: "life space is private", space: "life", conversation: "conv-1", known: true, ownerDevice: true, wantAllowed: true, wantPrivate: true},
+		{name: "outward life is not private", space: "life", conversation: "conv-1", known: true, ownerDevice: true, outward: true, wantAllowed: true},
 		{name: "cross space", requested: stringPointer("other"), space: "work", conversation: "conv-1", known: true, ownerDevice: true},
 		{name: "unknown space", space: "work", conversation: "conv-1", known: false, ownerDevice: true},
 		{name: "answer only", space: "work", conversation: "conv-1", known: true},
 		{name: "guest conversation", space: "work", conversation: "conv-1", known: true, ownerDevice: true, guest: true},
+		{name: "background conversation", space: "work", conversation: "conv-1", known: true, ownerDevice: true, background: true},
 		{name: "missing conversation", space: "work", conversation: " ", known: true, ownerDevice: true},
-		{name: "health hard block", space: "health", conversation: "conv-1", known: true, ownerDevice: true},
+		{name: "health slug", space: "health", conversation: "conv-1", known: true, ownerDevice: true},
+		{name: "health configured domain", space: "work", domain: "health", conversation: "conv-1", known: true, ownerDevice: true},
+		{name: "unknown future domain", space: "work", domain: "future-domain", conversation: "conv-1", known: true, ownerDevice: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			grant, err := AuthorizeRead(tc.requested, tc.space, tc.conversation, tc.known, tc.ownerDevice, tc.guest)
+			domain := tc.domain
+			if domain == "" {
+				domain = testDomain(tc.space)
+			}
+			grant, err := AuthorizeRead(tc.requested, tc.space, domain, tc.conversation, tc.known, tc.ownerDevice, tc.guest, tc.background, tc.outward)
 			if tc.wantAllowed {
 				if err != nil || !grant.valid {
 					t.Fatalf("allowed request refused: %v", err)
+				}
+				if grant.ownerPrivate != tc.wantPrivate {
+					t.Fatalf("ownerPrivate=%v, want %v", grant.ownerPrivate, tc.wantPrivate)
 				}
 				return
 			}
@@ -191,7 +222,7 @@ func TestAuthorizeReadFailClosed(t *testing.T) {
 }
 
 func TestAuthorizeSystemSpaceRejectsGuestsAndBackground(t *testing.T) {
-	if _, err := AuthorizeSystemSpace("work", "conv-1", true, false, false); err != nil {
+	if _, err := AuthorizeSystemSpace("work", "work", "conv-1", true, false, false, false); err != nil {
 		t.Fatalf("normal delayed trigger: %v", err)
 	}
 	for _, tc := range []struct {
@@ -199,29 +230,37 @@ func TestAuthorizeSystemSpaceRejectsGuestsAndBackground(t *testing.T) {
 		guest      bool
 		background bool
 		space      string
+		domain     string
 	}{
-		{name: "guest", guest: true, space: "work"},
-		{name: "background", background: true, space: "work"},
-		{name: "health", space: "health"},
+		{name: "guest", guest: true, space: "work", domain: "work"},
+		{name: "background", background: true, space: "work", domain: "work"},
+		{name: "health slug", space: "health", domain: "health"},
+		{name: "health domain", space: "work", domain: "health"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := AuthorizeSystemSpace(tc.space, "conv-1", true, tc.guest, tc.background); !errors.Is(err, ErrSpaceDenied) {
+			if _, err := AuthorizeSystemSpace(tc.space, tc.domain, "conv-1", true, tc.guest, tc.background, false); !errors.Is(err, ErrSpaceDenied) {
 				t.Fatalf("got %v, want ErrSpaceDenied", err)
 			}
 		})
 	}
 }
 
-func TestBriefFiltersHiddenOrUnverifiableAnalogies(t *testing.T) {
+func TestBriefFiltersAndCapsAnalogies(t *testing.T) {
+	valid := func(id string) wire.MemoryTensionBriefAnalogy {
+		return wire.MemoryTensionBriefAnalogy{FrameID: wire.MemoryFrameID(id), OriginSpace: "work", OriginDomain: "work",
+			MismatchRisk: "may not transfer", SourceRefs: []string{"chats/allowed"}}
+	}
 	mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{
 		Mode:   "on",
 		Status: wire.MemoryTensionBriefStatusOk,
 		Analogies: []wire.MemoryTensionBriefAnalogy{
-			{FrameID: "keep", OriginSpace: "work", OriginDomain: "work", SourceRefs: []string{"chats/allowed"}},
-			{FrameID: "hidden-origin", OriginSpace: "hidden", OriginDomain: "work", SourceRefs: []string{"chats/allowed"}},
-			{FrameID: "denied-ref", OriginSpace: "work", OriginDomain: "work", SourceRefs: []string{"chats/denied"}},
-			{FrameID: "no-ref", OriginSpace: "work", OriginDomain: "work"},
-			{FrameID: "life", OriginSpace: "work", OriginDomain: "life", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "hidden-origin", OriginSpace: "hidden", OriginDomain: "work", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "denied-ref", OriginSpace: "work", OriginDomain: "work", MismatchRisk: "risk", SourceRefs: []string{"chats/denied"}},
+			{FrameID: "no-ref", OriginSpace: "work", OriginDomain: "work", MismatchRisk: "risk"},
+			{FrameID: "life", OriginSpace: "work", OriginDomain: "life", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "health-domain", OriginSpace: "work", OriginDomain: "health", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+			{FrameID: "missing-risk", OriginSpace: "work", OriginDomain: "work", SourceRefs: []string{"chats/allowed"}},
+			valid("keep-1"), valid("keep-2"), valid("keep-3"),
 		},
 	}}
 	svc := newTestService(mem, newFakeReceipts())
@@ -230,23 +269,21 @@ func TestBriefFiltersHiddenOrUnverifiableAnalogies(t *testing.T) {
 	if err != nil || status != BriefOK {
 		t.Fatalf("brief status=%q err=%v", status, err)
 	}
-	if len(result.Analogies) != 2 {
-		t.Fatalf("kept %d analogies, want allowed work and life entries: %+v", len(result.Analogies), result.Analogies)
-	}
-	if result.Analogies[0].FrameID != "keep" || result.Analogies[1].FrameID != "life" {
-		t.Fatalf("unexpected kept order: %+v", result.Analogies)
+	if len(result.Analogies) != 2 || result.Analogies[0].FrameID != "keep-1" || result.Analogies[1].FrameID != "keep-2" {
+		t.Fatalf("unexpected capped/filtered analogies: %+v", result.Analogies)
 	}
 	params := mem.briefParams[0]
-	if params.Space != "work" || string(params.SessionID) != "conv-1" || params.Domain != wire.MemoryBriefDomainGeneral || !params.IsOwnerPrivateSpace {
+	if params.Space != "work" || string(params.SessionID) != "conv-1" || params.Domain != wire.MemoryBriefDomainWork || params.IsOwnerPrivateSpace {
 		t.Fatalf("unexpected request coordinates: %+v", params)
 	}
 }
 
-func TestBriefWithoutSourceAuthorizerDropsEveryAnalogy(t *testing.T) {
+func TestBriefWithoutSourceAuthorizerDowngradesToNoAnalogy(t *testing.T) {
 	mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{
-		Mode: "on",
+		Mode:   "on",
+		Status: wire.MemoryTensionBriefStatusOk,
 		Analogies: []wire.MemoryTensionBriefAnalogy{
-			{FrameID: "unknown-scheme", OriginSpace: "work", SourceRefs: []string{"opaque-handle"}},
+			{FrameID: "unknown-scheme", OriginSpace: "work", OriginDomain: "work", MismatchRisk: "risk", SourceRefs: []string{"opaque-handle"}},
 		},
 	}}
 	svc := newTestService(mem, newFakeReceipts(), WithSourceAuthorizer(nil))
@@ -254,26 +291,63 @@ func TestBriefWithoutSourceAuthorizerDropsEveryAnalogy(t *testing.T) {
 	if err != nil || status != BriefOK {
 		t.Fatalf("status=%q err=%v", status, err)
 	}
-	if len(result.Analogies) != 0 {
-		t.Fatalf("unverifiable analogies leaked: %+v", result.Analogies)
+	if len(result.Analogies) != 0 || result.Status != wire.MemoryTensionBriefStatusNoAnalogy || result.Bytes == 0 {
+		t.Fatalf("unverified result was not downgraded: %+v", result)
 	}
 }
 
-func TestBriefLifeRequiresPrivateGrant(t *testing.T) {
-	mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{
-		Mode: "on",
-		Analogies: []wire.MemoryTensionBriefAnalogy{
-			{FrameID: "life", OriginSpace: "work", OriginDomain: "life", SourceRefs: []string{"chats/allowed"}},
-			{FrameID: "work", OriginSpace: "work", OriginDomain: "work", SourceRefs: []string{"chats/allowed"}},
-		},
-	}}
+func TestBriefLifeVisibilityFollowsPrivateSpace(t *testing.T) {
+	analogies := []wire.MemoryTensionBriefAnalogy{
+		{FrameID: "life", OriginSpace: "work", OriginDomain: "life", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+		{FrameID: "work", OriginSpace: "work", OriginDomain: "work", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}},
+	}
+	mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{Mode: "on", Status: wire.MemoryTensionBriefStatusOk, Analogies: analogies}}
 	svc := newTestService(mem, newFakeReceipts())
 	result, _, err := svc.Brief(context.Background(), testGrant("work", "conv-1", false), "current question")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(result.Analogies) != 1 || result.Analogies[0].FrameID != "work" {
-		t.Fatalf("life entry was not dropped: %+v", result.Analogies)
+		t.Fatalf("life entry leaked into a named work space: %+v", result.Analogies)
+	}
+
+	privateMem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{Mode: "on", Status: wire.MemoryTensionBriefStatusOk, Analogies: analogies}}
+	privateSvc := newTestService(privateMem, newFakeReceipts())
+	privateResult, _, err := privateSvc.Brief(context.Background(), readGrant(t, "", "conv-main"), "current question")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(privateResult.Analogies) != 2 {
+		t.Fatalf("private main lost an authorized life analogy: %+v", privateResult.Analogies)
+	}
+}
+
+func TestBriefRejectsUnknownAndNonOKStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     wire.MemoryTensionBriefStatus
+		wantStatus string
+	}{
+		{name: "unknown future", status: "future-status", wantStatus: BriefDegraded},
+		{name: "no analogy", status: wire.MemoryTensionBriefStatusNoAnalogy, wantStatus: BriefOK},
+		{name: "shadow empty", status: wire.MemoryTensionBriefStatusShadowEmpty, wantStatus: BriefOK},
+		{name: "degraded", status: wire.MemoryTensionBriefStatusDegraded, wantStatus: BriefOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := &fakeMemory{briefResult: wire.MemoryTensionBriefResult{
+				Mode: "on", Status: tc.status,
+				Analogies: []wire.MemoryTensionBriefAnalogy{{FrameID: "must-not-render", OriginSpace: "work", OriginDomain: "work",
+					MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}}},
+			}}
+			svc := newTestService(mem, newFakeReceipts())
+			result, status, err := svc.Brief(context.Background(), readGrant(t, "work", "conv-1"), "current question")
+			if err != nil || status != tc.wantStatus {
+				t.Fatalf("status=%q err=%v", status, err)
+			}
+			if len(result.Analogies) != 0 || result.Bytes == 0 {
+				t.Fatalf("non-ok status kept analogies or stale bytes: %+v", result)
+			}
+		})
 	}
 }
 
@@ -296,7 +370,8 @@ func TestBriefDowngradeAndModeCompatibility(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mem := &fakeMemory{briefErr: tc.err, briefResult: wire.MemoryTensionBriefResult{
 				Mode:      tc.mode,
-				Analogies: []wire.MemoryTensionBriefAnalogy{{FrameID: "a", OriginSpace: "work", SourceRefs: []string{"chats/allowed"}}},
+				Status:    wire.MemoryTensionBriefStatusOk,
+				Analogies: []wire.MemoryTensionBriefAnalogy{{FrameID: "a", OriginSpace: "work", OriginDomain: "work", MismatchRisk: "risk", SourceRefs: []string{"chats/allowed"}}},
 			}}
 			svc := newTestService(mem, newFakeReceipts())
 			result, status, err := svc.Brief(context.Background(), readGrant(t, "work", "conv-1"), "current question")
@@ -406,8 +481,14 @@ func TestRecordOnlyAllowsDelayedTriggers(t *testing.T) {
 
 func TestVerifiedOwnerFeedbackRequiresQuote(t *testing.T) {
 	grant := readGrant(t, "work", "conv-1")
+	if _, err := NewDecision(grant, "topic-1", " \n\t ", "resolution", "", false, testNow); !errors.Is(err, ErrInvalidDecision) {
+		t.Fatalf("blank normalized title err=%v", err)
+	}
 	if _, err := NewDecision(grant, "topic-1", "title", "resolution", "", true, testNow); !errors.Is(err, ErrOwnerQuoteRequired) {
 		t.Fatalf("missing quote err=%v", err)
+	}
+	if _, err := NewDecision(grant, "topic-1", "title", "resolution", " \n\t ", true, testNow); !errors.Is(err, ErrOwnerQuoteRequired) {
+		t.Fatalf("blank normalized quote err=%v", err)
 	}
 	mem := &fakeMemory{}
 	svc := newTestService(mem, newFakeReceipts())
@@ -419,6 +500,41 @@ func TestVerifiedOwnerFeedbackRequiresQuote(t *testing.T) {
 	if !params.Auth.HubVerified || params.Auth.ActorRole != wire.MemoryFeedbackActorRoleOwner ||
 		params.Auth.OriginType != wire.MemoryFeedbackOriginTypeDirectUserTurn || params.Events[0].OwnerQuote == "" {
 		t.Fatalf("verified provenance not carried: %+v %+v", params.Auth, params.Events[0])
+	}
+}
+
+func TestZeroReceiptIsNotCompletion(t *testing.T) {
+	mem := &fakeMemory{zeroReceipt: true}
+	svc := newTestService(mem, newFakeReceipts())
+	decision := testDecision(t, readGrant(t, "work", "conv-1"), "A valid conclusion.", false)
+	if _, _, err := svc.Record(context.Background(), TriggerTopicClose, []Decision{decision}); !errors.Is(err, extmgr.ErrMemoryResponseInvalid) {
+		t.Fatalf("zero receipt err=%v", err)
+	}
+	if _, _, err := svc.Record(context.Background(), TriggerTopicClose, []Decision{decision}); !errors.Is(err, extmgr.ErrMemoryResponseInvalid) {
+		t.Fatalf("retry did not run after zero receipt: %v", err)
+	}
+	if mem.feedbackCount() != 2 {
+		t.Fatalf("calls=%d, want a retry after the invalid receipt", mem.feedbackCount())
+	}
+}
+
+func TestSessionGateIsPerConversationAndCancelable(t *testing.T) {
+	svc := newTestService(&fakeMemory{}, newFakeReceipts())
+	releaseOne, err := svc.acquireSession(context.Background(), "conv-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseOne()
+	releaseTwo, err := svc.acquireSession(context.Background(), "conv-2")
+	if err != nil {
+		t.Fatalf("unrelated conversation blocked: %v", err)
+	}
+	releaseTwo()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := svc.acquireSession(ctx, "conv-1"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled wait err=%v", err)
 	}
 }
 

@@ -16,7 +16,7 @@ const (
 	BriefOK = "ok"
 	// BriefDisabled means no capable provider is installed, enabled or known.
 	BriefDisabled = "disabled"
-	// BriefDegraded means the provider failed or returned an unsupported mode;
+	// BriefDegraded means the provider failed or returned an unsupported mode/status;
 	// the caller shows an empty card rather than failing the conversation.
 	BriefDegraded = "degraded"
 )
@@ -25,6 +25,7 @@ const (
 	briefMaxForkBytes = 240
 	briefMaxBytes     = 1536
 	briefBudgetMS     = 4000
+	briefAnalogyMost  = 2
 )
 
 // Brief reads one topic's current fork from the selected memory source. The
@@ -35,13 +36,6 @@ func (s *Service) Brief(ctx context.Context, grant SpaceGrant, fork string) (wir
 	if !grant.valid || !s.spaceAllowed(ctx, grant.space) {
 		return zero, BriefDisabled, ErrSpaceDenied
 	}
-	domain := wire.MemoryBriefDomainGeneral
-	if lifeSpace(grant.space) {
-		if !grant.ownerPrivate {
-			return zero, BriefDisabled, ErrSpaceDenied
-		}
-		domain = wire.MemoryBriefDomainLife
-	}
 	fork = oneLine(fork, briefMaxForkBytes)
 	if utf8.RuneCountInString(fork) < 4 {
 		return zero, BriefDisabled, ErrInvalidFork
@@ -49,7 +43,7 @@ func (s *Service) Brief(ctx context.Context, grant SpaceGrant, fork string) (wir
 	p := wire.MemoryTensionBriefParams{
 		SessionID:           wire.MemoryBriefSessionID(sessionCoordinate(grant.conversationID)),
 		Trigger:             wire.MemoryTensionTriggerTopicOpen,
-		Domain:              domain,
+		Domain:              wire.MemoryBriefDomain(grant.domain),
 		Space:               grant.space,
 		IsOwnerPrivateSpace: grant.ownerPrivate,
 		CurrentFork:         fork,
@@ -76,17 +70,39 @@ func (s *Service) Brief(ctx context.Context, grant SpaceGrant, fork string) (wir
 	switch result.Mode {
 	case "off":
 		result.Analogies = nil
+		refreshBriefBytes(&result)
 		return result, BriefDisabled, nil
 	case "shadow", "on":
 		// Known modes keep their analogies; the product surface decides whether
 		// shadow content is shown. The platform still applies source ACL below.
 	default:
 		result.Analogies = nil
+		refreshBriefBytes(&result)
 		return result, BriefDegraded, nil
 	}
 
-	kept := make([]wire.MemoryTensionBriefAnalogy, 0, len(result.Analogies))
+	switch result.Status {
+	case wire.MemoryTensionBriefStatusOk,
+		wire.MemoryTensionBriefStatusNoAnalogy,
+		wire.MemoryTensionBriefStatusShadowEmpty,
+		wire.MemoryTensionBriefStatusDegraded:
+	default:
+		// A future status is not a license to render unknown analogy content.
+		result.Analogies = nil
+		refreshBriefBytes(&result)
+		return result, BriefDegraded, nil
+	}
+	if result.Status != wire.MemoryTensionBriefStatusOk {
+		result.Analogies = nil
+		refreshBriefBytes(&result)
+		return result, BriefOK, nil
+	}
+
+	kept := make([]wire.MemoryTensionBriefAnalogy, 0, min(len(result.Analogies), briefAnalogyMost))
 	for _, analogy := range result.Analogies {
+		if blockedSpace(analogy.OriginDomain) || strings.TrimSpace(analogy.MismatchRisk) == "" {
+			continue
+		}
 		if !s.spaceAllowed(ctx, analogy.OriginSpace) {
 			continue
 		}
@@ -99,10 +115,28 @@ func (s *Service) Brief(ctx context.Context, grant SpaceGrant, fork string) (wir
 			continue
 		}
 		kept = append(kept, analogy)
+		if len(kept) == briefAnalogyMost {
+			break
+		}
 	}
 	result.Analogies = kept
-	if raw, err := json.Marshal(result); err == nil {
+	if len(kept) == 0 {
+		result.Status = wire.MemoryTensionBriefStatusNoAnalogy
+		if strings.TrimSpace(result.NoAnalogyReason) == "" {
+			result.NoAnalogyReason = "no_authorized_analogy"
+		}
+	}
+	refreshBriefBytes(&result)
+	return result, BriefOK, nil
+}
+
+func refreshBriefBytes(result *wire.MemoryTensionBriefResult) {
+	// Two passes let the reported digit count settle after replacing Bytes.
+	for range 2 {
+		raw, err := json.Marshal(result)
+		if err != nil {
+			return
+		}
 		result.Bytes = len(raw)
 	}
-	return result, BriefOK, nil
 }

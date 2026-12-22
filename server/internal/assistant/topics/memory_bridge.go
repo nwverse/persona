@@ -10,11 +10,16 @@ import (
 	"github.com/nwverse/persona/server/internal/memorybridge"
 )
 
-const feedbackFlushTimeout = 2 * time.Second
+const (
+	feedbackFlushTimeout   = 2 * time.Second
+	feedbackConcurrentMost = 4
+)
 
 type bridgeConfig struct {
 	extensionSource func() any
 	spaceHidden     func(context.Context, string) bool
+	spaceDomain     func(context.Context, string) string
+	outwardReader   func(context.Context, string, string) bool
 }
 
 // BridgeOption supplies the lazy extension manager and the authoritative
@@ -29,6 +34,16 @@ func WithExtensionSource(source func() any) BridgeOption {
 // WithSpaceHidden supplies the existing extension-trust visibility check.
 func WithSpaceHidden(hidden func(context.Context, string) bool) BridgeOption {
 	return func(cfg *bridgeConfig) { cfg.spaceHidden = hidden }
+}
+
+// WithSpaceDomain supplies the track's authoritative profile domain.
+func WithSpaceDomain(domain func(context.Context, string) string) BridgeOption {
+	return func(cfg *bridgeConfig) { cfg.spaceDomain = domain }
+}
+
+// WithOutwardReader supplies the existing conversation sharing/outward-origin check.
+func WithOutwardReader(outward func(context.Context, string, string) bool) BridgeOption {
+	return func(cfg *bridgeConfig) { cfg.outwardReader = outward }
 }
 
 func newMemoryBridge(h Host, cfg bridgeConfig) *memorybridge.Service {
@@ -55,6 +70,21 @@ func (c *Component) resolvedBackground(ctx context.Context, resolved Conversatio
 		(resolved.Logical != nil && c.host.IsBackgroundSession(ctx, resolved.Logical.SessionID))
 }
 
+func (c *Component) resolvedDomain(ctx context.Context, space string) string {
+	if c.spaceDomain == nil {
+		return "unresolved" // fail closed until the root supplies the authoritative profile
+	}
+	return c.spaceDomain(ctx, space)
+}
+
+func (c *Component) resolvedOutward(ctx context.Context, resolved ConversationTopicResolved) bool {
+	if c.outward == nil || resolved.Logical == nil {
+		return true
+	}
+	return c.outward(ctx, resolved.Logical.MachineID, resolved.Logical.SessionID) ||
+		c.outward(ctx, resolved.Key.MachineID, resolved.Key.LogicalConversationID)
+}
+
 // forwardResolvedTopic is best-effort and never changes the topic patch answer.
 // Identical resolutions replay from the durable receipt book; unrelated edits to
 // an already resolved topic therefore do not create new ledger events.
@@ -62,12 +92,13 @@ func (c *Component) forwardResolvedTopic(ctx context.Context, resolved Conversat
 	if c.bridge == nil || topic.DeletedAt != nil || topic.Status != "resolved" || strings.TrimSpace(topic.Resolution) == "" {
 		return
 	}
-	grant, err := memorybridge.AuthorizeSystemSpace(resolved.Key.Space, resolved.Key.LogicalConversationID, true,
-		c.resolvedGuest(ctx, resolved), c.resolvedBackground(ctx, resolved))
+	outward := c.resolvedOutward(ctx, resolved)
+	grant, err := memorybridge.AuthorizeSystemSpace(resolved.Key.Space, c.resolvedDomain(ctx, resolved.Key.Space),
+		resolved.Key.LogicalConversationID, true, c.resolvedGuest(ctx, resolved), c.resolvedBackground(ctx, resolved), outward)
 	if err != nil {
 		return
 	}
-	verified := ownerDevice && resolutionPatch != nil && strings.TrimSpace(*resolutionPatch) != ""
+	verified := ownerDevice && !outward && resolutionPatch != nil && strings.TrimSpace(*resolutionPatch) != ""
 	quote := ""
 	if verified {
 		quote = *resolutionPatch
@@ -76,11 +107,27 @@ func (c *Component) forwardResolvedTopic(ctx context.Context, resolved Conversat
 	if err != nil {
 		return
 	}
-	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), feedbackFlushTimeout)
+	if c.feedbackSem == nil {
+		return
+	}
+	select {
+	case c.feedbackSem <- struct{}{}:
+	default:
+		c.host.Logf("assistant: memory feedback queue is full; the conclusion waits for pre-compact")
+		return
+	}
+	runCtx := context.Background()
+	if c.host != nil {
+		if ctx := c.host.RunCtx(); ctx != nil {
+			runCtx = ctx
+		}
+	}
+	flushCtx, cancel := context.WithTimeout(runCtx, feedbackFlushTimeout)
 	c.feedbackWG.Add(1)
 	go func() {
 		defer c.feedbackWG.Done()
 		defer cancel()
+		defer func() { <-c.feedbackSem }()
 		if _, _, err := c.bridge.Record(flushCtx, memorybridge.TriggerTopicClose, []memorybridge.Decision{decision}); err != nil {
 			c.host.Logf("assistant: memory feedback topic close failed: %v", err)
 		}
@@ -123,7 +170,9 @@ func (c *Component) flushBeforeCompact(ctx context.Context, device string, param
 	if err != nil || snapshot == nil {
 		return
 	}
-	grant, err := memorybridge.AuthorizeSystemSpace(resolved.Key.Space, resolved.Key.LogicalConversationID, true, guest, background)
+	outward := c.resolvedOutward(ctx, resolved)
+	grant, err := memorybridge.AuthorizeSystemSpace(resolved.Key.Space, c.resolvedDomain(ctx, resolved.Key.Space),
+		resolved.Key.LogicalConversationID, true, guest, background, outward)
 	if err != nil {
 		return
 	}

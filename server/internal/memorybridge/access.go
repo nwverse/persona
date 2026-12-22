@@ -7,8 +7,9 @@ import (
 
 var (
 	// ErrSpaceDenied is the single refusal for unknown, cross-space, guest,
-	// non-owner and health-space requests. Callers map it to the same not-found
-	// answer as a missing conversation so the check does not reveal space state.
+	// background, non-owner and health-space requests. Callers map it to the
+	// same not-found answer as a missing conversation so the check does not
+	// reveal space state.
 	ErrSpaceDenied = errors.New("memory bridge: space access denied")
 	// ErrInvalidFork means the request has no usable current question.
 	ErrInvalidFork = errors.New("memory bridge: current fork is too short")
@@ -27,6 +28,7 @@ var (
 // Service rejects the zero value. Its fields never cross the package boundary.
 type SpaceGrant struct {
 	space          string
+	domain         string
 	conversationID string
 	ownerPrivate   bool
 	valid          bool
@@ -34,22 +36,24 @@ type SpaceGrant struct {
 
 // AuthorizeRead checks an interactive owner read. requestedSpace is the
 // caller's optional space binding: nil when the caller leaves it out, and a
-// pointer to the exact slug otherwise. authoritativeSpace comes from the
-// resolved logical conversation, never from the request body.
-func AuthorizeRead(requestedSpace *string, authoritativeSpace, conversationID string, known, ownerDevice, guest bool) (SpaceGrant, error) {
-	if !known || !ownerDevice || guest || strings.TrimSpace(conversationID) == "" {
+// pointer to the exact slug otherwise. space and domain come from the resolved
+// logical conversation and its space profile, never from the request body.
+func AuthorizeRead(requestedSpace *string, space, domain, conversationID string, known, ownerDevice, guest, background, outward bool) (SpaceGrant, error) {
+	if !known || !ownerDevice || guest || background || strings.TrimSpace(conversationID) == "" {
 		return SpaceGrant{}, ErrSpaceDenied
 	}
-	if blockedSpace(authoritativeSpace) {
+	domain, ok := effectiveDomain(space, domain)
+	if !ok {
 		return SpaceGrant{}, ErrSpaceDenied
 	}
-	if requestedSpace != nil && strings.TrimSpace(*requestedSpace) != authoritativeSpace {
+	if requestedSpace != nil && strings.TrimSpace(*requestedSpace) != space {
 		return SpaceGrant{}, ErrSpaceDenied
 	}
 	return SpaceGrant{
-		space:          authoritativeSpace,
+		space:          space,
+		domain:         domain,
 		conversationID: strings.TrimSpace(conversationID),
-		ownerPrivate:   true, // An own full device in a non-guest conversation is the owner's private context.
+		ownerPrivate:   privateSpace(space, domain, guest, background, outward),
 		valid:          true,
 	}, nil
 }
@@ -57,23 +61,63 @@ func AuthorizeRead(requestedSpace *string, authoritativeSpace, conversationID st
 // AuthorizeSystemSpace checks a delayed platform trigger such as topic close or
 // pre-compaction. There is no interactive device to authenticate, so guest and
 // background conversations stay out; the caller must have resolved the
-// conversation and its authoritative space first.
-func AuthorizeSystemSpace(authoritativeSpace, conversationID string, known, guest, background bool) (SpaceGrant, error) {
-	if !known || guest || background || strings.TrimSpace(conversationID) == "" || blockedSpace(authoritativeSpace) {
+// conversation, its space profile and its outward-sharing state first.
+func AuthorizeSystemSpace(space, domain, conversationID string, known, guest, background, outward bool) (SpaceGrant, error) {
+	if !known || guest || background || strings.TrimSpace(conversationID) == "" {
+		return SpaceGrant{}, ErrSpaceDenied
+	}
+	domain, ok := effectiveDomain(space, domain)
+	if !ok {
 		return SpaceGrant{}, ErrSpaceDenied
 	}
 	return SpaceGrant{
-		space:          authoritativeSpace,
+		space:          space,
+		domain:         domain,
 		conversationID: strings.TrimSpace(conversationID),
-		ownerPrivate:   true,
+		ownerPrivate:   privateSpace(space, domain, guest, background, outward),
 		valid:          true,
 	}, nil
 }
 
-func blockedSpace(space string) bool {
-	return strings.EqualFold(strings.TrimSpace(space), "health")
+// effectiveDomain mirrors spaceprofileadapt.Context's defaults and applies the
+// health double gate: the slug and the authoritative configured domain must
+// both be non-health. Unknown future domains fail closed.
+func effectiveDomain(space, domain string) (string, bool) {
+	if blockedSpace(space) {
+		return "", false
+	}
+	domain = strings.ToLower(strings.TrimSpace(domain))
+	if domain == "" {
+		switch space {
+		case "":
+			domain = "general"
+		case "life", "health":
+			domain = space
+		default:
+			domain = "work"
+		}
+	}
+	if blockedSpace(domain) {
+		return "", false
+	}
+	switch domain {
+	case "general", "work", "life":
+		return domain, true
+	default:
+		return "", false
+	}
 }
 
-func lifeSpace(space string) bool {
-	return strings.EqualFold(strings.TrimSpace(space), "life")
+// privateSpace limits life-domain recall to the owner's own main/life context.
+// Named work spaces and outward-shared conversations never set the flag, even
+// when the caller owns the device.
+func privateSpace(space, domain string, guest, background, outward bool) bool {
+	if guest || background || outward {
+		return false
+	}
+	return space == "" || domain == "life"
+}
+
+func blockedSpace(value string) bool {
+	return strings.EqualFold(strings.TrimSpace(value), "health")
 }

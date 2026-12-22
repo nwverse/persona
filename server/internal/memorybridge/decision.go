@@ -26,10 +26,10 @@ func NewDecision(grant SpaceGrant, topicID, title, resolution, ownerQuote string
 	if !grant.valid || strings.TrimSpace(topicID) == "" || strings.TrimSpace(resolution) == "" || recordedAt.IsZero() {
 		return Decision{}, ErrInvalidDecision
 	}
-	if oneLine(resolution, 240) == "" {
+	if oneLine(resolution, 240) == "" || oneLine(title, 120) == "" {
 		return Decision{}, ErrInvalidDecision
 	}
-	if ownerVerified && strings.TrimSpace(ownerQuote) == "" {
+	if ownerVerified && oneLine(ownerQuote, 240) == "" {
 		return Decision{}, ErrOwnerQuoteRequired
 	}
 	return Decision{

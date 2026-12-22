@@ -129,8 +129,11 @@ type LogicalStore interface {
 // Component is the topics on a Host, with the state the Service held before the move: the change events waiting to
 // be told, the organization's workers, and the model a test may supply.
 type Component struct {
-	host   Host
-	bridge *memorybridge.Service
+	host        Host
+	bridge      *memorybridge.Service
+	spaceDomain func(context.Context, string) string
+	outward     func(context.Context, string, string) bool
+	feedbackSem chan struct{}
 	// feedbackWG joins the bounded asynchronous topic-close writes in tests;
 	// production never waits on it from a request path.
 	feedbackWG sync.WaitGroup
@@ -151,5 +154,11 @@ func New(h Host, opts ...BridgeOption) *Component {
 			opt(&cfg)
 		}
 	}
-	return &Component{host: h, bridge: newMemoryBridge(h, cfg)}
+	return &Component{
+		host:        h,
+		bridge:      newMemoryBridge(h, cfg),
+		spaceDomain: cfg.spaceDomain,
+		outward:     cfg.outwardReader,
+		feedbackSem: make(chan struct{}, feedbackConcurrentMost),
+	}
 }

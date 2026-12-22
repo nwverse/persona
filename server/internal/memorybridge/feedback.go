@@ -3,6 +3,7 @@ package memorybridge
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 
@@ -38,7 +39,7 @@ func (s *Service) Record(ctx context.Context, trigger string, decisions []Decisi
 		if !s.spaceAllowed(ctx, decision.grant.space) {
 			continue
 		}
-		if lifeSpace(decision.grant.space) && !decision.grant.ownerPrivate {
+		if decision.grant.domain == "life" && !decision.grant.ownerPrivate {
 			continue
 		}
 		id := decision.grant.conversationID
@@ -76,9 +77,11 @@ func (s *Service) Record(ctx context.Context, trigger string, decisions []Decisi
 }
 
 func (s *Service) recordGroup(ctx context.Context, trigger, conversation string, decisions []Decision, verified bool) (sent, replayed int, err error) {
-	lock := s.lockFor(conversation)
-	lock.Lock()
-	defer lock.Unlock()
+	release, err := s.acquireSession(ctx, conversation)
+	if err != nil {
+		return 0, replayed, err
+	}
+	defer release()
 
 	book, err := s.loadReceipts(ctx, conversation)
 	if err != nil {
@@ -103,9 +106,9 @@ func (s *Service) recordGroup(ctx context.Context, trigger, conversation string,
 
 	events := make([]wire.MemoryLedgerFeedbackEvent, 0, len(pending))
 	for i, decision := range pending {
-		domain := "general"
-		if lifeSpace(decision.grant.space) {
-			domain = "life"
+		domain := decision.grant.domain
+		if domain == "" {
+			domain = "general"
 		}
 		event := wire.MemoryLedgerFeedbackEvent{
 			IdempotencyKey: keys[i],
@@ -179,6 +182,16 @@ func (s *Service) recordGroup(ctx context.Context, trigger, conversation string,
 		// terminal receipt, so a later enabled generation can accept the same
 		// deterministic batch and event keys.
 		return 0, replayed, nil
+	}
+
+	if result.Accepted == 0 && result.Deduped == 0 && len(result.Rejected) == 0 {
+		callErr := fmt.Errorf("%w: empty feedback receipt", extmgr.ErrMemoryResponseInvalid)
+		s.logf("memory feedback rejected an empty receipt (trigger=%s)", trigger)
+		for _, key := range keys {
+			book[key] = receiptValue(s.now(), "failed", 0, 0)
+		}
+		auditErr := s.saveReceipts(ctx, conversation, book)
+		return 0, replayed, errors.Join(callErr, auditErr)
 	}
 
 	for _, key := range keys {

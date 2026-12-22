@@ -2,12 +2,10 @@ package memorybridge
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -19,11 +17,6 @@ const (
 
 func receiptKey(conversationID string) string {
 	return receiptPrefix + digest("receipt", conversationID)[:32]
-}
-
-func (s *Service) lockFor(conversationID string) *sync.Mutex {
-	sum := sha256.Sum256([]byte(conversationID))
-	return &s.locks[int(sum[0])%len(s.locks)]
 }
 
 func (s *Service) loadReceipts(ctx context.Context, conversationID string) (map[string]string, error) {
