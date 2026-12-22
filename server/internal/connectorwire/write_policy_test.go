@@ -34,7 +34,8 @@ func TestSensitiveWriteName(t *testing.T) {
 		"ex_shortcut_key_set", "ex_hot_key_change", "ex_file_key_update", "ex_key_stroke_add",
 		"report_token_usage", "ex_token_budget_set", "ex_max_tokens_set", "ex_page_token_reset", "ex_design_token_update",
 		// Pinning, and pin with any other word.
-		"pin_message", "toggle_pin", "memos_toggle_pin", "pin_set", "ex_pin_add", "ex_unpin", "ex_pins_reorder",
+		"pin_message", "toggle_pin", "memos_toggle_pin", "pin_set", "unpin", "ex_pin_add", "ex_unpin",
+		"ex_pins_reorder",
 		// Tools in this repository whose names hold a key but nothing that writes it.
 		"personaadb_key", "task_start_keys",
 		// Other words that are not credentials on their own.
