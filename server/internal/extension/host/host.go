@@ -1799,7 +1799,7 @@ func (s *Spec) launchEnv(base, wrapEnv []string, containerLimit func() int64) []
 	}
 	sandboxed := false
 	for _, entry := range wrapEnv {
-		if canonicalEnvName(entry) == sandbox.ExtensionEnv {
+		if canonicalLaunchEnvName(entry) == sandbox.ExtensionEnv {
 			_, value, _ := strings.Cut(entry, "=")
 			sandboxed = sandboxed || value == "1"
 		}
@@ -1809,15 +1809,15 @@ func (s *Spec) launchEnv(base, wrapEnv []string, containerLimit func() int64) []
 	// inherited or configured legacy keys cannot supply a canonical value. Only the trusted wrapper's marker survives,
 	// and only as 1; the proxy variables in the same wrapEnv still override the hub's.
 	env = slices.DeleteFunc(env, func(entry string) bool {
-		name := canonicalEnvName(entry)
+		name := canonicalLaunchEnvName(entry)
 		return name == containerMemoryEnv || name == extensionMemoryEnv || name == sandbox.ExtensionEnv
 	})
 	if sandboxed {
 		env = append(env, sandbox.ExtensionEnv+"=1")
 		// The sandbox has no direct route to hub-machine loopback; its proxy contract keeps both bypass lists empty.
 		env = identity.Environment(env, "NO_PROXY=", "no_proxy=")
-	} else if hasProxyEnv(env) {
-		env = withLoopbackNoProxy(env)
+	} else if hasExtensionProxyEnv(env) {
+		env = withExtensionLoopbackNoProxy(env)
 	}
 	if runtime.GOOS == "linux" && (s.Wrap != nil || s.Prepare != nil) {
 		if limit := containerLimit(); limit > 0 {
@@ -1830,15 +1830,15 @@ func (s *Spec) launchEnv(base, wrapEnv []string, containerLimit func() int64) []
 	return env
 }
 
-// canonicalEnvName applies the old-name alias rule to one KEY=VALUE entry.
-func canonicalEnvName(entry string) string {
+// canonicalLaunchEnvName applies the old-name alias rule to one KEY=VALUE entry.
+func canonicalLaunchEnvName(entry string) string {
 	key, _, _ := strings.Cut(entry, "=")
 	name, _ := compat.EnvNames(key)
 	return name
 }
 
-// hasProxyEnv reports whether the child ends up with a non-empty proxy setting, in either case spelling.
-func hasProxyEnv(env []string) bool {
+// hasExtensionProxyEnv reports whether the child ends up with a non-empty proxy setting, in either case spelling.
+func hasExtensionProxyEnv(env []string) bool {
 	for _, entry := range env {
 		key, value, ok := strings.Cut(entry, "=")
 		if !ok || strings.TrimSpace(value) == "" {
@@ -1852,21 +1852,21 @@ func hasProxyEnv(env []string) bool {
 	return false
 }
 
-// withLoopbackNoProxy keeps an unsandboxed extension's requests to the hub machine off the host's upstream proxy.
+// withExtensionLoopbackNoProxy keeps an unsandboxed extension's requests to the hub machine off the host's upstream proxy.
 // It merges both case spellings (so every HTTP client sees the same list), preserves every existing entry, removes
 // case-insensitive duplicates and appends the loopback names that are missing. A value that already contains a "*"
 // wildcard is left untouched, as it already expresses the owner's bypass policy.
-func withLoopbackNoProxy(env []string) []string {
-	upper := envValue(env, "NO_PROXY")
-	lower := envValue(env, "no_proxy")
+func withExtensionLoopbackNoProxy(env []string) []string {
+	upper := launchEnvValue(env, "NO_PROXY")
+	lower := launchEnvValue(env, "no_proxy")
 	if strings.Contains(upper, "*") || strings.Contains(lower, "*") {
 		return env
 	}
-	merged := mergeNoProxyEntries(upper, lower)
+	merged := mergeExtensionNoProxy(upper, lower)
 	return identity.Environment(env, "NO_PROXY="+merged, "no_proxy="+merged)
 }
 
-func envValue(env []string, key string) string {
+func launchEnvValue(env []string, key string) string {
 	value := ""
 	for _, entry := range env {
 		k, v, ok := strings.Cut(entry, "=")
@@ -1877,7 +1877,7 @@ func envValue(env []string, key string) string {
 	return value
 }
 
-func mergeNoProxyEntries(lists ...string) string {
+func mergeExtensionNoProxy(lists ...string) string {
 	var parts []string
 	seen := make(map[string]struct{})
 	add := func(raw string) {

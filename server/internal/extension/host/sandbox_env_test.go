@@ -8,7 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 )
 
-func launchEnvValues(env []string) map[string]string {
+func sandboxTestEnvValues(env []string) map[string]string {
 	values := make(map[string]string, len(env))
 	for _, entry := range env {
 		key, value, ok := strings.Cut(entry, "=")
@@ -26,7 +26,7 @@ func TestLaunchEnvReservesExtensionSandboxMarker(t *testing.T) {
 		Env:      []string{"FROM_CONFIG=yes", sandbox.ExtensionEnv + "=1", legacy + "=1"},
 		StartEnv: func() []string { return []string{sandbox.ExtensionEnv + "=0", legacy + "=0"} },
 	}
-	got := launchEnvValues(s.launchEnv(base, nil, func() int64 { return 0 }))
+	got := sandboxTestEnvValues(s.launchEnv(base, nil, func() int64 { return 0 }))
 	if _, ok := got[sandbox.ExtensionEnv]; ok {
 		t.Fatalf("inherited/configured %s survived: %q", sandbox.ExtensionEnv, got)
 	}
@@ -38,7 +38,7 @@ func TestLaunchEnvReservesExtensionSandboxMarker(t *testing.T) {
 	}
 
 	for _, wrap := range [][]string{{sandbox.ExtensionEnv + "=0"}, {legacy + "=0"}} {
-		got = launchEnvValues(s.launchEnv(nil, wrap, func() int64 { return 0 }))
+		got = sandboxTestEnvValues(s.launchEnv(nil, wrap, func() int64 { return 0 }))
 		if _, ok := got[sandbox.ExtensionEnv]; ok {
 			t.Fatalf("non-1 wrapper marker %v survived: %q", wrap, got)
 		}
@@ -64,7 +64,7 @@ func TestLaunchEnvSandboxedKeepsEmptyNoProxy(t *testing.T) {
 				StartEnv: func() []string { return []string{"no_proxy=start.example"} },
 				Wrap:     func(string, []string) (string, []string, []string, error) { return "", nil, nil, nil },
 			}
-			got := launchEnvValues(s.launchEnv(base, sandbox.ProxyEnv(tc.proxy), func() int64 { return 0 }))
+			got := sandboxTestEnvValues(s.launchEnv(base, sandbox.ProxyEnv(tc.proxy), func() int64 { return 0 }))
 			if got[sandbox.ExtensionEnv] != "1" {
 				t.Fatalf("sandbox marker = %q, want 1 (%q)", got[sandbox.ExtensionEnv], got)
 			}
@@ -78,7 +78,7 @@ func TestLaunchEnvSandboxedKeepsEmptyNoProxy(t *testing.T) {
 func TestLaunchEnvSandboxMarkerAloneEmptiesNoProxy(t *testing.T) {
 	base := []string{"NO_PROXY=hub.example", "no_proxy=hub.example"}
 	wrap := []string{sandbox.ExtensionEnv + "=1"}
-	got := launchEnvValues((&Spec{}).launchEnv(base, wrap, func() int64 { return 0 }))
+	got := sandboxTestEnvValues((&Spec{}).launchEnv(base, wrap, func() int64 { return 0 }))
 	if got[sandbox.ExtensionEnv] != "1" || got["NO_PROXY"] != "" || got["no_proxy"] != "" {
 		t.Fatalf("sandbox environment = %q", got)
 	}
@@ -174,7 +174,7 @@ func TestLaunchEnvUnsandboxedLoopbackNoProxy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := Spec{Env: tc.env, StartEnv: tc.start}
-			got := launchEnvValues(s.launchEnv(tc.base, nil, func() int64 { return 0 }))
+			got := sandboxTestEnvValues(s.launchEnv(tc.base, nil, func() int64 { return 0 }))
 			for key, want := range tc.want {
 				if got[key] != want {
 					t.Errorf("%s = %q, want %q (full env %q)", key, got[key], want, got)
