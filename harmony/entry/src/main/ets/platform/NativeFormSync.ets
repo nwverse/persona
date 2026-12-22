@@ -81,7 +81,7 @@ interface WidgetDelivery {
 }
 
 async function publishWidgetBindings(registry: WidgetFormRegistry, snapshot: WidgetSnapshot,
-  cards: WidgetCardsSnapshot, isCurrent: () => boolean): Promise<WidgetDelivery> {
+  cards: WidgetCardsSnapshot, isCurrent: () => boolean, settled: (id: string) => void): Promise<WidgetDelivery> {
   const staleIds: string[] = [];
   const retryIds: string[] = [];
   for (const formId of registry.formIds) {
@@ -97,9 +97,13 @@ async function publishWidgetBindings(registry: WidgetFormRegistry, snapshot: Wid
       await formProvider.updateForm(formId, binding);
     } catch (err) {
       // Prune ONLY permanent FormKit errors (16501001 non-existent, 16501003 not owned).
-      if (isPermanentFormUpdateError(err as Object)) staleIds.push(formId);
-      else retryIds.push(formId);
+      if (!isPermanentFormUpdateError(err as Object)) {
+        retryIds.push(formId);
+        continue;
+      }
+      staleIds.push(formId);
     }
+    settled(formId);
   }
   return { staleIds: staleIds, retryIds: retryIds };
 }
@@ -207,6 +211,8 @@ class NativeFormSyncController {
   private syncSeq: number = 0;
   private applying: Promise<boolean> = Promise.resolve(true);
   private rendered: WidgetFormRegistry | undefined;
+  // A new sync is not proof that a particular desktop form has stopped showing the old owner.
+  private pendingClears: Map<string, number> = new Map();
 
   // A submitted FormKit update cannot be cancelled. Submit the newest batch only after it settles.
   apply(context: common.Context, legacy: WidgetSnapshot, cards: WidgetCardsSnapshot | undefined,
@@ -232,29 +238,39 @@ class NativeFormSyncController {
 
   private async deliver(context: common.Context, registry: WidgetFormRegistry, snapshot: WidgetSnapshot,
     cards: WidgetCardsSnapshot, current: () => boolean, mode: 'sync' | 'clear' | 'suppressed',
-    retryMs: number = 1000): Promise<boolean> {
-    const result = await publishWidgetBindings(registry, snapshot, cards, current);
-    if (!current()) return false;
+    retryMs: number = 1000, retrySeq?: number): Promise<boolean> {
+    const clearSeq = retrySeq ?? this.syncSeq;
+    // The queue serializes all IPC. Check retry ownership here, after any replacement ahead of us settles.
+    if (mode !== 'sync') {
+      if (retrySeq === undefined) {
+        for (const id of registry.formIds) this.pendingClears.set(id, clearSeq);
+      } else {
+        registry.formIds = registry.formIds.filter((id: string): boolean => this.pendingClears.get(id) === clearSeq);
+      }
+    }
+    const result = await publishWidgetBindings(registry, snapshot, cards, (): boolean => mode !== 'sync' || current(),
+      (id: string): void => { this.pendingClears.delete(id); });
     if (result.staleIds.length > 0) {
       if (this.rendered) {
         this.rendered.formIds = this.rendered.formIds.filter((id: string): boolean => !result.staleIds.includes(id));
       }
-      if (mode !== 'suppressed') await pruneStaleForms(context, result.staleIds, current);
+      if (mode !== 'suppressed' && current()) await pruneStaleForms(context, result.staleIds, current);
     }
-    if (!current()) return false;
     if (result.retryIds.length > 0) {
       if (mode !== 'sync') {
         // Retry only missing empty bindings, never the WAL write or a completed form. Keep IPC serialized.
         const pending: WidgetFormRegistry = { formIds: result.retryIds, dims: registry.dims, names: registry.names };
         setTimeout((): void => {
-          if (!current()) return;
           this.applying = this.applying.then((): Promise<boolean> =>
-            this.deliver(context, pending, snapshot, cards, current, mode, Math.min(30000, retryMs * 2)));
+            this.deliver(context, pending, snapshot, cards, current, mode, Math.min(30000, retryMs * 2), clearSeq));
         }, retryMs);
       }
       return false;
     }
-    if (mode === 'clear') this.lastSerialized = serializeWidgetSnapshot(snapshot) + '|' + serializeWidgetCardsSnapshot(cards);
+    if (!current()) return false;
+    if (mode === 'clear' && this.pendingClears.size === 0) {
+      this.lastSerialized = serializeWidgetSnapshot(snapshot) + '|' + serializeWidgetCardsSnapshot(cards);
+    }
     return mode !== 'suppressed';
   }
 

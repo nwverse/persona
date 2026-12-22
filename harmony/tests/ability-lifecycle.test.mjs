@@ -334,6 +334,19 @@ test('a XiaoYi deep link arriving during cold initialization is retained and dis
  assert.equal(parsed.session, 's1');
 });
 
+test('a legacy shortcut cannot bypass conflicting card aliases on cold or warm launch', async () => {
+ reset();
+ const parameters = { personaShortcut: 'quick_search', personaCardUri: 'persona://open/liveview?dest=agents',
+   personaXiaoYiUri: 'persona://open/widget/PersonaWidgetCard?dest=meetings' };
+ const ability = new EntryAbility();
+ ability.onCreate({ parameters }, {});
+ await turn();
+ ability.onNewWant({ parameters }, {});
+ assert.deepEqual(state.xiaoYiRoutes, []);
+ ability.onNewWant({ parameters: { personaShortcut: 'quick_search' } }, {});
+ assert.equal(JSON.parse(state.xiaoYiRoutes[0]).dest, 'search');
+});
+
 test('Quick Record checks native launch provenance before dispatch on cold and warm starts', async () => {
  reset();
  const params = widgetRouteParams('QuickRecordWidget', 'recording', 'hub', '', '', '', '', true);

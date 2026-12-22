@@ -56,7 +56,6 @@ import type { PushInvalidationHost, PushInvalidationOwner, PushInvalidationScope
 import { deviceLook } from '../models/DeviceLook';
 import { NativeDictation } from '../platform/NativeDictation';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
-import { parseShortcutWant, resolveShortcutRoute } from '../core/NativeShortcuts';
 import {
   SHORTCUT_ACTION_OPEN_CHAT,
   encodeHomeShortcutRoute,
@@ -405,12 +404,7 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       this.shareGeneration++;
-      const shortcutId = parseShortcutWant(params);
-      if (shortcutId) {
-        const decided = resolveShortcutRoute(shortcutId);
-        this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [decided.dest]));
-        return;
-      }
+      // Legacy shortcuts also go through the shared card alias checks in parseHomeLaunchWant.
       const cachedRecents = readCachedRecentChatShortcutsSync(this.context);
       const rawShortcutAction = Wire.text(params, 'personaShortcutAction') || (want.action || '');
       if (

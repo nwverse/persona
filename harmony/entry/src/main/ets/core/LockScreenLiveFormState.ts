@@ -22,6 +22,10 @@ export class MeetingEventFence {
   private currentStart: number = 0;
   private retired: Map<string, RetiredMeeting> = new Map();
 
+  isDisplaced(owner: string, id: string, start: number): boolean {
+    return this.retired.get(JSON.stringify([owner, id, start]))?.displaced === true;
+  }
+
   isEnded(owner: string, id: string, start: number): boolean {
     return this.retired.get(JSON.stringify([owner, id, start]))?.displaced === false;
   }
@@ -46,8 +50,8 @@ export class MeetingEventFence {
       (!this.current || this.currentOwner === owner));
   }
 
-  /** A cancelled Want never owned the visible surface, so only retire its own identity. */
-  cancelPending(owner: string, id: string, start: number, sampledAt: number, revision: number): boolean {
+  /** End a cancelled or displaced occurrence without changing ownership of the visible surface. */
+  endOffscreen(owner: string, id: string, start: number, sampledAt: number, revision: number): boolean {
     const key = JSON.stringify([owner, id, start]);
     if (!id || key === this.current || !Number.isFinite(start) || !this.isFresh(sampledAt, revision)) return false;
     this.revision = revision;

@@ -195,7 +195,26 @@ test('only a newer live schedule can restore displaced A after shorter B ends', 
   assert.equal(await sync([b], 7), false, 'the explicitly ended occurrence is not an overlap');
   assert.equal(await sync([a], 8), true);
   assert.equal(await sync([b], 9), false, 'restoring A does not make B eligible');
+  assert.equal(await sync([a, b], 10), true, 'the ended winner cannot mask A');
   assert.equal(lv.meetingState.meetingId, 'a');
+  assert.deepEqual(lv.meetingRolloverSchedule.map(item => item.id), ['a']);
+});
+
+test('a fresh explicit end for displaced A preserves visible B but disallows later restoration', async t => {
+  const lv = controller(t);
+  const a = meeting('a', base - 30_000), b = meeting('b', base - 1000);
+  const sync = (items, revision) => lv.syncMeetingsFromSchedule(items, base, 'hub', 'mgr', revision);
+  const end = (item, rev) => lv.startOrUpdateMeeting({ ...live(item.id, item.startMs), phase: 'ended' }, base, 'hub', 'mgr', rev);
+  await sync([a], 1);
+  await sync([a, b], 3);
+  await end(a, 2);
+  assert.equal(lv.meetingRolloverSchedule.length, 2);
+  await end(a, 4);
+  assert.equal(lv.meetingState.meetingId, 'b');
+  assert.deepEqual(lv.meetingRolloverSchedule.map(item => item.id), ['b']);
+  assert.equal(await end(b, 5), true);
+  assert.equal(await sync([a], 6), false);
+  assert.equal(lv.meetingActive, false);
 });
 
 test('cancelling pending replacement B fences its delayed schedule without retiring A', async t => {
@@ -410,6 +429,25 @@ test('a stale downgrade still finds the native IPC after another intent replaces
   assert.equal(lv.meetingState.meetingId, 'b');
 });
 
+test('a stale direct lock for timer-selected B stops an exposed rollover IPC', async t => {
+  const lv = controller(t);
+  let now = base;
+  t.mock.method(Date, 'now', () => now);
+  const a = meeting('a', base - 3000), b = meeting('b', base + 1000);
+  await lv.syncMeetingsFromSchedule([a, b], base, 'hub', 'mgr', 4);
+  const gate = Promise.withResolvers(), entered = Promise.withResolvers();
+  t.mock.method(globalThis.__wave104, 'update', () => { entered.resolve(); return gate.promise; });
+  const stop = t.mock.method(globalThis.__wave104, 'stop');
+  now += 1500;
+  const rollover = lv.runMeetingBoundaryReconcile(lv.meetingBoundaryEpoch, 'hub', 'a', a.startMs);
+  await entered.promise;
+  const stale = lv.startOrUpdateMeeting({ ...live('b', b.startMs), locked: true }, now, 'hub', 'mgr', 3);
+  gate.resolve();
+  await Promise.all([stale, rollover]);
+  assert.equal(stop.mock.callCount(), 1);
+  assert.equal(lv.meetingActive, false);
+});
+
 test('a failed replacement cannot prevent a fresh revocation of the still-visible meeting', async t => {
   const lv = controller(t);
   const a = meeting('a', base - 3000), b = meeting('b', base - 1000);
@@ -535,6 +573,9 @@ test('reserved card aliases agree before XiaoYi, FormKit or LiveViewKit can disp
   }
   assert.equal(parseHomeLaunchWant('', { personaCardUri: widget }, [], undefined, generic), undefined);
   assert.equal(parseLiveViewOpenRoute({ personaCardUri: liveUri }, generic).kind, 'none');
+  assert.equal(parseLiveViewOpenRoute({ dest: 'meetings' }, liveUri).kind, 'none');
+  assert.equal(parseLiveViewOpenRoute({ dest: 'meetings', personaXiaoYiUri: liveUri }).kind, 'none');
+  assert.equal(JSON.parse(parseLiveViewOpenRoute({}, liveUri).routeJson).dest, 'agents');
   assert.equal(parseXiaoYiWant(widget, { personaXiaoYiUri: widget }).dest, 'meetings');
   assert.equal(parseXiaoYiWant('', { personaXiaoYiUri: liveUri }).dest, 'agents');
 });
@@ -633,6 +674,26 @@ test('an old empty-binding retry cannot clear a replacement owner', async t => {
   t.mock.timers.tick(30000);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(updates.map(row => row.data.profileId), ['old', 'new']);
+});
+
+test('clear retries survive a failed replacement only on forms still displaying the old owner', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  rows.clear(); mirror.clear(); updates.length = 0;
+  rows.set('form_ids', '["replaced","busy"]');
+  const sync = owner => syncWidgetSnapshot({}, buildWidgetSnapshot({ workingCount: 1 }), buildWidgetCardsSnapshot({ profileId: owner }));
+  await sync('old');
+  let clearing = true;
+  t.mock.method(globalThis.__wave104, 'updateForm', (id, data) => {
+    if (clearing || (data.profileId === 'new' && id === 'busy')) throw { code: 16500050 };
+    updates.push({ id, data });
+  });
+  await clearWidgetSnapshot({}, 'old');
+  clearing = false;
+  await sync('new');
+  t.mock.timers.tick(1000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(updates.slice(2).map(row => [row.id, row.data.profileId]), [['replaced', 'new'], ['busy', '']]);
+  assert.equal(JSON.parse(rows.get('cards_snapshot')).profileId, 'new');
 });
 
 test('a failed clear suppresses the stale mirror and WAL snapshots until a fresh owner commits', async () => {

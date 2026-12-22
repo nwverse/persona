@@ -955,6 +955,9 @@ export class NativeLiveView {
       participantCount: targetCandidate.participantCount,
       lockDetails: preAllowDisclosure
     };
+    this.inFlightMeetingOwner = expectedOwner;
+    this.inFlightMeetingManager = capturedManager;
+    this.inFlightMeetingState = targetCandidate;
     try {
       const preSpec = buildMeetingLiveViewSpec(preEffectiveState, meetingStrings(), effectiveNow);
       const click = await this.buildClickAction(preSpec, expectedOwner, capturedManager);
@@ -1160,6 +1163,10 @@ export class NativeLiveView {
           }
         }
       }
+    } finally {
+      this.inFlightMeetingOwner = '';
+      this.inFlightMeetingManager = '';
+      this.inFlightMeetingState = undefined;
     }
   }
 
@@ -1962,6 +1969,11 @@ export class NativeLiveView {
         source.scope === this.meetingScope(this.publishedMeetingOwner, this.publishedMeetingManager) &&
         sameMeetingOccurrence(state, this.meetingState)) return false;
     }
+    if (ended && state.meetingId && this.meetingIntentKind === 'none' &&
+      (!this.meetingActive || source.scope === this.meetingScope(this.publishedMeetingOwner, this.publishedMeetingManager)) &&
+      this.meetingEvents.isDisplaced(source.scope, state.meetingId, state.startsAtMs)) {
+      return this.meetingEvents.isFresh(source.sampledAt, source.revision);
+    }
     return this.meetingEvents.canAccept(source.scope, state.meetingId, state.startsAtMs, ended,
       source.sampledAt, source.revision, source.restoreOverlap);
   }
@@ -1992,7 +2004,7 @@ export class NativeLiveView {
       // An end may cancel a pending start without stopping a different still-visible occurrence.
       if (this.meetingActive && (this.meetingScope(this.publishedMeetingOwner, this.publishedMeetingManager) !== source.scope ||
         (state.meetingId && !sameMeetingOccurrence(this.meetingState, state)))) {
-        if (this.meetingEvents.cancelPending(source.scope, state.meetingId, state.startsAtMs, source.sampledAt, source.revision) &&
+        if (this.meetingEvents.endOffscreen(source.scope, state.meetingId, state.startsAtMs, source.sampledAt, source.revision) &&
           this.meetingScope(this.meetingRolloverOwner, this.meetingRolloverManager) === source.scope) {
           this.meetingRolloverSchedule = this.meetingRolloverSchedule.filter((item: MeetingLiveScheduleEntry): boolean =>
             item.id !== state.meetingId || item.startMs !== state.startsAtMs);
@@ -2003,7 +2015,7 @@ export class NativeLiveView {
       }
       this.commitMeetingClear = (): void => {
         if (!this.meetingActive && state.meetingId) {
-          this.meetingEvents.cancelPending(source.scope, state.meetingId, state.startsAtMs, source.sampledAt, source.revision);
+          this.meetingEvents.endOffscreen(source.scope, state.meetingId, state.startsAtMs, source.sampledAt, source.revision);
         } else {
           this.meetingEvents.accept(source.scope, '', 0, true, source.sampledAt, source.revision);
         }
@@ -2028,7 +2040,10 @@ export class NativeLiveView {
     const resolvedOwner = ownerProfile || this.ownerProfile;
     const resolvedManager = ownerManager || (resolvedOwner === this.ownerProfile ? this.ownerManager : '');
     const scope = this.meetingScope(resolvedOwner, resolvedManager);
-    const derived = deriveMeetingLiveStateFromSchedule(entries, true, nowMs);
+    // A calendar may still contain an explicitly ended winner alongside a displaced live meeting.
+    const candidates = normalizeMeetingRolloverSchedule(entries, nowMs,
+      (id: string, start: number): boolean => this.meetingEvents.isEnded(scope, id, start));
+    const derived = deriveMeetingLiveStateFromSchedule(candidates, true, nowMs);
     const empty = derived.phase === 'none' || derived.phase === 'ended';
     if (empty && this.foreignMeetingClear(scope)) return true;
     let revoked = false;
@@ -2055,7 +2070,7 @@ export class NativeLiveView {
     const source: MeetingSourceEvent = {
       scope: scope, sampledAt: nowMs, revision: this.nextMeetingRevision(revision),
       restoreOverlap: revision !== undefined && derived.phase === 'live',
-      schedule: normalizeMeetingRolloverSchedule(entries, nowMs)
+      schedule: candidates
     };
     const retiredOnly = empty && entries.length > 0 && entries.every((entry: MeetingLiveScheduleEntry): boolean =>
       this.meetingEvents.isRetired(scope, entry.id, entry.startMs || 0));

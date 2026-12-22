@@ -1323,7 +1323,8 @@ export function sameMeetingOccurrence(a: MeetingLiveState, b: MeetingLiveState):
 
 export function normalizeMeetingRolloverSchedule(
   entries: readonly MeetingLiveScheduleEntry[],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  isEnded?: (id: string, start: number) => boolean
 ): MeetingLiveScheduleEntry[] {
   const safeNow = Number.isFinite(nowMs) && nowMs > 0 ? nowMs : Date.now();
   const maxStartMs = safeNow + MEETING_ROLLOVER_HORIZON_MS;
@@ -1340,7 +1341,7 @@ export function normalizeMeetingRolloverSchedule(
     const entry = entries[i];
     if (entry.allDay || entry.startMs === null || !Number.isFinite(entry.startMs)) continue;
     const startMs = Math.floor(entry.startMs);
-    if (startMs <= 0 || startMs > maxStartMs) continue;
+    if (startMs <= 0 || startMs > maxStartMs || isEnded?.(entry.id, startMs)) continue;
     if (entry.endMs !== null && entry.endMs !== undefined && (!Number.isFinite(entry.endMs) || Math.floor(entry.endMs) <= startMs)) {
       continue;
     }
@@ -1562,7 +1563,7 @@ export function parseLiveViewOpenRoute(
     return { kind: 'none', routeJson: '' };
   }
   const rejected: LiveViewOpenRouteDecision = { kind: 'none', routeJson: '' };
-  const uri = params['personaCardUri'] ?? params['uri'] ?? params['deep_link'];
+  const uri = params['personaCardUri'] ?? params['uri'] ?? params['deep_link'] ?? params['personaXiaoYiUri'] ?? (wantUri || undefined);
   if (uri !== undefined) {
     if (typeof uri !== 'string' || (params['uri'] !== undefined && uri !== params['uri']) ||
       (params['deep_link'] !== undefined && uri !== params['deep_link'])) return rejected;
