@@ -249,8 +249,8 @@ test('explicit end for displaced meeting A arriving during an in-flight update t
   t.mock.method(globalThis.__wave104, 'update', () => { entered.resolve(); return gate.promise; }, { times: 1 });
   const updatingB = lv.startOrUpdateMeeting({ ...live('b', b.startMs), title: 'B updated' }, base, 'hub', 'mgr', 3);
   await entered.promise;
-  // While B's native update is held pending, displaced A receives an explicit end event.
-  assert.equal(await lv.startOrUpdateMeeting({ ...live('a', a.startMs), phase: 'ended' }, base, 'hub', 'mgr', 4), false);
+  // While B's native update is held pending, displaced A receives an explicit end event sampled LATER (base + 1).
+  assert.equal(await lv.startOrUpdateMeeting({ ...live('a', a.startMs), phase: 'ended' }, base + 1, 'hub', 'mgr', 4), false);
   gate.resolve();
   assert.equal(await updatingB, true);
   assert.equal(lv.meetingState.meetingId, 'b');

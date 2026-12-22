@@ -55,8 +55,10 @@ export class MeetingEventFence {
     advanceRevision: boolean = true): boolean {
     const key = JSON.stringify([owner, id, start]);
     if (!id || key === this.current || !Number.isFinite(start) || !this.isFresh(sampledAt, revision)) return false;
-    if (advanceRevision) this.revision = revision;
-    this.sampledAt = Math.max(this.sampledAt, sampledAt);
+    if (advanceRevision) {
+      this.revision = revision;
+      this.sampledAt = Math.max(this.sampledAt, sampledAt);
+    }
     this.retire(key, start, false);
     return true;
   }
