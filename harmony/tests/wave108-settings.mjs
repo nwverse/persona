@@ -283,6 +283,65 @@ test('Switch-All keeps balanced presets by default, saves handoffs separately, a
     'conversationsExpanded', 'conversationModelNote', 'countPinnedSkips(this.switchAllModel.applied.skipped)', 'willSkip()']) assert.ok(page.includes(control), control);
 });
 
+test('Switch-All refresh keeps each last good preference and its preview through independent transient errors', async () => {
+  let assistant = { follow_defaults_across_agents: true };
+  let segments = { enabled: false };
+  const { settings, client } = setup(path => {
+    const response = path.endsWith('/segments') ? segments : assistant;
+    if (response instanceof Error) throw response;
+    return response;
+  });
+  const check = async (followAcross, segmentsOff) => {
+    await settings.loadFollowAcross(client);
+    assert.equal(settings.followAcross, followAcross);
+    assert.equal(settings.segmentsOff, segmentsOff);
+  };
+  await check(true, true);
+  const reviewed = parseModelSwitchAllResult({ dry_run: true });
+  settings.preview = reviewed;
+  settings.previewRevision = 'reviewed';
+  assistant = new HttpFailure(503, 'busy');
+  await check(true, true);
+  segments = new Error('offline');
+  await check(true, true);
+  assert.equal(settings.preview, reviewed);
+  assert.equal(settings.previewRevision, 'reviewed');
+  assistant = { follow_defaults_across_agents: false };
+  await check(false, true);
+  assert.equal(settings.preview, null);
+  assistant = new HttpFailure(403, 'denied');
+  await check(null, true);
+  assistant = { follow_defaults_across_agents: true };
+  segments = new HttpFailure(404, 'missing');
+  await check(true, false);
+  segments = { enabled: false };
+  await check(true, true);
+  client.profile.manager = 'another';
+  segments = assistant = new Error('offline');
+  await check(null, false);
+});
+
+test('the model queue has its own actionable or read-only group, separate from launcher switches', () => {
+  const chip = read('../entry/src/main/ets/components/SessionComposerModeChip.ets');
+  const menu = chip.slice(chip.indexOf('@Builder menu()'), chip.indexOf('@Builder permissions()'));
+  const queue = menu.match(/if \(this\.modes\.queueState\(this\.model\)\.pending \|\| this\.modes\.hasPendingSwitch\(this\.model\)\) MenuItemGroup\(\{\s*header: this\.queueNote\(\) \|\| this\.description\(\)\s*\}\) \{([\s\S]*?)\n      \}/)?.[1];
+  assert.ok(queue);
+  assert.match(queue, /if \(this\.modes\.hasPendingSwitch\(this\.model\)\) [\s\S]*model_queue_keep_current[\s\S]*this\.cancelLauncherSwitch\(\)/);
+  assert.match(chip, /private cancelLauncherSwitch\(\)[\s\S]*?if \(this\.modes\.queueState\(this\.model\)\.pending\) \{\s*this\.change\('cancel_queued_model', 'keep'\)/);
+  assert.match(queue, /else \{\s*MenuItem\([^\n]*model_queue_waiting[^\n]*\s*\.enabled\(false\)/);
+  assert.doesNotMatch(queue, /switchableLaunchers|pickLauncherSwitch/);
+  const launchers = menu.match(/if \(this\.modes\.canSwitchLauncher\(this\.model\)[^{]*MenuItemGroup\(\{\s*header: tr\('assistant_model_switch_action'\)\s*\}\) \{([\s\S]*?)\n      \}/)?.[1];
+  assert.ok(launchers);
+  assert.match(launchers, /switchableLaunchers[\s\S]*pickLauncherSwitch/);
+  assert.doesNotMatch(launchers, /queueNote|model_queue_keep_current/);
+});
+
+test('Assistant queue and pin rows put common attributes on a container, not ComposeListItemV2', () => {
+  const sheet = read('../entry/src/main/ets/components/AssistantModelSheet.ets');
+  const rows = [...sheet.matchAll(/Row\(\) \{\s*ComposeListItemV2\(\{[\s\S]*?\n                \}\)\s*\}\.enabled\(this\.canReadCatalog\(\)\)\.id\('([^']+)'\)/g)];
+  assert.deepEqual(rows.map(row => row[1]), ['assistant.model.keep_current', 'core/composer.pin-conversation-model']);
+});
+
 for (const form of ['compact', 'regular']) {
   test(`Compact Focus on ${form} clears both shadows in one batch, leaves the sibling scope intact and restores the protected group`, async () => {
     const owner = { kind: 'hub_public', hub_scope: 'fixture', manager_id: 'active' };

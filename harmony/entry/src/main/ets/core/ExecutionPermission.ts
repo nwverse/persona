@@ -84,10 +84,11 @@ export function parseTaskPermissionPreview(raw: Object | null | undefined): Task
   };
   const reason = str(obj, 'reason');
   if (reason) preview.reason = reason;
-  const cause = str(obj, 'unverified_cause');
-  if (cause) preview.unverified_cause = cause;
-  if (obj && obj['owner_confirmable'] === true &&
-    (obj['unverified_cause'] === undefined || typeof obj['unverified_cause'] === 'string')) preview.owner_confirmable = true;
+  // Only omission is a legacy preview. Keep even a malformed cause non-confirmable on round trips.
+  if (obj && Object.keys(obj).includes('unverified_cause')) {
+    preview.unverified_cause = str(obj, 'unverified_cause');
+  }
+  if (obj && obj['owner_confirmable'] === true && allowsOwnerCause(preview)) preview.owner_confirmable = true;
   const roleId = str(obj, 'role_id');
   if (roleId) preview.role_id = roleId;
   const role = str(obj, 'role');
@@ -365,8 +366,8 @@ export function previewToWireObject(preview: TaskPermissionPreview): Record<stri
     'agent': preview.agent
   };
   if (preview.reason) out['reason'] = preview.reason;
-  if (preview.unverified_cause) out['unverified_cause'] = preview.unverified_cause;
-  if (preview.owner_confirmable === true) out['owner_confirmable'] = true;
+  if (preview.unverified_cause !== undefined) out['unverified_cause'] = preview.unverified_cause;
+  if (preview.owner_confirmable === true && allowsOwnerCause(preview)) out['owner_confirmable'] = true;
   if (preview.role_id) out['role_id'] = preview.role_id;
   if (preview.role) out['role'] = preview.role;
   if (preview.host) out['host'] = preview.host;
@@ -399,12 +400,16 @@ export function unverifiedPlanCopy(preview: TaskPermissionPreview): UnverifiedPl
   }
 }
 
+function allowsOwnerCause(preview: TaskPermissionPreview): boolean {
+  return !Object.keys(preview).includes('unverified_cause') || preview.unverified_cause === 'agent_unknown';
+}
+
 export function isOwnerConfirmablePreview(preview: TaskPermissionPreview | null | undefined): boolean {
   if (!preview) return false;
   if ((preview.reason || '').trim() !== 'unverified') return false;
   if (preview.owner_confirmable !== true) return false;
   // Older servers only supplied owner_confirmable. A new cause must explicitly allow it.
-  if (preview.unverified_cause && preview.unverified_cause !== 'agent_unknown') return false;
+  if (!allowsOwnerCause(preview)) return false;
   if (!(preview.revision || '').trim()) return false;
   const requested = (preview.requested || '').trim();
   if (!requested || requested === 'plan') return false;

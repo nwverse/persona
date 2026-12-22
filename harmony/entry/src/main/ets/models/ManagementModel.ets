@@ -1,5 +1,5 @@
 import type { ModelPickPlan } from '../core/QueuedModelChange';
-import { queuedModelPlan, queueRunningModel } from '../core/QueuedModelChange';
+import { ModelPickReview, queuedModelPlan, queueRunningModel, readPendingSwitch } from '../core/QueuedModelChange';
 import { sessionModeAvailable, sessionModelLauncher, sessionModeSettingsPage } from './SessionModes';
 import { supportedInterfaceLocale } from '../core/ClientLocale';
 import { ClientModel } from './ClientModel';
@@ -669,20 +669,32 @@ export class ManagementModel {
     if (!this.modeWouldChange(row, field, value)) return false;
     const plan = this.modelPlan(row, field, value);
     const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/modes';
-    const admit = (): boolean => {
+    const review = new ModelPickReview(row.readData(), readPendingSwitch(row.readData()), plan);
+    const launcher = sessionModelLauncher(row.readData());
+    const matches = (latest: ResourceRow, cleared: boolean): boolean => {
+      const data = latest.readData();
+      return sessionModeAvailable(latest, field) && sessionModelLauncher(data) === launcher &&
+        review.admits(data, readPendingSwitch(data), this.modelPlan(latest, field, value), cleared);
+    };
+    const admit = (cleared: boolean): boolean => {
       if (!this.active(model, generation, scope, target) || !this.sessionModeChoice(model, field, value)) return false;
-      const next = this.modelPlan(model.selected, field, value);
-      return JSON.stringify(next?.body) === JSON.stringify(plan?.body) && (!next?.clearLauncher || next.clearLauncher === plan?.clearLauncher);
+      if (field !== 'model' && field !== 'effort') return true;
+      // The selected row may be a retained copy while the roster already has a newer session.
+      const latest = model.sessions?.find((item: ResourceRow): boolean => item.machine === row.machine &&
+        (item.session || item.id) === sid && (!item.manager || item.manager === model.profile.manager) &&
+        (!item.group || item.group === model.profile.id));
+      if (plan && !latest) return false;
+      return matches(model.selected, cleared) && (!latest || latest === model.selected || matches(latest, cleared));
     };
     this.saving = true; this.error = '';
     try {
       if (plan?.clearLauncher) {
         const reset = Wire.payload(['launcher', 'from'], [plan.clearLauncher, plan.clearLauncher]);
-        const result = await this.call(model, path, 'POST', reset, '', admit);
-        if (!admit() || Wire.text(Wire.object(result, 'pending_switch'), 'launcher')) return false;
+        const result = await this.call(model, path, 'POST', reset, '', (): boolean => admit(false));
+        if (!review.acknowledgesClear(result) || !admit(true)) return false;
       }
       const body = plan?.body ? plan.body : field === 'service_tier' ? buildServiceTierPayload(value) : Wire.payload([field], [value]);
-      await this.call(model, path, 'POST', body, '', admit);
+      await this.call(model, path, 'POST', body, '', (): boolean => admit(!!plan?.clearLauncher));
       if (!this.active(model, generation, scope, target)) return false;
       await model.refresh();
       return this.active(model, generation, scope, target);

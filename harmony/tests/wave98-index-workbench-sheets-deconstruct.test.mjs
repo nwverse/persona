@@ -508,6 +508,10 @@ function forwardFixture() {
     scope: owner.scope(), newDraft: { transfer: 'transfer', refs: [{ msg: 'original' }], images: [{ mime: 'image/png', data: 'first' }] } });
   host.chatForward = () => forward;
   owner.canForwardTo = row => row.id === 'accepted';
+  owner.quarantineForward = async (row, refs, images, id, note, current) => {
+    assert.equal(id, 'transfer'); assert.ok(current());
+    return { valid: current, async acknowledge() {} };
+  };
   owner.repo = () => ({ send: async (row, text, _op, _context, images, valid) => events.push([row.id, text, images[0].data, valid()]) });
   return { form, owner, host, events, forward };
 }
@@ -532,10 +536,11 @@ test('navigation during receiveForward sends once without selecting or editing t
     const entered = Promise.withResolvers(), resume = Promise.withResolvers(), removed = [];
     const client = read('models/ClientModel');
     const existingRef = { kind: 'forward', msg: 'other', local_transfer: 'older-transfer' };
-    const methods = instance(method(client, 'async receiveForward') + '\n' + method(client, 'draftContexts'), {
+    const methods = instance(['async receiveForward', 'suppressForward', 'async quarantineForward', 'draftContexts'].map(name => method(client, name)).join('\n'), {
       Wire, scopeKey: () => owner.scope(), ForwardTransferCleanup: class {
         constructor(_local, key, transfer) { this.key = key; this.transfer = transfer; }
         static async restore() {}
+        async stage(_refs, _images, _note, current) { assert.ok(current()); }
         valid() { return true; }
         async acknowledge() { removed.push([JSON.parse(this.key), this.transfer]); }
       }, ChatDraftStore: class {
@@ -555,7 +560,9 @@ test('navigation during receiveForward sends once without selecting or editing t
       sourceContext: '', draftRevision: '',
       draftContexts: methods.draftContexts
     };
-    Object.assign(owner, { selected: {}, target: () => '', views: new Map([['v', liveView]]), receiveForward: methods.receiveForward, draftContexts: methods.draftContexts });
+    Object.assign(owner, { selected: {}, target: row => row ? targetKey : '', views: new Map([['v', liveView]]),
+      receiveForward: methods.receiveForward, draftContexts: methods.draftContexts,
+      quarantineForward: methods.quarantineForward, suppressForward: methods.suppressForward });
     owner.createAgent = async () => ({ id: 'accepted', machine: 'a', kind: 'session' });
     owner.select = async row => { events.push('select'); owner.selected = row; };
     owner.updateDraft = () => events.push('edit');
@@ -597,7 +604,7 @@ test('acknowledge prunes delivered transfer from a live view even when storage a
   const existingRef = { kind: 'forward', msg: 'other', local_transfer: 'transfer-b' };
   const deliveredRef = { kind: 'forward', msg: 'sent', local_transfer: 'transfer-a' };
   const targetKey = JSON.stringify([owner.scope(), 'session', 'a', 'accepted']);
-  const methods = instance(method(client, 'async receiveForward') + '\n' + method(client, 'draftContexts'), {
+  const methods = instance(['async receiveForward', 'suppressForward', 'async quarantineForward', 'draftContexts'].map(name => method(client, name)).join('\n'), {
     Wire, scopeKey: () => owner.scope(), ForwardTransferCleanup: class { static async restore() {} valid() { return true; } async acknowledge() {} }, ChatDraftStore: class {
       async appendForwards() {
         return { text: 'keep text', context: JSON.stringify({ contexts: [existingRef, deliveredRef] }), revision: 'rev-b' };
@@ -612,7 +619,9 @@ test('acknowledge prunes delivered transfer from a live view even when storage a
     draftRevision: 'rev-b',
     draftContexts: methods.draftContexts
   };
-  Object.assign(owner, { selected: {}, target: () => '', views: new Map([['v', liveView]]), receiveForward: methods.receiveForward, draftContexts: methods.draftContexts });
+  Object.assign(owner, { selected: {}, target: row => row ? targetKey : '', views: new Map([['v', liveView]]),
+      receiveForward: methods.receiveForward, draftContexts: methods.draftContexts,
+      quarantineForward: methods.quarantineForward, suppressForward: methods.suppressForward });
   const ack = await owner.receiveForward({ id: 'accepted', machine: 'a', kind: 'session' }, [{ msg: 'sent' }], [], 'transfer-a', () => true, true);
   assert.equal(await ack(), true);
   assert.equal(liveView.draft, 'keep text');

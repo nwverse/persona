@@ -535,12 +535,26 @@ export class ModelSwitchAllModel {
     const owner = this.ownerGeneration;
     const headers = this.extraHeaders(client);
     const manager = headers?.[INTEGRATIONS_MANAGER_HEADER] || '';
-    const result = await Promise.all(['/api/v1/assistant', '/api/v1/assistant/segments'].map((path: string) =>
-      client.repo().call(path, 'GET', undefined, '', undefined, false, undefined, false, undefined, headers)
-        .catch((): Record<string, Object> => Wire.payload([], []))));
+    // A transient miss (null) says nothing about the last snapshot. Only an explicit
+    // denial or missing endpoint (undefined) withdraws that endpoint's preference.
+    const read = async (path: string): Promise<Record<string, Object> | null | undefined> => {
+      try {
+        return await client.repo().call(path, 'GET', undefined, '', undefined, false, undefined, false, undefined, headers);
+      } catch (e) {
+        return e instanceof HttpFailure && (e.status === 403 || e.status === 404) ? undefined : null;
+      }
+    };
+    const result = await Promise.all([read('/api/v1/assistant'), read('/api/v1/assistant/segments')]);
     if (!this.sameOwner(client, owner) || generation !== this.acrossGeneration) return;
-    const next = parseFollowAcrossAgents(result[0], manager);
-    const segmentsOff = result[1]['enabled'] === false;
+    const assistant = result[0];
+    const segments = result[1];
+    let next = this.followAcross;
+    if (assistant === undefined) next = null;
+    else if (assistant !== null) next = parseFollowAcrossAgents(assistant, manager) ?? next;
+    let segmentsOff = this.segmentsOff;
+    const enabled = segments?.['enabled'];
+    if (segments === undefined) segmentsOff = false;
+    else if (typeof enabled === 'boolean') segmentsOff = !enabled;
     if (next !== this.followAcross || segmentsOff !== this.segmentsOff) this.invalidatePreview();
     this.followAcross = next;
     this.segmentsOff = segmentsOff;

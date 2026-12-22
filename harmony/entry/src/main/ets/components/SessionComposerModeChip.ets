@@ -219,8 +219,9 @@ export struct SessionComposerModeChip {
             .enabled(!this.modes.saving && this.modes.acceptsModel(this.model)).id('chat.mode.model.' + Wire.text(m, 'id')).onClick(() => this.change('model', Wire.text(m, 'id')))
         }, (m: Record<string, Object>) => Wire.text(m, 'id'))
       }
-      if (this.modes.loading) MenuItem({ content: tr('loading') }).enabled(false)
-      if (this.modes.error) MenuItem({ content: tr(this.modes.error) }).enabled(false)
+      if (this.modes.loading || this.modes.error) MenuItem({
+        content: this.modes.loading ? tr('loading') : tr(this.modes.error)
+      }).enabled(false)
       if (this.modes.efforts(this.model).length && (!this.model.decision || this.modes.queuesEffort(this.model))) MenuItemGroup({ header: tr('effort') }) {
         ForEach(this.modes.efforts(this.model), (e: string) => {
           MenuItem({ content: explicitEffort(e) ? this.level(e) : tr('rm_effort_default'),
@@ -245,9 +246,22 @@ export struct SessionComposerModeChip {
             : tr('session_speed_applies_next_turn')
         }).enabled(false)
       }
-      if (this.modes.queueState(this.model).pending || (this.modes.canSwitchLauncher(this.model) &&
-        (this.modes.switchableLaunchers(this.model).length > 1 || this.modes.hasPendingSwitch(this.model)))) MenuItemGroup({
-        header: this.queueNote() || tr('assistant_model_switch_action')
+      // A queued pick and a pending launcher share one cancellation action, never the launcher choices' heading.
+      if (this.modes.queueState(this.model).pending || this.modes.hasPendingSwitch(this.model)) MenuItemGroup({
+        header: this.queueNote() || this.description()
+      }) {
+        if (this.modes.hasPendingSwitch(this.model)) {
+          MenuItem({ content: this.modes.queueState(this.model).pending ? tr('model_queue_keep_current') : tr('engine_switch_cancel_pending') })
+            .enabled(!this.modes.saving)
+            .id('chat.mode.launcher.cancel_pending')
+            .onClick(() => this.cancelLauncherSwitch())
+        } else {
+          MenuItem({ content: this.modes.queueState(this.model).pending?.error ? tr('failed') : tr('model_queue_waiting') })
+            .enabled(false)
+        }
+      }
+      if (this.modes.canSwitchLauncher(this.model) && this.modes.switchableLaunchers(this.model).length > 1) MenuItemGroup({
+        header: tr('assistant_model_switch_action')
       }) {
         ForEach(this.modes.switchableLaunchers(this.model), (l: SessionLauncher) => {
           MenuItem({ content: l.label || l.name })
@@ -257,12 +271,6 @@ export struct SessionComposerModeChip {
             .id('chat.mode.launcher.' + l.name)
             .onClick(() => this.pickLauncherSwitch(l))
         }, (l: SessionLauncher) => 'launcher:' + l.name + ':' + (this.modes.pendingSwitch(this.model)?.launcher || '') + ':' + this.modes.currentLauncher(this.model))
-        if (this.modes.hasPendingSwitch(this.model)) {
-          MenuItem({ content: this.modes.queueState(this.model).pending ? tr('model_queue_keep_current') : tr('engine_switch_cancel_pending') })
-            .enabled(!this.modes.saving)
-            .id('chat.mode.launcher.cancel_pending')
-            .onClick(() => this.cancelLauncherSwitch())
-        }
       }
       if (!this.model.decision && this.modes.modeValues(this.model).length) MenuItem({ content: tr('permission_mode'), builder: this.permissions }).id('chat.mode.permissions')
       if (!this.model.decision && this.modes.ultracodeOffered(this.model)) MenuItemGroup({ header: 'ultracode' }) {

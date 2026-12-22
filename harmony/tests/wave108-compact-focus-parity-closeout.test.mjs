@@ -33,8 +33,9 @@ const createClient = testFixture(ClientModel, stopClientTimers);
 const preview = { requested: 'auto', revision: 'v1', owner_confirmable: true, reason: 'unverified' };
 test('plan permission snapshots preserve the cause; stale owner confirmation cannot start an offline or unresolved task', () => {
   for (const [cause, allowed, why, next] of [
-    [undefined, true, 'perm_reason_unverified', 'perm_pick_computer_next'],
-    ['', true, 'perm_reason_unverified', 'perm_pick_computer_next'],
+    [undefined, false, 'perm_reason_unverified', 'perm_pick_computer_next'],
+    [null, false, 'perm_reason_unverified', 'perm_pick_computer_next'],
+    ['', false, 'perm_reason_unverified', 'perm_pick_computer_next'],
     ['agent_unknown', true, 'perm_agent_unknown', 'perm_agent_unknown_next'],
     ['computer_offline', false, 'perm_computer_offline', 'perm_computer_offline_next'],
     ['target_unresolved', false, 'perm_target_unresolved', 'perm_pick_computer_next'],
@@ -43,7 +44,9 @@ test('plan permission snapshots preserve the cause; stale owner confirmation can
   ]) {
     const p = parseTaskPermissionPreview({ ...preview, unverified_cause: cause });
     const wire = previewToWireObject(p);
-    assert.equal(wire.unverified_cause, typeof cause === 'string' && cause ? cause : undefined);
+    assert.equal(wire.unverified_cause, typeof cause === 'string' ? cause : '');
+    assert.equal(wire.owner_confirmable === true, allowed);
+    assert.equal(isOwnerConfirmablePreview({ ...preview, unverified_cause: cause }), allowed);
     assert.equal(isOwnerConfirmablePreview(parseTaskPermissionPreview(wire)), allowed);
     assert.deepEqual(unverifiedPlanCopy(p), { why, next });
     assert.deepEqual(computePlanStartReadiness({ permissions: [p] }, 1, { 0: 'v1' }).confirmedIndices, allowed ? [0] : []);
@@ -51,6 +54,9 @@ test('plan permission snapshots preserve the cause; stale owner confirmation can
     assert.equal(isOwnerConfirmablePreview({ ...p, owner_confirmable: false }), false);
     assert.equal(isOwnerConfirmablePreview({ ...p, requested: 'plan' }), false);
   }
+  const legacy = previewToWireObject(parseTaskPermissionPreview(preview));
+  assert.ok(!Object.hasOwn(legacy, 'unverified_cause'));
+  assert.ok(isOwnerConfirmablePreview(parseTaskPermissionPreview(legacy)));
   assert.equal(unverifiedPlanCopy({ ...preview, launcher: 'wrapper', unverified_cause: 'agent_unknown' }).why, 'perm_agent_unknown_named');
   assert.match(read('ets/models/AssistantPlanController.ets'), /isOwnerConfirmablePreview\(preview\)/);
   const card = component('AssistantPlanCard');
@@ -236,6 +242,27 @@ test('HTTP backfill consumes placeholders in sequence without erasing the last s
   hub.dropSocket();
   await hub.readLive();
   assert.equal(hub.liveNext, 4);
+});
+
+test('a failed room refresh backs off and an omitted decision on retry clears stale speech permission', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let polls = 0;
+  const { hub, change, emit } = await recording(t, async () => {
+    if (++polls === 1) throw Error('offline');
+    return { lines: [] };
+  });
+  change(); await flush();
+  assert.equal(hub.canSpeak, true);
+  t.mock.timers.tick(1499); await flush();
+  assert.equal(polls, 1);
+  t.mock.timers.tick(1); await flush();
+  assert.equal(polls, 2);
+  assert.equal(hub.canSpeak, false);
+  emit({ type: 'room', can_speak: true });
+  await hub.readLive();
+  assert.equal(hub.canSpeak, true, 'ordinary gap reads do not clear a socket decision');
+  t.mock.timers.tick(6000);
+  assert.equal(polls, 3);
 });
 
 test('room notifications refresh this recording only, coalesce during a gap read and do not overwrite a newer socket decision', async t => {

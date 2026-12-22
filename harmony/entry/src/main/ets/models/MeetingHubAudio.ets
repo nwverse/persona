@@ -126,7 +126,8 @@ export class MeetingHubAudio {
   private delay:number=500;
   private gaps:AudioRange[]=[];
   private reading:boolean=false;
-  private roomReadPending:boolean=false;
+  private roomRefreshedRevision:number=0;
+  private roomRetry:number=-1;
   private pollDue:number=0;
   private nextAuth:number=0;
   private restoreOnly:boolean=false;
@@ -149,7 +150,8 @@ export class MeetingHubAudio {
   }
   private dropSocket():void {
     const change=this.feed.detachFeed(this.socketEpoch);
-    this.socketEpoch++;this.reading=false;this.roomReadPending=false;this.pollDue=0;
+    this.socketEpoch++;this.reading=false;this.pollDue=0;
+    this.finishRoomRefresh();
     const socket=this.socket;this.socket=undefined;this.ready=false;this.networkKey='';
     this.publishFeed();
     if(socket)socket.close();
@@ -281,8 +283,11 @@ export class MeetingHubAudio {
     if(!this.socket || this.socketEpoch!==this.feed.activeFeedId)return;
     // A room change invalidates the permission part of any older gap read, not its lines.
     this.roomRevision++;
-    this.roomReadPending=true;
     void this.readLive();
+  }
+  private finishRoomRefresh():void {
+    this.roomRefreshedRevision=this.roomRevision;
+    clearTimeout(this.roomRetry);this.roomRetry=-1;
   }
   private updateSpeakState(s:number,data:Fields,roomRefresh:boolean=false):void {
     if(!s || s!==this.feed.activeFeedId)return;
@@ -293,6 +298,7 @@ export class MeetingHubAudio {
     if(!roomRefresh && !Wire.has(permission,'can_speak') && !Wire.has(refusal,'speak_unavailable'))return;
     // Even an unchanged socket decision supersedes a poll that started before it.
     this.roomRevision++;
+    this.finishRoomRefresh();
     if(this.feed.setSpeakState(s,Wire.bool(permission,'can_speak'),Wire.text(refusal,'speak_unavailable'))){
       this.publishFeed();
     }
@@ -346,8 +352,8 @@ export class MeetingHubAudio {
   }
   private async readLive():Promise<void> {
     const io=this.io,n=this.epoch;if(!io||this.reading||!this.owned(io,n))return;
-    const s=this.socketEpoch,roomRevision=this.roomRevision,captionRevision=this.captionRevision,roomRefresh=this.roomReadPending;
-    this.roomReadPending=false;
+    const s=this.socketEpoch,roomRevision=this.roomRevision,captionRevision=this.captionRevision;
+    const roomRefresh=roomRevision!==this.roomRefreshedRevision;
     this.reading=true;this.pollDue=Date.now()+1200;
     try{
       const info=await io.live(this.liveNext);
@@ -376,10 +382,19 @@ export class MeetingHubAudio {
         const gaps=gapRanges(block).filter((gap:AudioRange)=>gap.first<this.total);
         if(gaps.length)await this.repair(io,n,gaps[0]);
       }else if(this.restoreOnly && Wire.text(block,'mode')==='device'){this.fail('device');}
-    }catch(_){}finally{
+    }catch(_){
+      // A failed poll cannot consume a room invalidation. Retry on the same feed, not in a tight loop.
+      if(this.route(io,n,s) && this.roomRefreshedRevision!==this.roomRevision && this.roomRetry===-1){
+        this.roomRetry=setTimeout(():void=>{
+          this.roomRetry=-1;
+          if(this.route(io,n,s) && this.roomRefreshedRevision!==this.roomRevision)void this.readLive();
+        },1500);
+      }
+    }finally{
       if(this.epoch===n && this.socketEpoch===s){
         this.reading=false;
-        if(this.roomReadPending && this.route(io,n,s))void this.readLive();
+        if(roomRevision!==this.roomRevision && this.roomRefreshedRevision!==this.roomRevision &&
+          this.roomRetry===-1 && this.route(io,n,s))void this.readLive();
       }
     }
   }

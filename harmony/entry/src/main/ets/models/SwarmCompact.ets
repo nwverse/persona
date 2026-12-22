@@ -9,7 +9,8 @@ function selection(owner: ClientModel): SwarmSelectionInput | null {
   if (!owner.connected || !owner.owns(owner.connectionGeneration(), owner.scope()) ||
     (row.group && row.group !== owner.profile.id) || (row.manager && row.manager !== owner.profile.manager)) return null;
   const live = row.kind === 'conversation' ? owner.revisionConversationRow(row) || row : owner.revisionSessionRow(row);
-  return { kind: row.kind, id: row.id, session: row.session, machine: row.machine, data: live.readData() };
+  if ((live.group && live.group !== owner.profile.id) || (live.manager && live.manager !== owner.profile.manager)) return null;
+  return { kind: live.kind, id: live.id, session: live.session, machine: live.machine, data: live.readData() };
 }
 
 export function compactSwarmDigest(owner: ClientModel | undefined): string {
@@ -30,12 +31,13 @@ export class SwarmCompact {
   private timer: number = -1;
   private serial: number = 0;
 
-  private key(owner: ClientModel): string {
-    return JSON.stringify([owner.connectionGeneration(), owner.target(), owner.selected.session, owner.demo]);
+  private key(owner: ClientModel, target: SwarmBoardTarget | null): string {
+    return target ? JSON.stringify([owner.connectionGeneration(), owner.target(), owner.selected.session, owner.demo,
+      target.mid, target.sid, target.assistant]) : '';
   }
 
   private current(owner: ClientModel): boolean {
-    return owner === this.owner && this.identity === this.key(owner) && owner.connected &&
+    return owner === this.owner && this.identity === this.key(owner, resolveFoldSwarmTarget(selection(owner))) && owner.connected &&
       owner.owns(owner.connectionGeneration(), owner.scope());
   }
 
@@ -54,7 +56,7 @@ export class SwarmCompact {
     if (!this.current(owner)) {
       this.dispose();
       this.owner = owner;
-      this.identity = this.key(owner);
+      this.identity = this.key(owner, target);
       this.target = target;
     } else if (this.model.unavailable || this.model.forbidden || this.model.refreshing || this.model.errorCode) {
       return;

@@ -1,5 +1,5 @@
 import type { ModelPickPlan, ModelQueueState } from '../core/QueuedModelChange';
-import { isAntigravity, queuedModelPlan, queueRunningModel, waitingEffort, waitingModel } from '../core/QueuedModelChange';
+import { isAntigravity, ModelPickReview, queuedModelPlan, queueRunningModel, readPendingSwitch, waitingEffort, waitingModel } from '../core/QueuedModelChange';
 import { catalogModelName, modelDisplayName, explicitEffort } from '../core/ModelDisplay';
 import { util } from '@kit.ArkTS';
 import type { MutationRecord } from './MutationStore';
@@ -55,20 +55,6 @@ function normalizeEngineKind(raw: string, descriptor?: DriverDescriptorWire): st
 
 function engineTitleForDisplay(raw: string, descriptor?: DriverDescriptorWire): string {
   return resolveDriverDisplayTitle({ agent: raw, driver: descriptor }, 'launcher');
-}
-
-function readPendingSwitch(data: Fields): PendingSwitchInfo | undefined {
-  if (!Wire.has(data, 'pending_switch')) return undefined;
-  const raw = Wire.object(data, 'pending_switch');
-  const target = Wire.text(raw, 'launcher').trim();
-  if (!target) return undefined;
-  return {
-    launcher: target,
-    model: Wire.text(raw, 'model').trim(),
-    effort: Wire.text(raw, 'effort').trim(),
-    agent: Wire.text(raw, 'agent').trim(),
-    at: Wire.text(raw, 'at').trim()
-  };
 }
 
 export function composerModelName(id: string): string {
@@ -197,6 +183,7 @@ export class SessionComposerModes {
   @Trace error: string = '';
   @Trace pending: string = '';
   @Trace stagedSwitch: PendingSwitchInfo | undefined = undefined;
+  private stagedSource: Fields | undefined;
   /** What this device asked of the ultracode switch while its request is out. */
   @Trace ultracodeAsk: UltracodeAsk | undefined = undefined;
   private sequence: number = 0;
@@ -224,6 +211,7 @@ export class SessionComposerModes {
     this.saving = false;
     this.error = '';
     this.pending = '';
+    this.stagedSource = undefined;
     this.stagedSwitch = undefined;
     this.locked = false;
   }
@@ -278,8 +266,20 @@ export class SessionComposerModes {
     return ultracodeSwitch(d, this.saving || Wire.bool(d, 'ultracode_pending') ? this.ultracodeAsk : undefined);
   }
 
+  // readData() is stable only for one roster row and raw revision. A mode reply (including a clear)
+  // may stand in for that revision, never for a newer push or a different owner.
+  private reconcileSwitch(client: ClientModel, seq: number, source?: Fields, reply?: Fields): void {
+    const snapshot = this.current(client)?.readData();
+    if (!snapshot || this.sequence !== seq) return;
+    if (!reply && this.stagedSource === snapshot) return;
+    this.stagedSource = snapshot;
+    this.stagedSwitch = readPendingSwitch(reply && snapshot === source ? reply : snapshot);
+  }
+
   pendingSwitch(client: ClientModel): PendingSwitchInfo | undefined {
-    return this.stagedSwitch || readPendingSwitch(this.data(client));
+    const snapshot = liveRow(client)?.readData();
+    if (!snapshot) return undefined;
+    return this.stagedSource === snapshot && this.current(client) ? this.stagedSwitch : readPendingSwitch(snapshot);
   }
 
   /** The menu has one cancel action: a pending model and a pending launcher are mutually exclusive. */
@@ -453,12 +453,15 @@ export class SessionComposerModes {
     const row = liveRow(client);
     if (!row) { this.clear(); return; }
     const key = this.identity(client, row);
-    if (!retry && this.key === key && this.owner === client) return;
-    if (this.saving && this.key === key) return;
+    if (this.current(client)) {
+      this.reconcileSwitch(client, this.sequence);
+      if (!retry || this.saving) return;
+    }
     this.clear();
     this.owner = client;
     this.key = key;
     this.repo = client.repo();
+    this.reconcileSwitch(client, this.sequence);
     const needModels = models && modelCapable(row.data()) && !!launcher(row);
     const needLaunchers = this.canSwitchLauncher(client);
     if (!needModels && !needLaunchers) return;
@@ -519,23 +522,20 @@ export class SessionComposerModes {
 
     this.saving = true;
     this.error = '';
-    const admit = (): boolean => this.sequence === seq && !!this.current(client);
+    let source = row.readData();
+    const review = new ModelPickReview(source, this.pendingSwitch(client));
+    const admit = (): boolean => {
+      const latest = this.current(client);
+      if (!latest || this.sequence !== seq || !this.canSwitchLauncher(client)) return false;
+      source = latest.readData();
+      return review.admits(source, this.pendingSwitch(client));
+    };
     try {
       const res = await repo.call(path, 'POST', body, op, admit);
       if (!this.current(client) || this.sequence !== seq) return false;
-      const serverPending = readPendingSwitch(res);
-      if (isCancel && !serverPending) {
-        this.stagedSwitch = undefined;
-      } else {
-        this.stagedSwitch = serverPending || {
-          launcher: targetName,
-          model: model.trim(),
-          effort: effort.trim(),
-          agent: targetLauncher.agent,
-          at: new Date().toISOString()
-        };
-      }
+      this.reconcileSwitch(client, seq, source, res);
       await client.refresh();
+      this.reconcileSwitch(client, seq);
       return !!this.current(client) && this.sequence === seq;
     } catch (e) {
       if (this.current(client) && this.sequence === seq) {
@@ -603,26 +603,28 @@ export class SessionComposerModes {
     if (field === 'ultracode') this.ultracodeAsk = { on: value === 'on' };
     // Recheck the exact intent after journaling: a live push can turn a queue into a cancel, or
     // a normal pick into an unsafe immediate switch. Never apply a previous sheet's intent.
-    const admitted = (request: string): boolean => {
-      if (this.sequence !== seq || !showing() || !this.allowed(client, field, value, request)) return false;
-      const next = this.pickPlan(client, field, value);
-      return JSON.stringify(next?.body) === JSON.stringify(plan?.body) && (!next?.clearLauncher || next.clearLauncher === plan?.clearLauncher);
+    let source = row.readData();
+    const review = new ModelPickReview(source, this.pendingSwitch(client), plan);
+    const admitted = (request: string, cleared: boolean): boolean => {
+      const latest = this.current(client);
+      if (!latest || this.sequence !== seq || !showing() || !this.allowed(client, field, value, request)) return false;
+      source = latest.readData();
+      return review.admits(source, this.pendingSwitch(client), this.pickPlan(client, field, value), cleared);
     };
     try {
       if (plan?.clearLauncher) {
         const clear = util.generateRandomUUID();
         const reset = Wire.payload(['launcher', 'from'], [plan.clearLauncher, plan.clearLauncher]);
-        const response = await repo.call(path, 'POST', reset, clear, (): boolean => admitted(clear));
-        if (!admitted('')) return false;
-        if (readPendingSwitch(response)) throw new Error('switch_stale');
-        this.stagedSwitch = undefined;
+        const response = await repo.call(path, 'POST', reset, clear, (): boolean => admitted(clear, false));
+        this.reconcileSwitch(client, seq, source, response);
+        if (!review.acknowledgesClear(response) || !admitted('', true)) return false;
       }
-      const result = await repo.call(path, 'POST', body, op, (): boolean => admitted(op));
+      const result = await repo.call(path, 'POST', body, op, (): boolean => admitted(op, !!plan?.clearLauncher));
       if (!this.current(client) || this.sequence !== seq) return false;
       if (!plan && field !== 'service_tier') this.pending = Wire.text(result, 'pending_effort');
-      const ps = readPendingSwitch(result);
-      if (ps) this.stagedSwitch = ps;
+      this.reconcileSwitch(client, seq, source, result);
       await client.refresh();
+      this.reconcileSwitch(client, seq);
       // A live Agent takes separate mode requests. Only restore a level if a confirmed
       // switch actually reset it to this model's default. Never overwrite a newer choice.
       if (target && keep && this.sequence === seq && this.current(client) && showing()) {
@@ -631,12 +633,14 @@ export class SessionComposerModes {
           this.chosenModel(client) === value && !this.pendingEffort(client) &&
           this.currentEffort(client) === fallback && this.allowed(client, 'effort', keep, own);
         if (restore('')) {
-          const request = util.generateRandomUUID();
+          const request = util.generateRandomUUID(), snapshot = this.current(client)?.readData();
           const response = await repo.call(path, 'POST', Wire.payload(['effort','queue_effort'], [keep,true]),
-            request, (): boolean => restore(request));
+            request, (): boolean => restore(request) && this.current(client)?.readData() === snapshot);
           if (this.sequence !== seq || !this.current(client)) return false;
           this.pending = Wire.text(response, 'pending_effort');
+          this.reconcileSwitch(client, seq, snapshot, response);
           await client.refresh();
+          this.reconcileSwitch(client, seq);
         }
       }
       return !!this.current(client) && this.sequence === seq;

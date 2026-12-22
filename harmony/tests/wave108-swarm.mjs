@@ -129,6 +129,30 @@ test('compact Swarm discovers a team mid-reply, expands to a full board, follows
   assert.ok(client.requests.every(request => request.method === 'GET'));
 });
 
+test('a live board target change retires old counts, in-flight reads and polling without replacing selection', async t => {
+  const state = setup(t), client = owner('conversation'), selected = client.selected;
+  let live = selected;
+  client.revisionConversationRow = () => live;
+  const initial = compactSwarmDigest(client);
+  state.bind(client);
+  client.requests[0].resolve(board()); await settle();
+  state.expand(client);
+  live = ResourceRow.from({ id: 'root', machine_id: 'laptop', session_id: 'other' }, 'conversation');
+  assert.equal(client.selected, selected);
+  assert.notEqual(compactSwarmDigest(client), initial);
+  assert.equal(state.counts(client), undefined);
+  state.bind(client);
+  assert.equal(state.expanded, false);
+  assert.equal(client.requests[1].current(), false);
+  const newPath = '/api/v1/assistant/conversations/other/swarm?summary=1&machine_id=laptop';
+  assert.equal(client.requests[2].path, newPath);
+  client.requests[2].resolve(board({ members: [worker] })); await settle();
+  client.requests[1].resolve(board()); await settle();
+  assert.equal(state.counts(client).memberCount, 1);
+  t.mock.timers.tick(10000);
+  assert.equal(client.requests[3].path, newPath);
+});
+
 test('compact Swarm retires late reads and sheet state on equal-key owner replacement, scope loss and unmount', async t => {
   const state = setup(t);
   const a = owner(), b = owner();

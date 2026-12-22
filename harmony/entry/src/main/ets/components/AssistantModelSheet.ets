@@ -362,14 +362,16 @@ export struct AssistantModelSheet {
             }
 
             if (this.hasQueuedPick()) {
-              ComposeListItemV2({
-                contentItemV2: new ContentItemV2({ primaryText: this.queueNote(), secondaryText: tr('model_queue_keep_current') }),
-                operateItemV2: new OperateItemV2({ icon: new OperateIconV2({
-                  symbolStyle: new SymbolGlyphModifier($r('sys.symbol.xmark')),
-                  accessibilityText: tr('model_queue_keep_current'),
-                  action: (): void => this.queueChange('cancel_queued_model', 'keep')
-                }) })
-              }).enabled(this.canReadCatalog()).id('assistant.model.keep_current')
+              Row() {
+                ComposeListItemV2({
+                  contentItemV2: new ContentItemV2({ primaryText: this.queueNote(), secondaryText: tr('model_queue_keep_current') }),
+                  operateItemV2: new OperateItemV2({ icon: new OperateIconV2({
+                    symbolStyle: new SymbolGlyphModifier($r('sys.symbol.xmark')),
+                    accessibilityText: tr('model_queue_keep_current'),
+                    action: (): void => this.queueChange('cancel_queued_model', 'keep')
+                  }) })
+                })
+              }.enabled(this.canReadCatalog()).id('assistant.model.keep_current')
             } else if (this.model.modelQueue(this.conversationRow).pending) {
               Text(this.queueNote()).fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
@@ -377,15 +379,17 @@ export struct AssistantModelSheet {
             }
 
             if (this.controller.canPinCurrentPick(this.model, this.conversationRow) && this.pinVisible()) {
-              ComposeListItemV2({
-                contentItemV2: new ContentItemV2({ primaryText: tr('wave61_pick_pin_label'), secondaryText: tr('wave61_pick_pin_hint') }),
-                operateItemV2: new OperateItemV2({ toggle: new OperateCheckV2({
-                  isCheck: this.controller.pickPinned, accessibilityText: tr('wave61_pick_pin_label'),
-                  onChange: (next: boolean): void => {
-                    void this.controller.setPickPinned(this.model, this.conversationRow, next, (): boolean => this.pinVisible());
-                  }
-                }) })
-              }).enabled(this.canReadCatalog()).id('core/composer.pin-conversation-model')
+              Row() {
+                ComposeListItemV2({
+                  contentItemV2: new ContentItemV2({ primaryText: tr('wave61_pick_pin_label'), secondaryText: tr('wave61_pick_pin_hint') }),
+                  operateItemV2: new OperateItemV2({ toggle: new OperateCheckV2({
+                    isCheck: this.controller.pickPinned, accessibilityText: tr('wave61_pick_pin_label'),
+                    onChange: (next: boolean): void => {
+                      void this.controller.setPickPinned(this.model, this.conversationRow, next, (): boolean => this.pinVisible());
+                    }
+                  }) })
+                })
+              }.enabled(this.canReadCatalog()).id('core/composer.pin-conversation-model')
             }
 
             if (this.controller.missingSavedLauncher) {

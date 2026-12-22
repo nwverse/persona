@@ -3687,7 +3687,7 @@ export class ClientModel {
     if (!machine) return created && current === row;
     return Wire.bool(machine.data(),'online') && (ended || current.state.toLowerCase()!=='offline');
   }
-  async receiveForward(target:ResourceRow,refs:Record<string,Object>[],images:DraftForwardImage[],transfer:string,admit:()=>boolean,allowSelected:boolean=false,destination:ForwardDestination='directory',recoveryNote:string=''):Promise<(() => Promise<boolean>) | undefined> {
+  async receiveForward(target:ResourceRow,refs:Record<string,Object>[],images:DraftForwardImage[],transfer:string,admit:()=>boolean,allowSelected:boolean=false,destination:ForwardDestination='directory'):Promise<(() => Promise<boolean>) | undefined> {
     const generation=this.connectionGeneration(),scope=this.scope();
     const key=JSON.stringify([scopeKey({groupId:this.profile.id,managerId:target.manager || this.profile.manager}),target.kind,target.machine,target.id]);
     const current=():boolean=>admit() && this.owns(generation,scope) && this.canForwardTo(target,true,allowSelected,destination);
@@ -3710,36 +3710,83 @@ export class ClientModel {
       if(!current() || v.target()!==key || v.retired)continue;
       v.draft=merged.text;v.sourceContext=merged.context;v.draftRevision=merged.revision;
     }
-    if (recoveryNote) {
-      // Commit the note against the exact draft we merged, never a newer edit.
-      const storageKey = 'draft:' + key, epoch = this.local.revision(storageKey);
-      const expected = new Map<string, string>(), values = new Map<string, string>();
-      expected.set(storageKey, JSON.stringify(merged));
-      merged.text = merged.text ? merged.text + '\n\n' + recoveryNote : recoveryNote;
-      values.set(storageKey, JSON.stringify(merged));
-      await this.local.updateRecords(storageKey, epoch, values, [], current, expected);
-      for (const v of active) {
-        if (v.target() === key && !v.retired && v.draftRevision === merged.revision) v.draft = merged.text;
-      }
-    }
-    if (!current()) throw new Error('request_updated');
     const receipt = new ForwardTransferCleanup(this.local, key, transfer, merged.context);
     return async (): Promise<boolean> => {
       if (!receipt.valid()) return false;
-      // Suppress every live copy synchronously, before even the receipt write can fail.
-      const live: ClientModel[] = [root, ...Array.from(root.views.values())];
-      for (const v of live) {
-        if (v.target() !== key || v.retired) continue;
-        const currentRefs = v.draftContexts(v.sourceContext);
-        const remaining = currentRefs.filter((ref: Record<string, Object>): boolean =>
-          Wire.text(ref, 'local_transfer') !== transfer);
-        if (remaining.length === currentRefs.length) continue;
-        v.sourceContext = remaining.length ? JSON.stringify(Wire.payload(['contexts'], [remaining])) : '';
-        if (v.draftRevision === transfer) v.draftRevision = v.draft || v.sourceContext ? transfer + ':settled' : '';
-      }
+      this.suppressForward(key, transfer);
       await receipt.acknowledge();
       return true;
     };
+  }
+  private suppressForward(key: string, transfer: string): void {
+    const root = this.directoryParent || this;
+    // Suppress every live copy synchronously, before even the receipt write can fail.
+    const live: ClientModel[] = [root, ...Array.from(root.views.values())];
+    for (const v of live) {
+      if (v.target() !== key || v.retired) continue;
+      const currentRefs = v.draftContexts(v.sourceContext);
+      const remaining = currentRefs.filter((ref: Record<string, Object>): boolean =>
+        Wire.text(ref, 'local_transfer') !== transfer);
+      if (remaining.length === currentRefs.length) continue;
+      v.sourceContext = remaining.length ? JSON.stringify(Wire.payload(['contexts'], [remaining])) : '';
+      if (v.draftRevision === transfer) v.draftRevision = v.draft || v.sourceContext ? transfer + ':settled' : '';
+    }
+  }
+
+  async quarantineForward(row: ResourceRow, refs: Record<string, Object>[], images: DraftForwardImage[], transfer: string,
+    note: string, current: () => boolean): Promise<ForwardTransferCleanup> {
+    if (!current() || !this.canForwardTo(row, true, true, 'recovery')) throw new Error('request_updated');
+    const target = this.target(row), receipt = new ForwardTransferCleanup(this.local, target, transfer, '');
+    this.suppressForward(target, transfer);
+    await receipt.stage(refs, images, note, current);
+    return receipt;
+  }
+
+  async recoverForward(row: ResourceRow, receipt: ForwardTransferCleanup, current: () => boolean): Promise<void> {
+    const key = this.target(row), root = this.directoryParent || this;
+    const allowed = (): boolean => current() && receipt.valid() && this.canForwardTo(row, true, true, 'recovery');
+    const active = [root, ...Array.from(root.views.values())].filter((v: ClientModel): boolean =>
+      v.target() === key && !v.retired && !v.draftLoading);
+    const revisions = new Map<ClientModel, string>();
+    for (const view of active) {
+      if (view.draftTimer !== -1) { view.cancelDraftTimer(); await view.persistDraft(); }
+      revisions.set(view, view.draftRevision);
+    }
+    const unchanged = (): boolean => active.every((view: ClientModel): boolean =>
+      view.target() === key && !view.retired && view.draftRevision === revisions.get(view));
+    const saved = await receipt.reject((): boolean => allowed() && unchanged());
+    receipt.release();
+    for (const view of active) {
+      if (!allowed() || view.target() !== key || view.retired || view.draftRevision !== revisions.get(view)) continue;
+      view.draft = saved.text; view.sourceContext = saved.context; view.draftRevision = saved.revision;
+    }
+  }
+
+  async reconcileForwards(checked: Set<string> = new Set<string>()): Promise<void> {
+    const generation = this.connectionGeneration(), scope = this.scope(), repo = this.repo();
+    const current = (): boolean => this.owns(generation, scope) && this.repository === repo;
+    await ForwardTransferCleanup.resume(this.local, scope, async (receipt: ForwardTransferCleanup, target: string, id: string): Promise<void> => {
+      if (!current()) return;
+      const parts = JSON.parse(target) as string[];
+      if (parts[0] !== scope || parts[1] !== 'session') return;
+      const row = new ResourceRow(parts[3], '', parts[1]);
+      row.machine = parts[2]; row.group = this.profile.id; row.manager = this.profile.manager;
+      const journal = repo.mutations, record = journal?.record(id);
+      let state = record?.state;
+      if (state !== 'done' && state !== 'failed' && !checked.has(id) && this.features.includes('client_ops')) {
+        try { state = Wire.text(await repo.call('/api/v1/ops/' + segment(id)), 'state'); }
+        catch (_) { return; } // A missing receipt does not prove failure.
+        if (journal && record && (state === 'done' || state === 'failed')) {
+          await journal.finish(record, state, (): boolean => current() && receipt.valid() && journal.blocked().includes(record));
+          if (!current() || journal.record(id) !== record) return;
+          this.unresolvedWrites = journal.blocked();
+          state = record.state;
+        }
+      }
+      if (!receipt.valid() || !current()) return;
+      if (state === 'done') await receipt.acknowledge();
+      else if (state === 'failed' && this.canForwardTo(row, true, true, 'recovery')) await this.recoverForward(row, receipt, current);
+    });
   }
   async removeForward(item:string,url:string):Promise<void> {
     const before=this.sourceContext,key=this.target(),old=this.draftRevision;
@@ -4641,6 +4688,8 @@ export class ClientModel {
         }
       }
       if (current()) {
+        await this.reconcileForwards();
+        if (!current()) return;
         this.unresolvedWrites = repo.mutations?.blocked() || [];
         await this.restoreOutbox(generation, scope);
         await this.loadOfflineQueueForCurrentChat(generation, scope, this.target());
@@ -4676,6 +4725,7 @@ export class ClientModel {
         /* A missing receipt never proves that a write did not execute. */
       }
     }
+    if (current()) await this.reconcileForwards(new Set<string>(records.map((record: MutationRecord): string => record.id)));
     if (current()) { this.unresolvedWrites = repo.mutations?.blocked() || [];
       await this.restoreOutbox(generation, scope);
       await this.loadOfflineQueueForCurrentChat(generation, scope, this.target()); }
@@ -4689,6 +4739,7 @@ export class ClientModel {
         const state = Wire.text(result, 'state'), record = repo.mutations?.blocked().find((item: MutationRecord): boolean => item.id === id);
         if (state !== 'unknown') {
           if (record && ['done', 'failed', 'pending'].includes(state)) await repo.mutations?.finish(record, state);
+          if (current() && (state === 'done' || state === 'failed')) await this.reconcileForwards();
           if (!current()) return;
           const entry = (await new ChatDraftStore(this.local).list(scope)).find((item: ChatOutboxEntry): boolean => item.id === id);
           if (entry && state === 'done') await this.completeLocalDelivery(entry, scope, repo, generation);

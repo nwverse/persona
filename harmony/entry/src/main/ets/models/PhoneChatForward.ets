@@ -362,9 +362,8 @@ export class PhoneChatForward {
     const release = (): void => { if (this.newDraft === ready) this.clearNew(); };
     if (!ready.images.length) { release(); return; } // Text-only forwards were submitted inline.
     if (!ownsConnection()) throw new Error('request_updated');
-    let acknowledge: (() => Promise<boolean>) | undefined = undefined;
     if (visible()) {
-      acknowledge = await owner.receiveForward(row, ready.refs, ready.images, ready.transfer, valid, true, 'created');
+      await owner.receiveForward(row, ready.refs, ready.images, ready.transfer, valid, true, 'created');
       if (visible()) await owner.select(row, true, visible);
     }
     if (visible() && owner.selected.id === row.id && owner.selected.machine === row.machine) {
@@ -374,20 +373,27 @@ export class PhoneChatForward {
       release();
       return;
     }
+    const receipt = await owner.quarantineForward(row, ready.refs, ready.images, ready.transfer, note, ownsConnection);
+    release();
     try {
-      await this.deliverDetached(owner, row, ready, note, valid);
+      await this.deliverDetached(owner, row, ready, note, (): boolean => valid() && receipt.valid());
     } catch (error) {
       const failure = Wire.record(error as Object);
-      // Never create a second, retryable copy for an uncertain write.
-      if (ownsConnection() && owner.canForwardTo(row, true, true, 'recovery') &&
-        !Wire.bool(failure, 'resultPending') && !Wire.bool(failure, 'resultUnknown')) {
-        await owner.receiveForward(row, ready.refs, ready.images, ready.transfer, ownsConnection, true, 'recovery', note);
-        release();
+      // pending_action is the journal's local admission veto, not a receipt for this transfer.
+      if (Wire.text(failure, 'code') !== 'pending_action' &&
+        (Wire.bool(failure, 'resultPending') || Wire.bool(failure, 'resultUnknown'))) {
+        receipt.release(); // The durable record owns recovery, never the form or a second send.
+        if (ownsConnection()) void owner.reconcileForwards().catch((): void => {});
+      } else {
+        try {
+          if (ownsConnection() && owner.canForwardTo(row, true, true, 'recovery')) {
+            await owner.recoverForward(row, receipt, ownsConnection);
+          }
+        } finally { receipt.release(); }
       }
       throw error as Error;
     }
-    release();
-    await acknowledge?.();
+    await receipt.acknowledge();
   }
   clearNew():void {this.newDraft=undefined;}
 }

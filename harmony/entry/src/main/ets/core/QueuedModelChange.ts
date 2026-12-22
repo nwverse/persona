@@ -1,5 +1,8 @@
 import { extractDriverDescriptor, resolveDriver } from './DriverDescriptor.ts';
 import { catalogModelName, explicitEffort } from './ModelDisplay.ts';
+import type { PendingSwitchInfo } from './EngineSwitch.ts';
+import { parsePendingSwitch } from './EngineSwitch.ts';
+export { parsePendingSwitch as readPendingSwitch };
 
 type Fields = Record<string, Object>;
 
@@ -26,9 +29,42 @@ function text(row: Fields, key: string): string {
   return typeof value === 'string' ? (value as string).trim() : '';
 }
 
-// An explicit empty startup choice means “launcher default”, not the running variant ID.
+// Only older snapshots without a requested choice fall back to the runtime ID. Empty means Default.
 export function queueRunningModel(data: Fields, fallback: string = 'default'): string {
-  return text(data, 'requested_model') || text(data, 'model') || fallback;
+  if (typeof data['requested_model'] === 'string') return text(data, 'requested_model') || 'default';
+  return text(data, 'model') || fallback;
+}
+
+function pendingIdentity(data: Fields): string {
+  const raw = data['pending_model'];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return '';
+  const pick = raw as Fields;
+  return JSON.stringify([text(pick, 'model'), text(pick, 'effort'), text(pick, 'error'), text(pick, 'at')]);
+}
+
+// A cancel body does not identify the pick it replaces. Bind both writes to the choices reviewed at tap time,
+// including their timestamps: even a second request for the same model or launcher is a different intent.
+export class ModelPickReview {
+  private readonly model: string;
+  private readonly pending: string;
+  private readonly plan: ModelPickPlan | undefined;
+
+  constructor(data: Fields, pending?: PendingSwitchInfo, plan?: ModelPickPlan) {
+    this.model = pendingIdentity(data);
+    this.pending = pending ? JSON.stringify(pending) : '';
+    this.plan = plan;
+  }
+
+  acknowledgesClear(reply: Fields): boolean {
+    return !parsePendingSwitch(reply) && (!reply['pending_model'] || pendingIdentity(reply) === this.model);
+  }
+
+  admits(data: Fields, pending?: PendingSwitchInfo, next?: ModelPickPlan, cleared: boolean = false): boolean {
+    if (this.model !== pendingIdentity(data) || JSON.stringify(next?.body) !== JSON.stringify(this.plan?.body)) return false;
+    // Only after the clear succeeds can the roster either lag on the reviewed switch or show no switch.
+    if (cleared && this.plan?.clearLauncher && !pending) return !next?.clearLauncher;
+    return (pending ? JSON.stringify(pending) : '') === this.pending && next?.clearLauncher === this.plan?.clearLauncher;
+  }
 }
 
 export function isAntigravity(data: Fields): boolean {
@@ -73,7 +109,7 @@ export function waitingEffort(state: ModelQueueState, data: Fields, running: str
   if (!pick || pick.error) return '';
   if (pick.effort) return pick.effort !== text(data, 'effort') ? pick.effort : '';
   if (!isAntigravity(data)) return '';
-  const next = effortVariant(pick.model), current = effortVariant(running);
+  const next = effortVariant(pick.model), current = effortVariant(text(data, 'model') || running);
   return next && current && next.base === current.base && next.level !== current.level ? next.level : '';
 }
 
@@ -95,14 +131,15 @@ export function queuedModelPlan(state: ModelQueueState, data: Fields, catalog: F
   if (!state.enabled || !state.busy) return undefined;
   const agy = isAntigravity(data);
   let id = value;
+  const current = field === 'effort' && agy ? text(data, 'model') || running : running;
   if (field === 'effort' && agy) {
-    // An effort alone would modify the reply in progress. Never fall back to that write.
-    id = resolveAgyEffortVariant(running, value);
+    // Effort edits target the concrete runtime variant even when the selected model is Default.
+    id = resolveAgyEffortVariant(current, value);
     if (!id) return keep;
   } else if (field !== 'model' && field !== 'custom_model') return undefined;
   if (!id) return keep;
   const target = catalogID(id, catalog);
-  if (target === catalogID(running, catalog)) return state.pending ? cancel : keep;
+  if (target === catalogID(current, catalog)) return state.pending ? cancel : keep;
   const choice = catalog.find((entry: Fields): boolean => text(entry, 'id').toLowerCase() === target);
   const levels = choice ? choice['efforts'] : undefined;
   const before = explicitEffort(text(data, 'effort'));

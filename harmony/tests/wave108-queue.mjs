@@ -23,14 +23,14 @@ const hooks = registerHooks({
     return { format: 'module', source: stripTypeScriptTypes(ts), shortCircuit: true };
   }
 });
-const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
+const { ResourceRow, SessionLauncher } = await import('../entry/src/main/ets/models/Wire.ets');
 const { SessionComposerModes } = await import('../entry/src/main/ets/models/SessionComposerModes.ets');
 const { AssistantModelSwitchController } = await import('../entry/src/main/ets/models/AssistantModelSwitch.ets');
 const { ManagementModel } = await import('../entry/src/main/ets/models/ManagementModel.ets');
 hooks.deregister();
 
 const caps = { send: true, model: true, model_queue: true, modes: true };
-const catalog = [{ id: 'opus', resolved: 'claude-opus-5-5', name: 'Opus' },
+const catalog = [{ id: 'default', resolved: 'claude-opus-5-5' }, { id: 'opus', resolved: 'claude-opus-5-5', name: 'Opus' },
   { id: 'sonnet', name: 'Sonnet', efforts: ['high', 'low'] }, { id: 'haiku' },
   { id: 'gemini-test-high[1m]', efforts: ['high', 'low'] }, { id: 'gemini-test-low[1m]', efforts: ['high', 'low'] }];
 function harness(overrides = {}, kind = 'session') {
@@ -145,18 +145,43 @@ test('queued model: Antigravity effort is a concrete variant, with no separate e
   for (const effort of ['auto', '', 'minimal']) assert.equal(resolveAgyEffortVariant('gemini-test-high', effort), '');
 });
 
-test('an empty requested model preserves the running identity for cancellation and variant selection', async () => {
-  const h = harness({ requested_model: '', pending_model: { model: 'sonnet' } });
-  await h.modes.load(h.client);
-  assert.equal(await h.pick('opus'), true);
-  const page = new ManagementModel();
-  await page.load('session_model', h.client);
-  assert.equal(await page.saveMode(h.client, 'model', 'opus'), true);
-  assert.deepEqual(h.bodies(), [{ cancel_queued_model: true }, { cancel_queued_model: true }]);
+async function picker(surface, options) {
+  const h = harness(options);
+  if (surface === 'composer') {
+    await h.modes.load(h.client);
+  } else {
+    const page = new ManagementModel();
+    await page.load('session_model', h.client);
+    h.pick = value => page.saveMode(h.client, 'model', value);
+  }
+  return h;
+}
+
+function push(h, changes) {
+  const row = h.client.sessions[0].copy();
+  row.raw = JSON.stringify({ ...row.data(), ...changes });
+  h.client.sessions = [row]; // Keep the selected row unchanged, as on a live directory push.
+}
+
+test('Default is a choice, not the runtime model; only an absent requested_model falls back to the runtime', async () => {
+  for (const surface of ['composer', 'settings']) {
+    const h = await picker(surface, { requested_model: '' });
+    assert.equal(await h.pick('default'), false);
+    assert.equal(await h.pick('opus'), true);
+    h.row.raw = JSON.stringify({ ...h.row.data(), pending_model: { model: 'sonnet' } });
+    assert.equal(await h.pick('default'), true);
+    h.row.raw = JSON.stringify({ ...h.row.data(), requested_model: undefined });
+    assert.equal(await h.pick('default'), true);
+    assert.deepEqual(h.bodies(), [{ model: 'opus', queue: true }, { cancel_queued_model: true }, { model: 'default', queue: true }]);
+  }
   const agy = harness({ agent: 'agy', launcher: 'agy', requested_model: '', model: 'gemini-test-high[1m]' }, 'conversation');
   await agy.modes.load(agy.client);
+  assert.equal(await agy.pick('high', 'effort'), false);
   assert.equal(await agy.pick('low', 'effort'), true);
-  assert.deepEqual(agy.bodies(), [{ model: 'gemini-test-low[1m]', queue: true }]);
+  agy.row.raw = JSON.stringify({ ...agy.row.data(), pending_model: { model: 'gemini-test-low[1m]' } });
+  assert.equal(agy.modes.queuedEffort(agy.client), 'low');
+  assert.equal(await agy.pick('high', 'effort'), true);
+  assert.deepEqual(agy.bodies(), [{ model: 'gemini-test-low[1m]', queue: true }, { cancel_queued_model: true }]);
 });
 
 test('a retained Assistant sheet attaches its mode picker when only the backing session starts working', async () => {
@@ -199,6 +224,78 @@ test('queued model: clear waiting launcher first, stop on rejection or scope los
   h.repo.beforeAdmission = () => { h.row.state = 'working'; };
   assert.equal(await h.pick('sonnet'), false);
   assert.deepEqual(h.writes, []);
+});
+
+test('reviewed pending intents cannot be replaced during either journal admission, even for identical POST bodies', async () => {
+  const pending_switch = { launcher: 'alt', at: 't1' };
+  for (const surface of ['composer', 'settings']) {
+    for (const pending_model of [{ model: 'sonnet' }, { model: 'haiku', effort: 'high' }, { model: 'haiku', at: 't2' }]) {
+      const h = await picker(surface, { pending_model: { model: 'haiku', at: 't1' } });
+      h.repo.beforeAdmission = () => push(h, { pending_model });
+      assert.equal(await h.pick('opus'), false);
+      assert.deepEqual(h.writes, []);
+    }
+    for (const phase of [0, 1]) {
+      for (const replacement of [{ launcher: 'other' }, { ...pending_switch, at: 't2' }, undefined]) {
+        const h = await picker(surface, { pending_switch });
+        h.repo.beforeAdmission = () => {
+          if (h.writes.length === phase) push(h, { pending_switch: replacement });
+        };
+        const expected = phase === 1 && !replacement;
+        assert.equal(await h.pick('sonnet'), expected);
+        assert.equal(h.writes.length, expected ? 2 : phase);
+      }
+    }
+    for (const replacement of [{ pending_model: { model: 'haiku' } }, { pending_switch: { launcher: 'other' } }]) {
+      const h = await picker(surface, { pending_switch });
+      h.repo.onWrite = () => replacement;
+      assert.equal(await h.pick('sonnet'), false);
+      assert.deepEqual(h.bodies(), [{ launcher: 'claude', from: 'claude' }]);
+    }
+    const h = await picker(surface, { pending_switch });
+    h.repo.onWrite = () => push(h, { pending_switch: undefined, pending_model: { model: 'haiku' } });
+    assert.equal(await h.pick('sonnet'), false);
+    assert.deepEqual(h.bodies(), [{ launcher: 'claude', from: 'claude' }]);
+  }
+});
+
+test('staged launcher lasts only through its source revision; cancellation, replacement and stale responses reconcile', async () => {
+  const h = harness();
+  h.client.features = ['launcher_switch'];
+  await h.modes.load(h.client);
+  const target = new SessionLauncher('alt', 'claude', 'Alternative', true);
+  h.repo.onWrite = () => ({ pending_switch: { launcher: 'alt' } });
+  assert.equal(await h.modes.stageLauncherSwitch(h.client, target), true);
+  await h.modes.load(h.client);
+  assert.equal(h.modes.pendingSwitch(h.client)?.launcher, 'alt');
+  push(h, {});
+  assert.equal(h.modes.pendingSwitch(h.client), undefined);
+  await h.modes.load(h.client);
+  assert.equal(h.modes.stagedSwitch, undefined);
+  h.client.refresh = async () => push(h, { pending_switch: { launcher: 'replacement' } });
+  assert.equal(await h.modes.stageLauncherSwitch(h.client, target), true);
+  assert.equal(h.modes.stagedSwitch?.launcher, 'replacement');
+  h.repo.beforeAdmission = () => push(h, { pending_switch: { launcher: 'newer' } });
+  assert.equal(await h.modes.cancelPendingSwitch(h.client), false);
+  assert.equal(h.writes.length, 2);
+  h.repo.beforeAdmission = undefined;
+  h.repo.onWrite = () => ({});
+  h.client.refresh = async () => {};
+  assert.equal(await h.modes.cancelPendingSwitch(h.client), true);
+  assert.equal(h.modes.pendingSwitch(h.client), undefined, 'an acknowledged clear suppresses the stale roster');
+  h.repo.onWrite = () => {
+    push(h, { pending_switch: { launcher: 'live' } });
+    return { pending_switch: { launcher: 'late' } };
+  };
+  assert.equal(await h.pick('low', 'effort'), true);
+  assert.equal(h.modes.pendingSwitch(h.client)?.launcher, 'live');
+  h.repo.onWrite = () => ({});
+  assert.equal(await h.pick('low', 'effort'), true);
+  assert.equal(h.modes.pendingSwitch(h.client), undefined, 'an absent pending switch in the latest reply clears the stage');
+  h.repo.onWrite = () => ({ pending_switch: { launcher: 'alt' } });
+  assert.equal(await h.modes.stageLauncherSwitch(h.client, target), true);
+  h.client.generation++;
+  assert.equal(h.modes.pendingSwitch(h.client)?.launcher, 'live', 'an optimistic override never crosses owners');
 });
 
 test('queued model: secondary session settings use the same queue and cancellation protocol', async () => {
