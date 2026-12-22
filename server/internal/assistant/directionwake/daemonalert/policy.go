@@ -3,13 +3,13 @@ package daemonalert
 import (
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -38,7 +38,7 @@ const (
 	QueueMost = 5
 )
 
-var conversationIDRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
+var conversationIDRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
 
 func invalid(code, reason string) *assistantwire.DaemonAlertRejection {
 	return &assistantwire.DaemonAlertRejection{Status: assistantwire.DaemonAlertInvalid, Code: code, Reason: reason}

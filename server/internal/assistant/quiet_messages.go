@@ -198,7 +198,6 @@ func (h daemonAlertHost) Resolve(ctx context.Context, id string) (assistantwire.
 	}
 	return t, nil
 }
-
 func (h daemonAlertHost) Deliver(ctx context.Context, target assistantwire.DaemonAlertTarget, in assistantwire.DaemonAlertMessage) (assistantwire.DaemonAlertDelivery, *assistantwire.DaemonAlertRejection) {
 	s := h.s
 	targetID, targetMachine := target.ID.String(), target.Machine.String()

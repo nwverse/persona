@@ -64,6 +64,8 @@ func (s *Service) extensionEventRequest(ctx context.Context, method string, para
 	return models.HandleAssistantRequest(ctx, assistantwire.ExtensionEventMethod, decode, s.extensionEvent)
 }
 
+// checkedEvent is an event whose fields are within their limits, trimmed, with its severity and replace filled in.
+// checkEvent holds raw, an extension's assistant.event params, to the schema's limits (invalid_params otherwise).
 // extensionEvent delivers one event of extension req.Extension into the main conversation, or into an explicit
 // active owner assistant conversation when ev.ConversationID is set.
 func (s *Service) extensionEvent(ctx context.Context, req assistantwire.ExtensionEvent) (assistantwire.AssistantEventResult, error) {
@@ -205,17 +207,17 @@ func (s *Service) deliverObservedEvent(ctx context.Context, machine, to string, 
 	return delivery, nil
 }
 
-// queueObservedEvent queues msg behind conversation to's turn: in the place of the same sender's queued event with
-// the same key when opts.replace (the one going in right now is left), else after the others, unless the queue scope
-// already holds opts.queueMost. Extensions count one extension; daemon alerts count every source for the target.
-// When directFailed is true and the queued message lands at the head of a non-draining queue, failure backoff
-// (failedAt, stuck, roleChange) and drainAfterLocked are applied atomically under b.mu before s.publish runs; if
-// another message is already ahead at q[0], shouldDrain requests a drain so a healthy head is not stalled.
+// queueExtensionEvent queues msg behind conversation to's turn: in the place of the same extension's queued event with
+// the same key when replace (assistant.event's replace; the one going in right now is left), else after the others,
+// unless the extension already has extEventQueueMost waiting. When directFailed is true and the queued message lands at
+// the head of a non-draining queue, failure backoff (failedAt, stuck, roleChange) and drainAfterLocked are applied
+// atomically under b.mu before s.publish runs; if another message is already ahead at q[0], shouldDrain requests a
+// drain so a healthy head is not stalled.
+// queueObservedEvent is that admission path generalized for daemon alerts; opts sets its method, cap and count scope.
 func (s *Service) queueObservedEvent(machine, to string, msg relayMsg, directFailed bool, directErr error, background bool, opts observedEventOptions) (delivery string, shouldDrain bool, err error) {
 	book := &s.extEvents
 	book.mu.Lock()
 	defer book.mu.Unlock()
-
 	b := &s.relays
 	b.mu.Lock()
 	if !s.relayLocked(context.Background()) {

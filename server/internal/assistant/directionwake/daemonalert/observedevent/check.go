@@ -9,12 +9,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // The most characters of each field (the schema says the same: schema/extension/assistant.schema.json).
@@ -28,7 +28,7 @@ const (
 )
 
 // ConversationPattern validates an optional target conversation_id (no whitespace or control characters).
-var ConversationPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
+var ConversationPattern = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$`)
 
 // Check parses and validates one assistant.event params object and reports whether its replacement flag is set.
 // The returned error text has no method prefix; the caller adds its own RPC method when building the invalid result.
