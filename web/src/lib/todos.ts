@@ -1492,8 +1492,9 @@ export function openTodoFromTag(
   todoId: string,
   nav: (to: Route) => void,
   onNavigate?: () => void,
+  standalone?: boolean,
 ) {
-  nav({ name: "todos", id: todoId });
+  nav(standalone ? { name: "todos", id: todoId, standalone: true } : { name: "todos", id: todoId });
   onNavigate?.();
 }
 
