@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
+import { openSupervisorNeedsUser } from "../../lib/assistant-entries";
 import { openTask } from "../../lib/handoff";
 import { sameManager } from "../../lib/manager-choice";
 import { hotSwapRole, readCollaborationRoles, shortHead, type CollaborationRole } from "../../lib/role-pipeline";
@@ -42,14 +43,30 @@ function isVisibleInConversation(todo: Todo, conversation: string, isMain: boole
   );
 }
 
-function urgencyRank(state: RolePipelineState, stopped: StoppedStage | undefined): number {
+function isParkedPipeline(todo: Todo): boolean {
+  if (todo.supervision?.state === "parked" || Boolean(todo.supervision?.parked)) return true;
+  if (todo.view?.section === "can_wait" || todo.view?.section === "parked") return true;
+  return todo.wait != null && todo.supervision?.state !== "needs_user";
+}
+
+function pipelineNeedsAttention(item: { todo: Todo; stopped?: StoppedStage }): boolean {
+  if (isParkedPipeline(item.todo)) return false;
+  if (item.stopped) return true;
+  if (item.todo.role_pipeline!.state !== "needs_user") return false;
+  if (item.todo.supervision?.state === "needs_user") return openSupervisorNeedsUser(item.todo);
+  return true;
+}
+
+function urgencyRank(todo: Todo, stopped: StoppedStage | undefined): number {
+  if (isParkedPipeline(todo)) return 6;
+  const state = todo.role_pipeline!.state;
   if (stopped) return stopped.red ? 0 : 1;
-  if (state === "needs_user") return 1;
+  if (state === "needs_user") return pipelineNeedsAttention({ todo, stopped }) ? 1 : 6;
   if (state === "rework") return 2;
   if (state === "running") return 3;
   if (state === "pending_review") return 4;
   if (state === "ready") return 5;
-  return 6; // completed linger
+  return 7; // completed linger
 }
 
 function stateLabel(state: RolePipelineState, stopped?: StoppedStage): string {
@@ -174,7 +191,7 @@ function useConversationPipelines(conversation: string, isMain: boolean, manager
     return combined
       .map((todo, i) => ({ todo, stopped: rawStops[i] }))
       .sort((a, b) => {
-        const rankDiff = urgencyRank(a.todo.role_pipeline!.state, a.stopped) - urgencyRank(b.todo.role_pipeline!.state, b.stopped);
+        const rankDiff = urgencyRank(a.todo, a.stopped) - urgencyRank(b.todo, b.stopped);
         if (rankDiff !== 0) return rankDiff;
         return (b.todo.role_pipeline!.updated_at || "").localeCompare(a.todo.role_pipeline!.updated_at || "");
       });
@@ -283,7 +300,7 @@ function PipelineCapsule({
   const single = items.length === 1 ? items[0] : undefined;
   const handoffText = useStageHandoff(single?.todo);
   const hasFatal = items.some((x) => x.stopped?.red);
-  const needsCount = items.filter((x) => x.stopped || x.todo.role_pipeline!.state === "needs_user").length;
+  const needsCount = items.filter(pipelineNeedsAttention).length;
   const reworkCount = items.filter((x) => x.todo.role_pipeline!.state === "rework").length;
   const allGreen = items.every((x) => x.todo.role_pipeline!.state === "completed" || x.todo.role_pipeline!.state === "pending_review");
   const isAlert = needsCount > 0 || reworkCount > 0;
@@ -303,7 +320,7 @@ function PipelineCapsule({
     } else if (rp.state === "pending_review") {
       labelText = `${t("role-pipeline.state_pending_review")} · ${total}/${total}`;
     } else if (rp.state === "needs_user") {
-      labelText = `${t("role-pipeline.state_needs_user")} · ${kindWord} ${stepNum}/${total}`;
+      labelText = `${isParkedPipeline(single.todo) ? t("todos.status_parked") : t("role-pipeline.state_needs_user")} · ${kindWord} ${stepNum}/${total}`;
     } else if (rp.state === "rework") {
       labelText = `${t("role-pipeline.state_rework")} · ${kindWord} ${stepNum}/${total}`;
     } else if (rp.state === "ready") {
@@ -407,7 +424,7 @@ function PipelineExpandedPanel({
     );
   }
 
-  const needsCount = items.filter((x) => x.stopped || x.todo.role_pipeline!.state === "needs_user").length;
+  const needsCount = items.filter(pipelineNeedsAttention).length;
   const reworkCount = items.filter((x) => x.todo.role_pipeline!.state === "rework").length;
   const titleSuffix = needsCount > 0
     ? t("role-pipeline.dock_multi_needs", { count: needsCount })
