@@ -49,7 +49,7 @@ const mocks = new Map([
     return {
       async getAll() { if (s.failRead === name) throw Error('read failed'); return Object.fromEntries(values); },
       async get(key, fallback) { return values.get(key) ?? fallback; },
-      async put(key, value) { s.writes++; values.set(key, value); },
+      async put(key, value) { s.writes++; values.set(key, value); s.onPut?.(name, key, value); },
       async delete(key) { if (s.ignoreDelete !== name) values.delete(key); },
       async flush() {
         if (s.failFlush) throw Error('storage unavailable');
@@ -216,6 +216,21 @@ test('restore rolls back only its own writes when an earlier flush races a later
   assert.deepEqual(flushes, [[first, { grouping: 'time' }], [first, { grouping: 'source' }]]);
   assert.equal(sdk.writes, 2);
   assert.deepEqual(Object.fromEntries(sdk.prefs.get(last)), { lastLocale: 'zh-CN' });
+});
+
+test('restore detects an intervening edit between two puts in the same store and rolls back only attempted keys', async t => {
+  const ability = backupFixture();
+  t.after(() => { sdk.onPut = undefined; });
+  const storeName = 'persona_dictation';
+  sdk.prefs.set(storeName, new Map([['choice', 'manual'], ['lastLocale', 'en-US']]));
+  sdk.files.set(staging, encoded({ [storeName]: { choice: 'auto', lastLocale: 'ja-JP' } }));
+  sdk.onPut = (name, key) => {
+    if (name === storeName && key === 'choice') sdk.prefs.get(storeName).set('lastLocale', 'zh-CN');
+  };
+  const result = JSON.parse(await ability.onRestoreEx({ code: 10 }, ''))[0];
+  assert.equal(result.errorCode, '-1');
+  assert.equal(result.errorInfo, 'restore_conflict');
+  assert.deepEqual(Object.fromEntries(sdk.prefs.get(storeName)), { choice: 'manual', lastLocale: 'zh-CN' });
 });
 
 test('backup reports unverified or unflushed undo, continues rollback and flushes a cached retry', async t => {
@@ -449,6 +464,14 @@ test('without inventory every schedule and cancel must verify current ownership,
   assert.equal(await controller.cancelPeriodicRefresh(ctx), true);
   assert.equal(sdk.work.stops, 2);
   assert.deepEqual(sdk.work.jobs, []);
+  const notFound = async () => { const err = Error('work not found'); err.code = 9700004; throw err; };
+  sdk.work.getWorkStatus = notFound;
+  const fresh = new NativeWorkSchedulerController();
+  assert.equal(await fresh.cancelPeriodicRefresh(ctx), true);
+  assert.equal(sdk.work.stops, 2);
+  assert.equal(await fresh.schedulePeriodicRefresh(ctx), true);
+  assert.equal(sdk.work.starts, 2);
+  assert.equal(sdk.work.jobs.length, 1);
 });
 
 test('scheduler ignores null starts and releases a stalled run on a metadata-free stop', async t => {

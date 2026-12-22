@@ -313,6 +313,13 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
           }
           for (const key of keys) {
             if (change.before[key] === change.entries[key]) continue;
+            // Re-check before each yielding put so an intervening writer cannot be overwritten.
+            const latest = await change.store.getAll() as Record<string, preferences.ValueType>;
+            if (!latest || typeof latest !== 'object' || Array.isArray(latest)) throw new Error('restore_read_failed');
+            if (latest[key] !== change.before[key]) {
+              const rolledBack = await this.rollbackSettings(stores);
+              return buildBackupExtensionResultJson(-1, rolledBack ? 'restore_conflict' : 'restore_rollback_failed');
+            }
             change.attempted.push(key);
             await change.store.put(key, change.entries[key]);
             appliedKeys++;

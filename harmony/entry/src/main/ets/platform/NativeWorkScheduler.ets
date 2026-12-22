@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import type { BusinessError } from '@kit.BasicServicesKit';
 import { workScheduler } from '@kit.BackgroundTasksKit';
 import {
   WIDGET_STORE_LAST_BG_REFRESH_KEY,
@@ -24,6 +25,7 @@ import { widgetSharedStore } from './WidgetSharedStore';
 export { WIDGET_REFRESH_WORK_ID, WORK_SCHEDULER_ABILITY_NAME };
 export const MIN_WORK_SCHEDULER_CYCLE_MS: number = WORK_SCHEDULER_MIN_CYCLE_MS;
 export const DEFAULT_WORK_SCHEDULER_CYCLE_MS: number = WORK_SCHEDULER_DEFAULT_CYCLE_MS;
+const WORK_NOT_FOUND_ERROR_CODE: number = 9700004;
 
 export interface ScheduleRefreshOptions {
   consecutiveFailures?: number;
@@ -169,12 +171,18 @@ export class NativeWorkSchedulerController {
         if (matching.length !== 1) return false;
         work = matching[0];
       } else {
-        // Without inventory neither the cache nor a failed lookup proves the ID is free.
+        // Without inventory, getWorkStatus must either return our owned job or throw the SDK's
+        // definitive work-not-found code (9700004) to prove the ID is free.
         if (typeof workScheduler.getWorkStatus !== 'function') {
           this.registered = undefined;
           return false;
         }
-        work = await workScheduler.getWorkStatus(WIDGET_REFRESH_WORK_ID);
+        try {
+          work = await workScheduler.getWorkStatus(WIDGET_REFRESH_WORK_ID);
+        } catch (err) {
+          if (gen === this.scheduleGeneration) this.registered = undefined;
+          return gen === this.scheduleGeneration && (err as BusinessError)?.code === WORK_NOT_FOUND_ERROR_CODE;
+        }
         if (gen !== this.scheduleGeneration) return false;
         this.registered = undefined;
       }
