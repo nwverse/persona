@@ -3828,8 +3828,8 @@ test('cold queue isolates uncertain dispatch until a matching native export arri
 for (const withId of [true, false]) {
   test(`a quoted message in doubt clears when its native export arrives (${withId ? 'with' : 'without'} client_msg_id)`, async t => {
     const { fx, history, call, queue } = await heldQueue(t)
-    const quoted = '> Checked: there is an active **benchmark** recipe as of **2026-12-21**, but no official standard\n' +
-      '> 查了，“测降智”办法——截至 **2026-12-21** 没有官方标准，也…\n\nWhat do you make of this?' // i18n-ignore: quoted reply data
+    const quoted = '> Summary: the **garden** plan is settled as of **2026-01-15**, but the budget is still open\n' +
+      '> 总结：“花园”计划——截至 **2026-01-15** 已经定了，预算还没定，也…\n\nWhat do you make of this?' // i18n-ignore: synthetic quoted reply
     await queue(quoted, 'quoted')
     await queue('Do this later', 'later')
     history.reply('Ready')
