@@ -658,6 +658,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 					known = true
 				}
 			}
+			n.runtimes.prebound().Note(id, newIDFrom(ctx), !isGuest)
 			if isGuest && n.state != nil {
 				if roomID := newIDFrom(ctx); roomID != "" {
 					st.GuestRoomID = roomID
@@ -742,9 +743,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		awaitList(n.notifySessionsSoon())
 		return id, nil
 	}
-	if isAgy && id != "" && !isGuest && !originChanged {
-		// Warm the hub MCP snapshot while context building and agy ACP startup run,
-		// so session/resume's 5s preload timer hits the local cache or joins the in-flight RPC.
+	if isAgy && id != "" && !isGuest && !originChanged && !(startedNew && newIDFrom(ctx) != "") {
 		n.prewarmMCPDiscovery(id, true)
 	}
 	if !startedNew && !originChanged && isAgy {

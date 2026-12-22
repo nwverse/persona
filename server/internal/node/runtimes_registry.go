@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -24,37 +25,29 @@ import (
 var errAttestedSessionConflict = errors.New("session_id is already owned by a runtime")
 var errOriginTokenRevoked = errors.New("origin_token was revoked during attestation")
 
-// runtimeRegistry is the node's registry of connected runtimes.
+func (r *runtimeRegistry) prebound() *nodekit.PreboundMCP {
+	if r == nil {
+		return nil
+	}
+	return &r.preboundMCP
+}
+
 type runtimeRegistry struct {
-	mu     sync.Mutex
-	serial int
-	conns  map[int]*runtimeConn
-	// Only a node-directed start can bind protected command input to a session.
-	inputBindings map[string]*runtimeInputBinding
-	// owner: session id -> the runtime listing it (the newest connection wins when two list the same id).
-	owner map[string]*runtimeConn
-	// watching: sessions the hub watches -> the last seq pushed for each, so a runtime that reconnects is asked to
-	// watch them again from where the phone is.
-	watching    map[string]int
-	lastHistory map[string]string // the history each watched cursor belongs to
-	// watchParents: the hub connection each watch belongs to, including a runtime-only watch before its transcript exists.
-	watchParents map[string]context.Context
-	// live: session id -> last non-nil SessionLive pushed to the hub by an external runtime (runtimes_live.go).
-	live map[string]runtimeLiveEntry
-	// known: session id -> the runtime that listed it or said it has it, kept after it leaves the list. A runtime
-	// lists only its recent sessions (DSH: the latest 80 of thousands), but an older one is still its own: calls
-	// about it go to that runtime, never to the terminal host as a Claude session to resume (that sent a DSH
-	// session's message to herdr, on a machine without herdr).
-	known map[string]knownSession
-	// remoteSessions latches session IDs ever associated with a remote assistant runtime (caps.assistant &&
-	// caps.remote_agent) so disconnects or ownership changes never drop the confirm-writes posture.
-	remoteSessions map[string]struct{}
-	// unclaimed: ids no connected runtime had when asked, until when not to ask again, and what the runtime whose own
-	// id it is answered then (runtimeFor).
-	unclaimed map[string]unclaimedID
-	// unlisted: runtime id -> the Claude transcripts it names as sessions of its own that it does not list, kept a
-	// while after it left (runtimeunlisted.go).
-	unlisted map[string]unlistedOf
+	mu            sync.Mutex
+	serial        int
+	conns         map[int]*runtimeConn
+	inputBindings map[string]*runtimeInputBinding // only a node-directed start binds protected command input
+	owner         map[string]*runtimeConn         // session id -> newest runtime listing it
+	watching      map[string]int                  // watched sessions -> last pushed seq
+	preboundMCP   nodekit.PreboundMCP             // runtime session id -> prebound new_session_id
+	lastHistory   map[string]string               // the history each watched cursor belongs to
+	watchParents  map[string]context.Context      // hub connection each watch belongs to
+	live          map[string]runtimeLiveEntry     // session id -> last non-nil SessionLive (runtimes_live.go)
+	// known: session id -> the runtime that listed it or said it has it, kept after it leaves the list.
+	known          map[string]knownSession
+	remoteSessions map[string]struct{} // latched remote assistant session IDs
+	unclaimed      map[string]unclaimedID
+	unlisted       map[string]unlistedOf
 	// away: runtime id -> the rows of its last list whose conversation is a Claude transcript here, listed as not
 	// running for a while after it left (runtimeaway.go).
 	away map[string]awayOf

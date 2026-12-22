@@ -333,7 +333,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = map[string]any{"tools": []proto.Tool{}}
 				break
 			}
-			mcpSID := session
+			mcpSID := n.runtimes.prebound().Resolve(session, subagentSep)
 			if detectedGuest {
 				mcpSID = n.guestMCPSessionID(session)
 			}
@@ -517,7 +517,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					break
 				}
 			}
-			mcpSID := sid
+			mcpSID := n.runtimes.prebound().Resolve(sid, subagentSep)
 			if detectedGuest {
 				mcpSID = n.guestMCPSessionID(sid)
 			}

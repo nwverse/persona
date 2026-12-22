@@ -635,7 +635,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 				if isGuest && (checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
 					return toolVisibilityDenied()
 				}
-				mcpSID := auth.sessionID
+				mcpSID := n.runtimes.prebound().Resolve(auth.sessionID, subagentSep)
 				if isGuest {
 					mcpSID = n.guestMCPSessionID(auth.sessionID)
 				}
@@ -702,7 +702,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			if isGuest && ((!isAsstCaller && !paneGuest) || checkGuestToolsForKind(guestKind, guestTools) != nil || !slices.Contains(guestTools, req.Name)) {
 				return toolVisibilityDenied()
 			}
-			mcpSID := session
+			mcpSID := n.runtimes.prebound().Resolve(session, subagentSep)
 			if isGuest {
 				mcpSID = n.guestMCPSessionID(session)
 			}

@@ -63,6 +63,7 @@ type record struct {
 	Draft          string    `json:"draft,omitempty"`
 	DraftHash      string    `json:"draft_hash,omitempty"`
 	Reason         string    `json:"reason,omitempty"`
+	Error          string    `json:"error,omitempty"`
 	At             time.Time `json:"at"`
 	ExpiresAt      time.Time `json:"expires_at,omitempty"`
 
@@ -214,7 +215,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		}
 	}
 	rec.At, rec.ExpiresAt = time.Now().UTC(), turn.ExpiresAt
-	rec.Question, rec.Draft, rec.DecisionID, rec.DraftHash, rec.Reason = turn.Question, "", "", "", ""
+	rec.Question, rec.Draft, rec.DecisionID, rec.DraftHash, rec.Reason, rec.Error = turn.Question, "", "", "", "", ""
 	if err := b.save(ctx, h); err != nil {
 		b.mu.Unlock()
 		return err
@@ -272,9 +273,15 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		err = h.SendOnce(ctx, machine, session, prompt, "larkxdm:"+requestID)
 	}
 	if err != nil {
+		op := "send"
+		if isNew {
+			op = "start"
+		}
+		errMsg := clipRunes(strings.TrimSpace(err.Error()), 500)
+		h.Logf("larkx dm: %s failed for request %s on %s (session %s, full=%v): %v", op, requestID, machine, session, fullSession, err)
 		b.mu.Lock()
 		if current := b.records[k]; current == rec && current.RequestID == requestID && current.State == stateAsked {
-			current.State, current.Reason = "failed", "start_or_send_failed"
+			current.State, current.Reason, current.Error = "failed", "start_or_send_failed", errMsg
 			// Only unbind a fresh session that never started; an existing bound session may still be live
 			// (for example, SendOnce timed out during a pre-input auto-compact and later delivered the turn).
 			// Keeping MachineID lets HasFullSession and ReplyCallBySession stay valid and lets the next Start
@@ -294,6 +301,7 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	if current := b.records[k]; current != nil && current.RequestID == requestID {
 		current.SessionID = session
 		current.Started = true
+		current.Error = ""
 		_ = b.save(ctx, h)
 	}
 	b.mu.Unlock()

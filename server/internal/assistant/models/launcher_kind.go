@@ -147,3 +147,23 @@ func (c *Component) LauncherRuntimeSource(ctx context.Context, machine, name str
 	}
 	return ""
 }
+
+// IsBuiltinAgyLauncher reports whether launcher name on machine is backed by the node's built-in Antigravity
+// companion (never an external runtime, remote agent, desktop app, or non-agy CLI).
+func (c *Component) IsBuiltinAgyLauncher(ctx context.Context, machine, name string) bool {
+	if name == "" || proto.IsExternalLauncher(name) {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	picker, err := c.PickerLaunchers(WithUnhidden(cctx, name), machine)
+	if err != nil {
+		return false
+	}
+	for _, l := range picker {
+		if l.Name == name {
+			return cmp.Or(l.AgentType, l.Agent) == "agy" && l.BuiltinCompanion && !l.RemoteAgent
+		}
+	}
+	return false
+}

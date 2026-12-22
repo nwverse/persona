@@ -886,12 +886,12 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 }
 
 // startRuns is the agent launcher runs on machine, the machine's engine, and whether a start there picks its own session
-// id (Claude's desktop app, an external or a runtime's launcher, a node before nodeproto.StartSessionID): larkxdm KeepStart.
+// id (Claude's desktop app, an external or non-built-in runtime launcher, a node before StartSessionID): larkxdm KeepStart.
 func (s *Service) startRuns(ctx context.Context, machine, launcher string) (string, string, bool) {
 	m, _ := s.device(ctx, machine)
 	nodes, announces := s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
 	return s.models().LauncherAgent(ctx, machine, launcher), m.Engine, launcher == models.ClaudeDesktopLauncher || proto.IsExternalLauncher(launcher) ||
-		s.models().LauncherRuntimeSource(ctx, machine, launcher) != "" || announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
+		(!s.models().IsBuiltinAgyLauncher(ctx, machine, launcher) && s.models().LauncherRuntimeSource(ctx, machine, launcher) != "") || announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
 }
 
 // startConversation starts a new conversation of the assistant's own (the background supervisor's, a scheduled task's,

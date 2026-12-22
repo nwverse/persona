@@ -254,12 +254,14 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 	if host, _ := p["host"].(string); method != assistantwire.DeviceAssistantSend && proto.RuntimeEngine(cmp.Or(host, engine)) {
 		launcher, ownID = cmp.Or(host, engine), true
 	}
-	if kind = cmp.Or(kind, agent, launcher, "claude"); (kind != "claude" || ownID) && root == Unsure {
+	kind = cmp.Or(kind, agent, launcher, "claude")
+	allowedBuiltinAgy := kind == "agy" && !ownID && method == assistantwire.DeviceAssistantSend && root != Unsure
+	if (kind != "claude" || ownID) && !allowedBuiltinAgy && root == Unsure {
 		return "", nil, refused("whose conversation this start is for cannot be told yet (what says so cannot be read), and %s "+
 			"picks its own session id, so it could not be kept before it starts; nothing was started, try again shortly", cmp.Or(launcher, kind))
-	} else if kind != "claude" || ownID {
+	} else if (kind != "claude" || ownID) && !allowedBuiltinAgy {
 		return "", nil, refused("a visitor's conversations and Agents start only where they run under the session id the hub gives "+
-			"them (Claude Code in a terminal, or a conversation, on a computer whose Persona takes it); %s picks its own, so "+
+			"them (Claude Code in a terminal, or a conversation on Claude Code or built-in Antigravity, on a computer whose Persona takes it); %s picks its own, so "+
 			"nothing was started", cmp.Or(launcher, kind))
 	}
 	known, err := before(ctx, machine)
@@ -501,6 +503,20 @@ func (s *Service) VisitorKept(ctx context.Context, session string) (string, erro
 		return "", err
 	}
 	return b.book[session], nil
+}
+
+// keptRoot reads session's visitor-start root directly from the visitor starts book without locking larkxDMBook.
+func (s *Service) keptRoot(ctx context.Context, session string) string {
+	if session == "" || s.host == nil || s.host.Store() == nil {
+		return ""
+	}
+	b := &s.starts
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.load(ctx, s.host); err != nil {
+		return ""
+	}
+	return b.book[session]
 }
 
 // keepStart keeps session as root's for good; what is saved is what holds.

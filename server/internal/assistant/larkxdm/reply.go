@@ -30,7 +30,7 @@ func (s *Service) ReplyCallBySession(ctx context.Context, session, name string, 
 	}
 	var k string
 	for rk, rec := range b.records {
-		if rec != nil && rec.FullSession && rec.SessionID == session {
+		if rec != nil && rec.FullSession && s.fullSessionMatches(ctx, rec.SessionID, session) {
 			k = rk
 			break
 		}
@@ -40,6 +40,16 @@ func (s *Service) ReplyCallBySession(ctx context.Context, session, name string, 
 		return proto.TextResult("no waiting private-chat request", true)
 	}
 	return s.ReplyCall(ctx, k, session, name, args)
+}
+
+func (s *Service) fullSessionMatches(ctx context.Context, recordSession, session string) bool {
+	if recordSession == "" || session == "" {
+		return false
+	}
+	if recordSession == session {
+		return true
+	}
+	return s.keptRoot(ctx, session) == recordSession || s.keptRoot(ctx, recordSession) == session
 }
 
 // ReplyCall is the guest's only tool. It reviews before any transport call. Shadow records a draft, all_confirm and
@@ -67,7 +77,7 @@ func (s *Service) ReplyCall(ctx context.Context, k, session, name string, args j
 		return proto.TextResult("reply unavailable", true)
 	}
 	rec := b.records[k]
-	if rec == nil || !h.KnowsSession(ctx, k, rec.SessionID, session) {
+	if rec == nil || (!h.KnowsSession(ctx, k, rec.SessionID, session) && !(rec.FullSession && s.fullSessionMatches(ctx, rec.SessionID, session))) {
 		b.mu.Unlock()
 		return proto.TextResult("no waiting private-chat request", true)
 	}
