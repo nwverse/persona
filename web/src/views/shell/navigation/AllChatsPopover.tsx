@@ -263,12 +263,14 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
               const id = s.session_id;
               const current = activeKey === `j:${id}`;
               const hint = counts ? directionHint(counts.get(id), t) || undefined : undefined;
-              // the list box's option around the sidebar's row: lit while the keys or the pointer are on it
+              // the list box's option around the sidebar's row: lit while the keys or the pointer are on it. It says which
+              // chat is open itself: an option's contents are read as its text, so the row link's own aria-current is not
               return (
                 <div
                   key={id}
                   role="option"
                   aria-selected={i === at}
+                  aria-current={current ? "page" : undefined}
                   onMouseMove={() => setAt(i)}
                   className={cx("rounded-row", i === at && !current && "bg-hover")}
                 >

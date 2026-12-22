@@ -156,9 +156,11 @@ describe("All Persona chats beside the sidebar", () => {
       chat("a", "群里的需求", { updated_at: "2026-12-01T10:03:00Z" }),
       chat("b", "晨间简报", { updated_at: "2026-12-01T10:02:00Z" }),
       chat("c", "给物业的报修邮件", { updated_at: "2026-12-01T10:01:00Z" }),
-    ], { routeOf: (s) => ({ name: "persona", sid: s.session_id }) });
+    ], { routeOf: (s) => ({ name: "persona", sid: s.session_id }), activeKey: "j:b" });
     const selected = () => options().map((r) => r.getAttribute("aria-selected"));
     expect(selected()).toEqual(["true", "false", "false"]);
+    // the open chat is said on its option, the element a screen reader reads (its link inside is the option's text)
+    expect(options().map((r) => r.getAttribute("aria-current"))).toEqual([null, "page", null]);
     expect(options()[0].className).toContain("bg-hover");
     act(() => void input().dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
     expect(selected()).toEqual(["false", "true", "false"]);
