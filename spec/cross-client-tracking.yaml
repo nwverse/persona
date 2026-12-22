@@ -2689,7 +2689,7 @@ items:
         note: "NewChatPage has no call button and voice speaks protocol 1 (#31272, #31058)."
       harmony:
         status: experiment
-        note: "The starter dialer handles slow conversation starts (#37862). ShareHubAddressStarterCallE2E checked protocol 2 routing to a newly opened conversation on API 26 (#37862, #38817, #38896); >20s start and continuous audio verification remain follow-up."
+        note: "The starter dialer handles slow conversation starts (#37862). ShareHubAddressStarterCallE2E checked protocol 2 routing to a newly opened conversation on API 26 (#37862, #38817, #38736, #38961); >20s start and continuous audio verification remain follow-up."
     exit_bar: Every client calls from the new-conversation screen and the call connects in a listed conversation, also when its start takes over 20 seconds.
     evidence:
       issues: [31254, 31271, 31272, 31273, 34101, 37862]
