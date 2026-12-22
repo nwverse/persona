@@ -30,8 +30,8 @@ import (
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/errreport/nodeerrors"
-	"github.com/nwverse/persona/server/internal/hooks"
-	"github.com/nwverse/persona/server/internal/hooks/hookreceipt"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookreceipt"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -3545,7 +3545,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		n.dropSuggestion(p.SessionID)
 		if err == nil {
+			n.logf("session %s: sending Esc source=session.interrupt at_ms=%d", p.SessionID, time.Now().UnixMilli())
 			err = n.sendKeys(ctx, pane, "esc")
+			if err == nil {
+				n.withdraws.rearm(p.SessionID)
+			}
 		}
 		if err == nil && qPath != "" {
 			n.forgetMeta(qPath)

@@ -148,7 +148,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `node-signing.json` | [Node signing](../../server/internal/update/macsign.go) | No | No | Local Node signing preferences belong to that computer. |
 | `cwd-todos.json` | [To-do CLI](../../server/internal/todocli/bindings.go) | No | No | Local directory bindings (0600). Hub and Manager upgrades leave them in place. |
 | `report-outbox/` | [Worker report transport](../../server/internal/nodeclient/report_queue.go) | No | No | Node-local worker reports, including accepted read-only reports, retry after reconnect. Permanently refused files stay in the private `dead-letter/` subdirectory and are excluded from replay. |
-| `node-spool.jsonl*` | [Node delivery](../../server/internal/hooks/spool.go) | No | No | Resident Node delivery queue is replayed by that Node. |
+| `node-spool.jsonl*` | [Node delivery](../../server/internal/node/hooks/spool.go) | No | No | Resident Node delivery queue is replayed by that Node. |
 | `owner-lines.json*` | [Node line report](../../server/internal/node/ownerlines.go) | No | No | Node queue of Agent session lines for its Manager and its transcript read positions; replayed by that Node. |
 | `hub-capabilities.json` | [Node MCP negotiation](../../server/internal/node/hub_capability_snapshot.go) | No | No | Last confirmed hub feature snapshot (`persona_contracts_v1`) used only to seed a replacement Node's startup `mcp.json` write across a SIGHUP/deploy restart, so the shared file does not briefly revert to the dual namespace. Refreshed by every `node.configure`; missing or corrupt files fail safe to the legacy dual policy and the file can be deleted. |
 | `node-plugins/` | [Node extension host](../../server/internal/node/plugins.go) | No | No | Node-side extension programs and local data belong to the computer. |
@@ -176,7 +176,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `claude-live-replies/` | [Node Claude integration](../../server/internal/node/hooksplugin.go) | No | No | Generated integration for displaying live replies in Agent terminals. |
 | `codex-app-history/` | [Node Codex integration](../../server/internal/node/codex_apphistory_shim.go) | No | No | Node-local projection of Codex App transcripts. |
 | `codex-start-*/` | [Node Codex launcher](../../server/internal/node/codex_start.go) | No | No | Node-local launch handoff for a pending Codex start. |
-| `ccd-session-presets.json` | [Node Claude Desktop integration](../../server/internal/agentexec/claude/desktop/claude_desktop_envs.go) | No | No | Optional Node-local Claude Desktop launch presets. |
+| `ccd-session-presets.json` | [Node Claude Desktop integration](../../server/internal/node/agentexec/claude/desktop/claude_desktop_envs.go) | No | No | Optional Node-local Claude Desktop launch presets. |
 | `desktop-seen.json` | [Node Claude Desktop integration](../../server/internal/node/claudedesktop_unread.go) | No | No | Node-local read state for desktop Agent sessions. |
 | `sessions.json` | [Node session ledger](../../server/internal/node/node.go) | No | No | Old Node session ledger migrated by the Node. |
 | `sessions.json.migrated` | [Node session ledger](../../server/internal/node/node.go) | No | No | Retained preimage of the old Node session ledger. |
@@ -189,7 +189,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `memory-dream/` | [Node memory organization](../../server/internal/node/localext/dream_change.go) | No | No | Node-local receipts and recovery copies for Assistant memory organization. |
 | `agy-proxy` | [Node Antigravity bridge](../../server/internal/node/agybridge.go) | No | No | Node-local Antigravity bridge endpoint information. |
 | `agy-hooks.off` | [Node Antigravity hooks](../../server/internal/node/agyhooks.go) | No | No | Local preference to leave Antigravity hooks uninstalled. |
-| `cursor-hooks.off` | [Node Cursor CLI hooks](../../server/internal/agentexec/cursor/cursorhooks.go) | No | No | Local preference to leave Cursor CLI hooks uninstalled. |
+| `cursor-hooks.off` | [Node Cursor CLI hooks](../../server/internal/node/agentexec/cursor/cursorhooks.go) | No | No | Local preference to leave Cursor CLI hooks uninstalled. |
 | `traex/` | [Node TraeX runtime](../../server/internal/node/traex_shim.go) | No | No | Files owned by the Node's local TraeX runtime. |
 | `attachments/mail/` | [Node mail tools](../../server/internal/node/mailattachment.go) | No | No | Mail attachments downloaded on the Node can be fetched again. |
 | `browser-downloads/` | [Node browser tool](../../server/internal/modules/computer-use/nodebrowser/browser.go) | No | No | Files downloaded by the browser tool live on the Node. |
@@ -197,7 +197,7 @@ older deployment paths such as `releases/`, `deps/`, and `hub.json.bak-*` on exi
 | `iphone/` | [Node phone bridge](../../server/internal/modules/phone-extra/iphone/manager.go) | No | No | Phone bridge pairings are owned by the computer running the bridge. |
 | `phone-screen.json` | [Node phone tool](../../server/internal/modules/screen-share/nodescreen/phonescreen.go) | No | No | Node-local phone screen settings belong to that computer. |
 | `daemons.json` | [Node runtime host](../../server/internal/node/daemons.go) | No | No | Node-side runtime daemon configuration has its own lifecycle. |
-| `t3code-waiting.json` | [Node T3 Code bridge](../../server/internal/agentexec/t3code/t3codebridge_waiting.go) | No | No | Which T3 Code thread each started waiting session goes on in belongs to that computer's bridge. |
+| `t3code-waiting.json` | [Node T3 Code bridge](../../server/internal/node/agentexec/t3code/t3codebridge_waiting.go) | No | No | Which T3 Code thread each started waiting session goes on in belongs to that computer's bridge. |
 | `managed-agents.json` | [Managed Agents runtime](../../integrations/managed-agents/lib/config.js) | No | No | The Managed Agents runtime reads its own configuration on the Node. |
 | `kiro-runtime/` | [Kiro CLI runtime](../../integrations/kiro/lib/identity.js) | No | No | The Kiro companion's Persona-to-Kiro session ID map belongs to that computer, beside Kiro's own session store. |
 | `tailcat.json` | [Node tunnel](../../server/internal/tunnel/tunnel.go) | No | No | Node-side tunnel identity belongs to its computer. |

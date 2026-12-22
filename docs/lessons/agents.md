@@ -15,6 +15,19 @@ compact leader surface, which folds all three required tools behind `persona_too
 The node tells `personad mcp` that a conversation is in a Space (`_meta` `persona/space` on `tools/list`), so the
 Antigravity proxy never infers it from a track-only tool.
 
+## Check a returned Claude prompt under the send's input lock (#38633)
+
+Escape before the first text or tool call can return the prompt to the terminal, even after thinking.
+An idle host reading can arrive before the turn starts. A bounded background check can also miss every
+attempt while a send owns the input lock. Recheck on the send path using that lock directly. The background
+checker uses a nonblocking acquisition and cannot acquire it again on behalf of the send.
+
+A withdrawal in history can outlive its turn or pane. Revalidate the latest prompt and visible draft after
+publishing the verdict. Test a space-only edit, a new sibling with the same words, and the original sender
+deliberately sending the same words again. A paste may already have been replaced before the first read.
+Its label and line count cannot authorize clearing. A queue receipt needs a new enqueue for this input.
+Only count replies on the visible turn. A late reply on an abandoned branch can still update retry metadata.
+
 ## An Antigravity input box can follow an eligibility refusal (#36447)
 
 Check a fresh terminal start separately from a working ACP session. A resident terminal server has its own
@@ -2982,7 +2995,7 @@ Once every conversation ran in a runner, the node's test fixtures had to change 
 ## Cursor CLI panes: hooks, approvals and what herdr sees
 
 Checked against cursor-agent 2026.12.04 and herdr 0.9.5 while linking Persona's Cursor panes to their conversations
-(`server/internal/agentexec/cursor/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
+(`server/internal/node/agentexec/cursor/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
 
 - **A `beforeShellExecution` hook that answers `allow` does not skip Cursor's own allowlist.** Only `skipApproval`
   skips it; `allow` just adds no requirement, `ask` forces the box and `deny` refuses. A hook can be the only gate only
@@ -3066,3 +3079,12 @@ published idle row. Include that change in the session list key even when no rec
   footer changes between versions (2.1.325: `←/→ to adjust · Enter to confirm · s for this session only · Esc to
   cancel`), so recognise it by the `Effort` heading and the `←/→ … adjust … Esc … cancel` footer, not by the keys in
   between.
+
+## A host without colors refuses every colored read (2026-12-22, herdr-core 0.1.16)
+
+A first message held back by Claude Code's trust dialog was never typed after the user answered it: each look at the
+input box was a colored read, which a herdr-core without `resize_notifications` always refuses, and a refused read
+counted as "not ready yet". The session stayed listed as blocked by a dialog no longer on screen, with an empty
+screen card. A send from the phone worked, because it falls back to the plain screen. So a check that waits on
+`readPaneANSI` asks `plainScreen(pane)` first and reads the plain screen there, where any text in the box but the
+new-session tip counts as a draft.
