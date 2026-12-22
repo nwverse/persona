@@ -132,6 +132,8 @@ type Settings struct {
 	Main          string `json:"main,omitempty"`
 	MainSelection string `json:"main_selection,omitempty"`  // private generation, including reselection and clear
 	MainMachineID string `json:"main_machine_id,omitempty"` // confirmed routing device of Main
+	// DaemonAlertTargets explicitly allowlists direction conversation ids for personad daemon-alert. Empty denies all.
+	DaemonAlertTargets []string `json:"daemon_alert_targets,omitempty"`
 	// MainRotatedFrom links the automatically archived predecessor of the current (or next) main chat.
 	MainRotatedFrom *SessionRef `json:"main_rotated_from,omitempty"`
 	// Former are the main conversations replaced since (newest first, POST /api/v1/assistant/main/new): their machine
@@ -260,9 +262,10 @@ type Settings struct {
 	RecentTaskChats *bool `json:"recent_task_chats,omitempty"`
 	// ConversationOrder is the user's manual order of ordinary conversation ids (#12017). Empty keeps activity-time
 	// ordering. Clients append ids they do not currently hold so a limited read cannot silently discard the rest.
-	ConversationOrder        []string                        `json:"conversation_order,omitempty"`
-	PinnedConversations      []assistantwire.ConversationPin `json:"pinned_conversations,omitempty"`
-	PinnedDirectionsMigrated bool                            `json:"pinned_directions_migrated,omitempty"`
+	ConversationOrder        []string                              `json:"conversation_order,omitempty"`
+	PinnedConversations      []assistantwire.ConversationPin       `json:"pinned_conversations,omitempty"`
+	AgentConversations       []assistantwire.ConversationPlacement `json:"agent_conversations,omitempty"`
+	PinnedDirectionsMigrated bool                                  `json:"pinned_directions_migrated,omitempty"`
 	// ConversationTagFilters is the user's exact filter-entry order above the conversation list (#12018). Nil keeps
 	// the automatic all-in-use-tag row; a non-nil empty list is a deliberately customized empty row.
 	ConversationTagFilters []string `json:"conversation_tag_filters"`
@@ -278,6 +281,7 @@ type Settings struct {
 	// profile, and guided ignores it (directPromptOn).
 	PromptDirect *bool `json:"prompt_direct,omitempty"`
 	// AgentNotesDispatch, AgentNotesDispatchBytes and AgentBackgroundSearch are unset by default: off, 8 KiB, off.
+	UsageTaskOutcomes         *bool `json:"usage_task_outcomes,omitempty"`
 	AgentNotesDispatch        *bool `json:"agent_notes_dispatch,omitempty"`
 	AgentNotesDispatchBytes   *int  `json:"agent_notes_dispatch_bytes,omitempty"`
 	AgentBackgroundSearch     *bool `json:"agent_background_search,omitempty"`
@@ -362,7 +366,8 @@ type Settings struct {
 	DictationTranscriptionInstall   *string `json:"dictation_transcription_install,omitempty"`
 	// DeliveryGate: three-tier closeout gate for PR/Issue tasks (off, merged, live; delivery.go). nil falls back to
 	// DoneNeedsDelivery (true -> live, explicit false -> off) and otherwise defaults to merged.
-	DeliveryGate *string `json:"delivery_gate,omitempty"`
+	DeliveryGate            *string `json:"delivery_gate,omitempty"`
+	ExternalDeployVerifiers *bool   `json:"external_deploy_verifiers,omitempty"`
 	// DoneNeedsDelivery: legacy boolean toggle for live delivery gating (true -> live, false -> off; #3306,
 	// delivery.go). Kept for backward compatibility alongside DeliveryGate.
 	DoneNeedsDelivery *bool `json:"done_needs_delivery,omitempty"`
@@ -697,7 +702,7 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 	mcpSettings := func(v Settings) settings.MCPToolSettings {
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
-			v.WaitUntil != nil && *v.WaitUntil, v.MachineID, v.Main, v.mainRouteMachine(),
+			v.WaitUntil != nil && *v.WaitUntil, settings.BoolOn(v.ExternalDeployVerifiers), v.MachineID, v.Main, v.mainRouteMachine(),
 			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders).WithBudgets(settings.EffectiveToolBudgets(v.ToolBudgets))
 	}
 	before, floor := settings.MCPToolSettings{}, ""
@@ -1406,6 +1411,7 @@ type assistantView struct {
 	RecentTaskChats               bool     `json:"recent_task_chats"`
 	WorkGuide                     bool     `json:"work_guide"`
 	PromptRuntimeSlim             bool     `json:"prompt_runtime_slim"`
+	UsageTaskOutcomes             bool     `json:"usage_task_outcomes"`
 	AgentNotesDispatch            bool     `json:"agent_notes_dispatch"`
 	AgentNotesDispatchBytes       int      `json:"agent_notes_dispatch_bytes"`
 	assistantwire.ToolBudgetsView          // effective tool and pinned skill budgets
@@ -1634,6 +1640,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		MainBackgroundToNotifications:   v.mainBackgroundToNotifications(),
 		WorkGuide:                       v.workGuideOn(),
 		PromptRuntimeSlim:               v.promptRuntimeSlimOn(),
+		UsageTaskOutcomes:               v.UsageTaskOutcomes != nil && *v.UsageTaskOutcomes,
 		AgentNotesDispatch:              v.NotesEnabled(),
 		AgentNotesDispatchBytes:         v.NotesBudget(),
 		ToolBudgetsView:                 settings.ToolBudgetsView(v.ToolBudgets),
@@ -1795,7 +1802,7 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 		s.store(),
 		s.supervisors,
 		func(ctx context.Context, id string) (sidebar.PreservedDirectionSnapshot, bool, bool) {
-			d, loaded, found := s.directionSnapshot(ctx, id)
+			d, found, loaded := s.directionSnapshot(ctx, id)
 			fallback := ""
 			if d.Told != nil {
 				fallback = d.Told.Name
@@ -1980,7 +1987,7 @@ func (s *Service) profileRoutes() {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(res)
 	})
-	provenance.Serve(provenance.NewHost(s, s, s.memory, func(ctx context.Context, machine, space string) (string, string, error) {
+	s.backgroundComponents.memoryProvenance = provenance.Serve(provenance.NewHost(s, s, s.memory, func(ctx context.Context, machine, space string) (string, string, error) {
 		return provenance.ResolveMemoryTarget(ctx, s, machine, s.settings(ctx).MachineID, space, s.trackKnown, s.spaceCwd, errNoAssistantMachine, errMemoryMachineOffline, badRequest)
 	}, s.skillImport().RestoreArchive, s.rulebooks().RestoreSnapshot, func(ctx context.Context) {
 		provenance.ResyncFleetSkills(ctx, s.ext, s.logicalHistory().PhysicalDevices(), s.DeviceList(ctx))

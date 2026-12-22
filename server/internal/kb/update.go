@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
@@ -29,6 +30,9 @@ import (
 // stores is written, with its rule's days, and the mine rule's context is kept per chat between batches
 // (select_context.go). A chat outside the selection (Selected false) is archived as before.
 func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []SourceMessage) (int, error) {
+	if err := memorypurge.CheckWork(ctx); err != nil {
+		return 0, err
+	}
 	if e.Store.ReadOnly() {
 		return 0, ErrReadOnly
 	}
@@ -359,7 +363,9 @@ func (e *Engine) Ingest(ctx context.Context, src Source, sc SourceChat, msgs []S
 		usual = sel.UsualRule(ret, facts)
 		c.Rule = usual
 	}
-	if err := e.Store.commitIngest(c, lines, archiveDelta[messageReceiptEntries]{Gen: r.Gen, Entries: entries}, selecting, usual); err != nil {
+	if err := memorypurge.CommitWork(ctx, func() error {
+		return e.Store.commitIngest(c, lines, archiveDelta[messageReceiptEntries]{Gen: r.Gen, Entries: entries}, selecting, usual)
+	}); err != nil {
 		return 0, err
 	}
 	committed = true
@@ -441,7 +447,13 @@ var ErrNotFound = kbwire.ErrNotFound
 
 // Get reads one entity. recentChars bounds a chat's latest messages in bytes, a recording's transcript in characters
 // (0: none).
-func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
+func (e *Engine) Get(kind, id string, recentChars int) (detail *Detail, err error) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			detail, err = nil, memorypurge.ErrRevoked
+		}
+	}()
 	if kind == KindRecording {
 		id, _ = RecordingID(id) // the phone's UUID in any case
 	}
@@ -465,7 +477,6 @@ func (e *Engine) Get(kind, id string, recentChars int) (*Detail, error) {
 	var hub HubTranscript
 	var speakerTurns *SpeakerTurnsFile
 	var raw []byte
-	var err error
 	var project *Project
 	if kind == KindRecording {
 		// Its files with its meeting.json, the hub's transcript and speaker turns, read together: detail.segments is

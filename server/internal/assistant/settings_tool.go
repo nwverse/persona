@@ -14,6 +14,8 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -21,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reportline"
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/dispatchcatalog"
 	"github.com/nwverse/persona/server/internal/assistant/settings/doneclose"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
@@ -291,6 +294,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 			set: s.setNotes},
 		s.offByDefaultBoolSetting("assistant.wait_until", "assistant-settings_tool.change_wait_until", getSet,
 			func(v *Settings) **bool { return &v.WaitUntil }),
+		s.offByDefaultBoolSetting(dispatchcatalog.UsageTaskOutcomesKey, "assistant-settings_tool.change_usage_task_outcomes", getSet, func(v *Settings) **bool { return &v.UsageTaskOutcomes }),
 		s.offByDefaultBoolSetting(settings.AgentNotesDispatchKey, "assistant-settings_tool.change_agent_notes_dispatch", getSet,
 			func(v *Settings) **bool { return &v.AgentNotesDispatch }),
 		{Setting: settings.ManagerEntry(settings.AgentNotesDispatchBytesKey, getSet),
@@ -322,6 +326,11 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry("assistant.main_tasks_quiet", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.mainTasksQuiet(ctx)), nil },
 			set: s.setMainTasksQuiet},
+		{Setting: settings.ManagerEntry(daemonalert.SettingKey, getSet),
+			get: func(ctx context.Context) (string, error) {
+				return daemonalert.FormatTargets(s.settings(ctx).DaemonAlertTargets), nil
+			},
+			set: s.setDaemonAlertTargets},
 		{Setting: settings.ManagerEntry("assistant.promise_check", getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.promiseCheckEnabled(ctx)), nil },
 			set: s.setPromiseCheck},
@@ -407,6 +416,8 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry(maxReworkRoundsKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
 			set: s.setMaxReworkRounds},
+		{Setting: dispatchcatalog.ManagerEntry(dispatchcatalog.DispatchSamplesKey, []string{"get"}), get: func(ctx context.Context) (string, error) { return dc.Samples(ctx, s.store()) }},
+		{Setting: dispatchcatalog.ManagerEntry(dispatchcatalog.DispatchModeKey, getSet), get: s.getDispatchMode, set: s.setDispatchMode},
 		{Setting: settings.ManagerEntry(settings.ReworkEscalationKey, getSet),
 			get: s.getReworkEscalation,
 			set: s.setReworkEscalation},
@@ -480,6 +491,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry(settings.DeliveryGateKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.deliveryGate(ctx), nil },
 			set: s.setDeliveryGate},
+		s.offByDefaultBoolSetting(settings.ExternalDeployVerifiersKey, "assistant-settings_tool.change_external_deploy_verifiers", getSet, func(v *Settings) **bool { return &v.ExternalDeployVerifiers }),
 		{Setting: settings.ManagerEntry(settings.DoneNeedsDeliveryKey, getSet),
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.doneNeedsDelivery(ctx)), nil },
 			set: s.setDoneNeedsDelivery},
@@ -1639,6 +1651,31 @@ func (s *Service) setReversibleBoolSetting(ctx context.Context, v json.RawMessag
 	}, nil
 }
 
+func (s *Service) setDaemonAlertTargets(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	change, err := daemonalert.PrepareTargetsSetting(raw, s.settings(ctx).DaemonAlertTargets, s.lang(ctx))
+	if err != nil {
+		return nil, err
+	}
+	if change.Unchanged() {
+		return &ownChange{summary: change.Summary()}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	targets := change.Targets()
+	assign := func(v *Settings) error { v.DaemonAlertTargets = targets; return nil }
+	return &ownChange{
+		cardText: change.CardText,
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, assign); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return change.Applied(), nil
+		},
+	}, nil
+}
+
 func (s *Service) setMainTasksQuiet(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSetting(ctx, v, s.mainTasksQuiet, "「主对话派的任务只在主对话里通知」没有变化", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_main_tasks_quiet", i18n.Args{"before": before, "after": after})
@@ -1689,7 +1726,7 @@ func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []strin
 		return autonomy.BoolSetting(v.OrchestrationPolicy, key, *field(&v))
 	}
 	return ownSetting{
-		Setting: settings.ManagerEntry(key, actions),
+		Setting: dispatchcatalog.ManagerEntry(key, actions),
 		get:     func(ctx context.Context) (string, error) { return fmt.Sprint(current(ctx)), nil },
 		set: func(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
@@ -2819,4 +2856,18 @@ func (s *Service) compactSetting(key string, get func(prompts.CompactInstruction
 			sum, card, apply, err := settings.CompactWrite(ctx, s.store(), key, raw, s.lang(ctx), s.settingsChanged)
 			return &ownChange{summary: sum, cardText: card, apply: apply}, err
 		}}
+}
+
+func (s *Service) getDispatchMode(ctx context.Context) (string, error) {
+	return dc.ReadMode(ctx, s.store())
+}
+func (s *Service) setDispatchMode(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	mc, err := dc.PrepareModeChange(ctx, s.store(), raw)
+	if err != nil {
+		return nil, err
+	}
+	if mc.Unchanged() {
+		return &ownChange{summary: "Dispatch policy unchanged"}, nil
+	}
+	return &ownChange{cardText: func(l i18n.Lang) string { return dc.ModeChangeCard(l, mc.Before(), mc.After()) }, preview: &settingChangePreview{before: mc.Before(), after: mc.After()}, apply: mc.Apply()}, nil
 }

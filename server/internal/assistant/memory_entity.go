@@ -86,7 +86,7 @@ func (s *Service) entityMemorySectionWith(ctx context.Context, machine, session,
 	if dedup == nil {
 		dedup = s.standingTurnDedup(ctx, machine, session, b)
 	}
-	if f.Scene.InSpace() {
+	if f.Scene.InSpace() || memoryapp.SceneConfigured(s.memoryExtension) {
 		b = s.sceneBatch(ctx, f.Scene, true, b)
 	}
 	visible := s.nonSensitiveExtensionEntries(ctx, session, b, f)

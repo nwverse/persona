@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -34,6 +36,16 @@ type ingestItemsResult struct {
 // this with the trusted source id, so deduplication, canonical alignment, Selection gates, ownership checks and
 // atomic writes have one implementation and cannot diverge between push and pull.
 func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+	var result ingestItemsResult
+	err := memorypurge.CommitWork(ctx, func() error {
+		var err error
+		result, err = e.ingestItems(ctx, source, items)
+		return err
+	})
+	return result, err
+}
+
+func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
 	if e.Store.ReadOnly() {
 		return ingestItemsResult{}, ErrReadOnly
 	}
@@ -566,7 +578,13 @@ func (e *Engine) Search(query string, messages bool, limit int, skip ...func(lin
 
 // SearchRankedFiltered is SearchRanked with an optional path predicate; files for which skipPath returns true are
 // skipped before being read and never consume limit.
-func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) []Hit {
+func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) (hits []Hit) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			hits = nil
+		}
+	}()
 	s := e.newSearcher(query, limit, true)
 	if s == nil {
 		return nil
@@ -909,9 +927,10 @@ func (e *Engine) listForToolContext(ctx context.Context, kind, tag string, inclu
 		if kind == KindMeeting { // a meeting its app lists once per join is one entry, its recording's (#28748)
 			fold = e.meetingFold(items)
 		}
+		zone := e.Store.Zone()
 		for _, it := range items {
 			if has(it.Tags) && (it.Title != "" || includeUntitled) && (len(states) == 0 || slices.Contains(states, it.BodyState)) && !fold.folds(it.ID) {
-				out = append(out, itemEntry(kind, it))
+				out = append(out, itemEntryInZone(kind, it, zone))
 			}
 		}
 	case KindRecording:
@@ -994,6 +1013,10 @@ func Tagged(entries []Entry, tag string) []Entry {
 // itemEntry is a document, meeting or event of kind as lists and links show it: Extra is its link, Source the connector
 // that supplied it (#8872).
 func itemEntry(kind string, it *Item) Entry {
+	return itemEntryInZone(kind, it, nil)
+}
+
+func itemEntryInZone(kind string, it *Item, zone *time.Location) Entry {
 	en := Entry{
 		Kind:                kind,
 		ID:                  it.ID,
@@ -1014,6 +1037,16 @@ func itemEntry(kind string, it *Item) Entry {
 		Sensitive:           it.Sensitive,
 		Extra:               it.URL,
 		Source:              it.Source,
+	}
+	if kind == KindEvent {
+		if !it.At.IsZero() {
+			en.StartAt = it.At
+		}
+		if end := it.EffectiveEndAt(zone); !end.IsZero() {
+			en.EndAt = end
+		}
+		en.URL = it.EffectiveURL()
+		en.Where = it.EffectiveWhere()
 	}
 	sens, cat := SensitivityOfItem(it)
 	applyEntrySensitivity(&en, sens, cat)
@@ -1046,6 +1079,29 @@ func recordingEntry(r *Recording) Entry {
 	}
 	if r.ImportedMeeting != nil {
 		e.MeetingID = string(r.ImportedMeeting.ID)
+	}
+	if r.HasClock() {
+		e.StartAt = r.StartedAt
+		e.EndAt = recordingwire.RecordingEnd(r)
+	}
+	if r.Duration > 0 {
+		e.Duration = r.Duration
+	}
+	if r.MinutesState != "" {
+		e.MinutesState = kbwire.MinutesState(r.MinutesState)
+	}
+	if r.Meeting != nil {
+		e.MeetingRef = &kbwire.EntryRef{
+			Kind: kbwire.EntryRefKind(r.Meeting.Kind),
+			ID:   kbwire.EntryRefID(r.Meeting.ID),
+			Name: r.Meeting.Name,
+		}
+	} else if r.ImportedMeeting != nil {
+		e.MeetingRef = &kbwire.EntryRef{
+			Kind: kbwire.EntryRefKind(r.ImportedMeeting.Kind),
+			ID:   kbwire.EntryRefID(r.ImportedMeeting.ID),
+			Name: r.ImportedMeeting.Name,
+		}
 	}
 	sens, cat := SensitivityOfTagging(r.Tagging)
 	applyEntrySensitivity(&e, sens, cat)

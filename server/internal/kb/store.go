@@ -249,6 +249,7 @@ type Item struct {
 	Title    string    `json:"title"`
 	URL      string    `json:"url,omitempty"`
 	At       time.Time `json:"at,omitempty"`
+	EndAt    time.Time `json:"end_at,omitzero"`
 	Where    string    `json:"where,omitempty"` // where it came from (a chat id, "calendar"…)
 	Projects []string  `json:"projects,omitempty"`
 	Note     string    `json:"note,omitempty"`
@@ -277,6 +278,11 @@ type Item struct {
 	contentOmitted  bool
 	contentNonBlank bool   // decoded Content has a non-whitespace character; valid with contentOmitted
 	contentSum      uint64 // FNV-1a of the decoded Content bytes, for change detection without retaining it
+	// Derived event metadata parsed from a bounded content prefix (events only; never serialized).
+	derivedEndAt  time.Time
+	derivedEndRaw string
+	derivedURL    string
+	derivedWhere  string
 }
 
 // Store reads and writes the data dir. Writes of one entity are serialized; files are replaced atomically.
@@ -292,6 +298,7 @@ type Store struct {
 	mu          sync.Mutex
 	metaMu      sync.Mutex // acquire before mu when both are needed (projectInput reads Log under metaMu)
 	applyMu     sync.Mutex
+	purgeEpoch  atomic.Uint64 // invalidates derived jobs that read before Forget
 
 	recMu      sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
 	recFilesMu sync.RWMutex // acquire before metaMu for recording snapshots and recovery
@@ -650,6 +657,9 @@ func (s *Store) Item(kind, id string) (*Item, bool) {
 	it.Persisted = true
 	it.contentNonBlank = strings.TrimSpace(it.Content) != ""
 	it.contentSum = contentFingerprint(it.Content)
+	if kind == KindEvent || it.Kind == KindEvent {
+		it.applyDerivedEventMeta(prefixUTF8(it.Content, eventMetaMaxScanBytes))
+	}
 	return &it, true
 }
 
@@ -668,6 +678,9 @@ func (s *Store) ItemStrict(kind, id string) (*Item, bool, error) {
 	it.Persisted = true
 	it.contentNonBlank = strings.TrimSpace(it.Content) != ""
 	it.contentSum = contentFingerprint(it.Content)
+	if kind == KindEvent || it.Kind == KindEvent {
+		it.applyDerivedEventMeta(prefixUTF8(it.Content, eventMetaMaxScanBytes))
+	}
 	return &it, true, nil
 }
 
@@ -752,7 +765,7 @@ func (s *Store) appendProjectLog(slug string, at time.Time, source, line, opID s
 		changed = true
 		return appendFile(path, logHeader(zone), fmt.Sprintf("- %s · %s · %s\n", timestamp, source, oneLine(line)))
 	}
-	record := fmt.Sprintf(" · %s · %s%s%s -->", oneLine(source), oneLine(line), replayLogMarker, opIDReceiptSum(opID))
+	record := keyedProjectLogRecord(source, line, opID)
 	changed, err = appendKeyedProjectLog(path, logHeader(zone), timestamp, record)
 	return err
 }

@@ -661,6 +661,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const landAt = requestedAt || sourceTarget || undefined;
   const embeddedSub = splitSubagentLink(sid);
   const { session: runtimeSession, detail, retry: retryDetail, known: runtimeKnown } = useRuntimeSession(mid, sid, !embeddedSub);
+  // A Persona conversation's `/persona/<id>` link need not name its computer: the page then takes it from the assistant's
+  // conversation list, which can be stale (a conversation made since, on another computer). "Not found"'s Retry reads
+  // that list again first, so the page can find where the conversation runs: a new computer starts a new lookup there,
+  // the same one looks again. Only on the person's click, through the same assistant read the page already makes.
+  const retryNotFound = useCallback(() => {
+    if (!assistant) return retryDetail();
+    void Promise.resolve(refreshAssistant()).catch(() => {}).finally(() => retryDetail());
+  }, [assistant, retryDetail]);
   const heldSubRow = useChildRow(mid, sid);
   const embeddedParent = useStore((s) => (embeddedSub ? (s.sessions[mid] ?? []).find((x) => x.session_id === embeddedSub.parent) : undefined));
   const syntheticEmbedded = useMemo<Session | undefined>(() => {
@@ -1104,17 +1112,23 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const opening = Boolean(assistant) && !tr.items.length && outgoing > 0;
 
   // ── the middle of an agent's page: its conversation, or its terminal in place (lib/session-view.ts) ──
-  const [termKept, setTermKept] = useState(false);
+  const [terminalState, setTerminalState] = useState<"closed" | "open" | { refusedPane?: string }>("closed");
+  const refused = typeof terminalState === "object";
+  const unsupported = refused || Boolean(session && !sessionCan(session, "terminal"));
   const hasCurrentTerminal = terminalAvailable !== false && !assistant && canShowTerminal(session);
-  // Once opened, the terminal owns its connection state. Inventory errors and transient session projections must
-  // not replace it with chat and rebuild xterm on the next update. Input remains authorized by the hub/node.
-  const canKeepTerminal = Boolean(inPage && !assistant && (hasCurrentTerminal || termKept));
+  // Keep a live connection across inventory gaps and temporary history projections. An explicit
+  // refusal from the live host or the terminal RPC ends it, even if the page was already open.
+  const accessRevoked = !session?.source_kind && session?.status !== "unknown" && session?.capabilities?.terminal === false;
+  // A refusal belongs to the pane. A refreshed inventory of the same pane must not start another connection.
+  if (refused && hasCurrentTerminal && session?.pane_id && session.pane_id !== terminalState.refusedPane) setTerminalState("closed");
+  const termKept = terminalState === "open" && !accessRevoked;
+  const canKeepTerminal = Boolean(inPage && !assistant && !refused && (hasCurrentTerminal || termKept));
   const openFiles = () => session && togglePanel({ kind: "files", mid, sid, cwd: session.cwd });
   const [view, setView] = useSessionView(mid, sid, canKeepTerminal);
   const switchable = Boolean(inPage && !assistant && (canKeepTerminal || view === "term"));
   // The terminal connects when first shown and stays connected while the page is on screen (the chat is hidden under it,
   // not gone: coming back is instant). In the background while chat is shown, it lets the pane go.
-  if (canKeepTerminal && view === "term" && !termKept) setTermKept(true);
+  if (canKeepTerminal && view === "term" && !termKept) setTerminalState("open");
   useEffect(() => {
     // a failed prefetch is not an error yet: the lazy load retries it on the switch, under PageBoundary
     if (switchable) loadTerminal().catch(() => {});
@@ -1123,7 +1137,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   viewNow.current = view;
   useEffect(() => {
     if (!termKept || view === "term") return;
-    const drop = () => setTermKept(false);
+    const drop = () => setTerminalState("closed");
     const hide = () => document.visibilityState === "hidden" && drop();
     document.addEventListener("visibilitychange", hide);
     const timer = hasCurrentTerminal ? setTimeout(drop, 30_000) : 0;
@@ -3189,8 +3203,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const quiet = useMemo(() => {
     const through = detached && Date.parse(displayItems.at(-1)?.ts ?? "");
     const scoped = holdUnanchoredFeed ? NO_FEED : through === false ? displayFeed : Number.isFinite(through) ? displayFeed.filter((item) => Date.parse(item.at) <= through) : NO_FEED;
-    return splitBackgroundActivity(allLines, scoped, historyFrom);
-  }, [allLines, displayFeed, historyFrom, detached, displayItems, holdUnanchoredFeed]);
+    return splitBackgroundActivity(allLines, scoped, historyFrom, { plans: assistantPlans, todos: assistantTodos });
+  }, [allLines, displayFeed, historyFrom, detached, displayItems, holdUnanchoredFeed, assistantPlans, assistantTodos]);
   const detachedActivityNow = useRef(quiet.activity);
   detachedActivityNow.current = inlineBackgroundFold
     ? quiet.activity.filter((entry) => entry.line.foldCategory === undefined)
@@ -5116,6 +5130,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onActivity={isMain ? openActivity : undefined}
         topCenter={topCenter}
         view={switchable ? view : undefined}
+        terminalUnavailable={view === "term" && !termKept}
         onView={switchable ? setView : undefined}
         onTerminal={openTerminal}
         viewDot={view === "term" && (interactions.length > 0 || state === "needs_you")}
@@ -5175,7 +5190,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       )}
       {backPage && (cameFrom ? <Suspense fallback={null}><HandoffBack onDismiss={() => setCameFrom(null)} /></Suspense> : cameFrom === undefined ? <Suspense fallback={null}><InboxBack key={`${mid}/${sid}`} mid={mid} sid={sid} session={session} /></Suspense> : null)}
       {/* a known session keeps its chat: a failed background read is retried quietly (runtime-session.ts) */}
-      {archivedHere ? <Suspense><ArchivedNotice session={archivedHere} /></Suspense> : notFound ? <Suspense fallback={null}><LazyNotFoundNotice assistant={Boolean(assistant)} retry={retryDetail} /></Suspense> : noDetails && <SessionDetailNotice error={detail.error} retry={retryDetail} />}
+      {archivedHere ? <Suspense><ArchivedNotice session={archivedHere} /></Suspense> : notFound ? <Suspense fallback={null}><LazyNotFoundNotice assistant={Boolean(assistant)} retry={retryNotFound} /></Suspense> : noDetails && <SessionDetailNotice error={detail.error} retry={retryDetail} />}
       {closedTodo && (
         <Suspense><ClosedTaskNotice todo={closedTodo} writable={canCompose && !stoppedLine} /></Suspense>
       )}
@@ -5821,9 +5836,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           {/* Files opens beside it (the Files panel, as on the "Terminal" page); the page's header is the panel's, so the panel keeps a toolbar of its own controls ("Single pane" / "Full view"…) */}
           <PageBoundary page={`term:${mid}/${sid}`}>
             <Suspense fallback={<div className="flex h-full items-center justify-center"><Loading /></div>}>
-              {termKept ? <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} embedded /> : (
-                <div role="status" data-terminal-unavailable className="flex h-full items-center justify-center text-ink-3">
-                  {t("work-entry.terminal_unavailable")}
+              {termKept ? <TerminalPanel mid={mid} sid={sid} onFiles={session?.cwd ? openFiles : undefined} onClose={() => setView("chat")} onUnsupported={() => setTerminalState({ refusedPane: session?.pane_id })} embedded /> : (
+                <div role="status" data-terminal-unavailable className="flex h-full items-center justify-center p-4 text-center text-ink-2">
+                  {unsupported ? t("chat-chatview.terminal_unsupported") : t("work-entry.terminal_unavailable")}
                 </div>
               )}
             </Suspense>
@@ -6028,6 +6043,7 @@ export const Header = memo(function Header({
   topCenter: navigation,
   view,
   onView,
+  terminalUnavailable,
   onTerminal,
   viewDot,
   termDot,
@@ -6082,6 +6098,7 @@ export const Header = memo(function Header({
   topCenter?: React.ReactNode;
   /** On an agent's page with a terminal to show: the view in the middle, and how to change it (the terminal button). */
   view?: SessionView;
+  terminalUnavailable?: boolean;
   onView?: (view: SessionView) => void;
   /** Shows the agent's terminal as its stopped line's Terminal does (in place, or its page's terminal view). */
   onTerminal?: () => void;
@@ -6629,7 +6646,7 @@ export const Header = memo(function Header({
     projectedPlacements,
   );
   const toolbarHasTerminal = toolbar.some((action) => action.key === CONVERSATION_TERMINAL);
-  const terminalVariant = projected?.entries.find(
+  const terminalVariant = terminalUnavailable ? "icon-label" : projected?.entries.find(
     (entry) => entry.id === CONVERSATION_TERMINAL,
   )?.variant;
   const overflowMenuItems: MenuItem[] = overflow.flatMap((action) => {
@@ -6937,7 +6954,7 @@ export const Header = memo(function Header({
         <ChatHeaderActions action={{
           key: CONVERSATION_TERMINAL,
           icon: view === "chat" ? "terminal" : "chat",
-          label: t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat"),
+          label: terminalUnavailable ? t("agentmenus.back_to_chat") : t(view === "chat" ? "lib-terminals.terminal" : "chat-chatview.chat"),
           variant: "icon-label",
           attentionDot: (view === "term" ? viewDot : termDot) ? { title: t("chat-chatview.terminal_waits_you"), terminalWaits: view === "chat" } : undefined,
           onSelect: flipView,

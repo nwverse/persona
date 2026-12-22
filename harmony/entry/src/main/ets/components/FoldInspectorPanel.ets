@@ -1394,6 +1394,10 @@ export struct FoldInspectorPanel {
         if (this.swarmModel.hasVisibleBoard) {
           SwarmBoardPanel({
             swarmModel: this.swarmModel,
+            owner: this.activeOwner(),
+            onOpenSession: (row: ResourceRow): void => {
+              if (this.workbenchTab === 0) this.onOpenSession(row);
+            },
             compact: this.isCompactPane,
             triFoldExpanded: this.isTriFold
           })
@@ -2054,13 +2058,13 @@ export struct FoldInspectorPanel {
             }
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           if (this.showShortcutHints) {
-            Button({ type: ButtonType.Capsule }) {
+            Button({ type: ButtonType.Capsule, buttonStyle: ButtonStyleMode.NORMAL }) {
               Text('⌘/')
                 .fontSize(Tokens.cappedFontVp('label', this.env.fontScale, this.isCompactPane))
                 .fontFamily('monospace')
                 .fontFeature(Tokens.tabularNumerals)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(Colors.secondary)
+                .fontColor(Colors.ink)
                 .maxLines(1)
             }
             .constraintSize({ minHeight: Tokens.controlCompact })

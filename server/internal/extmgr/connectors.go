@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/cliport"
@@ -142,7 +144,7 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	ctx = context.WithValue(ctx, sentTraceKey{}, trace)
 	var moveCall *mailMoveCall
 	if name == mailwire.ToolMove {
-		moveCall = &mailMoveCall{}
+		moveCall = newMailMoveCall()
 		ctx = context.WithValue(ctx, mailMoveKey{}, moveCall)
 	}
 	class := connectorApprovalDecisionClass(name, args)
@@ -154,12 +156,20 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 				defer cancel()
 				res, err := buswire.Call(check, assistantCaller(h.callAssistant), assistantwire.OutboundPrivacyMethod,
 					assistantwire.OutboundPrivacyParams{Text: content})
-				privacyReview = err != nil || !res.Clear
+				if err != nil {
+					h.logf("outbound privacy check unavailable for %s: %v", name, err)
+					privacyReview = false
+					return false
+				}
+				privacyReview = !res.Clear
 				return privacyReview
 			})
 		}
 	}
 	prep, immediate := h.connectors.PrepareCall(ctx, name, args)
+	if moveCall != nil {
+		moveCall.seal() // the gate has decided: a move from here on runs only as the approval path prepared it
+	}
 	if immediate != nil {
 		return *immediate
 	}
@@ -477,13 +487,22 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusNotFound, fmt.Errorf("no connector %q", id))
 			return
 		}
+		purgeID, replay, err := h.beginConnectorPurge(r.Context(), id, true, assistantwire.PurgeID(r.Header.Get("Idempotency-Key")))
+		if err != nil {
+			writeForgetErr(w, err)
+			return
+		}
+		if replay != nil {
+			writeJSON(w, replay)
+			return
+		}
 		finish, err := h.startConnectorCleanup(r.Context(), id, false)
 		if err != nil {
 			writeConnectorChangeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		defer finish()
-		res, err := h.forgetSource(r.Context(), id)
+		res, err := h.forgetSource(r.Context(), id, purgeID, r.Header.Get("Idempotency-Key") != "")
 		if err != nil {
 			h.logf("connector %s: delete: %v", id, err)
 			writeForgetErr(w, err)
@@ -505,13 +524,22 @@ func (h *Manager) connectorRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusNotFound, fmt.Errorf("no connector %q", id))
 			return
 		}
+		purgeID, replay, err := h.beginConnectorPurge(r.Context(), id, false, assistantwire.PurgeID(r.Header.Get("Idempotency-Key")))
+		if err != nil {
+			writeForgetErr(w, err)
+			return
+		}
+		if replay != nil {
+			writeJSON(w, replay)
+			return
+		}
 		finish, err := h.startConnectorCleanup(r.Context(), id, true)
 		if err != nil {
 			writeConnectorChangeErr(w, http.StatusConflict, err)
 			return
 		}
 		defer finish()
-		h.deleteConnectorArchive(w, r.Context(), id)
+		h.deleteConnectorArchive(w, r.Context(), id, purgeID, r.Header.Get("Idempotency-Key") != "")
 	})
 	h.imessageRoutes(api)
 }
@@ -556,8 +584,8 @@ func (h *Manager) startConnectorCleanup(ctx context.Context, id string, archiveO
 	return finish, nil
 }
 
-func (h *Manager) deleteConnectorArchive(w http.ResponseWriter, ctx context.Context, id string) {
-	out, err := h.forgetArchive(ctx, id)
+func (h *Manager) deleteConnectorArchive(w http.ResponseWriter, ctx context.Context, id string, purgeID assistantwire.PurgeID, totals bool) {
+	out, err := h.forgetCoordinated(ctx, id, false, purgeID, totals)
 	h.auditConnector(ctx, id, auditConnectorArchiveDeleted, forgotten(map[string]any{"chats": out.Chats, "people": out.People, "posts": out.Posts, "items": out.Items}, err))
 	if err != nil {
 		h.logf("connector %s: delete the archive: %v", id, err)
@@ -565,27 +593,25 @@ func (h *Manager) deleteConnectorArchive(w http.ResponseWriter, ctx context.Cont
 		return
 	}
 	h.logf("connector %s: deleted %d chat(s), %d person(s), %d post(s), %d item(s) from the knowledge base", id, out.Chats, out.People, out.Posts, out.Items)
-	writeJSON(w, sourceForgotten{KBForgotten: out})
+	writeJSON(w, out)
 }
 
 // sourceForgotten is what deleting a source's data removed (DELETE /api/v1/connectors/{id}/data,
 // DELETE /api/v1/imessage/data).
 type sourceForgotten struct {
 	assistantwire.KBForgotten
-	Inbox int `json:"inbox"`
+	Inbox      int                      `json:"inbox"`
+	PurgeID    assistantwire.PurgeID    `json:"purge_id,omitempty"`
+	PurgePhase assistantwire.PurgePhase `json:"purge_phase,omitempty"`
 }
 
 // forgetSource removes what the hub kept of a source (a connector's id): its knowledge-base content (and
 // its index rows, project associations and cursors), and has the manager remove the inbox's items. The caller
 // stops the source first. The inbox's items go whatever the knowledge base answers, and either part fails while the
 // assistant (the manager) is away: asked again, the deletion finishes what is left.
-func (h *Manager) forgetSource(ctx context.Context, source string) (sourceForgotten, error) {
-	var out sourceForgotten
-	var kerr, ierr error
-	out.KBForgotten, kerr = h.forgetArchive(ctx, source)
-	out.Inbox, ierr = h.forgetConnectorInbox(ctx, source)
+func (h *Manager) forgetSource(ctx context.Context, source string, purgeID assistantwire.PurgeID, totals bool) (sourceForgotten, error) {
+	out, err := h.forgetCoordinated(ctx, source, true, purgeID, totals)
 	h.avatars.Drop(source) // the pictures its rows and pages showed
-	err := errors.Join(kerr, ierr)
 	h.auditConnector(ctx, source, auditConnectorDataDeleted, forgotten(map[string]any{"chats": out.Chats, "people": out.People, "posts": out.Posts, "items": out.Items, "inbox": out.Inbox}, err))
 	return out, err
 }
@@ -753,6 +779,27 @@ func (h *Manager) connectorOn(cs connectorSettings, id string) bool {
 // as an input; the built-in/other regimes keep the base stored-generic value), so every restore path computes the
 // same E and a pre-bridge package with no bridge stays off without a caller-supplied hold flag.
 func (h *Manager) restoreSwitchesOf(c connector.Connector, cs connectorSettings) {
+	// Restoring an old snapshot must not restart a source whose newer
+	// tombstone has not been applied yet.
+	if st := memorypurge.StoreOf(h.store); st != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), botSettingsReadTimeout)
+		ledger, err := memorypurge.Load(ctx, st)
+		cancel()
+		if err != nil || memorypurge.SourceBlocked(ledger, c.ID(), false) {
+			cs.Archive = maps.Clone(cs.Archive)
+			if cs.Archive == nil {
+				cs.Archive = map[string]bool{}
+			}
+			cs.Archive[c.ID()] = false
+		}
+		if err != nil || memorypurge.SourceBlocked(ledger, c.ID(), true) {
+			cs.Switch = maps.Clone(cs.Switch)
+			if cs.Switch == nil {
+				cs.Switch = map[string]bool{}
+			}
+			cs.Switch[c.ID()] = false
+		}
+	}
 	if raw, ok := cs.Options[c.ID()]; ok {
 		if o, ok := connector.As[connector.Options](c); ok {
 			if err := o.SetOptions(raw); err != nil {
@@ -946,10 +993,22 @@ func isMailAction(name string) bool { return name == mailwire.ToolSend || name =
 
 // mailMoveCall carries the prepared move from Describe to DoRef within this connector call. The registry invokes
 // them synchronously around the confirmation step. Ungated paths never acquire a prepared move.
+//
+// inPlace marks a call the gate has not decided yet (newMailMoveCall, made only by callConnector). A write that
+// reaches applyMail on such a call without Describe is the one the gate let through by a rule (connector.Allow), so
+// applyMail prepares and applies it there, once (#38350). Describe, applyMail and callConnector, once PrepareCall
+// returns, clear it, so a card, a replay or a second write never prepares a move of its own. The zero call never does.
 type mailMoveCall struct {
 	apply   mailwire.PreparedMove
 	summary string
+	inPlace bool
 }
+
+func newMailMoveCall() *mailMoveCall { return &mailMoveCall{inPlace: true} }
+
+// seal ends in-place preparation: the move runs only as Describe prepared it, or not at all.
+func (c *mailMoveCall) seal() { c.inPlace = false }
+
 type mailMoveKey struct{}
 
 // describeMail refuses an invalid write before the user is asked.
@@ -960,6 +1019,7 @@ func describeMail(ctx context.Context, client Mail, name string, args json.RawMe
 		if call == nil {
 			return act, "", mailMoveNeedsApproval(ctx)
 		}
+		call.seal()
 		summary, move, err := client.PrepareMove(ctx, args)
 		if err != nil {
 			return act, "", mailMoveError(ctx, err)
@@ -998,9 +1058,23 @@ func mailHasAttachments(name string, args json.RawMessage) bool {
 func (h *Manager) applyMail(ctx context.Context, client Mail, name string, args json.RawMessage) (connector.DoResult, error) {
 	if name == mailwire.ToolMove {
 		call, _ := ctx.Value(mailMoveKey{}).(*mailMoveCall)
-		if call == nil || call.apply == nil || ctx.Err() != nil {
+		if call == nil || ctx.Err() != nil {
 			return connector.DoResult{}, mailMoveNeedsApproval(ctx)
 		}
+		if call.apply == nil && call.inPlace {
+			// The gate let this move through by a rule, without a card: prepare it as Describe would, with the
+			// same checks and errors, and apply it now.
+			call.seal()
+			summary, move, err := client.PrepareMove(ctx, args)
+			if err != nil {
+				return connector.DoResult{}, mailMoveError(ctx, err)
+			}
+			call.apply, call.summary = move, summary
+		}
+		if call.apply == nil {
+			return connector.DoResult{}, mailMoveNeedsApproval(ctx)
+		}
+		call.seal()
 		apply := call.apply
 		call.apply = nil
 		result, err := apply(ctx)

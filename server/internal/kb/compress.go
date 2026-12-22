@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -28,10 +29,19 @@ type noThinkingModel interface {
 
 // jsonMaxNoThinking calls m.JSONMaxNoThinking when available, falling back to m.JSONMax for test fakes.
 func jsonMaxNoThinking(ctx context.Context, m Model, system, user string, maxTokens int, out any) error {
-	if nt, ok := m.(noThinkingModel); ok {
-		return nt.JSONMaxNoThinking(ctx, system, user, maxTokens, out)
+	if err := memorypurge.CheckWork(ctx); err != nil {
+		return err
 	}
-	return m.JSONMax(ctx, system, user, maxTokens, out)
+	var err error
+	if nt, ok := m.(noThinkingModel); ok {
+		err = nt.JSONMaxNoThinking(ctx, system, user, maxTokens, out)
+	} else {
+		err = m.JSONMax(ctx, system, user, maxTokens, out)
+	}
+	if err != nil {
+		return err
+	}
+	return memorypurge.CheckWork(ctx)
 }
 
 // NewModel is a Model that calls the provider cfg names: the client the engine's models are, for a caller that has
@@ -169,12 +179,19 @@ func settleCompression(current, snapshot *Chat, w compressWindow) bool {
 // log. A refused snapshot is settled without a summary only when no new live work arrived; otherwise that work stays
 // eligible for another judgment. Any other failure puts the chat off (compressRetry). A paused connection, no model set
 // up and an ended run change nothing: the chat stays due.
-func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, err error) error {
+func (e *Engine) compressFailed(ctx context.Context, c *Chat, w compressWindow, epoch uint64, err error) error {
+	if errors.Is(err, memorypurge.ErrRevoked) {
+		return err
+	}
 	if deferred(ctx, err) {
 		return err
 	}
-	e.Store.chatMu.Lock() // read and written whole: what archiving or a history import wrote meanwhile stays
-	defer e.Store.chatMu.Unlock()
+	return e.commitCompression(ctx, epoch, func() error {
+		return e.recordCompressionFailure(c, w, err)
+	})
+}
+
+func (e *Engine) recordCompressionFailure(c *Chat, w compressWindow, err error) error {
 	if perr := e.Store.recoverIngest(c.ID); perr != nil {
 		return perr
 	}
@@ -255,6 +272,10 @@ func (e *Engine) ClearStaleCompressBackoff() int {
 func (e *Engine) putCompressed(c *Chat, set func(cur *Chat)) (bool, error) {
 	e.Store.chatMu.Lock()
 	defer e.Store.chatMu.Unlock()
+	return e.putCompressedLocked(c, set)
+}
+
+func (e *Engine) putCompressedLocked(c *Chat, set func(cur *Chat)) (bool, error) {
 	if err := e.Store.recoverIngest(c.ID); err != nil {
 		return false, err
 	}
@@ -280,6 +301,10 @@ func (e *Engine) Compress(ctx context.Context, c *Chat) error {
 func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompressor) error {
 	if compressor == nil {
 		return nil
+	}
+	epoch := e.Store.purgeEpoch.Load()
+	if err := memorypurge.CheckWork(ctx); err != nil {
+		return err
 	}
 	current, ok := e.Store.Chat(c.ID)
 	if !ok {
@@ -310,18 +335,20 @@ func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompr
 		news, w, err = e.Store.readPending(c.ID, from, bound, compressInput)
 	}
 	if err != nil {
-		return e.compressFailed(ctx, c, w, err)
+		return e.compressFailed(ctx, c, w, epoch, err)
 	}
 	if strings.TrimSpace(news) == "" {
-		_, err := e.putCompressed(c, func(cur *Chat) {
-			switch {
-			case w.after > 0: // the rest of the backlog is gone (removed meanwhile): what came after it waits
-				settleCompression(cur, c, w)
-			case samePendingWork(cur, c):
-				cur.Pending, cur.CompressMore, cur.CompressUntil, cur.CompressRaced = 0, false, time.Time{}, 0
-			}
+		return e.commitCompression(ctx, epoch, func() error {
+			_, err := e.putCompressedLocked(c, func(cur *Chat) {
+				switch {
+				case w.after > 0: // the rest of the backlog is gone (removed meanwhile): what came after it waits
+					settleCompression(cur, c, w)
+				case samePendingWork(cur, c):
+					cur.Pending, cur.CompressMore, cur.CompressUntil, cur.CompressRaced = 0, false, time.Time{}, 0
+				}
+			})
+			return err
 		})
-		return err
 	}
 	owner := e.knowledgeOwner()
 	in := prompts.KBCompressInput{Language: owner.Language, Name: c.Name, Kind: c.Kind, Automated: c.Kind == "mail" && !HasPeople(c),
@@ -329,25 +356,52 @@ func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompr
 
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
+	if err := memorypurge.CheckWork(cctx); err != nil {
+		return err
+	}
 	d, err := compressor.DigestChat(cctx, owner, in)
 	if err == nil {
 		err = cctx.Err()
 	}
 	cancel()
 	if err != nil {
-		return e.compressFailed(ctx, c, w, err)
+		return e.compressFailed(ctx, c, w, epoch, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return e.publishChatDigest(c, w, d)
+	return e.publishChatDigest(ctx, c, w, d, epoch)
 }
 
-func (e *Engine) publishChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest) error {
+// Acquire chatMu before the durable policy lock, as live ingestion does.
+func (e *Engine) commitCompression(ctx context.Context, epoch uint64, write func() error) error {
+	e.Store.chatMu.Lock()
+	defer e.Store.chatMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return memorypurge.CommitWork(ctx, func() error {
+		if epoch != e.Store.purgeEpoch.Load() {
+			return memorypurge.ErrRevoked
+		}
+		return write()
+	})
+}
+
+func (e *Engine) publishChatDigest(ctx context.Context, c *Chat, w compressWindow, d kbwire.ChatDigest, epoch uint64) error {
 	// Serialize publication with manual edits, project merges and source removal.
 	// Model calls and archive collection stay outside this lock.
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
+	if _, ok := e.Store.Chat(c.ID); !ok {
+		return nil // The forgotten chat has no result to publish.
+	}
+	return e.commitCompression(ctx, epoch, func() error {
+		return e.writeChatDigest(c, w, d)
+	})
+}
+
+func (e *Engine) writeChatDigest(c *Chat, w compressWindow, d kbwire.ChatDigest) error {
 	fresh, ok := e.Store.Chat(c.ID)
 	if !ok || !sameChatArchive(fresh, c) {
 		return nil
@@ -373,7 +427,7 @@ func (e *Engine) publishChatDigest(c *Chat, w compressWindow, d kbwire.ChatDiges
 	for _, p := range d.People {
 		e.notePersonNote(c, p.Name, p.Note)
 	}
-	written, err := e.putCompressed(c, func(cur *Chat) {
+	written, err := e.putCompressedLocked(c, func(cur *Chat) {
 		applyTags(&cur.Tagging, imp, rel, d.Tags, now)
 		cur.OneLine, cur.TagRev = oneLine(d.OneLine), tagRev
 		for _, slug := range projects {
