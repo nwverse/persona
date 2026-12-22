@@ -125,18 +125,24 @@ func TestWatchWakeFromNonOwnerIsNotOwnerPostgres(t *testing.T) {
 		}}}}}); err != nil {
 			t.Fatal(err)
 		}
-		deadline := time.Now().Add(40 * time.Second)
-		for time.Now().Before(deadline) {
+		deadline := time.NewTimer(40 * time.Second)
+		defer deadline.Stop()
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		for {
 			hub.mu.Lock()
 			started := slices.Clone(hub.started[before:])
 			hub.mu.Unlock()
 			if len(started) > 0 {
 				return started[len(started)-1]
 			}
-			time.Sleep(50 * time.Millisecond)
+			select {
+			case <-tick.C:
+			case <-deadline.C:
+				t.Fatalf("no wake conversation started for %s", keyword)
+				return ""
+			}
 		}
-		t.Fatalf("no wake conversation started for %s", keyword)
-		return ""
 	}
 
 	refresh := func(self string) error {
