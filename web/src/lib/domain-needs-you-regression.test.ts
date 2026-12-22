@@ -1,0 +1,224 @@
+// End-to-end regression for the #38519 domain-backbone cutover: narrow `/tasks` summaries must be enriched with the
+// rich projections the Needs-you / To-verify surfaces need, otherwise the decisions and user_check cards vanish from
+// the main conversation tray, a direction conversation and the Overview.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { assistantEntries } from "./assistant-entries";
+import { homeNeedsYouDecisions } from "./home-needs-you";
+import { getState, refreshTodos, reset } from "./store";
+import { taskSummaryToTodo } from "./todo-domain-wire";
+
+const T1 = "2026-12-10T08:00:00Z";
+const T2 = "2026-12-12T09:30:00Z";
+const MAIN = "main-conv";
+const DIR_A = "dir-a";
+
+// The exact narrow shape `GET /api/v1/tasks?filter=active` returns for a waiting decision.
+const decisionSummary = {
+  id: "todo_decision_1",
+  manager: "assistant",
+  title: "Choose the rollout plan",
+  phase: "needs_you",
+  ask_pending: true,
+  effective_direction_id: DIR_A,
+  created_at: T1,
+  updated_at: T2,
+};
+
+// The exact narrow shape the captured production report had for a six-task user_check batch.
+// The captured production rows carry no effective_direction_id: they belong to the main conversation through the
+// rich detail's origin/supervision, which the narrow summary omits.
+const verifySummary = {
+  id: "todo_verify_1",
+  manager: "assistant",
+  title: "Summarize the knowledge video",
+  phase: "pending_review",
+  ask_pending: true,
+  quiet: true,
+  created_at: "2026-12-12T08:45:45Z",
+  updated_at: "2026-12-17T04:28:22Z",
+};
+
+const workingSummary = {
+  id: "todo_working_1",
+  manager: "assistant",
+  title: "Still implementing",
+  phase: "working",
+  created_at: T1,
+  updated_at: T2,
+};
+
+const decisionDetail = {
+  ...decisionSummary,
+  notes: "Pick one plan",
+  origin: DIR_A,
+  quiet: false,
+  agents: [{ machine_id: "m1", session_id: "s1" }],
+  supervision: { supervisor: DIR_A, state: "needs_user", reviews: [{ at: T2, verdict: "needs_user" }] },
+  ask: {
+    verdict: "needs_decision",
+    asked_at: T2,
+    outcome: "decide",
+    question: "Which rollout plan?",
+    options: [{ label: "Plan A" }, { label: "Plan B" }],
+  },
+};
+
+const verifyDetail = {
+  ...verifySummary,
+  notes: "Finished and accepted by the supervisor",
+  origin: MAIN,
+  quiet: true,
+  agents: [{ machine_id: "m1", session_id: "s2", released_at: T2 }],
+  supervision: {
+    supervisor: MAIN,
+    state: "user_check",
+    reviews: [{ at: T2, verdict: "accepted", user_check: true }],
+  },
+  // The captured production user_check ask carries verdict/asked_at/card but no outcome/questions.
+  ask: { verdict: "done", asked_at: T2 },
+};
+
+function json(body: unknown, init?: ResponseInit) {
+  return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" }, ...init });
+}
+
+beforeEach(() => {
+  reset();
+  getState().features = ["tasks_contracts_v1"];
+  vi.stubGlobal("localStorage", { getItem: () => "mock-token", setItem: () => {}, removeItem: () => {} });
+});
+
+afterEach(() => {
+  reset();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function stubHubFetch() {
+  const detailCalls: string[] = [];
+  const fetchMock = vi.fn((url: string) => {
+    const u = new URL(url, "http://hub");
+    const path = u.pathname;
+    if (path === "/api/v1/tasks" && u.searchParams.get("filter") === "active") {
+      return json({ tasks: [decisionSummary, verifySummary, workingSummary] });
+    }
+    if (path === "/api/v1/tasks") return json({ tasks: [] });
+    if (path.startsWith("/api/v1/tasks/") && !path.includes("/timeline")) {
+      const id = path.split("/").pop() ?? "";
+      detailCalls.push(id);
+      if (id === decisionSummary.id) return json({ task: decisionDetail, decisions: [], rounds: [], criteria: [] });
+      if (id === verifySummary.id) return json({ task: verifyDetail, decisions: [], rounds: [], criteria: [] });
+      return json({ error: "task_not_found" }, { status: 404 });
+    }
+    if (path === "/api/v1/todos") return json({ todos: [] });
+    return json({});
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return { fetchMock, detailCalls };
+}
+
+describe("domain backbone needs-you regression (#38519)", () => {
+  it("the narrow summary adapter alone carries no rich decision fields (the production defect)", () => {
+    const narrow = taskSummaryToTodo(decisionSummary as never);
+    expect(narrow.ask).toBeUndefined();
+    expect(narrow.supervision).toBeUndefined();
+    expect(narrow.view).toBeUndefined();
+    expect(narrow.origin).toBeUndefined();
+  });
+
+  it("enriches waiting rows with bounded detail reads and renders them in all three surfaces", async () => {
+    const { detailCalls } = stubHubFetch();
+    await refreshTodos();
+
+    const byId = new Map(getState().todos.map((t) => [t.id, t]));
+    const decision = byId.get(decisionSummary.id);
+    const verify = byId.get(verifySummary.id);
+    const working = byId.get(workingSummary.id);
+    expect(decision).toBeDefined();
+    expect(verify).toBeDefined();
+    // Rich projections were folded onto the cache rows.
+    expect(decision?.ask?.outcome).toBe("decide");
+    expect(decision?.supervision?.state).toBe("needs_user");
+    expect(decision?.origin).toBe(DIR_A);
+    expect(verify?.supervision?.state).toBe("user_check");
+    expect(verify?.ask?.asked_at).toBe(T2);
+    expect(verify?.origin).toBe(MAIN);
+    // Only the two waiting rows got detail reads; the ordinary working row did not (no N+1 storm).
+    expect(detailCalls.sort()).toEqual([decisionSummary.id, verifySummary.id].sort());
+    expect(working?.ask).toBeUndefined();
+
+    // A second unchanged backbone refresh reuses the detail cache: no duplicate detail fan-out.
+    await refreshTodos();
+    expect(detailCalls).toHaveLength(2);
+
+    // Main conversation bottom tray: the decision is Needs you; the user_check row is To verify, not Running.
+    const mainEntries = assistantEntries({
+      conversation: MAIN,
+      main: MAIN,
+      todos: getState().todos,
+      sessions: [],
+      interactions: [],
+      plans: {},
+      feed: [],
+      now: Date.parse(T2) + 1000,
+    });
+    const needsIds = mainEntries.needsYou.map((i) => i.kind === "task" ? i.todo.id : i.key);
+    expect(needsIds).toContain(decisionSummary.id);
+    const verifyIds = mainEntries.verify.map((i) => i.todo.id);
+    expect(verifyIds).toContain(verifySummary.id);
+    expect(verifyIds).not.toContain(decisionSummary.id);
+    expect(mainEntries.running.map((i) => i.kind === "task" ? i.todo.id : i.key)).not.toContain(verifySummary.id);
+
+    // Direction conversation bottom tray: the decision homes to dir-a via origin/effective direction.
+    const dirEntries = assistantEntries({
+      conversation: DIR_A,
+      todos: getState().todos,
+      sessions: [],
+      interactions: [],
+      plans: {},
+      feed: [],
+      now: Date.parse(T2) + 1000,
+    });
+    const dirNeedsIds = dirEntries.needsYou.map((i) => i.kind === "task" ? i.todo.id : i.key);
+    expect(dirNeedsIds).toContain(decisionSummary.id);
+    // The verify row belongs to the main direction, not dir-a.
+    expect(dirEntries.verify.map((i) => i.todo.id)).not.toContain(verifySummary.id);
+
+    // Overview "Needs you" decisions.
+    const home = homeNeedsYouDecisions(getState().todos);
+    expect(home.map((t) => t.id)).toContain(decisionSummary.id);
+    // user_check is the calm verification layer, not an owner decision in the Overview decision list.
+    expect(home.map((t) => t.id)).not.toContain(verifySummary.id);
+  });
+
+  it("keeps a waiting row visible when its detail read fails (classification fallback, no silent drop)", async () => {
+    const fetchMock = vi.fn((url: string) => {
+      const u = new URL(url, "http://hub");
+      const path = u.pathname;
+      if (path === "/api/v1/tasks" && u.searchParams.get("filter") === "active") {
+        return json({ tasks: [decisionSummary, verifySummary] });
+      }
+      if (path === "/api/v1/tasks") return json({ tasks: [] });
+      if (path.startsWith("/api/v1/tasks/")) return json({ error: "boom" }, { status: 500 });
+      return json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await refreshTodos();
+
+    const mainEntries = assistantEntries({
+      conversation: MAIN,
+      main: MAIN,
+      todos: getState().todos,
+      sessions: [],
+      interactions: [],
+      plans: {},
+      feed: [],
+      now: Date.parse(T2) + 1000,
+    });
+    // The decision fallback stays in Needs you rather than disappearing.
+    expect(mainEntries.needsYou.map((i) => i.kind === "task" ? i.todo.id : i.key)).toContain(decisionSummary.id);
+    // The user_check fallback still reaches To verify and is not misfiled as Running.
+    expect(mainEntries.verify.map((i) => i.todo.id)).toContain(verifySummary.id);
+    expect(mainEntries.running.map((i) => i.kind === "task" ? i.todo.id : i.key)).not.toContain(verifySummary.id);
+  });
+});

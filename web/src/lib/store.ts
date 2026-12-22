@@ -25,7 +25,7 @@ import { applySessionDelta, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSna
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
 import { currentLanguage, t } from "../i18n";
@@ -44,15 +44,19 @@ import { nextLaunchExpiry, registerLaunchRowObserver, settledLaunches } from "./
 import type { AgentLaunch } from "./new-agent";
 import { isClosedForHistory, isSpacesSupported, makeSessionLookup, TODO_LIST_CLOSED_LIMIT, type SessionLookup, type Todo } from "./todos";
 import {
+  enrichDomainTaskRows,
   mergeDomainTodoRows,
   moduleFeatureEnabled,
   personalItemToTodo,
+  taskDetailEnrichmentNeeded,
+  taskDetailToTodoRow,
   taskDomainBackboneEnabled,
   taskSummaryToTodo,
   PERSONAL_TODOS_MODULE_FEATURE,
   TASK_WORKSPACE_MODULE_FEATURE,
 } from "./todo-domain-wire";
-import { isPreHandlerRouteAbsent } from "./task-twin";
+import { apiTaskTwin, isPreHandlerRouteAbsent, taskOwnerHeaders } from "./task-twin";
+import type { TaskDetailsResponse } from "../features/tasks/types";
 import { HANDOFF_TODO_LEGACY_GRACE_MS } from "./handoff-todo-sync";
 import { releaseAttachments } from "./attachment-reads";
 import { dropElicitationDraft } from "./elicitation-drafts";
@@ -2350,6 +2354,90 @@ interface DomainPersonalPage {
 }
 
 /**
+ * Maximum number of waiting rows whose rich detail is fetched per backbone read. The candidate set is the small
+ * "needs the owner / owner verification" slice of the active list, so the cap only bounds a pathological hub; the
+ * remaining rows keep the conservative fallback projection instead of fanning out an unbounded N+1.
+ */
+const DOMAIN_DETAIL_ENRICH_MAX = 30;
+/** Detail reads out at once, matching the cold lookup batch's concurrency. */
+const DOMAIN_DETAIL_ENRICH_CONCURRENCY = 4;
+/** A detail is reused across backbone refreshes while the summary row is unchanged and this long is fresh. */
+const DOMAIN_DETAIL_REMEMBER_MS = 60_000;
+/** Total budget for the bounded enrichment batch; rows still pending keep the classification floor this read. */
+const DOMAIN_DETAIL_BUDGET_MS = 8_000;
+/** owner -> task id -> last enriched detail, keyed by the summary's updated_at so a changed round refetches. */
+const domainDetailCache = new Map<string, Map<string, { updatedAt: string; at: number; todo: Todo }>>();
+
+/**
+ * Fetch the rich `GET /tasks/{id}` detail for the few waiting rows a narrow summary cannot classify or render. Each
+ * read uses the strict canonical-first twin with the same pre-handler N-1 fallback as the cold lookup and the owning
+ * manager header. Auth/login fences are captured per read so an answer from a previous credential is discarded.
+ * Failures are swallowed per id and never thrown: the caller applies the conservative classification floor, and the
+ * next list/push read retries. Returns only the details that arrived; rows absent from the map get the floor.
+ */
+async function enrichDomainWaitingRows(
+  summaries: NonNullable<DomainTasksPage["tasks"]>,
+  owner: string,
+): Promise<Map<string, Todo>> {
+  const candidates = summaries.filter(taskDetailEnrichmentNeeded).slice(0, DOMAIN_DETAIL_ENRICH_MAX);
+  const details = new Map<string, Todo>();
+  if (!candidates.length) return details;
+  let cache = domainDetailCache.get(owner);
+  if (!cache) {
+    cache = new Map();
+    domainDetailCache.set(owner, cache);
+  }
+  const now = Date.now();
+  const pending: NonNullable<DomainTasksPage["tasks"]> = [];
+  for (const summary of candidates) {
+    const kept = cache.get(summary.id);
+    if (kept && kept.updatedAt === summary.updated_at && now - kept.at < DOMAIN_DETAIL_REMEMBER_MS) {
+      details.set(summary.id, kept.todo);
+    } else {
+      cache.delete(summary.id);
+      pending.push(summary);
+    }
+  }
+  const startedAt = Date.now();
+  const budgetLeft = () => Date.now() - startedAt < DOMAIN_DETAIL_BUDGET_MS;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < pending.length && budgetLeft()) {
+      const summary = pending[cursor++];
+      const id = summary.id;
+      const current = () => owner === credentialOwner();
+      const encodedId = enc(id);
+      const ownerHeaders = taskOwnerHeaders(encodedId, summary.manager);
+      try {
+        const body = await apiTaskTwin<{ todo?: Todo } | TaskDetailsResponse>(
+          `/tasks/${encodedId}`,
+          `/todos/${encodedId}`,
+          // A slow detail must not hold the whole backbone paint: the classification floor keeps the row visible, and
+          // the next read retries. Shorter than the default 45s list timeout.
+          { timeout: 8_000, isAuthContextCurrent: current, ...(ownerHeaders ? { headers: ownerHeaders } : {}) },
+        );
+        if (!current()) return;
+        const todo = "task" in body ? taskDetailToTodoRow(body.task) : body.todo;
+        if (todo && todo.id === id) {
+          details.set(id, todo);
+          cache.set(id, { updatedAt: summary.updated_at, at: Date.now(), todo });
+        }
+      } catch {
+        // A failed/missing detail is not fatal: enrichDomainTaskRows applies the conservative classification floor.
+      }
+    }
+  };
+  const pool = Promise.all(Array.from({ length: Math.min(DOMAIN_DETAIL_ENRICH_CONCURRENCY, pending.length) }, worker));
+  // A total budget keeps a slow/overloaded hub from delaying the whole list paint. The pool keeps settling in the
+  // background and fills the cache for the next read; rows it has not returned use the classification floor now.
+  let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<void>((resolve) => { budgetTimer = setTimeout(resolve, DOMAIN_DETAIL_BUDGET_MS); });
+  await Promise.race([pool.finally(() => clearTimeout(budgetTimer)), budget]);
+  clearTimeout(budgetTimer);
+  return details;
+}
+
+/**
  * Strict domain backbone (#34745 / #34278, PR-W1): read the Core task domain, the Personal To-dos module and the
  * Task Workspace board separately and fold them into the same whole-list answer `applyTodos` consumes.
  *
@@ -2394,45 +2482,45 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
     if (!cursor) break;
   }
 
-  // The bounded closed window mirrors legacy `closed_limit=20`; a failure here must not lose the open backbone.
-  let closedTasks: Todo[] = [];
-  try {
-    const closedPage = await api<DomainTasksPage>("/tasks", { query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT }, dedupe: false });
-    closedTasks = Array.isArray(closedPage.tasks) ? closedPage.tasks.map(taskSummaryToTodo) : [];
-  } catch {
-    closedTasks = [];
-  }
+  // The narrow active summaries lack the rich projections the Needs-you / To-verify trays and their decision cards
+  // consume (`ask`/`supervision`/`view`/`agents`/`origin`/`delivery`). Fetch details only for the small waiting slice
+  // (bounded concurrency/cap) and fold them over the summaries; failed reads keep a conservative classification floor.
+  // This runs alongside the bounded closed window and the module reads so the enrichment never serializes the first
+  // paint behind up to 30 detail requests.
+  const detailsPromise = enrichDomainWaitingRows(activeTasks, owner);
 
-  const coreRows = [
-    ...activeTasks.map(taskSummaryToTodo),
-    ...closedTasks,
-  ];
+  // The bounded closed window mirrors legacy `closed_limit=20`; a failure here must not lose the open backbone.
+  const closedPromise = api<DomainTasksPage>("/tasks", { query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT }, dedupe: false })
+    .then((closedPage) => (Array.isArray(closedPage.tasks) ? closedPage.tasks.map(taskSummaryToTodo) : []))
+    .catch(() => [] as Todo[]);
 
   // Personal domain: only when the module is advertised. An absent module degrades to no personal rows.
-  let personalRows: Todo[] = [];
-  if (moduleFeatureEnabled(state.features, PERSONAL_TODOS_MODULE_FEATURE)) {
-    try {
-      const personal = await api<DomainPersonalPage>("/modules/personal-todos/items", { dedupe });
-      personalRows = (Array.isArray(personal.items) ? personal.items : [])
-        // schedule_only items are represented by their delegated Core task row; never double-count them.
-        .filter((item) => item?.schedule_only !== true)
-        .map((item) => personalItemToTodo(item));
-    } catch (error) {
-      if (isPreHandlerRouteAbsent(error)) personalRows = [];
-      else throw error;
-    }
-  }
+  const personalPromise: Promise<Todo[]> = moduleFeatureEnabled(state.features, PERSONAL_TODOS_MODULE_FEATURE)
+    ? api<DomainPersonalPage>("/modules/personal-todos/items", { dedupe })
+        .then((personal) => (Array.isArray(personal.items) ? personal.items : [])
+          // schedule_only items are represented by their delegated Core task row; never double-count them.
+          .filter((item) => item?.schedule_only !== true)
+          .map((item) => personalItemToTodo(item)))
+        .catch((error) => {
+          if (isPreHandlerRouteAbsent(error)) return [];
+          throw error;
+        })
+    : Promise.resolve([]);
 
   // Workspace board projection is the exact TodoBoardProjection shape the legacy list carried.
-  let board: TodoBoardProjection | undefined;
-  if (moduleFeatureEnabled(state.features, TASK_WORKSPACE_MODULE_FEATURE)) {
-    try {
-      board = await api<TodoBoardProjection>("/modules/task-workspace/board", { dedupe });
-    } catch (error) {
-      if (isPreHandlerRouteAbsent(error)) board = undefined;
-      else throw error;
-    }
-  }
+  const boardPromise: Promise<TodoBoardProjection | undefined> = moduleFeatureEnabled(state.features, TASK_WORKSPACE_MODULE_FEATURE)
+    ? api<TodoBoardProjection>("/modules/task-workspace/board", { dedupe })
+        .catch((error) => {
+          if (isPreHandlerRouteAbsent(error)) return undefined;
+          throw error;
+        })
+    : Promise.resolve(undefined);
+
+  const [details, closedTasks, personalRows, board] = await Promise.all([detailsPromise, closedPromise, personalPromise, boardPromise]);
+  const coreRows = [
+    ...enrichDomainTaskRows(activeTasks, details),
+    ...closedTasks,
+  ];
 
   const todos = mergeDomainTodoRows(coreRows, personalRows);
   const answer: TodosListAnswer = { todos, ...(board ? { board } : {}) };
@@ -3387,6 +3475,7 @@ export function reset() {
   // a /todos or /assistant answer still on its way belongs to the old login
   todosAsked.forget();
   keptTodos = null; // and its list's validators
+  domainDetailCache.clear(); // and the waiting-row detail cache of the old login
   clearTodoEnsureTimers();
   todoReadsChanged("reset");
   pendingTodoSeen.clear();
