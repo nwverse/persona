@@ -12,7 +12,7 @@ import { conversationTitle, groupByDay } from "../../../lib/conversations";
 import { sidebarLeaders } from "../../sidebar-persona-order";
 import { activityOf, shortTime } from "../../../lib/format";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../lib/mesh";
-import { href, navigate, type Route } from "../../../lib/router";
+import { href, mainChatHref, navigate, type Route } from "../../../lib/router";
 import { composing } from "../../../lib/send-history";
 import { useStore } from "../../../lib/store";
 import type { Session } from "../../../lib/types";
@@ -36,11 +36,14 @@ const ENTER = "pop-in 180ms var(--ease-out-strong) both";
 const OUT_MS = 140;
 const OUT: Keyframe[] = [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(-2px) scale(0.96)" }];
 
-export function AllChatsPopover({ open, onClose, anchor, chats, background, taskChats, activeKey, routeOf, originFilters = false, closeOnPointerLeave = false, openedByKeyboard = false, initialPointerOutside = false }: {
+export function AllChatsPopover({ open, onClose, anchor, main, chats, background, taskChats, activeKey, routeOf, originFilters = false, closeOnPointerLeave = false, openedByKeyboard = false, initialPointerOutside = false }: {
   open: boolean;
   onClose: () => void;
   /** The sidebar row it opens from: the panel sits right of the sidebar, level with it. */
   anchor: HTMLElement | null;
+  /** The main chat, listed once above the others as the full page does: the count beside View all chats includes it. */
+  main?: Session;
+  /** Every other chat. */
   chats: Session[];
   background?: string;
   /** Older-hub scheduled-task fallback when `Session.origin` is absent (#25038). */
@@ -111,12 +114,16 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
     });
     for (const chat of pinned) byId.delete(chat.session_id);
     const days = groupByDay([...byId.values()], new Date());
-    const out: { title: string; items: Session[] }[] = [];
+    const out: { title: string; items: Session[]; untitled?: boolean }[] = [];
+    if (main && !directionsOnly && (!originFilters || matchesOrigin(main, filter, effectiveBackground, resolvedTaskChats))
+      && (!q || `${t("sidebar.main_chat")}\n${main.last_text ?? ""}`.toLowerCase().includes(q))) {
+      out.push({ title: t("sidebar.main_chat"), items: [main], untitled: true });
+    }
     if (directions.length) out.push({ title: t("sidebar.directions"), items: directions });
     if (pinned.length) out.push({ title: t("sidebar.pinned_section"), items: pinned });
     out.push(...days);
     return out;
-  }, [chats, query, originFilters, filter, effectiveBackground, resolvedTaskChats, assistant, orthogonal, directionsOnly, leaderIds, leaderSet]);
+  }, [main, chats, query, originFilters, filter, effectiveBackground, resolvedTaskChats, assistant, orthogonal, directionsOnly, leaderIds, leaderSet]);
   const flat = useMemo(() => groups.flatMap((g) => g.items), [groups]);
 
   useLayoutEffect(() => {
@@ -163,8 +170,9 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
   }, [open, anchor, onClose]);
 
   if (!mounted || !place) return null;
+  const isMain = (s: Session) => s === main;
   const go = (s: Session) => {
-    navigate(routeOf(s));
+    navigate(isMain(s) ? { name: "persona" } : routeOf(s));
     onClose();
   };
   const onKey = (e: React.KeyboardEvent) => {
@@ -246,15 +254,15 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
       <div role="listbox" aria-label={t("sidebar.all_chats")} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 pb-1.5">
         {groups.map((g) => (
           <div key={g.title} role="group" aria-label={g.title}>
-            <div className="px-2 pt-2 pb-1 text-label font-semibold text-ink-3">{g.title}</div>
+            {!g.untitled && <div className="px-2 pt-2 pb-1 text-label font-semibold text-ink-3">{g.title}</div>}
             {g.items.map((s) => {
               index++;
               const i = index;
-              const current = activeKey === `j:${s.session_id}`;
+              const current = activeKey === (isMain(s) ? "persona" : `j:${s.session_id}`);
               // the same marks the sidebar row beside it carries (#25035): its state, and what opened it. The row stays
               // one line, so a scheduled task's clock mark and the time say what the phone's second line says.
               const st = activityOf(s);
-              const origin = autoOrigin(s, effectiveBackground, resolvedTaskChats);
+              const origin = isMain(s) ? undefined : autoOrigin(s, effectiveBackground, resolvedTaskChats);
               const computer = isSwitchedMachine(s, assistantMachine) ? machineWithHub(executionMachineId(s), machines) : undefined;
               return (
                 <a
@@ -262,7 +270,7 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
                   role="option"
                   aria-selected={i === at}
                   aria-current={current ? "page" : undefined}
-                  href={href(routeOf(s))}
+                  href={isMain(s) ? mainChatHref() : href(routeOf(s))}
                   onClick={(e) => {
                     if (e.metaKey || e.ctrlKey || e.shiftKey) return;
                     e.preventDefault();
@@ -276,7 +284,7 @@ export function AllChatsPopover({ open, onClose, anchor, chats, background, task
                   <span className="flex size-3.5 shrink-0 items-center justify-center">
                     <StatusMark state={st === "working" || st === "unread" || st === "needs_you" ? st : "idle"} />
                   </span>
-                  <span className={cx("min-w-0 flex-1 truncate", st === "needs_you" || st === "unread" ? "font-medium" : undefined)}>{conversationTitle(s)}</span>
+                  <span className={cx("min-w-0 flex-1 truncate", st === "needs_you" || st === "unread" ? "font-medium" : undefined)}>{isMain(s) ? t("sidebar.main_chat") : conversationTitle(s)}</span>
                   {renderConversationRowDecorations({ rowDisplay, isDirection: orthogonal && leaderSet.has(s.session_id) })}
                   {origin && <OriginMark origin={origin} size={16} session={s} />}
                   {computer !== undefined && <span {...conversationMachineProps(s, computer)}>{computer}</span>}
