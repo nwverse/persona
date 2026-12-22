@@ -235,7 +235,7 @@ func (s *Service) withStandingMemoryWith(ctx context.Context, machine, session, 
 }
 
 func (s *Service) agentStartMemory(ctx context.Context, machine, query string) string {
-	if machine == "" || machine != s.settings(ctx).MachineID {
+	if machine == "" || machine != s.settings(ctx).MachineID || s.visitorTodo(ctx, "") != "" {
 		return ""
 	}
 	b := s.extensionMemoryBatch(ctx)

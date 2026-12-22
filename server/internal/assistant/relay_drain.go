@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,10 +56,6 @@ const (
 
 	relayRankAnswer   = supervisequeue.RankAnswer
 	relayRankDecision = supervisequeue.RankDecision
-	relayRankUrgentP0 = supervisequeue.RankUrgentP0
-	relayRankUrgent   = supervisequeue.RankUrgent
-	relayRankReport   = supervisequeue.RankReport
-	relayRankHandover = supervisequeue.RankHandover
 	relayRankOther    = supervisequeue.RankOther
 )
 
@@ -102,14 +99,18 @@ func relayKind(msg relayMsg) string {
 	return roundNotice
 }
 
-// holdMainBackground holds main-chat background relays in relayState.Later when assistant.main_background_holds_turn is on.
-func (s *Service) holdMainBackground(ctx context.Context, to string, msg relayMsg) bool {
-	cfg := s.settings(ctx)
-	if !cfg.mainBackgroundHoldsTurn() || to == "" || to != cfg.Main || msg.TodoDeliveryID != "" || msg.Tool == superviseTool && supervisequeue.HasDeliveryTrackedSignal(msg.Signals) || !supervisequeue.HoldsMainTurn(msg.Tool, msg.State, msg.Card, msg.Urgent || relaypriority.IsUrgent(msg.Priority, false), msg.Quote != nil || msg.Handover != "", msg.Answers != "", msg.Interject, msg.Owner) {
-		return false
+func mainBackgroundHoldApplies(cfg Settings, to string, msg relayMsg) bool {
+	return cfg.mainBackgroundHoldsTurn() && to != "" && to == cfg.Main && msg.TodoDeliveryID == "" && (msg.Tool != superviseTool || !supervisequeue.HasDeliveryTrackedSignal(msg.Signals)) && supervisequeue.HoldsMainTurn(msg.Tool, msg.State, msg.Card, msg.Urgent || relaypriority.IsUrgent(msg.Priority, false), msg.Quote != nil || msg.Handover != "", msg.Answers != "", msg.Interject, msg.Owner)
+}
+
+// Once the hold applies, a failed keep must never fall through to waking main.
+func (s *Service) holdMainBackground(ctx context.Context, to string, msg relayMsg) (bool, error) {
+	if !mainBackgroundHoldApplies(s.settings(ctx), to, msg) {
+		return false, nil
 	}
-	_, ok := s.keepRelayLater(to, msg)
-	return ok
+	msg.OnceID = relayMsgID(to, msg)
+	_, _, _, err := s.keepRelayLaterWithStatus(to, msg, s.relays.clock())
+	return true, err
 }
 
 // queuedAs is msg taking queued message old's place: it has waited since old was queued.
@@ -151,13 +152,6 @@ func (b *relayBook) holdLocked(to string, msg relayMsg, now time.Time, urgentRel
 func (b *relayBook) recordMsgFailedLocked(to string, msg relayMsg, at time.Time) {
 	supervisequeue.SetNested(&b.msgFailedAt, to, relayMsgID(to, msg), at)
 }
-func (b *relayBook) recordMsgBackoffLocked(to string, msg relayMsg, d time.Duration) {
-	supervisequeue.SetNested(&b.msgBackoff, to, relayMsgID(to, msg), d)
-}
-func (b *relayBook) clearMsgFailedLocked(to, msgID string) {
-	supervisequeue.DeleteNested(b.msgFailedAt, to, msgID)
-	supervisequeue.DeleteNested(b.msgBackoff, to, msgID)
-}
 
 // msgBackoffLocked returns how long msg in conversation to still waits under relayRetryGap before it may be retried
 func (b *relayBook) clock() time.Time {
@@ -172,6 +166,9 @@ func (b *relayBook) clearRetryLocked(id string) {
 	delete(b.failedAt, id)
 	delete(b.msgFailedAt, id)
 	delete(b.msgBackoff, id)
+	if len(b.st.Queue[id]) == 0 {
+		delete(b.originChecked, id)
+	}
 	b.offline.Clear(id)
 }
 func (b *relayBook) msgBackoffLocked(to string, msg relayMsg, now time.Time) time.Duration {
@@ -193,7 +190,7 @@ func (b *relayBook) pickLocked(to string, lead bool, now time.Time, urgentRelay 
 		if m.Withdrawn {
 			lookAfter, backoff = 0, 0
 		}
-		items[j] = supervisequeue.NewRelayCandidate(max(b.holdLocked(to, m, now, urgentRelay), lookAfter, backoff), hasStuck && m == last, m.Owner, urgentRelay && m.Tool == "conversation_send" && relaypriority.IsUrgent(m.Priority, false), m.rankInWith(lead, urgentRelay), m.queuedSince())
+		items[j] = supervisequeue.NewRelayCandidate(max(b.holdLocked(to, m, now, urgentRelay), lookAfter, backoff), hasStuck && m == last, m.Owner, urgentRelay && relaypriority.QueueTier(m.Tool, m.Priority) < 2, m.rankInWith(lead, urgentRelay), m.queuedSince())
 	}
 	return supervisequeue.PickRelayIndex(items, now, relayRankMaxWait, urgentRelay)
 }
@@ -353,12 +350,8 @@ func (b *relayBook) endInflight() {
 
 // sameRelayHeadContent compares the message generation, ignoring only the attempt progress the draining writer saves
 func sameRelayHeadContent(a, b relayMsg) bool {
-	a.TriedAt, b.TriedAt = time.Time{}, time.Time{}
-	a.Looks, b.Looks = 0, 0
-	a.LookAfter, b.LookAfter = time.Time{}, time.Time{}
-	a.DoubtedAt, b.DoubtedAt = time.Time{}, time.Time{}
-	a.ConfirmFails, b.ConfirmFails = 0, 0
-	a.DeliveryQueued, b.DeliveryQueued = false, false
+	a.clearAttemptState()
+	b.clearAttemptState()
 	a.QueueAlerted, b.QueueAlerted = false, false
 	return sameRelayValue(a, b)
 }
@@ -449,7 +442,9 @@ func (s *Service) takeRelayHeadLocked(id string, msg relayMsg, replayOK bool) (r
 	delete(b.doubted, msgID) // durable and in-memory delivery evidence leave only with the actual head
 	delete(b.placeholderGone, msgID)
 	delete(b.permanentFails, msgID)
-	b.clearMsgFailedLocked(id, msgID)
+	supervisequeue.DeleteNested(b.msgFailedAt, id, msgID)
+	supervisequeue.DeleteNested(b.msgBackoff, id, msgID)
+	supervisequeue.DeleteNested(b.originChecked, id, msgID)
 	if len(b.st.Queue[id]) == 0 {
 		delete(b.st.Queue, id)
 		delete(b.msgFailedAt, id)
@@ -596,23 +591,15 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		last, stuck := b.stuck[id]
 		if waiting || (stuck && b.st.Queue[id][i] == last) {
 			// A role-change refusal belongs to the conversation: pickLocked passing over b.stuck must not let two
-			want := relayRetryGap
-			if d := b.msgBackoff[id][relayMsgID(id, b.st.Queue[id][i])]; d > want {
-				want = d
-			}
+			want := max(relayRetryGap, b.msgBackoff[id][relayMsgID(id, b.st.Queue[id][i])])
 			if gap := want - now.Sub(b.failedAt[id]); gap > 0 {
 				held[id] = gap
 				continue
 			}
 		}
 		b.frontLocked(id, i)
-		if b.draining == nil {
-			b.draining = map[string]bool{}
-		}
-		b.draining[id] = true
-		if b.drainActive == nil {
-			b.drainActive = map[string]int{}
-		}
+		writerlease.SetMapEntry(&b.draining, id, true)
+		writerlease.EnsureMap(&b.drainActive)
 		b.drainActive[id]++
 		b.drainTurns.Begin(id)
 		due = append(due, dueRelay{id: id, background: background, placeholder: placeholder, parkedQueue: parkedQueue})
@@ -747,9 +734,8 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					retry = relayRetryGap
 				}
 			}
-			compactDeferred := false
-			compactTracked := false
-			if !stale && !keep && !landed {
+			var compactDeferred, compactTracked bool
+			if !stale && !keep && !landed && !mainBackgroundHoldApplies(s.settings(ctx), id, msg) {
 				if wait, hold, tracked := s.maybeCompactMainBeforeRelay(ctx, machine, id, msg, true); hold {
 					keep, retry, compactDeferred, compactTracked = true, wait, true, tracked
 				}
@@ -836,9 +822,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			deferGone := false
 			if err != nil && !keep && failure == relayFailedGone && placeholder {
 				b.mu.Lock()
-				if b.placeholderGone == nil {
-					b.placeholderGone = map[string]int{}
-				}
+				writerlease.EnsureMap(&b.placeholderGone)
 				msgID := relayMsgID(id, msg)
 				b.placeholderGone[msgID]++
 				deferGone = b.placeholderGone[msgID] < relayPlaceholderGoneRetries
@@ -846,7 +830,7 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			}
 			leaves := stale || refused && !stays || !keep && (err == nil || (failure == relayFailedGone && !deferGone))
 			// A deterministic session_not_found is classified Refused (not Gone), so the
-			cardSessionMissing := leaves && err != nil && msg.Card != "" && relayCardSessionMissing(err)
+			cardSessionMissing := leaves && err != nil && msg.Card != "" && supervisequeue.CardSessionMissing(err)
 			if leaves && err != nil && (failure == relayFailedGone || cardSessionMissing) {
 				// Dropped: a hand-over it carried will not be tried again, marked before the queue without it is saved.
 				s.handoverEnded(msg.Handover, handoverGone)
@@ -915,13 +899,11 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					}
 				}
 			}
+			recheckOrigin := false
 			offlineHandled, offlineLog := false, ""
 			if err != nil && !keep && !leaves && failure != relayFailedInDoubt {
 				now := b.clock()
-				if b.failedAt == nil {
-					b.failedAt = map[string]time.Time{}
-				}
-				b.failedAt[id] = now
+				writerlease.SetMapEntry(&b.failedAt, id, now)
 				b.recordMsgFailedLocked(id, msg, now)
 				if supervisequeue.UsesSetupBackoff(failure, err) {
 					setupWait, notify := s.recordSetupFailureLocked(machine, id, err, now)
@@ -933,26 +915,25 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 						retry, offlineLog, offlineHandled = max(retry, d), line, true
 					}
 				}
+				msgID := relayMsgID(id, msg)
+				recheckOrigin = failure == supervisequeue.FailureOriginUnavailable && !b.originChecked[id][msgID]
+				if recheckOrigin {
+					supervisequeue.SetNested(&b.originChecked, id, msgID, true)
+				}
 				if backoff > 0 {
-					b.recordMsgBackoffLocked(id, msg, backoff)
+					supervisequeue.SetNested(&b.msgBackoff, id, msgID, backoff)
 				} else {
-					supervisequeue.DeleteNested(b.msgBackoff, id, relayMsgID(id, msg))
+					supervisequeue.DeleteNested(b.msgBackoff, id, msgID)
 				}
 				if placeholder {
-					if b.placeholderWait == nil {
-						b.placeholderWait = map[string]bool{}
-					}
-					b.placeholderWait[id] = true
+					writerlease.SetMapEntry(&b.placeholderWait, id, true)
 					if deferGone && retry == 0 {
 						retry = relayRetryGap
 					}
 				}
 				if roleChangeBusy(err) {
 					// If this try's own list already showed background work, the next all-idle list is its completion
-					if b.roleChange == nil {
-						b.roleChange = map[string]bool{}
-					}
-					b.roleChange[id] = background
+					writerlease.SetMapEntry(&b.roleChange, id, background)
 				}
 			}
 			taken := false
@@ -1039,7 +1020,10 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 					s.drainRelays(machine, list) // a message queued behind the stale, refused, or already-finished turn is due as well
 				}
 			} else if !keep && err != nil && !refused { // relayRefused logged a refusal
-				if line := supervisequeue.RelayFailureLog(short(id), err, offlineHandled, offlineLog); line != "" {
+				if recheckOrigin {
+					s.reconcileRelayOrigin(machine, id)
+				}
+				if line := supervisequeue.RelayFailureLog(short(id), err, offlineHandled, offlineLog, backoff, relayRetryGap); line != "" {
 					s.logf("%s", line)
 				}
 			}
@@ -1315,16 +1299,16 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 	if mins <= 0 {
 		return
 	}
+	now = now.Round(0)
 	threshold := time.Duration(mins) * time.Minute
 	type alertItem struct {
-		to, from, excerpt, attemptWait  string
-		idx, pos, total                 int
-		queuedAt                        time.Time
-		waited                          time.Duration
-		ownerTurn, ownerPres, rateLimit bool
+		to, from, excerpt, attemptWait string
+		idx, pos, total                int
+		queuedAt                       time.Time
+		waited                         time.Duration
+		ownerTurn, rateLimit           bool
 	}
 	b := &s.relays
-	limits := b.timings()
 	b.mu.Lock()
 	if !s.relayLocked(ctx) || len(b.st.Queue) == 0 {
 		b.mu.Unlock()
@@ -1332,9 +1316,6 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 	}
 	var alerts []alertItem
 	for to, q := range b.st.Queue {
-		_, ownerTurn := b.ownerTurns[to]
-		spoke, hasSpoke := b.st.Spoke[to]
-		ownerPres := hasSpoke && now.Sub(spoke) < limits.present
 		for j := range q {
 			if j == 0 && b.draining[to] {
 				continue
@@ -1344,8 +1325,9 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 				continue
 			}
 			m.QueueAlerted = true
-			alerts = append(alerts, alertItem{
-				to: to, from: m.From, excerpt: clip(oneLine(m.Text), 120), attemptWait: m.attemptWaitKey(), idx: j, pos: j + 1, total: len(q), queuedAt: m.queuedSince(), waited: now.Sub(m.queuedSince()), ownerTurn: ownerTurn, ownerPres: ownerPres, rateLimit: m.Due.After(now)})
+			queued, limited := m.queuedSince().Round(0), m.Due.Round(0).After(now)
+			alerts = append(alerts, alertItem{to: to, from: m.From, excerpt: clip(oneLine(m.Text), 120), attemptWait: m.attemptWaitKey(), idx: j, pos: j + 1, total: len(q), queuedAt: queued, waited: now.Sub(queued),
+				ownerTurn: !limited && b.holdLocked(to, *m, now, here.UrgentRelay) > 0, rateLimit: limited})
 		}
 	}
 	if len(alerts) == 0 {
@@ -1375,7 +1357,7 @@ func (s *Service) sweepRelayQueueAlerts(ctx context.Context, now time.Time) {
 		} else if machine != "" && s.a2aTargetMachineOffline(ctx, a2aRef{Machine: machine, Session: a.to}) {
 			offline = true
 		}
-		text := supervisequeue.RenderRelayQueueTimeout(lang, promptLang, loc, a.to, name, a.excerpt, a.queuedAt, a.waited, running, starting, a.ownerTurn, a.ownerPres, a.rateLimit, offline, a.pos, a.total, a.attemptWait)
+		text := supervisequeue.RenderRelayQueueTimeout(lang, promptLang, loc, a.to, name, a.excerpt, a.queuedAt, a.waited, running, starting, a.ownerTurn, a.rateLimit, offline, a.pos, a.total, a.attemptWait)
 		s.relayOrQueue(ctx, a.from, relayMsg{From: a.to, FromTitle: name, Tool: relaypriority.RelayAlertTool, Text: text, At: now.UTC()})
 	}
 }
