@@ -894,7 +894,9 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (toolSnapsho
 	// Its advertisement is exactly the two meta-tools; every permitted tool is kept
 	// in the local fold snapshot (regardless of the manager's folding flag) so
 	// search and persona_tool_call dispatch by the original name still work.
-	aliasMode := foldAliasMode() && !readonlyReports
+	// Read-only routine grants and reporting helpers use only direct names, including on the
+	// compatibility registration. An alias-only dispatcher cannot run them.
+	aliasMode := foldAliasMode() && !routine && !readonlyReports
 	compact := res.Folding && res.SOTASurface && !aliasMode
 	scene := toolfold.SceneMain // Compact replies from older managers were main-only.
 	if res.SOTAScene != "" {
