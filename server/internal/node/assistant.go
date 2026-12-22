@@ -114,6 +114,8 @@ type assistantProc struct {
 	categories sessionCategoriesState
 	// guest: started as a guest conversation (no Bash, no gateEnv / PERSONA_CATEGORIES).
 	guest bool
+	// visitor: started as a visitor-tree session (no built-in file/command tools, no auto-memory, Persona MCP only).
+	visitor bool
 	// direct: started with the direct prompt profile's launch (directRole in a direct directory, assistant_start.go);
 	// fixed for the process. directSession reads it for the command gate.
 	direct bool
@@ -877,17 +879,21 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 		}
 	}
+	visitor := guest == nil && (requested.Visitor || st.Visitor || n.isVisitorSession(id))
 	if guest != nil && mode != "" && mode != proto.ModeDefault {
 		// Guests (both Claude and runtime) never escalate permission mode or inherit persisted/cached non-default modes.
 		mode = ""
 	}
+	if visitor {
+		mode = proto.ModeDefault
+	}
 	origin, originKnown := assistantInputOrigin(st, requested, resume)
-	if resume && requested.OriginDecisionRequired && !originKnown && guest == nil {
+	if resume && requested.OriginDecisionRequired && !originKnown && guest == nil && !visitor {
 		// A pre-upgrade record has no ordinary-origin decision. Neither an older manager's send nor a non-empty caller
 		// origin proves one; wait for the new manager's explicit origin_known instead of starting ordinary built-ins.
 		return "", assistantStartupRefusal(errAssistantOriginUnknown)
 	}
-	if mode == "" && guest == nil {
+	if mode == "" && guest == nil && !visitor {
 		var running, onRuntime bool
 		var runtimeAgent string
 		if resume {
@@ -959,14 +965,14 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		mode = inboxPermissionMode(requested.InboxPermissionMode, current, keepCurrent)
 	}
-	if err := checkFileReferenceAudience(ctx, text, origin, guest != nil, public); err != nil {
+	if err := checkFileReferenceAudience(ctx, text, origin, guest != nil || visitor, public); err != nil {
 		return "", err
 	}
-	if guest != nil {
+	if guest != nil || visitor {
 		if refs, err := assistantskills.References(text); err != nil || len(refs) != 0 {
 			return "", skillSelectionError(assistantskills.ErrReference)
 		}
-		if resume {
+		if guest != nil && resume {
 			launcher, options = "", nil // it keeps what it started on (the hub sends none either)
 		}
 	}
@@ -990,6 +996,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// A new conversation has no legacy origin to recover. A resumed one gets here only with the manager's explicit
 	// decision or a previously persisted one; internal sends retain the decision already in session state.
 	execution.OriginKnown = originKnown
+	execution.Visitor = visitor
 	if execution.Source.Role == "" {
 		execution.Source = st.ModelSource
 	}
@@ -997,6 +1004,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// keeps the conversation's state, snapshot, mode and memory.
 	rl := launcherOr(launcher, st.Launcher)
 	if proto.IsExternalLauncher(rl) {
+		if visitor {
+			return "", nodekit.ErrVisitorAgent
+		}
 		execution.IsMain = isMain && guest == nil
 		bindingID := id
 		if bindingID == "" {
@@ -1011,6 +1021,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", errors.New("agy-profile: a local Antigravity companion is required")
 	}
 	if onRuntime != nil || runs {
+		if visitor {
+			return "", nodekit.ErrVisitorAgent
+		}
 		infoGuest := false
 		if id != "" {
 			infoGuest, _, _, _, _ = n.guestSessionInfo(id, cwd)
@@ -1124,7 +1137,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// What it ran, with this message's claude_interactive: the manager's switch, sent with every message, not a
 			// model pick (assistant_tui.go). Without it a message that picks no model (a supervision message, a relay)
 			// started claude -p, and restarted a conversation that runs interactive Claude Code.
-			execution = modelExecution{Source: execution.Source, CacheKeepalive: execution.CacheKeepalive, Strict: execution.Strict, Model: st.Model, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint, SupervisionInstructions: st.SupervisionInstructions, SupervisionRole: st.SupervisionRole, StyleInstructions: st.StyleInstructions, Origin: origin, OriginKnown: originKnown, Interactive: execution.Interactive, FollowsSetting: execution.FollowsSetting || st.FollowsSetting || (crossEngineResume && requested.FollowsSetting), PersistedModel: st.Model != "" && guest == nil}
+			execution = modelExecution{Source: execution.Source, CacheKeepalive: execution.CacheKeepalive, Strict: execution.Strict, Model: st.Model, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint, SupervisionInstructions: st.SupervisionInstructions, SupervisionRole: st.SupervisionRole, StyleInstructions: st.StyleInstructions, Origin: origin, OriginKnown: originKnown, Visitor: visitor, Interactive: execution.Interactive, FollowsSetting: execution.FollowsSetting || st.FollowsSetting || (crossEngineResume && requested.FollowsSetting), PersistedModel: st.Model != "" && guest == nil && !visitor}
 		}
 	}
 	if launcher != "" && st.Launcher != "" && launcher != st.Launcher && execution.Fingerprint == "" {
@@ -1182,13 +1195,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		execution, holdExpired = n.heldFallbackWithExpiry(id, launcher, execution)
 		execution = n.applyModelRecoveryReturn(ctx, id, askedModel, execution, holdExpired)
 	}
-	execution.IsMain = isMain && guest == nil
-	execution.IsLeader = isLeader && guest == nil && !execution.IsMain
+	execution.IsMain = isMain && guest == nil && !visitor
+	execution.IsLeader = isLeader && guest == nil && !visitor && !execution.IsMain
 	// The window the manager holds the main conversation and each leader conversation to (#7314, #15318), never a
 	// guest's. Managed launchers and unmanaged native Claude launchers apply it (capWindow); anywhere else it would
 	// only change the fingerprint and restart the conversation for nothing.
 	execution.MainCompactWindow = 0
-	if guest == nil {
+	if guest == nil && !visitor {
 		execution.MainCompactWindow = n.mainWindowOn(launcher, mainWindow)
 	}
 	execution.SupervisionInstructions = st.SupervisionInstructions
@@ -1200,10 +1213,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		execution.SupervisionRole = policyRole
 	}
 	execution.StyleInstructions = style
-	if guest != nil {
+	if guest != nil || visitor {
 		execution.SupervisionInstructions = ""
 		execution.SupervisionRole = assistantwire.SupervisionRoleNone
 		execution.StyleInstructions = ""
+		if visitor {
+			execution.CacheKeepalive, execution.Interactive = nil, false
+		}
 	}
 	var existing *assistantProc
 	if proto.IsExternalLauncher(launcher) {
@@ -1217,7 +1233,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		timing.Mark("model_checked", true) // a launcher probe when its kept one is stale (assistant_profile_probe.go)
 	}
-	execution.IsMain = isMain && guest == nil
+	execution.IsMain = isMain && guest == nil && !visitor
 	agent, err := n.assistantAgent(ctx, launcher)
 	if err != nil {
 		return "", err
@@ -1233,6 +1249,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	}
 	if guest != nil && agent != "claude" {
 		return "", errGuestAgent
+	}
+	if visitor && agent != "claude" {
+		return "", nodekit.ErrVisitorAgent
 	}
 	if resume && agent == "codex" {
 		if runningProc != nil && runningProc.alive() {
@@ -1305,6 +1324,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		id = cmp.Or(newIDFrom(ctx), newUUID())
 		n.state.put(id, sessionState{Launcher: launcher, Cwd: fileCwd, Model: execution.Model, ModelFingerprint: execution.Fingerprint, ModelEffort: execution.Effort, Guest: guest, GuestKind: guestKind, GuestWebRead: guestWebRead})
 		preStateWritten = true
+	} else if id == "" && visitor {
+		// Visitor sessions never adopt a warm spare.
+		id = cmp.Or(newIDFrom(ctx), newUUID())
 	} else if id == "" && newIDFrom(ctx) != "" && agent == "claude" {
 		id = newIDFrom(ctx) // never the spare either: it has an id of its own
 	} else if id == "" {
@@ -1318,15 +1340,16 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			id = newUUID()
 		}
 	}
-	if id != "" && (origin != "" || resume && originKnown) {
-		// A Claude process can discover MCP as soon as it starts. Persist the origin before spawning it so even that
-		// first request is classified as this conversation, not as an ordinary Agent with the same session id. An
+	if id != "" && (origin != "" || visitor || resume && originKnown) {
+		// A Claude process can discover MCP as soon as it starts. Persist the origin/visitor mark before spawning it so even
+		// that first request is classified as this conversation, not as an ordinary Agent with the same session id. An
 		// explicitly ordinary resumed decision must also clear a persisted Inbox origin before tool selection and spawn.
 		// On a new conversation, also record the requested model so session snapshots before persistAssistantSendMetadata
 		// do not publish requested_model="" (launcher default) for an explicit model start.
-		n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: fileCwd, Model: execution.Model, ModelFingerprint: execution.Fingerprint, ModelEffort: execution.Effort}, func(v *sessionState) bool {
+		n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: fileCwd, Model: execution.Model, ModelFingerprint: execution.Fingerprint, ModelEffort: execution.Effort, Visitor: visitor}, func(v *sessionState) bool {
 			v.Origin, v.OriginKnown = origin, originKnown
-			if origin != "" {
+			v.Visitor = v.Visitor || visitor
+			if origin != "" || visitor {
 				v.Launcher = launcher
 				v.Cwd = cmp.Or(cwd, v.Cwd, fileCwd)
 			}
@@ -1362,8 +1385,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// Codex conversation has no id yet: it can't be the main one.
 	hasInput := strings.TrimSpace(text) != "" || len(images) > 0
 	snapc := make(chan contextAnswer, 1)
-	if guest != nil || !hasInput || execution.Public {
-		snapc <- contextAnswer{} // guests and public mentions get no owner state; empty starts leave it for the first real message
+	if guest != nil || visitor || !hasInput || execution.Public {
+		snapc <- contextAnswer{} // guests, visitors and public mentions get no owner state; empty starts leave it for the first real message
 	} else {
 		go func(id, cwd, query string) { snapc <- n.assistantContextForCwd(id, cwd, query) }(id, cwd, text)
 	}
@@ -1569,6 +1592,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		}
 		originChanged := assistantOriginToolPolicy(p.origin) != assistantOriginToolPolicy(origin) ||
 			assistantOriginToolPolicy(p.model.Origin) != assistantOriginToolPolicy(origin)
+		visitorChanged := p.visitor != visitor || p.model.Visitor != visitor
 		policyChanged := p.model.SupervisionInstructions != execution.SupervisionInstructions
 		sameRoleRevision := policyChanged &&
 			p.model.SupervisionRole != assistantwire.SupervisionRoleNone &&
@@ -1582,7 +1606,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		// compaction, as the existing keep-and-wait path for busy turns does. Killing the compacting process instead
 		// leaves session.compaction=running on the replacement, which carries no compaction flags (#21579).
 		active := p.busy || len(p.tasks) > 0 || runningSubagent || p.compacting || p.manual || p.releaseCompaction
-		if originChanged {
+		if originChanged || visitorChanged {
 			// The old built-in policy must also survive compactions and accepted or queued input that has not started a turn.
 			active = p.workingLocked() || runningSubagent
 		}
@@ -1638,6 +1662,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if active && p.alive() && (!restartForRecovery || roleChanged && pendingAsks) {
 			if writePolicyStale {
 				return "", errors.New(i18n.T(i18n.From(ctx), "node-write-boundary.profile_busy"))
+			}
+			if visitorChanged {
+				return "", nodekit.ErrVisitorBusy
 			}
 			if originChanged {
 				// Unlike a model switch, an origin change cannot queue onto the old process: its built-in tools are the
@@ -1827,7 +1854,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	fromRecovery := execution.FromRecovery || recoverySwitched
 	n.persistAssistantSendMetadata(id, launcher, cwd, execution, fromRecovery, resume, hasInput)
 
-	n.persistModes(id, mode, noteEffort, callerModeExplicit && origin != originInbox && guest == nil) // after saving state, including defaults filled on resume
+	n.persistModes(id, mode, noteEffort, callerModeExplicit && origin != originInbox && guest == nil && !visitor) // after saving state, including defaults filled on resume
 	if resume {
 		if err := n.checkLiveAssistantDir(p); err != nil {
 			return "", err
@@ -2750,7 +2777,7 @@ func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution 
 			st.ModelEffort != execution.Effort || st.ModelFromRecovery && !execution.PersistedModel)
 		awaitingInput := !resume && !hasInput && !st.AwaitingFirstMessage
 		if !launcherChanged && !modelChanged && !awaitingInput && st.Cwd == cwd &&
-			st.Origin == execution.Origin && st.OriginKnown == execution.OriginKnown && st.ModelSource == execution.Source &&
+			st.Origin == execution.Origin && st.OriginKnown == execution.OriginKnown && (st.Visitor || !execution.Visitor) && st.ModelSource == execution.Source &&
 			st.IsMain == execution.IsMain && st.IsLeader == execution.IsLeader && st.MainCompactWindow == execution.MainCompactWindow &&
 			st.ConfigDir == execution.ConfigDir && st.FollowsSetting == execution.FollowsSetting &&
 			st.SupervisionInstructions == execution.SupervisionInstructions && st.SupervisionRole == execution.SupervisionRole &&
@@ -2767,7 +2794,7 @@ func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution 
 				st.ModelFromRecovery = fromRecovery
 			}
 		}
-		st.Origin, st.OriginKnown = execution.Origin, execution.OriginKnown
+		st.Origin, st.OriginKnown, st.Visitor = execution.Origin, execution.OriginKnown, st.Visitor || execution.Visitor
 		st.ModelSource = execution.Source
 		st.IsMain, st.IsLeader, st.MainCompactWindow = execution.IsMain, execution.IsLeader, execution.MainCompactWindow
 		st.SupervisionInstructions = execution.SupervisionInstructions

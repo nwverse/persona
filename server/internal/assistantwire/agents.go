@@ -463,6 +463,7 @@ type AgentStartPlan struct {
 	ModelFingerprint string            `json:"model_fingerprint,omitempty"`
 	ProcFingerprint  string            `json:"proc_fingerprint,omitempty"`
 	EnforceReadonly  bool              `json:"enforce_readonly,omitempty"`
+	Visitor          bool              `json:"visitor,omitempty"`
 	PlanThen         string            `json:"plan_then,omitempty"`
 	LauncherNote     string            `json:"launcher_note,omitempty"`
 }

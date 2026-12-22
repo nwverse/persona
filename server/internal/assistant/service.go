@@ -983,6 +983,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			defer known("") // the owner's: under way until it answers, or is not sent (unless its answer was lost)
 		}
 	}
+	params = larkxComponent(s).EndorseNodeCall(method, params, kept, func(id string) bool { return !s.isGuest(ctx, device, id) && s.visitor(ctx, device, id) != "" })
 	sessionSend := method == DeviceSessionSend || method == DeviceSessionSendOnce || a2aDeliveryMethod(method)
 	// A write is checked/counted under the guard's read side, never held across the node call (#18578).
 	if conversationWrite(method) {

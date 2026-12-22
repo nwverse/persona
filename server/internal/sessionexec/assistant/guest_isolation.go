@@ -66,6 +66,37 @@ func ClaudeMdExcludeFiles(cwd, home, configDir string, realPath func(string) str
 	return excludes
 }
 
+// VisitorClaudeMdExcludeFiles extends ClaudeMdExcludeFiles to also exclude CLAUDE.md, CLAUDE.local.md, AGENTS.md and
+// .claude/rules inside cwd itself (and its real path), because a visitor's full session or spawned Agent may run in
+// ~/.persona/assistant or an owner's repository directory.
+func VisitorClaudeMdExcludeFiles(cwd, home, configDir string, realPath func(string) string, extraConfigDirs ...string) []string {
+	excludes := ClaudeMdExcludeFiles(cwd, home, configDir, realPath, extraConfigDirs...)
+	add := func(f string) {
+		if f != "" && !containsString(excludes, f) {
+			excludes = append(excludes, f)
+		}
+	}
+	addDirFiles := func(dir string) {
+		if dir == "" {
+			return
+		}
+		for _, name := range []string{"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", filepath.Join(".claude", "CLAUDE.md"),
+			filepath.Join(".claude", "AGENTS.md"), filepath.Join(".claude", "rules", "**")} {
+			add(filepath.Join(dir, name))
+		}
+	}
+	if cwd != "" {
+		clean := filepath.Clean(cwd)
+		addDirFiles(clean)
+		if realPath != nil {
+			if rc := realPath(clean); rc != "" && rc != clean {
+				addDirFiles(rc)
+			}
+		}
+	}
+	return excludes
+}
+
 // GuestSettingsKeys are the settings keys a guest's own settings keep from the
 // launcher/profile: environment, login and model only.
 var GuestSettingsKeys = []string{"env", "model", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "forceLoginMethod", "forceLoginOrgUUID", "enableArtifact"}

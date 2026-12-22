@@ -1209,9 +1209,12 @@ func (n *Node) recoveryExecution(ctx context.Context, id string) (string, modelE
 			return "", modelExecution{}, errors.New("manager origin attestation unavailable; lost tasks kept for retry")
 		}
 		execution.IsMain = n.startsAsMain(id, st.IsMain, execution, answered)
-		execution.Origin, execution.OriginKnown = st.Origin, true
+		execution.Origin, execution.OriginKnown, execution.Visitor = st.Origin, true, execution.Visitor || st.Visitor
 	} else if !execution.IsMain {
 		n.forgetWriteLaunchKept(id) // the manager's word that it is not the main conversation
+	}
+	if n.isVisitorSession(id) {
+		execution.Visitor = true
 	}
 	execution.OriginDecisionRequired = true
 	return launcher, execution, nil
@@ -1297,9 +1300,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	if method == devicewire.MethodStartBackendSession {
 		var envelope struct {
 			Workspace json.RawMessage `json:"backend_workspace"`
+			Visitor   bool            `json:"visitor"`
 		}
 		if err := json.Unmarshal(params, &envelope); err != nil {
 			return nil, err
+		}
+		if envelope.Visitor {
+			return nil, nodekit.ErrVisitorAgent
 		}
 		return n.localWorkspace().Execute(ctx, method, envelope.Workspace, params)
 	}
@@ -1511,6 +1518,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ModelSource      modelhttp.Source              `json:"model_source"`
 		Origin           string                        `json:"origin"`         // assistant.send: the manager-recorded source of this conversation
 		OriginKnown      bool                          `json:"origin_known"`   // explicit manager decision; false from an older manager
+		Visitor          bool                          `json:"visitor"`        // manager-vouched visitor-tree session
 		NewSessionID     string                        `json:"new_session_id"` // assistant.send: start the new conversation under this id
 		Raw              json.RawMessage               `json:"-"`
 
@@ -1758,6 +1766,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	// Runtime sessions accept their current launcher and keep their normal mode dispatch. For a terminal session,
 	// picking its current launcher drops a pending switch. Picking another launcher records a switch before dispatch.
 	if method == "session.modes" && strings.TrimSpace(p.Launcher) != "" {
+		if err := n.awaitStateLoaded(ctx); err != nil {
+			return nil, err
+		}
+		if p.Visitor || n.isVisitorSession(p.SessionID) {
+			return nil, nodekit.ErrVisitorSwitch
+		}
 		var pick struct {
 			From string `json:"from"`
 		}
@@ -2718,7 +2732,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// A launcher may append rules to the first message. Machine rules alone must never start a turn.
 		hasInput := strings.TrimSpace(p.Prompt) != "" || strings.TrimSpace(p.TaskInstructions) != "" ||
 			strings.TrimSpace(p.TaskAttachments) != "" || len(p.Images) > 0
-		if p.ResumeSessionID == "" && hasInput {
+		if p.ResumeSessionID == "" && hasInput && !p.Visitor && !n.isVisitorSession(p.SessionID) {
 			p.TaskInstructions = n.agentStartRules(p.TaskInstructions)
 		}
 		speed, err := n.prepareSessionStartSpeed(ctx, p.Speed, p.Launcher, p.AgentType, p.Host, p.ResumeSessionID)
@@ -2900,10 +2914,31 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		// Never allow session.start to resume a guest/meeting-room conversation or start an unisolated Agent inside a
 		// guest/room directory (or colliding with an existing guest session ID).
-		if p.ResumeSessionID != "" || p.SessionID != "" {
+		if p.ResumeSessionID != "" || p.SessionID != "" || p.Visitor {
 			if err := n.awaitStateLoaded(ctx); err != nil {
 				return nil, err
 			}
+		}
+		visitor := p.Visitor || n.isVisitorSession(p.ResumeSessionID) || n.isVisitorSession(p.SessionID)
+		if visitor {
+			if work.runtime != nil || isDesktopLauncher(p.Launcher) || isCodexAppLauncher(p.Launcher) ||
+				proto.IsExternalLauncher(p.Launcher) || p.InPane != "" || p.SecretTicket != "" ||
+				n.willRouteCursorACPStart(ctx, p.Host, p.InPane, p.ResumeSessionID, p.Launcher, p.AgentType) {
+				return nil, nodekit.ErrVisitorAgent
+			}
+			if _, onEngine := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]; onEngine {
+				return nil, nodekit.ErrVisitorAgent
+			}
+			if h, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher); h != nil {
+				return nil, nodekit.ErrVisitorAgent
+			}
+			if n.startAgentType(p.Launcher, p.AgentType) != "claude" {
+				return nil, nodekit.ErrVisitorAgent
+			}
+			if _, isCodex := n.codexLauncher(ctx, p.Launcher); isCodex {
+				return nil, nodekit.ErrVisitorAgent
+			}
+			p.PermissionMode, p.PlanThen = proto.ModeDefault, ""
 		}
 		if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.ResumeSessionID, p.Cwd); isGuest {
 			if isRoom {
@@ -2965,12 +3000,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, readonlyStartUnsupported()
 		}
 		if p.Async && p.ResumeSessionID == "" && n.startAgentType(p.Launcher, p.AgentType) == "claude" {
-			s, err := n.startAsyncIn(p.Host, p.SessionID, p.Cwd, p.Launcher, p.Prompt, p.WorkspaceID, p.PermissionMode, p.Effort, tab, modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace})
+			s, err := n.startAsyncIn(p.Host, p.SessionID, p.Cwd, p.Launcher, p.Prompt, p.WorkspaceID, p.PermissionMode, p.Effort, tab, modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Visitor: visitor, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace})
 			return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 		}
 		r := resumed{cwd: p.Cwd, launcher: p.Launcher, mode: p.PermissionMode, effort: p.Effort, tab: tab,
 			taskID: p.TaskID, workspaceID: p.WorkspaceID, workspaceLabel: p.WorkspaceLabel,
-			execution: modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace}}
+			execution: modelExecution{startEcho: terminalEcho, ModelAliases: modelAliases, ExplicitModel: p.ExplicitModel, CodexEffortFallback: p.CodexEffortFallback, Source: p.ModelSource, InPane: p.InPane, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Visitor: visitor, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, Ultracode: p.Ultracode, SecretTicket: p.SecretTicket, Goal: goal, Speed: p.Speed, TaskInstructions: p.TaskInstructions, TaskAttachments: p.TaskAttachments, taskSpace: taskSpace}}
 		if p.ResumeSessionID == "" {
 			r.execution.CompactHandoffID = p.CompactHandoffID
 		} else {
@@ -3019,7 +3054,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"session_id": id}, err
 	case "assistant.content":
 		execution := modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, Runtime: p.Runtime, ConfigDir: p.ConfigDir,
-			Origin: p.Origin, OriginKnown: p.OriginKnown, Public: p.Public}
+			Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, Public: p.Public}
 		sctx := withSkillOwner(context.WithValue(ctx, taskInputKey{}, true), p.SkillOwner)
 		return map[string]any{"valid": true}, n.validatePromptContent(sctx, p.SessionID, p.Cwd, p.Launcher, p.Text, execution)
 	case "assistant.directory":
@@ -3136,7 +3171,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}()
 		}
 		send := func() (string, error) {
-			return n.assistantSend(withStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
+			return n.assistantSend(withStoppedBackgroundTasks(sctx, p.StoppedBackgroundTasks), p.SessionID, p.Cwd, p.Launcher, p.Text, p.Images, p.PermissionMode, p.Effort, (modelExecution{Source: p.ModelSource, Strict: p.TaskExecution, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, ServiceTier: p.ServiceTier, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: p.Interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
 		}
 		if p.NewSessionID == "" && p.SessionID == "" && opts.ClientMsgID != "" {
 			// A new conversation's first message with its client_msg_id (one a person's own app opened, the manager's
@@ -3216,6 +3251,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return answer, nil
 	case "assistant.compact": // the user compacting an assistant conversation, or the hub a meeting's room (assistant_compact.go)
+		if p.Visitor && p.SessionID != "" {
+			if err := n.awaitStateLoaded(ctx); err != nil {
+				return nil, err
+			}
+			n.state.update(p.SessionID, func(st *sessionState) bool { st.Visitor = true; return true })
+		}
 		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning, p.CompactOrigin))
 	case "assistant.handoff": // what a new main conversation is told about the old one
 		var h Handoff
@@ -3228,7 +3269,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return h, err
 	case "assistant.warm":
-		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions)))
+		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Visitor: p.Visitor, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions)))
 	case "assistant.memory":
 		var a memoryOp
 		if err := json.Unmarshal(params, &a); err != nil {
@@ -3317,6 +3358,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				if p.ModelSource.Role == "" {
 					isAssistant, assistantCwd = n.assistantSessionRoute(p.SessionID, nil)
 				}
+				if p.Visitor {
+					n.state.update(p.SessionID, func(st *sessionState) bool { st.Visitor = true; return true })
+				}
 				if isAssistant {
 					if clearTaint {
 						n.applySessionContentTaint(p.SessionID, nil, true)
@@ -3328,8 +3372,19 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					}
 					// The assistant branch returns before sendCompacting, so carry compact_if_full into assistantSend.
 					msgCtx = compactbeforeinput.WithExplicit(msgCtx, opts.CompactIfFull)
-					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", p.Effort, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
+					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", p.Effort, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
 					return err
+				}
+				if p.Visitor || n.isVisitorSession(p.SessionID) {
+					if _, _, rt := n.runtimes.belongs(p.SessionID); rt {
+						return nodekit.ErrVisitorAgent
+					}
+					if a, ok := n.agent(p.SessionID); ok && a.Agent != "" && a.Agent != "claude" {
+						return nodekit.ErrVisitorAgent
+					}
+					if n.codexPath(p.SessionID) != "" || n.externalCodex(p.SessionID) {
+						return nodekit.ErrVisitorAgent
+					}
 				}
 				if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, ""); isGuest {
 					if isRoom {
@@ -3639,6 +3694,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "panes.split":
 		return n.splitPane(ctx, p.Pane, p.Direction)
 	case "panes.agent": // "Run agent here…": a launcher's agent in a plain shell pane (panes_actions.go)
+		if p.Visitor {
+			return nil, nodekit.ErrVisitorAgent
+		}
 		s, err := n.runAgentInPane(ctx, p.Pane, p.Launcher)
 		if err != nil {
 			return nil, err

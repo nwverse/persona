@@ -15,16 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// A side chat goes to a node that opens them, with its question; a node too old for it, or one its manager has not
-// reported yet, never gets it (it would make a plain branch and drop the question). A plain branch is relayed whatever
-// the node, a side's promotion as a distinct operation (an old node refuses it). None is sent for a session its manager
-// says may not be carried into a new one (a private-DM visitor's, #33523), nor while no manager can be asked; an older
-// one is not asked. One it lets start (a branch, a side chat; also a cleared session, an agent run in a pane) is named
-// to it then (start), and reported to it under that name once the node answers (start_ended: the session made, if
-// any). A launcher switch's pick is only asked of; the message carrying it out (apply_switch) makes the other engine's
-// session, so it is named too, and reported only when refused (its answer names no session: under way meanwhile).
+// Side chats, branches, clears, switches, and visitor-marked Agent messages: each checks node capabilities and asks
+// the manager via agents.forks; visitor Agent sends vouch visitor=true and refuse older nodes without VisitorIsolation.
 func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
-	newNode := proto.NodeInfo{Version: "t", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.SessionSide, nodeproto.LauncherSwitch}}
+	newNode := proto.NodeInfo{Version: "t", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.SessionSide, nodeproto.LauncherSwitch, nodeproto.VisitorIsolation}}
 	oldNode := proto.NodeInfo{Version: "t", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.Sessions}}
 	for _, c := range []struct {
 		name, body, code, manager string // manager: whether it says the session forks (yes, no), an older one, or none
@@ -52,6 +46,9 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 		{"message carrying a switch, refused", `{"text":"busy","apply_switch":true}`, "conversation_busy", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"message carrying a switch, a visitor's session", `{"text":"go","apply_switch":true}`, "visitor_session", "no", newNode, 0, "sessions/box/s1/messages", "session.send"},
 		{"message carrying a switch, no manager", `{"text":"go","apply_switch":true}`, "visitor_session", "", newNode, 0, "sessions/box/s1/messages", "session.send"},
+		{"message to visitor Agent, capable node", `{"text":"hi"}`, "", "no", newNode, 1, "sessions/box/s1/messages", "session.send"},
+		{"message to visitor Agent, older node", `{"text":"hi"}`, proto.CodeNodeOutdated, "no", oldNode, 0, "sessions/box/s1/messages", "session.send"},
+		{"message to owner Agent strips visitor", `{"text":"hi","visitor":true}`, "", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h, method, ended := newTestHub(t), cmp.Or(c.method, "session.fork"), make(chan json.RawMessage, 1)
@@ -92,11 +89,12 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 				t.Fatalf("node asked %d times, want %d", len(got), c.calls)
 			}
 			sid := map[bool]any{true: "s1", false: ""}[method != "panes.agent"] // the session carried (none: a pane's agent)
+			plainSend := method == "session.send" && !strings.Contains(c.body, "apply_switch")
 			if c.calls == 1 && (got[0]["session_id"] != map[bool]any{true: sid}[sid != ""] || c.code == "" && body["session_id"] != "side-1" ||
-				strings.Contains(c.body, "why?") && got[0]["text"] != "why?") { // the question reaches the node
+				strings.Contains(c.body, "why?") && got[0]["text"] != "why?" || plainSend && (got[0]["visitor"] == true) != (c.manager == "no")) {
 				t.Fatalf("node params %v: %v", got[0], body)
 			}
-			starting := method != "session.side_promote" && method != "session.modes"
+			starting := method != "session.side_promote" && method != "session.modes" && !plainSend
 			if (c.manager == "yes" || c.manager == "no") && c.code != "side_unsupported" && (len(asked) != 1 || asked[0]["machine_id"] != "box" ||
 				asked[0]["session_id"] != sid || (asked[0]["start"] != nil) != starting) {
 				t.Fatalf("the manager was asked %v", asked)

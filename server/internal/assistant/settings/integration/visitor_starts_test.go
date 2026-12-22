@@ -32,7 +32,7 @@ type oldNode struct {
 }
 
 func (d oldNode) NodeAnnounced(machine, capability string) bool {
-	return capability == nodeproto.StartSessionID && machine != d.old
+	return (capability == nodeproto.StartSessionID || capability == nodeproto.VisitorIsolation) && machine != d.old
 }
 
 // closeTodos marks done every to-do whose origin or title is one of these.

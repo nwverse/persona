@@ -890,8 +890,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 func (s *Service) startRuns(ctx context.Context, machine, launcher string) (string, string, bool) {
 	m, _ := s.device(ctx, machine)
 	nodes, announces := s.logicalHistory().PhysicalDevices().(nodeAnnouncer)
-	return s.models().LauncherAgent(ctx, machine, launcher), m.Engine, launcher == models.ClaudeDesktopLauncher || proto.IsExternalLauncher(launcher) ||
-		s.models().LauncherRuntimeSource(ctx, machine, launcher) != "" || announces && s.devs.Has(machine) && !nodes.NodeAnnounced(machine, nodeproto.StartSessionID)
+	return s.models().LauncherAgent(ctx, machine, launcher), m.Engine, launcher == models.ClaudeDesktopLauncher || proto.IsExternalLauncher(launcher) || s.models().LauncherRuntimeSource(ctx, machine, launcher) != "" || announces && s.devs.Has(machine) && (!nodes.NodeAnnounced(machine, nodeproto.StartSessionID) || !nodes.NodeAnnounced(machine, nodeproto.VisitorIsolation))
 }
 
 // startConversation starts a new conversation of the assistant's own (the background supervisor's, a scheduled task's,
@@ -1897,6 +1896,7 @@ func (s *Service) sendParamsOwn(ctx context.Context, p SendParams) (map[string]a
 	defer delete(params, "runtime")
 	delete(params, "origin") // only the manager's origin book may attest an existing conversation
 	delete(params, "origin_known")
+	larkxdm.EndorseSendParams(params, !s.isGuest(ctx, p.MachineID, p.SessionID) && s.visitor(ctx, p.MachineID, p.SessionID) != "")
 	origin, originKnown := s.managerOriginDecision(ctx, p.MachineID, p.SessionID, "", false)
 	if originKnown {
 		params["origin_known"] = true // an empty origin is an explicit ordinary decision, including on assistant.model

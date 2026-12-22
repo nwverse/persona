@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
@@ -899,63 +900,15 @@ func meetingRoomCwdIn(cwd string, bases []string, pass *codexListPass) bool {
 // assistant's.
 var errRoomRecord = errors.New("this meeting's room lost its record on this computer: it does not run without it")
 
-// guestSettingArgs are what every guest's process runs with besides its tool flags, so that only its own CLAUDE.md
-// (the guest's, or a room's meeting CLAUDE.md) and what the node passes itself reach the model
-// (docs/assistant/assistant.md "Guest conversations", docs/assistant/meeting-minutes.md "Nothing of the owner's Claude
-// Code setup"): only the project's settings sources (never the user's: their CLAUDE.md, rules, auto memory, hooks,
-// output style, plugins and permissions), and the guest's own --settings (guestSettingsFile), which carries the
-// launcher's environment and excludes every CLAUDE.md, AGENTS.md and .claude/rules of the directories above the
-// guest's (~/CLAUDE.md, ~/.claude/rules…), which the project source would load too.
-func guestSettingArgs() []string {
-	return []string{"--setting-sources", "project"}
-}
+func guestSettingArgs() []string { return nodekit.GuestSettingArgs() }
 
-// guestIsolation adds to a guest's settings s what keeps the owner's instructions out: the CLAUDE.md and AGENTS.md
-// files and rules of every directory above cwd and of its profile (configDir, "" for none) excluded, no auto-memory.
-// --setting-sources project still reads a directory above cwd as a project's: below the home that is
-// ~/.claude/CLAUDE.md and every ~/.claude/rules file (#5786), which claudeMdExcludes takes as paths or globs. AGENTS.md
-// is read in place of CLAUDE.md where the guest's directory has none of its own.
 func guestIsolation(s map[string]any, cwd, home, configDir string) {
-	excludes := assistant.ClaudeMdExcludeFiles(cwd, home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
-	s["claudeMdExcludes"] = excludes
-	env, _ := s["env"].(map[string]any)
-	if env == nil {
-		env = map[string]any{}
-	}
-	env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
-	s["env"] = env
+	nodekit.ApplyGuestIsolation(s, cwd, home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
 }
 
-// guestSettingsKeys are what a guest's settings keep of the start's (a launcher's own --settings merged with Persona's)
-// and of its profile's own settings.json: the environment, the login and the model. Never the rest of those files:
-// they are user settings files (`claude --settings ~/.claude/settings.work.json`, ~/.claude/settings.json) whose
-// hooks, plugins, output style, status line or permissions would reach the guest, since flag settings load whatever
-// --setting-sources says.
 var guestSettingsKeys = assistant.GuestSettingsKeys
 
-// keepGuestSettings copies from into s the keys of guestSettingsKeys, the environment merged by name as Claude Code
-// ranks a settings file's env under another's. One list, one meaning: what a process that carries none of the user's
-// setup — a guest conversation, the usage probe in a config directory — keeps of a settings file to sign in the way a
-// start there does, since flag settings load whatever --setting-sources says (#3862, #25907).
-func keepGuestSettings(s, from map[string]any) {
-	for _, k := range guestSettingsKeys {
-		v, ok := from[k]
-		if !ok {
-			continue
-		}
-		if env, isEnv := v.(map[string]any); isEnv && k == "env" {
-			merged, _ := s["env"].(map[string]any)
-			if merged == nil {
-				merged = map[string]any{}
-			}
-			for name, value := range env {
-				merged[name] = value
-			}
-			v = merged
-		}
-		s[k] = v
-	}
-}
+func keepGuestSettings(s, from map[string]any) { nodekit.KeepGuestSettings(s, from) }
 
 // meetingRoomProfile is the profile a new room of a node with no session scope signs in with when its start names
 // none: the one the assistant's conversations had before each new one got a private profile (assistant_config_dir.go
@@ -978,6 +931,14 @@ func (n *Node) startProfile(asked, guestKind string, resume bool) string {
 // hooks when they go in --settings (personaHooks: no plugin carries them) and guestIsolation. A room's file is named
 // for the room, another guest's for the guest.
 func (n *Node) guestSettingsFile(id, cwd, configDir, settings string, personaHooks bool) (string, error) {
+	return n.isolatedSettingsFile(id, cwd, configDir, settings, personaHooks, false)
+}
+
+func (n *Node) visitorSettingsFile(id, cwd, configDir, settings string, personaHooks bool) (string, error) {
+	return n.isolatedSettingsFile(id, cwd, configDir, settings, personaHooks, true)
+}
+
+func (n *Node) isolatedSettingsFile(id, cwd, configDir, settings string, personaHooks, visitor bool) (string, error) {
 	s := map[string]any{}
 	if configDir != "" {
 		// Anything wrong with it: none of it, as Claude Code would start without it too.
@@ -993,13 +954,21 @@ func (n *Node) guestSettingsFile(id, cwd, configDir, settings string, personaHoo
 		keepGuestSettings(s, start)
 	}
 	if personaHooks { // from Persona's own file: the merged one holds the launcher's hooks too
-		if ours, err := readLauncherSettings(filepath.Join(n.dir, "assistant-settings.json"), cwd, n.home); err == nil && ours["hooks"] != nil {
+		hookFile := "assistant-settings.json"
+		if visitor && !n.isAssistantSession(id) {
+			hookFile = "claude-settings.json"
+		}
+		if ours, err := readLauncherSettings(filepath.Join(n.dir, hookFile), cwd, n.home); err == nil && ours["hooks"] != nil {
 			s["hooks"] = ours["hooks"]
 		} else if err != nil && !os.IsNotExist(err) {
 			return "", err
 		}
 	}
-	guestIsolation(s, cwd, n.home, configDir)
+	if visitor {
+		nodekit.ApplyVisitorIsolation(s, cwd, n.home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
+	} else {
+		guestIsolation(s, cwd, n.home, configDir)
+	}
 	b, err := json.Marshal(s)
 	if err != nil {
 		return "", err
@@ -1009,10 +978,36 @@ func (n *Node) guestSettingsFile(id, cwd, configDir, settings string, personaHoo
 		dir = filepath.Join(n.home, ".persona")
 	}
 	name := "assistant-guest-" + id + ".json"
-	if n.guestKindOf(id) == guestMeeting {
+	if visitor {
+		name = "assistant-visitor-" + id + ".json"
+	} else if n.guestKindOf(id) == guestMeeting {
 		name = "assistant-room-" + id + ".json"
 	}
 	return writeSettings(dir, name, b)
+}
+
+// isVisitorSession reports whether session id is marked as a private-DM visitor's session in persisted state or live processes.
+func (n *Node) isVisitorSession(id string) bool {
+	if n == nil || id == "" {
+		return false
+	}
+	if parent, _, ok := strings.Cut(id, subagentSep); ok {
+		id = parent
+	}
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok && st.Visitor {
+			return true
+		}
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if p := n.processes.Session(id); p != nil && p.visitor {
+		return true
+	}
+	if p := n.processes.Provisional(id); p != nil && p.visitor {
+		return true
+	}
+	return false
 }
 
 // guestOf is conversation id's guest tools (nil: not a guest).

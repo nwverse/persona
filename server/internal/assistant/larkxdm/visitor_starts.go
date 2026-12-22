@@ -476,6 +476,69 @@ func (*Service) StartRequest(params any, start bool) map[string]any {
 	return map[bool]map[string]any{true: p}[err == nil]
 }
 
+// EndorseNodeCall strips any caller-supplied visitor mark and attaches "visitor": true on every node start, send,
+// resume, compact, or content-check RPC that belongs to a private-DM visitor's tree (kept != "" on a new start, or
+// isVisitor on an existing session). Narrow guest conversations keep their own guest params and are left untouched.
+func (s *Service) EndorseNodeCall(method string, params any, kept string, isVisitor func(id string) bool) any {
+	if params == nil {
+		return nil
+	}
+	switch method {
+	case "session.start", "session.start.work",
+		assistantwire.DeviceAssistantSend, assistantwire.DeviceAssistantAnswerAgain,
+		assistantwire.DeviceAssistantResumeTurn, assistantwire.DeviceAssistantCompact,
+		"assistant.content", assistantwire.DeviceAssistantWarm, "assistant.segment.prepare",
+		assistantwire.DeviceSessionSend, assistantwire.DeviceSessionSendOnce,
+		proto.MethodSessionSendUnseen, "session.a2a.send", "session.a2a.wake":
+	default:
+		return params
+	}
+	p, isMap := params.(map[string]any)
+	if isMap {
+		delete(p, "visitor")
+	}
+	check := p
+	if !isMap {
+		check = s.StartRequest(params, true)
+	}
+	if check == nil || check["guest"] != nil {
+		return params
+	}
+	visitor := kept != ""
+	if !visitor && isVisitor != nil {
+		for _, key := range [3]string{"session_id", "resume_session_id", "new_session_id"} {
+			if id, _ := check[key].(string); id != "" && isVisitor(id) {
+				visitor = true
+				break
+			}
+		}
+	}
+	if !visitor {
+		return params
+	}
+	check["visitor"] = true
+	return check
+}
+
+// EndorseSendParams strips any caller-supplied visitor mark and attaches "visitor": true (dropping agy_mode) when
+// visitor is true.
+func EndorseSendParams(params map[string]any, visitor bool) {
+	delete(params, "visitor")
+	if visitor {
+		params["visitor"] = true
+		delete(params, "agy_mode")
+	}
+}
+
+// EndorseAgentResume strips any caller-supplied visitor mark on agents.start_params and attaches "visitor": true when
+// resuming a visitor-tree session.
+func EndorseAgentResume(params map[string]any, resume string, isVisitor func(string) bool) {
+	delete(params, "visitor")
+	if resume != "" && isVisitor != nil && isVisitor(resume) {
+		params["visitor"] = true
+	}
+}
+
 // refused is a start this book does not let be made: the request's fault, not its launcher's (startfailure counts a
 // bad_request as the one attempt's).
 func refused(format string, a ...any) error {

@@ -257,36 +257,7 @@ func (h *Hub) sendMessage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	writeRaw(w, f.status, f.body)
 }
 
-var reservedSendFields = []string{
-	"creation_id",
-	"incarnation",
-	"caller",
-	"submission",
-	"share_authority",
-	"skill_owner",
-	"owner_subject",
-	"owner_approval_handled",
-	"launcher_note",
-	"todo_creation_id",
-	"share_mode",
-	"share_delegation",
-	"relay_from", // who wrote a relayed message, which only a manager names (node/claudepeer.go peerVoice, #25790)
-	"relay_from_machine", "relay_from_runtime", "clear_content_taint", "content_taint",
-	"relay_from_session", // the conversation a held message's card tells when the owner declines it (#25941)
-}
-
-// stripReservedSendFields removes internal hub/manager/share metadata fields case-insensitively so
-// neither HTTP callers nor direct internal callers can spoof them into downstream Go struct unmarshals.
-func stripReservedSendFields(p map[string]any) {
-	for k := range p {
-		for _, reserved := range reservedSendFields {
-			if strings.EqualFold(k, reserved) {
-				delete(p, k)
-				break
-			}
-		}
-	}
-}
+func stripReservedSendFields(p map[string]any) { clientop.StripReservedSendFields(p) }
 
 func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine, p map[string]any) {
 	sid := r.PathValue("sid")
@@ -548,6 +519,8 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			}
 			return status, body, outcome
 		}
+	} else if !assistantConv {
+		h.endorseVisitorSend(r.Context(), m, sid, p)
 	}
 	if id == "" {
 		status, body, outcome := deliver(ctx, m, p)

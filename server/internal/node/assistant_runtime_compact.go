@@ -153,6 +153,9 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	} else {
 		cwd = n.runtimeAssistantCwd(id, "", st)
 	}
+	if !isGuest && n.isVisitorSession(id) {
+		return nil, nodekit.ErrVisitorAgent
+	}
 	isInbox := n.assistantOrigin(id) == originInbox && !isGuest
 	if isInbox && host != nil && !n.runtimeSupportsInbox(host) {
 		return nil, refusal(

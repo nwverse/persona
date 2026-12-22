@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compaction"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
@@ -427,35 +428,11 @@ func (n *Node) assistantCompactionSettings(id, cwd, settings string, c assistant
 
 	// Keep the assistant's project/user instructions, data skills and auto-memory. Only the development workflows and
 	// providers it does not use are hidden; bundled-skill and per-skill switches preserve explicitly enabled integrations.
-	if !c.direct {
-		env["CLAUDE_CODE_DISABLE_BUNDLED_SKILLS"] = "1"
-	}
-	plugins, _ := s["enabledPlugins"].(map[string]any)
-	if plugins == nil {
-		plugins = map[string]any{}
-	}
-	for _, name := range []string{
-		"feature-dev@claude-plugins-official", "frontend-design@claude-plugins-official",
-		"mattpocock-skills@claude-plugins-official", "gopls-lsp@claude-plugins-official",
-		"context7@claude-plugins-official", "claude-hud@claude-hud",
-	} {
-		plugins[name] = false
-	}
-	s["enabledPlugins"] = plugins
-	overrides, _ := s["skillOverrides"].(map[string]any)
-	if overrides == nil {
-		overrides = map[string]any{}
-	}
-	if !c.direct {
-		for _, name := range []string{"design", "doctor", "plugin-authoring", "ui-ux-pro-max"} {
-			overrides[name] = "off"
-		}
-	}
-	s["skillOverrides"] = overrides
+	nodekit.ApplyAssistantSettingsDefaults(s, env, c.direct)
 	n.assistantUserSetup(s, cwd, c.profile) // a private profile: ~/.claude's instructions out, the user's skill switches in
 	// Inbox AI-twin conversations never use shared auto-memory (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, no
 	// autoMemoryDirectory) so untrusted external messages cannot pollute memory or trigger approval cards (#21454).
-	if c.origin == originInbox || (!c.originKnown && n.assistantOrigin(id) == originInbox) || (oneMemory(cwd) && n.assistantLark(context.Background()).AutoMemoryOff) {
+	if c.origin == originInbox || (!c.originKnown && n.assistantOrigin(id) == originInbox) || n.isVisitorSession(id) || (oneMemory(cwd) && n.assistantLark(context.Background()).AutoMemoryOff) {
 		delete(s, "autoMemoryDirectory")
 		env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
 		s["env"] = env

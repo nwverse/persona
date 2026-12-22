@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -292,6 +293,9 @@ func (n *Node) startAsyncIn(kind, id, cwd, launcher, prompt, workspaceID, mode, 
 		return nil, err
 	}
 	if _, ok := n.codexLauncher(context.Background(), launcher); ok {
+		if execution.Visitor {
+			return nil, nodekit.ErrVisitorAgent
+		}
 		// Codex picks its thread's id when it gets the first message: there is no id to answer with yet. The app
 		// starts a Codex with its first message and waits (codex_start.go).
 		return nil, refusal("codex_needs_prompt", "新建 Codex 会话要连第一条消息一起发（更新 App 后再试）。", nil)
@@ -307,11 +311,14 @@ func (n *Node) startAsyncIn(kind, id, cwd, launcher, prompt, workspaceID, mode, 
 	// Known from now on: its chat loads empty while it starts (startingSession) and its watch waits for the transcript.
 	// Record the requested model before process creation: decorateState publishes it as requested_model, and an empty
 	// string there would tell clients that this explicit start follows the launcher default.
-	initial := sessionState{Launcher: launcher, Cwd: cwd, StartedAt: now, Model: execution.Model}
+	initial := sessionState{Launcher: launcher, Cwd: cwd, StartedAt: now, Model: execution.Model, Visitor: execution.Visitor}
 	// Reserve the policy with the row: agentMCPolicyForStart treats a nil policy on a resumed old Persona row as
 	// legacy inherit, and the asynchronous start's reserved id must not look like one. Profile discovery (needed only
 	// for an allowlist) happens on the start path, not before the starting response.
 	policy := n.configuredAgentMCPPolicy(launcher, cwd)
+	if execution.Visitor {
+		policy = agentMCPPolicy{Mode: agentMCPPersonaOnly}
+	}
 	initial.MCPPolicy = &policy
 	if execution.taskSpace != nil {
 		if cmp.Or(kind, n.defaultKind()) == host.Orca {

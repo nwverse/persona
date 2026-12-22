@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -82,6 +83,20 @@ func (h *Hub) forks(w http.ResponseWriter, r *http.Request, m *Machine, start as
 		writeErrCode(w, http.StatusConflict, "visitor_session", i18n.Err("hub-session_side.visitor_session"))
 	}
 	return err == nil && res.Forks
+}
+
+// endorseVisitorSend vouches "visitor": true on a non-assistant Agent send when the connected manager says the session
+// belongs to a private-DM visitor's tree (or fails to answer while connected).
+func (h *Hub) endorseVisitorSend(ctx context.Context, m *Machine, sid string, p map[string]any) {
+	owner := h.sessionOwner(m.cfg.ID, sid)
+	if conn, asks := h.startConnection(owner, assistantwire.CapabilityAgentForks); conn == nil || !asks {
+		return
+	}
+	res, err := callAssistant(ctx, h.asstOf(owner), assistantwire.AgentForksMethod,
+		assistantwire.AgentForksParams{SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: sid}})
+	if err != nil || !res.Forks {
+		p["visitor"] = true
+	}
 }
 
 // takesSides: the machine's node opens side chats (capability session_side), as its manager reported it; not before
