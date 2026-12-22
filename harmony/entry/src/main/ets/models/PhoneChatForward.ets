@@ -353,17 +353,19 @@ export class PhoneChatForward {
       prompt = withSourceContext(text, JSON.stringify(Wire.payload(['contexts'], [ready.refs])), owner.features);
     } catch (_) { throw new Error('failed'); }
     const repo = owner.repo();
-    let submission: Promise<void> = Promise.resolve();
-    // HubRepository calls this synchronous gate after durable journal admission and before dispatch.
-    // If the phase write is interrupted, the matching journal entry still fences recovery.
-    const admit = (): boolean => {
-      if (!valid()) return false;
-      const record = repo.mutations?.record(ready.transfer);
-      if (record) submission = receipt.submitted(record.id).catch((): void => {});
-      return true;
+    // HubRepository awaits prepare() after durable journal admission, then runs synchronous valid()
+    // with no yield before transport dispatch. Phase-write errors abort without sending.
+    const prepare = async (recordId: string): Promise<boolean> => {
+      if (!valid() || !recordId) return false;
+      try {
+        await receipt.submitted(recordId);
+      } catch (_) {
+        return false;
+      }
+      return valid();
     };
-    try { await repo.send(row, prompt, ready.transfer, '', images, admit, owner.imageLimits(row).requestBytes); }
-    finally { await submission; }
+    await repo.send(row, prompt, ready.transfer, '', images, valid, owner.imageLimits(row).requestBytes,
+      '', '', '', false, undefined, prepare);
   }
 
   /** An accepted launch owns its first message even after the user leaves the form. */

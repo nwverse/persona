@@ -464,3 +464,76 @@ test('108 forward: racing live edits cannot consume a rejected transfer before i
   assert.equal(draftForwardRows(owner.sourceContext)[0].local_transfer, ready.transfer);
   assert.ok(!data.has(key));
 });
+
+test('108 forward: pre-dispatch gate awaits durable submitted phase and blocks send on phase-write failure', async () => {
+  const { owner, row, ready, local, target, run, store, data } = fixture();
+  const mutations = new MutationStore(local, owner.scope());
+  const key = 'draftmedia:' + target + ':delivered:' + ready.transfer;
+  let requests = 0, phaseAtDispatch = '';
+  const update = local.updateRecords.bind(local);
+  let failPhaseWrite = true;
+  local.updateRecords = async (...args) => {
+    const val = args[2]?.get?.(key);
+    if (failPhaseWrite && val && JSON.parse(val).phase === 'submitted') throw Error('phase write failed');
+    await update(...args);
+  };
+  const makeRepo = (withMutations) => ({
+    mutations: withMutations ? mutations : undefined,
+    async send(to, text, op, _ctx, _images, admit, _bytes, _edit, _reuse, _clear, _apply, _steer, prepare) {
+      const path = '/api/v1/sessions/' + to.machine + '/' + (to.session || to.id) + '/messages';
+      if (!withMutations) {
+        if (prepare) throw Object.assign(Error('request_updated'), { status: 0, code: 'request_updated', resultUnknown: false, resultPending: false });
+        if (admit && !admit()) throw Object.assign(Error('request_updated'), { status: 0, code: 'request_updated', resultUnknown: false, resultPending: false });
+        requests++;
+        return {};
+      }
+      const record = await mutations.begin(path, 'POST', '', op);
+      let ok = true;
+      if (prepare) {
+        try { ok = await prepare(record.id); } catch (_) { ok = false; }
+      }
+      if (!ok || (admit && !admit())) {
+        await mutations.finish(record, 'failed');
+        throw Object.assign(Error('request_updated'), { status: 0, code: 'request_updated', resultUnknown: false, resultPending: false });
+      }
+      phaseAtDispatch = JSON.parse(data.get(key)).phase;
+      requests++;
+      await mutations.finish(record, 'done');
+      return { ok: true };
+    }
+  });
+  // 1. Phase-write failure blocks dispatch completely, marks journal failed, and restores draft.
+  owner.repository = makeRepo(true);
+  await assert.rejects(run(), /request_updated/);
+  assert.equal(requests, 0);
+  assert.equal(mutations.record(ready.transfer).state, 'failed');
+  assert.equal(draftForwardRows((await store.read(target)).context)[0].local_transfer, ready.transfer);
+  // 2. Missing mutations store fails admission without sending.
+  owner.repository = makeRepo(false);
+  await assert.rejects(run(), /request_updated/);
+  assert.equal(requests, 0);
+  // 3. Succeeding phase write commits `submitted` durably BEFORE synchronous admit() and dispatch.
+  failPhaseWrite = false;
+  ready.transfer = 'transfer-ok-phase';
+  const okKey = 'draftmedia:' + target + ':delivered:' + ready.transfer;
+  local.updateRecords = update;
+  owner.repository = {
+    mutations,
+    async send(to, text, op, _ctx, _images, admit, _bytes, _edit, _reuse, _clear, _apply, _steer, prepare) {
+      const path = '/api/v1/sessions/' + to.machine + '/' + (to.session || to.id) + '/messages';
+      const record = await mutations.begin(path, 'POST', '', op);
+      assert.equal(await prepare(record.id), true);
+      assert.equal(admit(), true); // Synchronous non-yielding check right before dispatch!
+      const persisted = JSON.parse(data.get(okKey));
+      assert.equal(persisted.phase, 'submitted');
+      assert.equal(persisted.operationId, record.id);
+      phaseAtDispatch = persisted.phase;
+      requests++;
+      await mutations.finish(record, 'done');
+      return { ok: true };
+    }
+  };
+  await run();
+  assert.equal(requests, 1);
+  assert.equal(phaseAtDispatch, 'submitted');
+});

@@ -510,9 +510,15 @@ function forwardFixture() {
   owner.canForwardTo = row => row.id === 'accepted';
   owner.quarantineForward = async (row, refs, images, id, note, current) => {
     assert.equal(id, 'transfer'); assert.ok(current());
-    return { valid: current, async acknowledge() {} };
+    return { valid: current, async submitted() {}, async acknowledge() {} };
   };
-  owner.repo = () => ({ send: async (row, text, _op, _context, images, valid) => events.push([row.id, text, images[0].data, valid()]) });
+  owner.repo = () => ({
+    mutations: { record: id => ({ id }) },
+    send: async (row, text, _op, _context, images, valid, _bytes, _edit, _reuse, _clear, _apply, _steer, prepare) => {
+      if (prepare) assert.equal(await prepare('transfer'), true);
+      events.push([row.id, text, images[0].data, valid()]);
+    }
+  });
   return { form, owner, host, events, forward };
 }
 
@@ -541,6 +547,7 @@ test('navigation during receiveForward sends once without selecting or editing t
         constructor(_local, key, transfer) { this.key = key; this.transfer = transfer; }
         static async restore() {}
         async stage(_refs, _images, _note, current) { assert.ok(current()); }
+        async submitted() {}
         valid() { return true; }
         async acknowledge() { removed.push([JSON.parse(this.key), this.transfer]); }
       }, ChatDraftStore: class {
