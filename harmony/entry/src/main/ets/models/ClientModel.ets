@@ -554,7 +554,7 @@ export class ClientModel {
     return !!this.applyPendingShareDraft();
   }
   setPendingShareTodo(envelope: ShareHandoffEnvelope | undefined, locationPrefix: string = ''): void {
-    if (!envelope || envelope.mode !== 'todo' || envelope.autoSend !== false) {
+    if (!envelope || String(envelope.mode) !== 'todo' || envelope.autoSend !== false) {
       this.pendingShareTodo = undefined;
       this.pendingShareTodoLocationPrefix = '';
       return;

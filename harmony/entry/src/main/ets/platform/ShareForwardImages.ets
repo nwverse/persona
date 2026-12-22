@@ -18,7 +18,11 @@ export async function shareForwardImages(context:common.UIAbilityContext,ready:C
   } catch (_) { throw new Error('share_unavailable'); }
   const dir=context.cacheDir+'/chat-export';
   if(!fileIo.accessSync(dir))fileIo.mkdirSync(dir,true);
-  if(fileIo.lstatSync(dir).isSymbolicLink())throw new Error('share_unavailable');
+  try {
+    if (fileIo.lstatSync(dir).isSymbolicLink()) throw new Error('share_unavailable');
+  } catch (_) {
+    throw new Error('share_unavailable');
+  }
   for(const name of fileIo.listFileSync(dir)){
     if(!/^[a-f\d-]+-\d+\.png$/i.test(name))continue;
     const path=dir+'/'+name;
