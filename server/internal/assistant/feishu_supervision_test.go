@@ -194,7 +194,7 @@ func TestLarkTerminalProtectedInput(t *testing.T) {
 		}
 	}
 	// A command approval, a warning and a countdown are the supervisor's to decide (#13752's rule for permissions);
-	// the plain-question wording (terminalQuestion) is for the ordinary choice only.
+	// the plain-question wording (ownercard.TerminalQuestion) is for the ordinary choice only.
 	for name, change := range map[string]func(*proto.Interaction){
 		"command":  func(v *proto.Interaction) { v.Dialog.Command = "example" },
 		"warning":  func(v *proto.Interaction) { v.Dialog.Warning = "warning" },
