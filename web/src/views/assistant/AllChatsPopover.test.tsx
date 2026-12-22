@@ -390,6 +390,19 @@ describe("All Persona chats beside the sidebar", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it("shows on the main chat's row the count its sidebar row shows, in words with the conversation tree on (#38161)", () => {
+    const main = chat("main", "Persona", { pending_interactions: 1 });
+    const badge = () => options()[0].querySelector(".rounded-full [aria-hidden]")?.textContent;
+    // the sidebar's count, not the row's own cards: it also takes in what is asked of you outside the chat
+    const onClose = draw(true, vi.fn(), [chat("a", "Project notes")], { main, mainWaiting: 3 });
+    expect(badge()).toBe("3");
+    draw(true, onClose, [chat("a", "Project notes")], { main, mainWaiting: 0 });
+    expect(badge()).toBeUndefined();
+    draw(true, onClose, [chat("a", "Project notes")], { main, mainWaiting: 3, mainBackground: { running: true, needs_you: 3 } });
+    expect(badge()).toBeUndefined();
+    expect(options()[0].querySelector("[data-ui-placement='core/navigation.conversation-row-secondary-hints']")?.textContent).toBe(t("sidebar.leader_needs_you", { count: 3 }));
+  });
+
   it("filters the main chat by origin as the full page does (#36695)", () => {
     draw(true, vi.fn(), [chat("a", "Morning briefing", { origin: "task" })], { main: chat("main", "Persona", { origin: "user" }), originFilters: true });
     const press = (label: string) => act(() => [...panel()!.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!.click());

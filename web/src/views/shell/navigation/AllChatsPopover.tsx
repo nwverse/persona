@@ -40,7 +40,7 @@ const NO_REG: RegFn = () => () => {};
 const NO_HOVER = () => {};
 const MAIN_CHAT: Route = { name: "persona" };
 
-export function AllChatsPopover({ open, onClose, anchor, main, chats, background, taskChats, counts, activeKey, routeOf, originFilters = false, closeOnPointerLeave = false, openedByKeyboard = false, initialPointerOutside = false }: {
+export function AllChatsPopover({ open, onClose, anchor, main, chats, background, taskChats, counts, mainWaiting, mainBackground, activeKey, routeOf, originFilters = false, closeOnPointerLeave = false, openedByKeyboard = false, initialPointerOutside = false }: {
   open: boolean;
   onClose: () => void;
   /** The sidebar row it opens from: the panel sits right of the sidebar, level with it. */
@@ -54,6 +54,10 @@ export function AllChatsPopover({ open, onClose, anchor, main, chats, background
   taskChats?: TaskChatFallback;
   /** The sidebar's per-chat counts (what waits on you, what runs under it), for the same hint at a row's end. */
   counts?: ReadonlyMap<string, LeaderCounts>;
+  /** The main chat's count and, with the conversation tree on, its tally: what its sidebar row shows (PersonaRow `badge`,
+   *  `background`). The tally's words say the count then, so the number stands down. */
+  mainWaiting?: number;
+  mainBackground?: LeaderCounts;
   /** The sidebar's open row (`j:<session id>` for a chat), drawn lit. */
   activeKey: string;
   routeOf: (s: Session) => Route;
@@ -274,11 +278,10 @@ export function AllChatsPopover({ open, onClose, anchor, main, chats, background
               index++;
               const i = index;
               const id = s.session_id;
-              // the main chat says only what waits in it: the tally of what runs under it stays on its own sidebar row
               const own = isMain(s);
               const key = own ? "persona" : `j:${id}`;
               const current = activeKey === key;
-              const tally = own ? undefined : counts?.get(id);
+              const tally = own ? mainBackground : counts?.get(id);
               const hint = directionHint(tally, t) || undefined;
               // the list box's option around the sidebar's row: lit while the keys or the pointer are on it. It says which
               // chat is open itself: an option's contents are read as its text, so the row link's own aria-current is not
@@ -302,6 +305,7 @@ export function AllChatsPopover({ open, onClose, anchor, main, chats, background
                     label={own ? t("sidebar.main_chat") : conversationTitle(s)}
                     showState={false}
                     isDirection={orthogonal && leaderSet.has(id)}
+                    waiting={own ? (mainBackground ? 0 : mainWaiting) : undefined}
                     hint={hint}
                     hintFull
                     keepTrailing={Boolean(hint)}
