@@ -97,7 +97,9 @@ func SupportsConfirmedMode(machineEngine string, launch assistantwire.ResolvedLa
 	terminalHost := host == "" || host == proto.EngineHerdrBoth || proto.IsEngineHost(host) && !proto.RuntimeEngine(host)
 	terminal := (models.IsTerminalLauncherSource(fit.Source, fit.Agent) || isExternal) && terminalHost
 	agyHost := fit.Agent == "agy" && (host == proto.HostAgy || host == "companion")
-	orca := fit.Source == proto.EngineOrca && listed // the Orca bridge passes the mode its launcher lists (bridge_start.go)
+	// The Orca bridge passes the mode its launcher lists, and Claude Code's four, which it lists none of by protocol
+	// (orcahost bridge_start.go, bridge_controls.go orcaPermissionModes).
+	orca := fit.Source == proto.EngineOrca && (listed || fit.Agent == "claude" && fit.PermissionModes == 0)
 	if mode == proto.ModeBypass {
 		return fit.AutoAccept || orca || terminal && slices.Contains([]string{"claude", "codex", "agy", "cursor"}, fit.Agent) || agyHost ||
 			proto.RuntimeEngine(host) && models.StartTakesModes(fit.Agent)
@@ -120,7 +122,8 @@ func externalLauncher(launch assistantwire.ResolvedLaunchWire, fit models.StartA
 func acceptedModes(machineEngine string, r assistantwire.ResolvedLaunchWire, fit models.StartAgent) []string {
 	var out []string
 	wrapperLacksPlan := externalLauncher(r, fit) && fit.PermissionModes != 0 && !fit.PermissionModes.Has(proto.ModePlan)
-	if fit.Agent != "" && fit.Snapshot == fit.Agent && fit.SupportsPermissionMode(proto.ModePlan) && dispatchcap.PlanRuntimeSupported(fit.Agent) && !wrapperLacksPlan {
+	orca := fit.Source == proto.EngineOrca // the Orca bridge refuses a read-only start
+	if fit.Agent != "" && fit.Snapshot == fit.Agent && fit.SupportsPermissionMode(proto.ModePlan) && dispatchcap.PlanRuntimeSupported(fit.Agent) && !wrapperLacksPlan && !orca {
 		out = append(out, proto.ModePlan)
 	}
 	for _, mode := range []string{proto.ModeDefault, "acceptEdits", "auto", proto.ModeBypass} {

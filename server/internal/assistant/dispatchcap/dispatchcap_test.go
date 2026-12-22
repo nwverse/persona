@@ -198,3 +198,16 @@ func TestOnlyNativePermissionClaims(t *testing.T) {
 		t.Fatal("trusted a read proof on a tool other than Bash")
 	}
 }
+
+// A named workspace settles accept-edits on Antigravity, as on Claude Code: it is the workspace mode both starts pass
+// explicitly (agy --mode accept-edits). Its default is agy's local settings, which the card cannot confirm.
+func TestWorkspaceSettlesAcceptEditsOnAgy(t *testing.T) {
+	for _, runtime := range []string{"agy", "claude"} {
+		if got := TaskWorkspaceMode("workspace", assistantwire.ResolvedLaunchWire{Capability: "workspace", Runtime: runtime, LegacyMode: proto.ModeDefault}, nil, false); got != "acceptEdits" {
+			t.Errorf("%s: capability=workspace settled %q, want acceptEdits", runtime, got)
+		}
+	}
+	if got := TaskWorkspaceMode("workspace", assistantwire.ResolvedLaunchWire{Capability: "workspace", Runtime: "codex", LegacyMode: proto.ModeDefault}, nil, false); got != proto.ModeDefault {
+		t.Errorf("codex: capability=workspace settled %q, want default", got)
+	}
+}

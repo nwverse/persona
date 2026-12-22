@@ -127,3 +127,23 @@ func TestStartCardNoComputerStartsWithAnOfflinePeer(t *testing.T) {
 		})
 	}
 }
+
+// When the hub is the only computer a machine-free task may go to and it is short of disk for now, the hub is still
+// one placement considered: the row says the mode is unsupported there, not unverified with no computer.
+func TestStartCardJudgesTheHubWhenItIsTheOnlyComputer(t *testing.T) {
+	svc, hub, devs, st := newIntegrationService(t, map[string]any{"enabled": true})
+	hub.mu.Lock()
+	for i := range hub.devices {
+		if hub.devices[i].ID != "hub-box" {
+			hub.devices[i].Online, hub.devices[i].Reachable = false, false
+		}
+	}
+	hub.launchers["hub-box"] = []proto.Launcher{{Name: "codex", Agent: "codex", Source: "zshrc", PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault)}}
+	hub.mu.Unlock()
+	devs.mu.Lock()
+	devs.samples["hub-box"] = makeSample(0.5, 32, 31, 1, proto.DiskSpace{Mount: "/", Free: 100 * (1 << 20), Total: 500 * testGiB})
+	devs.mu.Unlock()
+	if p := cardRow(t, svc, st, "plan_hub_only", fullAccessTask("/work/repo")); p.Reason != "unsupported" || p.Machine != "hub-box" {
+		t.Fatalf("row = %+v, want unsupported on hub-box", p)
+	}
+}

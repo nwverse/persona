@@ -603,7 +603,10 @@ func (s *Service) recommendPlanMachine(ctx context.Context, pt PlanTask, pl *pla
 				if !s.isHubDevice(hubCtx, d) {
 					return false
 				}
-				eligible, _ := s.devicePassesPlacementHardConstraints(hubCtx, pt, d, true, checkPresence, hubPl)
+				eligible, structural := s.devicePassesPlacementHardConstraints(hubCtx, pt, d, true, checkPresence, hubPl)
+				if structural {
+					pl.considered = append(pl.considered, d.ID)
+				}
 				return eligible && (pl.startable == nil || pl.startable(d.ID))
 			})
 			return hubPl, hubAlt, hubOK

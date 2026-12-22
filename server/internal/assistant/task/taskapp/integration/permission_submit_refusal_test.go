@@ -322,6 +322,40 @@ func TestTaskPlanRefusalOffersAnUnprovenWrapperNothing(t *testing.T) {
 	}
 }
 
+// A plain capability=workspace on terminal Antigravity settles accept-edits, the workspace mode its pane passes
+// (--mode accept-edits), and its card can start it. It used to settle default, which the pane passes no flag for, and
+// was then refused with advice to ask for capability=workspace.
+func TestTaskPlanTerminalAgyWorkspaceSettlesAcceptEdits(t *testing.T) {
+	hub := newPermTestHub(proto.Launcher{Name: "agy", Source: "zshrc", Agent: "agy"})
+	hub.devices[1].Engine = proto.EngineHerdr
+	svc, _ := setupPermService(t, hub)
+	planID := createPlanID(t, svc, []map[string]any{{
+		"title": "Terminal agy workspace", "prompt": "Run agy", "machine": "box", "cwd": "/code/app", "launcher": "agy", "capability": "workspace",
+	}})
+	if rev := planReview(t, svc, planID); rev.ReadyCount != 1 || rev.Permissions[0].Reason != "" || rev.Permissions[0].Effective != "acceptEdits" {
+		t.Fatalf("terminal agy workspace card = %+v, want ready in acceptEdits", rev)
+	}
+}
+
+// Claude Code on Orca takes the four modes the Orca bridge passes for it, which its launcher lists none of by
+// protocol: capability=full plans and its card can start it in Allow all. (That a refusal on Orca offers no read-only,
+// which the bridge refuses, is permconfirm's TestRefusalOffersOnlyWhatAStartConfirms: this harness proves no agent but
+// Claude Code.)
+func TestTaskPlanOrcaTakesWhatItsBridgePasses(t *testing.T) {
+	hub := newPermTestHub(proto.Launcher{Name: "orca-claude", Source: proto.EngineOrca, Agent: "claude"})
+	hub.devices[1].Engine = proto.EngineOrca
+	hub.hello.Models.Launchers = map[string][]w.ConfiguredLauncher{"box": {{
+		Launcher: proto.Launcher{Name: "orca-claude", Source: proto.EngineOrca}, AgentType: "claude",
+	}}}
+	svc, _ := setupPermService(t, hub)
+	planID := createPlanID(t, svc, []map[string]any{{
+		"title": "Orca Claude full", "prompt": "Run full", "machine": "box", "cwd": "/code/app", "launcher": "orca-claude", "capability": "full",
+	}})
+	if rev := planReview(t, svc, planID); rev.ReadyCount != 1 || rev.Permissions[0].Reason != "" || rev.Permissions[0].Effective != proto.ModeBypass {
+		t.Fatalf("orca-claude card = %+v, want ready in Allow all", rev)
+	}
+}
+
 // An explicit capability=readonly is judged too: a read-only task that waits for the owner's Start (here an outward
 // owner step) on a Codex launcher whose list has no plan mode is refused, naming capability=readonly as asked.
 func TestTaskPlanRefusesReadonlyWhereNoPlanModeStarts(t *testing.T) {

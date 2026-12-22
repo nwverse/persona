@@ -63,6 +63,8 @@ func TestSupportsConfirmedModeFollowsWhatTheStartPasses(t *testing.T) {
 		{"an Orca chat launcher", proto.EngineOrca, assistantwire.ResolvedLaunchWire{LegacyLauncher: "orca-codex", Runtime: "codex", Host: proto.EngineOrca},
 			models.StartAgent{Agent: "codex", Snapshot: "codex", Source: proto.EngineOrca, PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault, "auto", proto.ModeBypass)},
 			[]string{proto.ModeDefault, "auto", proto.ModeBypass}},
+		{"Claude Code on Orca (its bridge passes four modes it lists none of)", proto.EngineOrca, assistantwire.ResolvedLaunchWire{LegacyLauncher: "orca-claude", Runtime: "claude", Host: proto.EngineOrca},
+			models.StartAgent{Agent: "claude", Snapshot: "claude", Source: proto.EngineOrca}, all},
 		{"Claude Code on Paseo with a list", proto.EnginePaseo, assistantwire.ResolvedLaunchWire{LegacyLauncher: "paseo-claude", Runtime: "claude", Host: proto.EnginePaseo},
 			models.StartAgent{Agent: "claude", Snapshot: "claude", Source: proto.EnginePaseo, PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault)}, nil},
 		{"Claude Code on Paseo", proto.EnginePaseo, assistantwire.ResolvedLaunchWire{LegacyLauncher: "paseo-claude", Runtime: "claude", Host: proto.EnginePaseo},
@@ -205,6 +207,15 @@ func TestRefusalOffersOnlyWhatAStartConfirms(t *testing.T) {
 	agy := models.StartAgent{Agent: "agy", Snapshot: "agy", Source: "zshrc", PermissionModes: proto.PermissionModeSetOf(proto.ModeDefault, proto.ModePlan)}
 	if p := refused(assistantwire.ResolvedLaunchWire{LegacyLauncher: "agy", Host: proto.EngineHerdr}, agy); p.Reason != "unsupported" || len(p.AllowedModes) != 0 {
 		t.Errorf("agy listing default and plan = %+v, want nothing accepted: no flag for default, and a read-only agy task is refused", p)
+	}
+	// Claude Code on Orca asked Allow all under a workspace ceiling: the refusal lists the bridge's four modes and not
+	// plan, a read-only start the Orca bridge refuses.
+	var orca assistantwire.TaskPermissionPreview
+	permconfirm.EvaluateResolvedPermission(&orca, "box", proto.EngineOrca, assistantwire.ResolvedLaunchWire{LegacyLauncher: "orca-claude", Runtime: "claude", Host: proto.EngineOrca},
+		models.StartAgent{Agent: "claude", Snapshot: "claude", Source: proto.EngineOrca}, false, false, true, proto.ModeBypass, "workspace", "", "", "", "", nil,
+		func() string { return proto.ModeDefault }, func() bool { return false })
+	if orca.Reason != "unsupported" || !slices.Equal(orca.AllowedModes, []string{proto.ModeDefault, "acceptEdits", "auto", proto.ModeBypass}) {
+		t.Errorf("orca-claude over its workspace ceiling = %+v, want the bridge's four modes accepted and no plan", orca)
 	}
 	err := permconfirm.RefuseUnstartable(assistantwire.TaskPermissionPreview{Reason: "unsupported", Requested: proto.ModeBypass, Machine: "box", Launcher: "cc-wrap"}, nil, "full", false, permconfirm.OutcomeStartFailed)
 	if err == nil || strings.Contains(err.Error(), "runs ,") || !strings.Contains(err.Error(), "runs an Agent Persona cannot verify") ||

@@ -846,7 +846,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if errors.Is(err, errStandingRequiresCard) {
 		if err := s.refuseUnstartableCard(ctx, p, permconfirm.FallbackOutcome(replacement != nil)); err != nil { // its card must start too
 			if replacement == nil { // a reused card stays as it was (startPlanWithReleaseOptions); a new one keeps the refusal
-				s.recordAutomaticStartFailure(ctx, p, nil, err)
+				s.recordAutomaticStartFailure(context.WithoutCancel(ctx), p, nil, err)
 			}
 			return "", err
 		}

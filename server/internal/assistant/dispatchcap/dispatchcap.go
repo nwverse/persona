@@ -173,7 +173,7 @@ func TaskWorkspaceMode(request string, r assistantwire.ResolvedLaunchWire, calle
 	if r.LegacyMode == "plan" || r.Capability == "readonly" {
 		return "plan"
 	}
-	if r.Runtime == "claude" {
+	if r.Runtime == "claude" || r.Runtime == "agy" { // both take accept-edits explicitly (agy: --mode accept-edits)
 		return "acceptEdits"
 	}
 	switch r.LegacyMode {
