@@ -9,7 +9,7 @@ import { setToken } from "../../lib/api";
 import { formatSpan, type KBDetailResponse, type RecordingAsk, type RecordingLive } from "../../lib/kb";
 import { setRosterDefault } from "../../lib/manager-choice";
 import { getState } from "../../lib/store";
-import { optInModuleFeatures, optInModules } from "../../test/opt-in-modules";
+import { optInModuleFeatures } from "../../test/opt-in-modules";
 import type { AssistantInfo, Session } from "../../lib/types";
 import { Icon, type IconName } from "../../ui/icons";
 import { EntryDetail } from "../../views/knowledge/KBDetail";

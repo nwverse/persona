@@ -11,7 +11,7 @@ import { setToken } from "../../lib/api";
 import type { KBDetailResponse, KBSegment, RecordingAsk, RecordingLive, RecordingMinutes } from "../../lib/kb";
 import { setRosterDefault } from "../../lib/manager-choice";
 import { getState } from "../../lib/store";
-import { optInModuleFeatures, optInModules } from "../../test/opt-in-modules";
+import { optInModuleFeatures } from "../../test/opt-in-modules";
 import type { Item } from "../../lib/types";
 import { EntryDetail } from "../../views/knowledge/KBDetail";
 import "./test-register";
