@@ -85,6 +85,11 @@ func (a *MarkdownAdapter) Protected() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	state, err := a.loadState()
+	if err != nil && a.dir == nil {
+		if info, statErr := os.Stat(a.root); statErr == nil && !info.IsDir() {
+			return false // The legacy writer will report the unusable directory and apply its retry delay.
+		}
+	}
 	return err != nil || (state != nil && state.Mode != kbdoc.MarkdownLegacy && state.Mode != kbdoc.MarkdownPending)
 }
 
