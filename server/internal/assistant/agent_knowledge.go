@@ -36,7 +36,7 @@ func (s *Service) agentKnowledgeDestination(ctx context.Context, machine string)
 }
 
 func (s *Service) agentNotesForHandoff(ctx context.Context, t PlanTask, machine string) entrysources.RecallAgentNotes {
-	if s.knowledge == nil || !s.settings(ctx).NotesEnabled() || !s.agentKnowledgeDestination(ctx, machine) {
+	if s.knowledge == nil || !s.settings(ctx).NotesEnabled() || !s.agentKnowledgeDestination(ctx, machine) || s.visitorTodo(ctx, t.TodoID) != "" {
 		return entrysources.RecallAgentNotes{}
 	}
 	todo, _ := s.todoNow(t.TodoID)

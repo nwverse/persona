@@ -13,6 +13,9 @@ import (
 )
 
 func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string) assembled {
+	if s.visitorTodo(ctx, t.TodoID) != "" {
+		return assembled{}
+	}
 	if s.memoryEntrySrc() == nil && s.memoryExtension == nil && (recallMode() == entrysources.RecallLegacy() || s.agentNotesForHandoff(ctx, t, machine).Empty()) {
 		return assembled{}
 	}

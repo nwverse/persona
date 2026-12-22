@@ -55,7 +55,8 @@ registerHooks({
    export const LIVE_VIEW_ACTION='persona.liveview.OPEN';export const LIVE_VIEW_BACKGROUND_GRACE_MS=15000;
    export const nativeLiveView={setBackgroundGraceMs(){},async startOrUpdateRecording(){},async stopRecording(){},async startOrUpdateMeeting(){},async stopMeeting(){},async startOrUpdateSwarm(){},async stopSwarm(){},async receiveFleetEvent(){},async stopNow(){}};
    export const DeviceFeatures={onVoiceLifecycle:undefined};
-   export const deviceFeatures={voiceActive:false,async background(keep){s.deviceBackgrounds.push(keep);},async foreground(){s.deviceForegrounds++;},async stopBackgroundVoiceIfCancelled(){}};
+   export const shouldSuspendBackgroundTransportAfterVoicePermission=(visible,pending,voice,urgent)=>!visible&&!pending&&!voice&&!urgent;
+   export const deviceFeatures={voiceActive:false,notifyConnectionReady(){},isRequestingVoicePermission:()=>s.requestingPermission,async background(keep){s.deviceBackgrounds.push(keep);},async foreground(){s.deviceForegrounds++;},async stopBackgroundVoiceIfCancelled(){}};
    export const UrgentCallCenter={onUrgentCallLifecycle:undefined};
    export const urgentCallCenter={hasActiveCall(){return false;},async hangUp(){s.urgentCallHangups=(s.urgentCallHangups||0)+1;}};
    export const nativeVoipCall={async cleanup(){s.voipCleanups=(s.voipCleanups||0)+1;}};
@@ -102,7 +103,7 @@ registerHooks({
 const {default:EntryAbility}=await import('../entry/src/main/ets/entryability/EntryAbility.ets');
 const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
 function reset(){Object.assign(state,{
- foreground:true,initializations:0,shortcutSyncs:0,floatSyncs:0,mockAnnouncements:0,keepTransport:undefined,
+ foreground:true,initializations:0,shortcutSyncs:0,floatSyncs:0,mockAnnouncements:0,keepTransport:undefined,requestingPermission:false,
  deviceBackgrounds:[],deviceForegrounds:0,clipboardStops:0,clipboardStarts:0,scanStops:0,handStops:0,handStarts:0,
  ready:true,connected:false,profile:{id:'',manager:''},profiles:[],stopCalls:[],toastErrors:[],stopFailure:null,foregrounded:0,background:0,activated:0,recordingStops:0,dictationStops:0,lookUnbinds:0,localeAnnouncements:0,language:'default',notifications:[],xiaoYiRoutes:[],scheduledSuggestions:[],suggestionsScheduleReset:0,harmonyShareSuspended:0,harmonyShareResumed:0,harmonyShareUnregistered:0,forgetHooks:[],statusHooks:[],modelSyncHooks:[],query:Promise.resolve(),init:Promise.resolve()});}
 test('fresh mock Wants replace the window without stale callbacks or paired startup taking it back', async () => {
@@ -135,6 +136,30 @@ test('fresh mock Wants replace the window without stale callbacks or paired star
 });
 
 const mockWant = { parameters: { mockHubUrl: 'http://127.0.0.1:18088' } };
+
+test('a late load error cannot fail restored content on the same model or a destroyed stage', t => {
+  reset();
+  const ability = new EntryAbility(), loads = [];
+  const stage = { getMainWindowSync() {}, loadContent(_page, done) { loads.push(done); } };
+  ability.onCreate(mockWant, {});
+  t.after(() => ability.onDestroy());
+  const model = ability.mockWindow;
+  model.error = '';
+  ability.onWindowStageCreate(stage);
+  ability.onWindowStageRestore(stage);
+  loads[1]({ code: 0 });
+  loads[0]({ code: 1 });
+  assert.equal(model.error, '');
+
+  ability.onWindowStageRestore(stage);
+  ability.onWindowStageDestroy();
+  loads[2]({ code: 1 });
+  assert.equal(model.error, '');
+
+  ability.onWindowStageCreate(stage);
+  loads[3]({ code: 1 });
+  assert.equal(model.error, 'failed');
+});
 
 test('normal initialization finishing under a mock replays sync and pending routes exactly once', async () => {
  reset(); state.ready = false;
@@ -223,6 +248,19 @@ test('warm mock replacement suspends normal inputs once and resumes only in the 
   assert.deepEqual([state.activated, state.foregrounded, state.deviceForegrounds,
    state.clipboardStarts, state.handStarts, state.harmonyShareResumed], [1, 1, 1, 1, 1, 1]);
   ability.onDestroy();
+ }
+});
+
+test('backgrounding during a voice permission request keeps only the transport alive',async()=>{
+ for(const pending of [true,false]){
+  reset();
+  const ability = new EntryAbility();
+  ability.onCreate({}, {}); await turn();
+  state.requestingPermission = pending;
+  ability.onBackground(); await turn();
+  assert.equal(state.keepTransport,pending);
+  assert.deepEqual(state.deviceBackgrounds,[false]);
+  ability.onDestroy(); await turn();
  }
 });
 

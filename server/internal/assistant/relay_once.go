@@ -282,11 +282,11 @@ func (s *Service) tryDirectRelay(ctx context.Context, machine, to string, msg *r
 }
 
 func (s *Service) tryDirectRelayWithHold(ctx context.Context, machine, to string, msg *relayMsg) (kept bool, err error) {
+	if held, err := s.holdMainBackground(ctx, to, *msg); held {
+		return err == nil, err
+	}
 	if _, hold, _ := s.maybeCompactMainBeforeRelay(ctx, machine, to, *msg, false); hold {
 		return false, &rpc.Error{Code: assistantwire.CodeConversationCompacting, Message: i18n.T(s.lang(ctx), "assistant-start.compacting")}
-	}
-	if s.holdMainBackground(ctx, to, *msg) {
-		return true, nil
 	}
 	tried := s.relays.clock().UTC()
 	if msg.Tool == superviseTool && msg.OnceID == "" {
@@ -349,7 +349,6 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	}
 	previous := msg
 	if supervisequeue.PrepareRetryAttempt(&msg.TriedAt, &msg.DoubtedAt, s.relays.clock().UTC()) {
-		s.logf("relay to %s: no match after %d transcript checks; trying again", short(to), relayLookLimit)
 		s.handoverRetried(msg.Handover)
 	}
 	msg.Looks, msg.LookAfter, msg.DeliveryQueued = 0, time.Time{}, false
@@ -368,15 +367,23 @@ func (s *Service) tryQueuedRelayText(ctx context.Context, machine, to string, he
 	if err != nil {
 		q[0] = queued
 	}
+	current := b.st.Queue[to]
+	owned := len(current) > 0 && sameRelayValue(current[0], msg)
 	b.mu.Unlock()
-	if err != nil {
-		return queued, relayRetryGap, err
+	if err != nil || !owned {
+		return queued, relayRetryGap, err // CAS may have saved a newer head, not this attempt
 	}
 	*head = msg
-	if s.holdMainBackground(ctx, to, msg) {
-		return msg, 0, nil // kept beside the main chat: it goes in with the owner's own next message there
+	if held, err := s.holdMainBackground(ctx, to, msg); held {
+		if err != nil {
+			return msg, relayRetryGap, err
+		}
+		return msg, 0, nil
 	}
 	res, round, err := s.sendRelay(ctx, machine, to, msg)
+	if !previous.TriedAt.IsZero() && !supervisequeue.OriginUnavailable(err) {
+		s.logf("relay to %s: no match after %d transcript checks; retried", short(to), relayLookLimit)
+	}
 	if err != nil && !relayInDoubt(err) {
 		if relayFailureOf(err) == relayFailedSetup && sendNotTaken(err) {
 			previous.clearAttemptState()
