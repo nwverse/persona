@@ -52,6 +52,8 @@ import {
 } from "../../lib/settings-href";
 import { useStore } from "../../lib/store";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
+import { subscribeLocalUILab } from "../../lib/ui-lab-preferences";
+import { localUILabChoice } from "../../lib/labs-catalog";
 import { Button, cx, EASE, IconButton, Loading } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { NoticeDot } from "../../ui/NoticeDot";
@@ -69,7 +71,7 @@ import {
   type SettingsSection,
 } from "../settings/nav";
 import { CompactRowHints, Group, Row, SettingsHint } from "../settings/SettingsParts";
-import { SettingsTocLayout } from "../settings/SettingsToc";
+import { SETTINGS_TOC_REVEAL_EVENT, SettingsTocLayout } from "../settings/SettingsToc";
 import { useWebShells } from "../settings/WebShellPicker";
 import { AssistantScopeBar } from "./AssistantScopeBar";
 import { CategoryContent, type CategoryNavigationOptions } from "./CategoryContent";
@@ -94,6 +96,8 @@ const ContinuousScrollStream = lazyPage(() =>
 
 /** Minimum scroller width (px) to show the Settings v2 right-rail TOC without cramping forms or clipping labels. */
 export const SETTINGS_V2_TOC_RAIL_MIN_WIDTH = 840;
+
+const subscribeSidebarKeepPlaceLocal = (cb: () => void) => subscribeLocalUILab("sidebar_keep_place", cb);
 
 function readLoc(restored: URL | null = null) {
   const current = restored ?? location;
@@ -157,8 +161,8 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const namedManager = integration && integrationManager(integration.scope);
   const hasWebShells = useWebShells(integrationUnavailable).length > 0;
   const searchResults = useMemo(
-    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace),
-    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates],
+    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, assistantStore?.features),
+    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, assistantStore?.features],
   );
   const scroller = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -338,6 +342,17 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   }, [loc, routeCategory, resolvedRoute?.anchor, listed, streamActive, integrationUnavailable]);
 
   const navigateCategory = (cat: V2CategoryId, opts?: CategoryNavigationOptions) => {
+    // An explicit anchored pick overrides a manual fold even when the URL is unchanged.
+    // A different paginated category reveals from its hash after it mounts.
+    if (opts?.anchor && (streamActive || cat === routeCategory)) {
+      const page = streamActive
+        ? scroller.current?.querySelector(`[data-settings-v2-stream-section="${cat}"]`)
+        : scroller.current;
+      const target = page?.querySelector<HTMLElement>(
+        `[data-settings-group="${opts.anchor}"], [data-settings-row="${opts.anchor}"], [data-settings-chapter="${opts.anchor}"], [id="${opts.anchor}"]`,
+      );
+      target?.closest<HTMLElement>("[data-settings-advanced]")?.dispatchEvent(new Event(SETTINGS_TOC_REVEAL_EVENT));
+    }
     setLayoutReturn(cat === "interface-layout" ? null : (opts?.returnToLayout ?? null));
     const to = buildV2Href(cat, opts);
     const fullTo = BASE + to;
@@ -468,9 +483,14 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
 
   // Lazy computation: only scan localStorage / assistant fields when the "Modified only" filter is turned ON.
   const hasHiddenModules = useSyncExternalStore(subscribeModuleSwitches, () => modifiedOnly && readModuleSwitches().some(Boolean));
+  const sidebarKeepPlaceLocal = useSyncExternalStore(
+    subscribeSidebarKeepPlaceLocal,
+    () => (modifiedOnly ? localUILabChoice("sidebar_keep_place") : null),
+    () => null,
+  );
   const modifiedSet = useMemo(
     () => (modifiedOnly ? detectModifiedCategories(assistantStore as unknown as Record<string, unknown> | null, hasHiddenModules) : null),
-    [modifiedOnly, assistantStore, hasHiddenModules, loc.search, scrollMode],
+    [modifiedOnly, assistantStore, hasHiddenModules, sidebarKeepPlaceLocal, loc.search, scrollMode],
   );
 
   // Integrations owns its detail routes and keeps their shared host mounted as the address changes.
@@ -623,6 +643,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
       manager={manager}
       linkedManager={isCurrentRoute ? linkedManager : undefined}
       search={isCurrentRoute ? loc.search : ""}
+      revealAdvanced={modifiedOnly && (modifiedSet?.has(cat) ?? false)}
       phone={phone}
       integration={isCurrentRoute ? integration : undefined}
       integrationsSplit={isCurrentRoute ? integrationsSplit : false}

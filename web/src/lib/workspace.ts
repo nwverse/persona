@@ -12,15 +12,23 @@
 // A Persona chat's workspace (the owner's D12) follows one of the Agents the chat handed work to, its subject: Tasks (the
 // chat's to-dos), then the Agent's Chat, Files, Terminal and Screen. Opening a task or one of the Agent's panels follows
 // that Agent; the picker (views/WorkspaceTabs.tsx) changes the subject and stays on the tab shown.
+//
+// The New tab (#35847, panel kind "new-tab"): + beside the tabs puts it in the temporary tab's place, and it is what the
+// workspace shows when its last tab closes with no tab to go back to. It lists what the conversation can open; a page
+// with a tab of its own shows that tab as it was (one of each), any other takes the New tab's place.
 import { useSyncExternalStore } from "react";
 import { executionMachineId } from "./mesh";
 import { taskChatAgents, taskRoute } from "./handoff";
-import { todoBelongsToConversation, type ConversationMembership } from "./task-cards";
 import { canGoBack, closePanel, getPanel, openPanel, popPanel, subscribePanel, type Panel } from "./panel";
 import { routeAt, type Route } from "./router";
 import { getSession } from "./store";
 import { splitSubagentLink } from "./subagent-link";
 import type { Todo, TodoAgent } from "./todos";
+import {
+  chatAgents, chatTasks, registerWorkspaceSubjectReader, type ChatAgent, type WorkspaceSubject,
+} from "./workspace-chat";
+
+export { chatAgents, chatTasks, type ChatAgent, type WorkspaceSubject };
 
 // The trial's switch as the side panel reads it; Settings › Labs writes it (lib/labs-workspace.ts spells the same key, a
 // test holds them equal). Neither the chat's first screen nor a module the two lazy parts share carries it: a shared one
@@ -56,24 +64,6 @@ export interface WorkspacePage {
   mid: string;
   sid: string;
   persona?: true;
-}
-
-/** The Agent a Persona chat's workspace follows (D12): its session once known, and the to-do it works on, if any. */
-export interface WorkspaceSubject {
-  mid?: string;
-  sid?: string;
-  todo?: string;
-  manager?: string;
-}
-
-/** A Persona chat's to-dos: the ones it opened or supervises, of its manager (`fallbackManager` stands for a to-do that
- *  names none). The membership predicate is the exact same one as the chat's Tasks panel
- *  (views/chat/ConversationTasksPanel.tsx conversationTasks → `todoBelongsToConversation`, #1617), shared here so the
- *  side panel does not load that panel's chunk to list the chat's Agents; a test holds the two equal. */
-export function chatTasks<T extends ConversationMembership & { manager?: string }>(
-  todos: readonly T[], sid: string, manager: string, fallbackManager: string,
-): T[] {
-  return todos.filter((todo) => (todo.manager ?? fallbackManager) === manager && todoBelongsToConversation(todo, sid));
 }
 
 /** The conversation `route` shows: an Agent's (a session's page, or a tab's page at its pane, `/t/…/<sid>`, where an
@@ -361,10 +351,12 @@ export function chooseSubject(page: WorkspacePage, subject: WorkspaceSubject, ow
   changed();
 }
 
-/** Closes the temporary tab: the last fixed tab comes back (`fallback` gives a fixed tab's own panel), else the panel
- *  closes. */
-export function closeTempTab(page: WorkspacePage, fallback: (tab: Exclude<WorkspaceTab, "temp">) => Panel | undefined) {
+/** Closes the temporary tab: the last fixed tab comes back (`fallback` gives a fixed tab's own panel), else a New tab
+ *  (the workspace open with nothing in it) where `blank` allows one (its placement shows), else, and when that was the
+ *  New tab, the panel closes. */
+export function closeTempTab(page: WorkspacePage, fallback: (tab: Exclude<WorkspaceTab, "temp">) => Panel | undefined, blank: boolean) {
   const m = memoryOf(page);
+  const was = m.stacks.temp?.at(-1);
   delete m.stacks.temp;
   if (m.active !== "temp") {
     changed();
@@ -377,12 +369,44 @@ export function closeTempTab(page: WorkspacePage, fallback: (tab: Exclude<Worksp
   if (back && stack) {
     remember(m, back, stack);
     apply(stack);
+  } else if (blank && was && was.kind !== "new-tab") {
+    showNewTab(m, page);
   } else {
     m.active = undefined;
     closePanel();
   }
   changed();
 }
+
+function showNewTab(m: Memory, page: WorkspacePage) {
+  const stack: Panel[] = [{ kind: "new-tab", mid: page.mid, sid: page.sid }];
+  remember(m, "temp", stack);
+  apply(stack);
+}
+
+/** + beside the tabs: a New tab in the temporary tab's place (the next panel from outside replaces it, as any). */
+export function openNewTab(page: WorkspacePage) {
+  const m = memoryOf(page);
+  if (getPanel() && m.active) m.stacks[m.active] = drain();
+  showNewTab(m, page);
+  changed();
+}
+
+/** A page chosen on the New tab: `tab`'s own page (`panel`, its fallback) shows that tab as it was, the New tab going;
+ *  a page of no tab of its own ("temp") takes the New tab's place. */
+export function pickPage(page: WorkspacePage, tab: WorkspaceTab, panel: Panel, subject?: WorkspaceSubject) {
+  const m = memoryOf(page);
+  if (m.stacks.temp?.at(-1)?.kind === "new-tab") {
+    delete m.stacks.temp;
+    if (m.active === "temp") m.active = undefined;
+  }
+  if (tab !== "temp") return chooseTab(page, tab, panel, subject);
+  remember(m, "temp", [panel]);
+  apply([panel]);
+  changed();
+}
+
+registerWorkspaceSubjectReader((page) => workspaceOf(page).subject);
 
 /** Forgets every conversation's tabs (tests). */
 export function resetWorkspace() {

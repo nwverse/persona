@@ -40,6 +40,30 @@ type Profile struct {
 	// SupervisedTasksQuietUnread opts supervised task Agent sessions (agent_start / task_plan) out of Unread and
 	// agent_done notifications unless escalated (needs_you) or personally replied to by the owner. Default false.
 	SupervisedTasksQuietUnread bool `json:"supervised_tasks_quiet_unread,omitempty"`
+	// BackgroundSupervisor identifies the assistant's background supervisor conversation (non-nil empty string confirms none).
+	BackgroundSupervisor *string `json:"background_supervisor,omitempty"`
+	// PinnedConversations lists pinned assistant conversation IDs so secondary managers protect them from Unread folding.
+	PinnedConversations []string `json:"pinned_conversations,omitempty"`
+}
+
+// ConversationPinIDs returns deduplicated session IDs from pins for Profile snapshots.
+func ConversationPinIDs(pins []ConversationPin) []string {
+	if len(pins) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(pins))
+	seen := make(map[string]struct{}, len(pins))
+	for _, p := range pins {
+		id := string(p.ConversationID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // LabsEventType is the client event discriminator for Labs receipts.
@@ -163,6 +187,10 @@ const ConfigDirClaudeOnly = "config_dir is only supported for Claude assistant c
 
 // StartParams is assistant.start's params.
 type StartParams struct {
+	// Task explicitly creates a managed task with its own conversation and scoped shared memory.
+	// TaskText retains an adapter's raw request before its message-source envelope is added.
+	TaskText            string        `json:"-"`
+	Task                bool          `json:"task,omitempty"`
 	RequireLauncher     bool          `json:"-"` // start on the requested preset or refuse before sending
 	TaskModel           *ModelBinding `json:"-"`
 	Cwd                 string        `json:"-"` // internal scheduled task directory; validated on the target computer
@@ -214,6 +242,9 @@ type StartParams struct {
 	// Visitor: someone else holds it though it runs as the owner's own conversation does (a Lark private-DM visitor's
 	// full session, or one it or an outward conversation opened or scheduled). Noted with its origin for good; never over the bus.
 	Visitor bool `json:"-"`
+	// DMVisitor: whose Lark private-DM visitor's tree it is (the root: the visitor's full session), as it or one opened
+	// or scheduled from it (larkxdm/visitor.go); noted with its origin before the start, for good. Never over the bus.
+	DMVisitor string `json:"-"`
 	// NewSessionID: start it under this session id (a meeting's follow-up, made once also across a restart); a node
 	// that cannot picks its own. Never over the bus.
 	NewSessionID string `json:"-"`
@@ -286,6 +317,7 @@ type KeepUndeliveredParams struct {
 	Lang           string           `json:"lang,omitempty"`
 	Code           string           `json:"code,omitempty"`
 	Error          string           `json:"error,omitempty"`
+	Launcher       string           `json:"launcher,omitempty"`
 	CredentialID   string           `json:"credential_id,omitempty"`
 	OriginDeviceID wireids.DeviceID `json:"origin_device_id,omitempty"`
 	// TriedAt is when the first send began for CodeDeliveryUnknown: its line is looked for from then on. Zero means

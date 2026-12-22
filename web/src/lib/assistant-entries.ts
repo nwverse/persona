@@ -1,7 +1,7 @@
 import { needsAnswer } from "./format";
 import { backgroundSupervisorTitle } from "./background-supervisor";
 import { backgroundWork, taskBackgroundWork, type BackgroundWork } from "./background-work";
-import { cardDismissed, cardFiled, cardSent, startFailure, startInFlight, type FeedItem, type TaskPlan } from "./feed";
+import { cardDismissed, cardFiled, cardSent, hasDeferredPlanTasks, startFailure, startInFlight, type FeedItem, type TaskPlan } from "./feed";
 import { cardBucket, taskCardSlots, type TaskCardMetadata } from "./task-cards";
 import { decisionDismissed, linkedParkInteraction, reviewState, withoutParkInteraction } from "./supervision";
 import { isFinishedCleared } from "./finished-cleared";
@@ -388,9 +388,15 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
     // is honored — this also covers an older hub during rolling upgrade. With #15680's projection the hub instead sends
     // a non-needs_you view for user_check, so `hub` is false below and it falls through to the calm To verify layer.
     const supervisesHere = todo.supervision?.supervisor === conversation;
-    const quietOwnerAskHere = todo.quiet && (isMain || supervisesHere) &&
-      (reviewState(todo) === "user_check" ||
-        (openSupervisorNeedsUser(todo) && !input.deferred?.[decisionLaterKey(todo)]));
+    const ownsHere = isMain || supervisesHere || todo.origin === conversation || todo.effective_direction_id === conversation || todo.direction_id === conversation;
+    const ownerActionDeferred = Boolean(activeDecisionLater(todo) || input.deferred?.[decisionLaterKey(todo)] || decisionDismissed(todo));
+    const quietDeliveryDecision = Boolean(todo.view?.section === "needs_you" && deliveryApproval);
+    const quietOwnerDecision = quietDeliveryDecision || (!ownerActionDeferred && (
+      reviewState(todo) === "user_check" ||
+      openSupervisorNeedsUser(todo) ||
+      (todo.view?.section === "needs_you" && (decision || todo.view.reason === "owner_decides"))
+    ));
+    const quietOwnerAskHere = Boolean(todo.quiet && ownsHere && quietOwnerDecision);
     // The hub's view decides when there is one, so this tray, the To-dos badge and the hub's needs_you agree.
     const hub = hubNeedsYou(quietOwnerAskHere ? { ...todo, quiet: false } : todo, (id) => carried.has(todo.id) && openOf(id));
     const item: NeedsYouTask = { kind: "task", key, todo, status, asks, countsOpen };
@@ -516,7 +522,7 @@ export function assistantEntries(input: AssistantEntriesInput): AssistantEntries
   }
 
   const plansWaiting: NeedsYouItem[] = Object.values(plans)
-    .filter((plan) => ((isMain && plan.space !== "health") || plan.conversation === conversation) && plan.state === "open")
+    .filter((plan) => ((isMain && plan.space !== "health") || plan.conversation === conversation) && (plan.state === "open" || hasDeferredPlanTasks(plan)))
     .sort((a, b) => byTime(a.created_at, b.created_at) || a.id.localeCompare(b.id))
     .map((plan) => ({ kind: "plan", key: `plan:${plan.id}`, plan }));
   const messages: NeedsYouItem[] = feed.filter((it) => messageWaits(it, input.deferred)).map((item) => ({ kind: "message", key: `message:${item.id}`, item }));

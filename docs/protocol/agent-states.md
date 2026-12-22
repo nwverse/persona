@@ -45,15 +45,22 @@ for display copies and older clients.
 The manager checks the complete, folded view before publication. Unknown engagement, direct participation,
 handoff headings, owner channels, pending requests, unfinished work and failures take precedence over every
 positive signal. Explicit runtime children can be recognized without any first prompt. Parentless results
-need a Persona launch and a nonempty result. A small local rule-based score assigns two points for a creation
+need a nonempty result. For Persona launches a small local rule-based score assigns two points for a creation
 record matching its linked task and one for corroborating Agent origin. A structured scheduler launch from
 a runtime earns two and a standalone run earns one more. A background wake contributes one. Three points
 are required. A missing or contradictory task link vetoes a creation record.
 
-A repeated title or a shared project earns nothing. Templates can be pasted by a person and a scheduler
-can change its title. The runtime checks a bounded dispatch envelope and input metadata in its existing
-summary snapshot. Only flags travel to the manager. No prompt, run identifier or argument is sent for
-classification. The list makes no model request, transcript read or per-row database query.
+An external runtime can also report a single-purpose review assignment on a standalone conversation
+(`runtime_dispatch`, #35249). Antigravity Desktop checks the same explicit input it already reads for the
+list, the independent title and the native input index. A named worker needs a matching role plus a
+role-specific model, a one-turn limit or a numbered review phase. A structured read-only signoff instead
+needs the same project and change number in both places. Missing evidence or later input keeps it visible.
+The hint never establishes launch ownership, parentage or Agent origin. A scheduled run still needs a
+confirmed Persona start.
+
+A repeated title, greeting, ordinary context tag or shared project earns nothing. Only flags travel to
+the manager for classification. It consumes them before publishing the list. No prompt, run identifier
+or argument is sent for classification. This adds no model request, transcript read or per-row query.
 
 ### Needs you that is not counted
 
@@ -199,7 +206,7 @@ Deciding "Needs you" / "done" and pushing are the hub's existing logic (based on
 - **opencode** (`docs/integrations/opencode.md`): herdr's opencode plugin reports `working` (turn start, tool execution, after a permission answer), `blocked` (`permission.asked`, `question.asked`, errors) and `idle` (turn end).
   With Persona's plugin installed, the plugin also reports `blocked` while it's waiting on a permission card (or a question that can only be answered in the terminal); node combines both: herdr's word stands, and the plugin saying `blocked` counts as "Needs you".
 - **pi** (`docs/integrations/pi.md`): same; the extension having a card waiting on the phone counts as "Needs you".
-- **Cursor CLI** (`server/internal/agentexec/cursor/cursor_pane.go`, `cursorStatus`): herdr's word, corrected by the turn Persona's
+- **Cursor CLI** (`server/internal/node/agentexec/cursor/cursor_pane.go`, `cursorStatus`): herdr's word, corrected by the turn Persona's
   Cursor hooks report. Between beforeSubmitPrompt and stop the row is `working` even when herdr reads the screen as
   idle, unless the transcript has since written `turn_ended`; a `blocked` while the hooks say no turn runs (after a stop,
   or before the first prompt) is an answered approval's words still on screen and reads `idle`. Without hooks, a linked
@@ -235,7 +242,7 @@ A Claude Code session of Claude's desktop app takes its status from its own `ses
 ### Hook turn signals
 
 herdr's state is often wrong (`done` while still working, #2069), and the title glyph and the transcript's latest write are only inference. Claude sessions Persona starts carry Persona's hooks; sessions the user starts themselves, once `claude_global_hooks` is on, get global report-only hooks (`../integrations/claude-integration.md` ("Global report-only hooks"))
-that report the same `UserPromptSubmit` / `Stop`. Both feed the same counter: they say directly when a turn starts and ends, and node decides from that (`judgeHookTurn` in `server/internal/hooks/hookturn.go`, called by `claudeStatus`).
+that report the same `UserPromptSubmit` / `Stop`. Both feed the same counter: they say directly when a turn starts and ends, and node decides from that (`judgeHookTurn` in `server/internal/node/hooks/hookturn.go`, called by `claudeStatus`).
 Borrowing moshi-hook's approach, node keeps per session in memory:
 
 | Field | Source | Purpose |
@@ -405,8 +412,11 @@ of its own. `spec/fixtures/agent-view` pins every case.
 
 Decided by the owner on 2026-11-25 (#15397): **D-A** Awaiting your reply is `done`, reason `asks`, never counted in
 Needs you; **D-B** `unknown` (and a state this hub does not know) is `idle`, reason `host_unknown`; **D-C**
-`interrupted` is `error`, reason `restart_interrupted{resumable}`, which carries the "Continue" remedy. Before this,
-`agentState` had no interrupted branch, so an interrupted session read as `unknown`.
+`interrupted` is `error`, reason `restart_interrupted{resumable}`, which carries the "Continue" remedy. When the
+node supplies no state, the manager preserves the legacy pair `status=interrupted`, `state=unknown`. This keeps
+Continue available on older clients that do not read `view`. A peer can also explicitly report an offline state
+with an interrupted status. The computed view and current fallback clients keep the restart reason in that case.
+Waiting input and active work retain their precedence. An unknown state still blocks a planned switch.
 
 - **Needs you first, from fleetcount.** The phase is `needs_you` when fleetcount's Agents list
   (`fleetcount.AgentsNeedsYou` on the badge surface, `spec/fixtures/needs-you`) has a row for the session, by its cards

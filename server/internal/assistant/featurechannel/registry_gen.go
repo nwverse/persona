@@ -13,7 +13,7 @@ func FeatureVerifyDrawer() Feature {
 }
 
 // FeatureTodoDetailLayout is todo_detail_layout: A to-do's details with properties on top and an expandable Agent
-// list.
+// list, withdrawn unused.
 func FeatureTodoDetailLayout() Feature {
 	return Feature{feature: "todo_detail_layout"}
 }
@@ -48,8 +48,7 @@ func FeatureMainContextMenu() Feature {
 	return Feature{feature: "main_context_menu"}
 }
 
-// FeatureHideLeaderViewBar is hide_leader_view_bar: Hide the Focused and Full log switch bar in direction
-// conversations.
+// FeatureHideLeaderViewBar is hide_leader_view_bar: The direction timeline bar hide switch, retired with the bar.
 func FeatureHideLeaderViewBar() Feature {
 	return Feature{feature: "hide_leader_view_bar"}
 }
@@ -62,6 +61,12 @@ func FeatureHealthMainChat() Feature {
 // FeatureTimelineHighlights is timeline_highlights: Markers for important turns on the chat timeline.
 func FeatureTimelineHighlights() Feature {
 	return Feature{feature: "timeline_highlights"}
+}
+
+// FeatureHideBackgroundUnread is hide_background_unread: Fold finished background runs in Agents Unread while
+// keeping handoffs visible.
+func FeatureHideBackgroundUnread() Feature {
+	return Feature{feature: "hide_background_unread"}
 }
 
 // FeatureAgentsHighlights is agents_highlights: A Highlights tab in the Agents list ranked by what needs you.
@@ -224,27 +229,28 @@ func RegistryAll() Registry {
 	var r Registry
 	r = r.With(NewEntry(FeatureSidebarKeepPlace(), StageBeta()))
 	r = r.With(NewEntry(FeatureVerifyDrawer(), StageBeta()))
-	r = r.With(NewEntry(FeatureTodoDetailLayout(), StageBeta()))
+	r = r.With(NewEntry(FeatureTodoDetailLayout(), StageRemoved(ToggleOff())))
 	r = r.With(NewEntry(FeatureReviewReport(), StageBeta()))
 	r = r.With(NewEntry(FeatureCodeProjects(), StageBeta()))
 	r = r.With(NewEntry(FeatureFocusedDirections(), StageBeta()))
 	r = r.With(NewEntry(FeatureTaskDetailTabs(), StageBeta()))
 	r = r.With(NewEntry(FeatureRPGRoleIcons(), StageBeta()))
 	r = r.With(NewEntry(FeatureMainContextMenu(), StageBeta()))
-	r = r.With(NewEntry(FeatureHideLeaderViewBar(), StageBeta()))
+	r = r.With(NewEntry(FeatureHideLeaderViewBar(), StageRemoved(ToggleOn())))
 	r = r.With(NewEntry(FeatureHealthMainChat(), StageBeta()).NeedingModule(ModuleHealth()))
 	r = r.With(NewEntry(FeatureTimelineHighlights(), StageBeta()))
+	r = r.With(NewEntry(FeatureHideBackgroundUnread(), StageDev()))
 	r = r.With(NewEntry(FeatureAgentsHighlights(), StageBeta()))
 	r = r.With(NewEntry(FeatureCollaborationRoles(), StageBeta()))
 	r = r.With(NewEntry(FeatureWorkspaceCheckpointRewind(), StageBeta()))
 	r = r.With(NewEntry(FeatureWorktreeBuildCache(), StageBeta()))
 	r = r.With(NewEntry(FeatureReadableWorkRows(), StageBeta()))
 	r = r.With(NewEntry(FeatureCoveredByTask(), StageBeta()))
-	r = r.With(NewEntry(FeatureHealthStrengthAtlas(), StageBeta()))
+	r = r.With(NewEntry(FeatureHealthStrengthAtlas(), StageBeta()).NeedingModule(ModuleHealth()))
 	r = r.With(NewEntry(FeatureSidebarDerivedNav(), StageBeta()))
 	r = r.With(NewEntry(FeatureIntelligentUIV1(), StageBeta()))
 	r = r.With(NewEntry(FeatureVisualAnswersLane2B(), StageDev()))
-	r = r.With(NewEntry(FeatureTerminalWebGL(), StageStable()))
+	r = r.With(NewEntry(FeatureTerminalWebGL(), StageRemoved(ToggleOn())))
 	r = r.With(NewEntry(FeatureTerminalLocalOutput(), StageBeta()))
 	r = r.With(NewEntry(FeatureGraphNarrow(), StageBeta()))
 	r = r.With(NewEntry(FeatureKBTopicTree(), StageBeta()))

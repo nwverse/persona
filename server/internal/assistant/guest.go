@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -89,11 +88,18 @@ func (s *Service) guestSet(ctx context.Context, machine, id string, tools []stri
 // calls come before the start answers).
 func (s *Service) guestSetRoom(ctx context.Context, machine, id, recording string, tools ...string) error {
 	if len(tools) == 0 {
-		tools = append(s.meetingRoomToolNames(), meetingtools.WorkToolNames()...)
+		tools = s.defaultRoomTools()
 	}
 	rec := guestRecord(machine, tools, meetingsessionwire.GuestKindMeeting)
 	rec.DomainID = meetingsessionwire.DomainID(recording)
 	return s.meetingSession().PutGuest(ctx, id, rec)
+}
+
+// defaultRoomTools is the tool list a new meeting room starts with: the recording module's meeting tools plus the
+// host's extra work tools; none of the meeting tools when the module is absent. The meetingbook.Port callback uses the
+// same expression so the module's room registration and the root's stay equivalent.
+func (s *Service) defaultRoomTools() []string {
+	return append(s.meetingRoomToolNames(), meetingtools.WorkToolNames()...)
 }
 
 // guestSetHandoff notes that conversation id on machine answers handoff (before the node starts it).
@@ -235,16 +241,6 @@ func larkxComponent(s *Service) *larkxdm.Service {
 	return &s.guests.dm
 }
 
-// startLarkxDMGuest accepts one manager-admitted private-DM request.
-func startLarkxDMGuest(s *Service, ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error {
-	return larkxComponent(s).Start(ctx, turn)
-}
-
-// larkxDMDecisionDecided delivers or drops an approved draft.
-func larkxDMDecisionDecided(s *Service, ctx context.Context, ref, option string) {
-	larkxComponent(s).DecisionDecided(ctx, ref, option)
-}
-
 // groupGuestOf is the chat and thread machine's conversation session answers; false when it is none; an error when
 // that cannot be told.
 func (s *Service) groupGuestOf(ctx context.Context, machine, session string) (string, bool, error) {
@@ -262,7 +258,6 @@ func (h larkxDMHost) Owner(ctx context.Context) string     { return h.s.owner(ct
 func (h larkxDMHost) Locale(ctx context.Context) string    { return h.s.hello(ctx).Locale }
 func (h larkxDMHost) Lang(ctx context.Context) i18n.Lang   { return h.s.lang(ctx) }
 func (h larkxDMHost) Logf(f string, a ...any)              { h.s.logf(f, a...) }
-func (h larkxDMHost) NewSessionID() string                 { return newGuestSessionID() }
 func (h larkxDMHost) SendOnce(ctx context.Context, m, s, text, id string) error {
 	return h.s.sendOnce(ctx, m, map[string]any{"session_id": s, "text": text, "client_msg_id": id})
 }
@@ -270,26 +265,27 @@ func (h larkxDMHost) AppCall(ctx context.Context, app, method string, p, out any
 	return h.s.appCall(ctx, app, method, p, out)
 }
 
+func (h larkxDMHost) SessionReusable(ctx context.Context, machine, session string) bool {
+	s, eff := h.s, h.s.guestEffectiveSession(ctx, machine, session)
+	if s.isArchived(session) || eff != session && s.isArchived(eff) {
+		return false
+	}
+	if arch, ok, _ := s.archivedRow(ctx, machine, eff); ok && arch.Archived {
+		return false
+	}
+	if _, deleted, _ := s.deletedConversation(ctx, machine, eff); deleted {
+		return false
+	}
+	sess, p, err := s.sessionState(ctx, machine, eff)
+	return larkxdm.SessionLiveReusable(err != nil, p == sessionPresenceMissing, p == sessionPresencePresent, sess.Archived, sess.IsDeleted())
+}
 func (h larkxDMHost) MemoryContents(ctx context.Context, names []string) (map[string]string, error) {
-	var res struct {
-		Files []struct {
-			Name    string `json:"name"`
-			Content string `json:"content"`
-		} `json:"files"`
-	}
-	if err := h.s.memory(ctx, map[string]any{"op": "list", "names": names}, &res); err != nil {
-		return nil, err
-	}
-	out := make(map[string]string, len(res.Files))
-	for _, f := range res.Files {
-		out[f.Name] = f.Content
-	}
-	return out, nil
+	return larkxdm.DecodeMemoryList(func(out any) error { return h.s.memory(ctx, map[string]any{"op": "list", "names": names}, out) })
 }
 func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt string, tools []string, purpose string, fullSession bool) (string, error) {
 	s := h.s
 	if fullSession {
-		sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: true})
+		sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: true, Purpose: purpose, DMVisitor: id})
 		return sess.SessionID, err
 	}
 	if len(tools) == 0 {
@@ -344,15 +340,9 @@ func (h larkxDMHost) WithdrawDecision(ctx context.Context, id string) error {
 }
 
 func (h larkxDMHost) ReviewModel(ctx context.Context, system, question, answer string) (string, string, error) {
-	var out struct {
-		Action string `json:"action"`
-		Reason string `json:"reason"`
-	}
-	user, _ := json.Marshal(map[string]string{"question": question, "answer": answer})
-	if err := h.s.models().PurposeModel("inbox.triage").JSONMaxNoThinking(ctx, system, string(user), 300, &out); err != nil {
-		return "", "", err
-	}
-	return out.Action, out.Reason, nil
+	return larkxdm.RunReviewModel(question, answer, func(u string, out any) error {
+		return h.s.models().PurposeModel("inbox.triage").JSONMaxNoThinking(ctx, system, u, 300, out)
+	})
 }
 
 // StopGuestSession stops a revoked research guest; a retired/missing session is success, a transport failure is retried.

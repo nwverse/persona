@@ -8,7 +8,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/proto"
 	"slices"
 	"strings"
@@ -88,6 +87,7 @@ const (
 	cardSpendingCap        = platform.CardSourceSpendingCap      // models/spending_cap.go: global spending-cap threshold crossed (#32095)
 	cardTerminalCooldown   = platform.CardSourceTerminalCooldown // models/terminal_cooldown_notify.go: opt-in terminal model cooldown alert (#32524)
 	cardExternalReceipt    = "external_receipt"                  // notifylog_wire.go: deterministic receipt for an owner-resolved outward-write approval
+	cardLarkUndelivered    = "lark_undelivered"                  // lark_chat.go: an inbound Lark message could not be delivered
 	cardUntagged           = "untagged"                          // a push no source was named for
 	// Per-why_owner decision and ask_escalate sources.
 	cardDecisionDirection        = "decision_direction"         // todo_ask.go pushDecision: why_owner priority or acceptance
@@ -144,9 +144,7 @@ func withCard(ctx context.Context, source string) context.Context {
 }
 
 // cardSourceOf is the source withCard put on ctx, "" for none.
-func cardSourceOf(ctx context.Context) string {
-	return platform.CardSource(ctx)
-}
+func cardSourceOf(ctx context.Context) string { return platform.CardSource(ctx) }
 func settingsDecisionCardSource(class proto.DecisionClass) string {
 	return cardpolicy.SettingsDecisionCardSource(class)
 }
@@ -156,70 +154,18 @@ func decisionClassCardSource(class proto.DecisionClass) string {
 
 // ownCardSource is the source of a card the manager asks itself (ask) when its caller named none.
 func ownCardSource(ix proto.Interaction) string {
-	if ix.ToolName == "persona_settings" {
-		return hubCardSource(ix)
-	}
-	switch {
-	case secretOrForm(ix):
-		return cardSecretForm
-	case ix.ToolName == "ask_user":
-		if src := questionOwnerSource(ix); src != "" {
-			return src
-		}
-		if src := decisionClassCardSource(ix.DecisionClass); src != "" {
-			return src
-		}
-		return cardAskUser
-	case hubCardSource(ix) != "":
-		return hubCardSource(ix)
-	case ix.Kind == proto.IxPermission:
-		return cardToolPermission
-	}
-	return cardManagerQuestion
+	return cardpolicy.OwnCardSource(ix, slices.Contains(outboundVerbs, connector.WriteVerb(ix.ToolName)))
 }
 
 // secretOrForm: ix asks for a password, for fields or is an MCP server's form (projection cardKind's secret and form).
-func secretOrForm(ix proto.Interaction) bool {
-	return ix.Secret || len(ix.Fields) > 0 || ix.Kind == proto.IxElicitation
-}
+func secretOrForm(ix proto.Interaction) bool { return cardpolicy.SecretOrForm(ix) }
 
 // outboundVerbs are the write verbs (connector.WriteVerb) of a connector's tool that put words out under the owner's
 var outboundVerbs = ownercard.OutboundVerbs
 
 // hubCardSource is the source of a permission card one of the manager's own tools or extensions made outside ask
 func hubCardSource(ix proto.Interaction) string {
-	if ix.ToolName == "persona_settings" {
-		if cardpolicy.TaintedFallback(ix.ToolInput) {
-			return cardTier1Fallback
-		}
-		return cmp.Or(settingsDecisionCardSource(ix.DecisionClass), cardSettingsChange)
-	}
-	if !secretOrForm(ix) {
-		if src := decisionClassCardSource(ix.DecisionClass); src != "" {
-			return src
-		}
-	}
-	switch ix.ToolName {
-	case "park_watch":
-		return cardParkWatchApproval
-	case "repository_add":
-		return cardRepositoryAdd
-	case "subscription_save":
-		return cardSubscriptionSave
-	}
-	if ix.Kind != proto.IxPermission {
-		return ""
-	}
-	if devicecontrol.IsTool(ix.ToolName) && !ix.OutwardWrite && !secretOrForm(ix) {
-		return cardDeviceControl
-	}
-	if ix.SessionTitle != "Persona" {
-		return ""
-	}
-	if ix.OutwardWrite || slices.Contains(outboundVerbs, connector.WriteVerb(ix.ToolName)) {
-		return cardOutboundWrite
-	}
-	return cardExtensionApproval
+	return cardpolicy.HubCardSource(ix, slices.Contains(outboundVerbs, connector.WriteVerb(ix.ToolName)))
 }
 
 // inputCardSource is the source of card ix's push (notifyInteractionAt): the manager's own card by what ask was told
@@ -237,33 +183,7 @@ func (s *Service) inputCardSourceWithWhy(ix proto.Interaction, escalated bool, w
 
 // inputCardSourceWithWhy derives the source without Service-owned ask state. It remains the single classification path
 func inputCardSourceWithWhy(ix proto.Interaction, escalated bool, whyOwner string) string {
-	if ix.ToolName == "ask_user" { // ask_user with wait false (ask_later.go) does not go through ask
-		if src := questionOwnerSource(ix); src != "" {
-			return src
-		}
-		if src := decisionClassCardSource(ix.DecisionClass); src != "" {
-			return src
-		}
-		return cardAskUser
-	}
-	if src := hubCardSource(ix); src != "" { // before the form check: persona_settings may carry fields
-		return src
-	}
-	switch {
-	case secretOrForm(ix):
-		return cardAgentSecretForm
-	case ownerAuthLinkQuestion(ix):
-		return cardOwnerInPerson
-	case ix.Kind == proto.IxPermission && ix.OutwardWrite:
-		return cardOutboundWrite
-	case escalated:
-		return escalatedCardSource(whyOwner)
-	case ix.Kind == proto.IxPermission:
-		return cardAgentPermission
-	case ix.Kind == proto.IxPlan:
-		return cardAgentPlan
-	}
-	return cardAgentQuestion
+	return cardpolicy.InputCardSourceWithWhy(ix, slices.Contains(outboundVerbs, connector.WriteVerb(ix.ToolName)), escalated, whyOwner)
 }
 
 // cardLedgerKey keeps the counts (Store.Setting), cardLedgerDays days of them; cardLedgerToldKey the last day told to
@@ -271,25 +191,17 @@ const (
 	cardLedgerKey     = "assistant.card_ledger"
 	cardLedgerToldKey = "assistant.card_ledger_told"
 	cardLedgerDays    = 8
-	heldNotifyTTL     = 5 * time.Minute
 )
 
 // cardCount is one source's push/held count for one owner in a day; the pure tally/report live in cardpolicy.
 type cardCount = cardpolicy.LedgerCount
 
-// heldNotify remembers a held NotifyRequest result keyed by notification ID for callers (such as recordingHost)
-type heldNotify struct {
-	reason string
-	at     time.Time
-}
-
 // cardLedger is the counts by the owner's local day (2006-01-02). Without a database they are kept in memory only and
 type cardLedger struct {
-	mu      sync.Mutex
-	loaded  bool
-	days    map[string][]cardCount
-	told    string // the last day told to the main conversation (reportCardLedger)
-	heldIDs map[string]heldNotify
+	mu     sync.Mutex
+	loaded bool
+	days   map[string][]cardCount
+	told   string // the last day told to the main conversation (reportCardLedger)
 }
 
 // noteCard records push n going to the owner: its source (source, else the one on ctx, else untagged), the kind the
@@ -339,46 +251,6 @@ func (s *Service) noteCardHeld(ctx context.Context, source, owner, reason string
 		s.logf("assistant: card held by push grading: kind %d, source %s, owner %q, reason %q", cat, source, owner, reason)
 	}
 	s.countCard(ctx, time.Now().In(s.location(ctx)), cardCount{Source: source, Category: cat, Owner: owner, Held: 1})
-}
-
-// rememberNotifyHeld caches whether notification id was held by the hub so a follow-up NoteCard call can record
-func (s *Service) rememberNotifyHeld(id string, res NotifyResult) {
-	if id == "" {
-		return
-	}
-	b := &s.cards
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !res.Held {
-		delete(b.heldIDs, id)
-		return
-	}
-	now := time.Now()
-	if b.heldIDs == nil {
-		b.heldIDs = map[string]heldNotify{}
-	}
-	for k, v := range b.heldIDs {
-		if now.Sub(v.at) > heldNotifyTTL {
-			delete(b.heldIDs, k)
-		}
-	}
-	b.heldIDs[id] = heldNotify{reason: res.Reason, at: now}
-}
-
-// consumeNotifyHeld pops the held state previously recorded by rememberNotifyHeld for notification id.
-func (s *Service) consumeNotifyHeld(id string) NotifyResult {
-	if id == "" {
-		return NotifyResult{}
-	}
-	b := &s.cards
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	h, ok := b.heldIDs[id]
-	if !ok {
-		return NotifyResult{}
-	}
-	delete(b.heldIDs, id)
-	return NotifyResult{Held: true, Reason: h.reason}
 }
 
 // countCard adds c to the day of at, drops the days past cardLedgerDays and saves.

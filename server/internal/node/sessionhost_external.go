@@ -171,7 +171,7 @@ func recordCompanion(c *hostedCompanion) error {
 		v, ok := liveCompanions.Load(r.conv)
 		return ok && v.(*hostedCompanion) == c && !r.handedOff.Load()
 	}
-	return runnerRecords.Get().Write(key, companionRecordPath(c.dataDir, r.conv), data, still)
+	return runnerRecords.Write(key, companionRecordPath(c.dataDir, r.conv), data, still)
 }
 
 // recordCompanionsOnce refreshes the record of every companion this process supervises (recordRunners).
@@ -386,13 +386,13 @@ func (c *agyCompanion) pid() int { return c.runner.childPID }
 func (c *agyCompanion) handedOff() bool { return c.runner.handedOff.Load() }
 
 // stop releases the companion: the only way it ends (sessionhost.Host.Release). A term first, a kill after
-// agyBridgeStopWait, and the runner's names are reclaimed if it does not end either way. Its record goes with it.
+// agyBridgeStopWait, and the runner's names are reclaimed if it does not end either way. Its record goes last.
 func (c *agyCompanion) stop(dataDir string) {
 	liveCompanions.Delete(c.runner.conv)
 	if c.handedOff() {
 		return
 	}
-	retireRunnerRecord(dataDir, c.runner.conv)
+	defer retireRunnerRecord(dataDir, c.runner.conv) // a node ending mid-stop leaves it to the next (replaceLeftAgy)
 	_ = c.runner.signal(false)
 	timer := time.NewTimer(agyBridgeStopWait)
 	defer timer.Stop()

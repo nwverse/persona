@@ -48,8 +48,10 @@ var (
 	_ recording.ModelPort             = recordinghost.ModelPort(nil)
 	_ recordinghost.FleetPort         = recording.FleetPort(nil)
 	_ recording.FleetPort             = recordinghost.FleetPort(nil)
-	_ recordinghost.GuestOriginPort   = recording.GuestOriginPort(nil)
-	_ recording.GuestOriginPort       = recordinghost.GuestOriginPort(nil)
+	_ recordinghost.OriginPort        = recording.OriginPort(nil)
+	_ recording.OriginPort            = recordinghost.OriginPort(nil)
+	_ recordinghost.SessionPort       = recording.SessionPort(nil)
+	_ recording.SessionPort           = recordinghost.SessionPort(nil)
 	_ recordinghost.TranscriptionPort = recording.TranscriptionPort(nil)
 	_ recording.TranscriptionPort     = recordinghost.TranscriptionPort(nil)
 	_ recordinghost.SpacePort         = recording.SpacePort(nil)
@@ -189,13 +191,14 @@ func (m *recordingModule) AppLang(_ context.Context, lang string) i18n.Lang {
 
 func (m *recordingModule) Hello(context.Context) assistantwire.Hello                { return assistantwire.Hello{} }
 func (m *recordingModule) OriginsOf(context.Context, string) []recordinghost.Origin { return nil }
-func (m *recordingModule) Notify(_ context.Context, n assistantwire.Notification) error {
+func (m *recordingModule) Notify(_ context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error) {
 	m.pushes = append(m.pushes, n)
-	return nil
+	return assistantwire.NotifyResult{OK: true, Devices: new(1)}, nil
 }
 
-func (m *recordingModule) NoteCard(context.Context, string, assistantwire.Notification) {}
-func (m *recordingModule) ChannelsPushed(string, string, string, string)                { m.channels++ }
+func (m *recordingModule) NoteCard(context.Context, string, assistantwire.Notification, assistantwire.NotifyResult) {
+}
+func (m *recordingModule) ChannelsPushed(string, string, string, string) { m.channels++ }
 func (m *recordingModule) Event(_ context.Context, ev map[string]any) {
 	if ev["type"] != "meeting_live" {
 		return

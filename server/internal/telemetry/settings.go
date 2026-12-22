@@ -1,7 +1,10 @@
 package telemetry
 
 import (
+	"encoding/json"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +32,23 @@ const (
 	defaultRatio    = 0.1
 	defaultInterval = time.Minute
 )
+
+// HubBlock is the "telemetry" object of the hub.json in home (the same names as the environment's), for a program
+// that reads no hub.json of its own: the manager, which runs beside the hub, and a node on the hub's machine. nil
+// when there is none or it cannot be read.
+func HubBlock(home string) map[string]string {
+	b, err := os.ReadFile(filepath.Join(home, "hub.json"))
+	if err != nil {
+		return nil
+	}
+	var cfg struct {
+		Telemetry map[string]string `json:"telemetry"`
+	}
+	if json.Unmarshal(b, &cfg) != nil {
+		return nil
+	}
+	return cfg.Telemetry
+}
 
 // signal is one kind of data sent: its name in the per-signal settings (OTEL_EXPORTER_OTLP_TRACES_ENDPOINT,
 // OTEL_TRACES_EXPORTER) and the path appended to the shared endpoint.
@@ -107,12 +127,29 @@ func (s settings) headers(sig signal) map[string]string {
 	return out
 }
 
+// ratio is OTEL_TRACES_SAMPLER_ARG, a share from 0 to 1; defaultRatio when unset or out of range.
+func (s settings) ratio() float64 {
+	if f, err := strconv.ParseFloat(s(envSamplerArg), 64); err == nil && f >= 0 && f <= 1 {
+		return f
+	}
+	return defaultRatio
+}
+
+// rootRatio is the share of the traces it starts itself (a span without a parent) the sampler keeps: what the web app
+// samples its own at (TraceRatio), so the traces it starts are kept as the program's own are.
+func (s settings) rootRatio() float64 {
+	switch s(envSampler) {
+	case "always_on", "parentbased_always_on":
+		return 1
+	case "always_off", "parentbased_always_off":
+		return 0
+	}
+	return s.ratio()
+}
+
 // sampler is OTEL_TRACES_SAMPLER with its argument; parentbased_traceidratio at defaultRatio when unset or unknown.
 func (s settings) sampler() sdktrace.Sampler {
-	ratio := defaultRatio
-	if f, err := strconv.ParseFloat(s(envSamplerArg), 64); err == nil && f >= 0 && f <= 1 {
-		ratio = f
-	}
+	ratio := s.ratio()
 	switch s(envSampler) {
 	case "always_on":
 		return sdktrace.AlwaysSample()

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/md5"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,10 +14,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec"
-	"github.com/nwverse/persona/server/internal/aiwire"
+	"github.com/nwverse/persona/server/internal/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -189,7 +191,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		if err != nil {
 			return proto.LauncherCheck{Agent: agent, Error: err.Error()}
 		}
-		settings, err = n.sourceClaudeSettings(ctx, name, dir, settings, "", modelhttp.Source{Role: "background"})
+		settings, err = n.sourceClaudeSettings(ctx, name, dir, settings, "", modelRunSource("launcher.check"))
 		if err != nil {
 			return proto.LauncherCheck{Agent: agent, Error: err.Error()}
 		}
@@ -204,12 +206,12 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	run := func(flag string) (string, error) {
 		line := script(name, dir, before+flag+after)
 		if agent == "codex" && os.Getenv(modelhttp.SourceHostsEnv) != "" {
-			line = nodekit.CodexShell(line, "")
+			line = codexstart.CodexShell(line, "")
 		}
 		cmd := loginShell(ctx, line)
 		cmd.Env = turn.env
-		if agent == "codex" {
-			cmd.Env = append(cmd.Environ(), modelSourceEnvironment(modelhttp.Source{Role: "background"}, n.bin)...)
+		if agent == "codex" || agent == agyAgent {
+			cmd.Env = append(cmd.Environ(), modelSourceEnvironment(modelRunSource("launcher.check"), n.bin)...)
 		} // nil (the node's own) but for an assistant turn
 		killGroupOnCancel(cmd)
 		out, err := cmd.CombinedOutput()
@@ -247,17 +249,18 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		return res
 	}
 	if agent == "claude" {
-		if r, ok := claudeResult(text); ok {
-			res.Model, res.Answer = r.model, clipText(textfmt.StripTerminalEscapes(r.result), 200)
-			if turn.on && r.subtype == "error_max_turns" {
+		if r, ok := modelpool.ParseClaudeResult(text); ok {
+			isError := r.IsError()
+			res.Model, res.Answer = r.Model(), clipText(textfmt.StripTerminalEscapes(r.Result()), 200)
+			if turn.on && r.Subtype() == "error_max_turns" {
 				// The model answered with a tool call, which the one turn allowed did not run: the request went through.
-				r.isError, res.Answer = false, ""
+				isError, res.Answer = false, ""
 			}
-			if r.isError {
-				res.Error = clipText(redactCheck(textfmt.LauncherErrorSummary(r.result, 400)), 400)
+			if isError {
+				res.Error = clipText(redactCheck(textfmt.LauncherErrorSummary(r.Result(), 400)), 400)
 				// A result that is only its kind (error_during_execution…) says nothing of why; what claude printed
 				// besides its result line often does.
-				if r.bare {
+				if r.Bare() {
 					if tail := checkOutput(withoutResultLines(text)); tail != "" {
 						res.Error += "；" + tail
 					}
@@ -265,20 +268,20 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 			} else {
 				res.OK = true
 			}
-			if r.millis > 0 {
-				res.Millis = r.millis
+			if r.Millis() > 0 {
+				res.Millis = r.Millis()
 			}
 			return res
 		}
 	} else if agent == agyAgent && model != "" {
-		out := parseAgyStreamOutput(text)
-		res.Model = out.model
-		if err == nil && out.hasResult && out.status == "SUCCESS" && strings.TrimSpace(out.response) != "" {
-			res.OK, res.Answer = true, clipText(textfmt.StripTerminalEscapes(out.response), 200)
+		out := modelpool.ParseAgyStreamOutput(text)
+		res.Model = out.Model()
+		if err == nil && out.HasResult() && out.Status() == "SUCCESS" && strings.TrimSpace(out.Response()) != "" {
+			res.OK, res.Answer = true, clipText(textfmt.StripTerminalEscapes(out.Response()), 200)
 			return res
 		}
-		if out.errMsg != "" {
-			text = out.errMsg
+		if out.ErrMsg() != "" {
+			text = out.ErrMsg()
 		}
 	} else if err == nil && text != "" {
 		lines := strings.Split(textfmt.StripTerminalEscapes(text), "\n")
@@ -294,6 +297,14 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 
 // agyRuntimeGOOS is overridden in tests to exercise macOS Keychain behavior on Linux.
 var agyRuntimeGOOS = runtime.GOOS
+
+// agyEffectiveSignInStamp resolves the AGY sign-in stamp with the node package's
+// overridable GOOS seam and the leaf keychain seam. The account/parsing logic
+// lives in agentexec/agy; this is the node-only composition that injects the
+// GOOS the native-login precheck probes.
+func agyEffectiveSignInStamp(tokenPath string, env []string) string {
+	return agy.EffectiveSignInStampWith(tokenPath, env, agyRuntimeGOOS, agy.KeychainStampFn)
+}
 
 // nativeLoginPrecheck checks local sign-in state for native channels (claude, codex, agy) without sending any model
 // request. It only short-circuits when local credentials are definitely absent; unknown/ambiguous states fail open to
@@ -390,10 +401,10 @@ func (n *Node) cursorACPHealthCheck(ctx context.Context, dir, model string) (pro
 	if n.home != "" {
 		extraEnv["HOME"] = n.home
 	}
-	proc, initRes, err := startCursorACPProc(checkCtx, dir, model, n.Version, extraEnv, nil, nil, nil)
+	proc, initRes, err := cursor.EStartCursorACPProc(checkCtx, dir, model, n.Version, extraEnv, nil, nil, nil)
 	millis := int(time.Since(start).Milliseconds())
 	if err != nil {
-		if errors.Is(err, errCursorACPAuthRequired) {
+		if errors.Is(err, cursor.EErrCursorACPAuthRequired) {
 			return proto.LauncherCheck{
 				OK:          false,
 				Agent:       cursorAgent,
@@ -402,7 +413,7 @@ func (n *Node) cursorACPHealthCheck(ctx context.Context, dir, model string) (pro
 				Error:       "not logged in",
 			}, true
 		}
-		if errors.Is(err, errCursorACPUnavailable) {
+		if errors.Is(err, cursor.EErrCursorACPUnavailable) {
 			return proto.LauncherCheck{}, false
 		}
 		return proto.LauncherCheck{
@@ -431,12 +442,12 @@ func (n *Node) removeCursorCheckArtifacts(dir string) {
 	if dir == "" {
 		return
 	}
-	cursorRoot := strings.TrimSpace(os.Getenv("CURSOR_CONFIG_DIR"))
-	if cursorRoot == "" {
+	cursorDir := strings.TrimSpace(os.Getenv("CURSOR_CONFIG_DIR"))
+	if cursorDir == "" {
 		if n.home == "" {
 			return
 		}
-		cursorRoot = filepath.Join(n.home, ".cursor")
+		cursorDir = filepath.Join(n.home, ".cursor")
 	}
 	dirs := []string{dir}
 	if real, err := filepath.EvalSymlinks(dir); err == nil && real != "" && real != dir {
@@ -444,11 +455,11 @@ func (n *Node) removeCursorCheckArtifacts(dir string) {
 	}
 	for _, d := range dirs {
 		sum := md5.Sum([]byte(d))
-		_ = os.RemoveAll(filepath.Join(cursorRoot, "chats", hex.EncodeToString(sum[:])))
+		_ = os.RemoveAll(filepath.Join(cursorDir, "chats", hex.EncodeToString(sum[:])))
 		slug := nonAlnum.ReplaceAllString(d, "-")
-		_ = os.RemoveAll(filepath.Join(cursorRoot, "projects", slug))
+		_ = os.RemoveAll(filepath.Join(cursorDir, "projects", slug))
 		if trimmed := strings.TrimLeft(slug, "-"); trimmed != "" && trimmed != slug {
-			_ = os.RemoveAll(filepath.Join(cursorRoot, "projects", trimmed))
+			_ = os.RemoveAll(filepath.Join(cursorDir, "projects", trimmed))
 		}
 	}
 }
@@ -468,7 +479,7 @@ func (n *Node) agyNativeNotLoggedIn() bool {
 		}
 		agyDir = filepath.Join(n.home, ".gemini", "antigravity-cli")
 	}
-	info, err := os.Stat(agyActiveTokenPath(agyDir))
+	info, err := os.Stat(agy.ActiveTokenPath(agyDir))
 	if err == nil && info.Size() > 0 {
 		return false
 	}
@@ -476,7 +487,7 @@ func (n *Node) agyNativeNotLoggedIn() bool {
 		return false
 	}
 	if agyRuntimeGOOS == "darwin" {
-		return agyKeychainStampFn() == "keychain:none"
+		return agy.KeychainStampFn() == "keychain:none"
 	}
 	return false
 }
@@ -523,6 +534,7 @@ func (n *Node) agyModelRunCheck(ctx context.Context, name, model, prompt string)
 		Launcher: name,
 		Model:    model,
 		Prompt:   prompt,
+		Purpose:  "launcher.check",
 	}, builtinAgyBacked, timedOut)
 	res := proto.LauncherCheck{
 		Agent:      agyAgent,
@@ -671,106 +683,9 @@ func withoutResultLines(text string) string {
 	return strings.TrimSpace(strings.Join(keep, "\n"))
 }
 
-type claudeOut struct {
-	result  string
-	subtype string
-	isError bool
-	bare    bool // an error whose result was empty: it says only its subtype
-	model   string
-	millis  int
-	usage   aiwire.Usage
-}
-
-// claudeResult reads `claude -p --output-format json`'s answer: the last line that holds a JSON result, from its first
-// "{" that starts one (an interactive zsh may print banners first, and a shell integration's escape codes on the same
-// line, #3412). With Claude Code's verbose setting on, the answer is instead one line holding a JSON array of every
-// event (init, assistant, rate_limit_event, result, ...): the last "result" element of such an array is the answer
-// (#24079). A line whose array has no usable result element is read as before, object by object.
-func claudeResult(out string) (claudeOut, bool) {
-	// Escape sequences the shell integration leaves around the line (or on it) must not reach the JSON parser.
-	lines := strings.Split(textfmt.StripTerminalEscapes(out), "\n")
-	for l := len(lines) - 1; l >= 0; l-- {
-		line := lines[l]
-		if r, ok := claudeResultArray(line); ok {
-			return r, true
-		}
-		for i := strings.IndexByte(line, '{'); i >= 0; {
-			if r, ok := claudeResultJSON(line[i:]); ok {
-				return r, true
-			}
-			next := strings.IndexByte(line[i+1:], '{')
-			if next < 0 {
-				break
-			}
-			i += 1 + next
-		}
-	}
-	return claudeOut{}, false
-}
-
-// claudeResultArray reads the verbose form of the answer: a JSON array of events on line (maybe behind banner text),
-// of which the last "result" event is the answer. The same fields are read as for a single object (claudeResultJSON).
-func claudeResultArray(line string) (claudeOut, bool) {
-	for i := strings.Index(line, "[{"); i >= 0; {
-		var events []json.RawMessage
-		if json.Unmarshal([]byte(strings.TrimSpace(line[i:])), &events) == nil {
-			for e := len(events) - 1; e >= 0; e-- {
-				var head struct {
-					Type string `json:"type"`
-				}
-				if json.Unmarshal(events[e], &head) != nil || head.Type != "result" {
-					continue
-				}
-				if r, ok := claudeResultJSON(string(events[e])); ok {
-					return r, true
-				}
-			}
-		}
-		next := strings.Index(line[i+1:], "[{")
-		if next < 0 {
-			break
-		}
-		i += 1 + next
-	}
-	return claudeOut{}, false
-}
-
-func claudeResultJSON(body string) (claudeOut, bool) {
-	var r struct {
-		Result     string                     `json:"result"`
-		IsError    bool                       `json:"is_error"`
-		Subtype    string                     `json:"subtype"`
-		DurationMS int                        `json:"duration_ms"`
-		ModelUsage map[string]json.RawMessage `json:"modelUsage"`
-		Usage      json.RawMessage            `json:"usage"`
-	}
-	if json.Unmarshal([]byte(strings.TrimSpace(body)), &r) != nil || (r.Result == "" && r.Subtype == "" && r.ModelUsage == nil) {
-		return claudeOut{}, false
-	}
-	c := claudeOut{result: r.Result, subtype: r.Subtype, isError: r.IsError || (r.Subtype != "" && r.Subtype != "success"), millis: r.DurationMS}
-	if c.isError && c.result == "" {
-		c.result, c.bare = r.Subtype, true
-	}
-	// Missing or malformed usage must not turn a valid answer into an error.
-	var usage aiwire.Usage
-	if len(r.Usage) > 0 && json.Unmarshal(r.Usage, &usage) == nil {
-		c.usage = usage
-	}
-	for m := range r.ModelUsage {
-		if c.model == "" || len(m) > len(c.model) { // the main model; the small one is usually a prefix-free other name
-			c.model = m
-		}
-	}
-	return c, true
-}
-
-func clipText(s string, n int) string {
-	r := []rune(strings.TrimSpace(s))
-	if len(r) > n {
-		return string(r[:n]) + "…"
-	}
-	return string(r)
-}
+// clipText truncates a note to n runes. The shared implementation is in nodekit so the computer-use browser fill
+// refusals format text identically.
+func clipText(s string, n int) string { return nodekit.ClipText(s, n) }
 
 // removeCheckProject removes the projects directory Claude Code keeps for the check's temp directory dir: it makes one
 // (holding an empty memory directory) even under --no-session-persistence, and a claude without the flag writes the
@@ -786,24 +701,6 @@ func (n *Node) removeCheckProject(dir string) {
 			_ = os.RemoveAll(filepath.Join(p, name))
 		}
 	}
-}
-
-// isLauncherCheckProject: base is the name of the projects directory Claude Code keeps for a launcher check's temp
-// directory ("<temp parent>/persona-check-<digits>", or an older node's prefix; the temp parent differs by machine).
-// A fast first cut on the name only: the user may have a directory of their own with a similar name, so the caller
-// checks where the run started before dropping the transcript (isLauncherCheckRun).
-func isLauncherCheckProject(base string) bool {
-	for _, prefix := range []string{launcherCheckDir, compat.LauncherCheckDir} {
-		i := strings.LastIndex(base, "-"+prefix)
-		if i < 0 {
-			continue
-		}
-		digits := base[i+1+len(prefix):]
-		if digits != "" && strings.Trim(digits, "0123456789") == "" {
-			return true
-		}
-	}
-	return false
 }
 
 // isLauncherCheckDir: dir is the temp directory a launcher check runs in ("<temp parent>/persona-check-<digits>", or

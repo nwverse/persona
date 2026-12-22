@@ -178,7 +178,7 @@ func assistantFoldedGroupHint(st *foldState) string {
 	if !isAssistant() || !hasFoldedGroup(st, "browser") {
 		return ""
 	}
-	return ` Browser tools ("browser" group) are available on any ready Mac via persona_tools_search.`
+	return " " + prompts.MCPBrowserGroupGuidance()
 }
 
 // foldMetaTool builds one advertised meta-tool definition from its prompt file (the single source of the
@@ -196,10 +196,12 @@ func foldMetaTool(name string) map[string]any {
 	return tool
 }
 
+const foldCallInstructionExample = ` Example: {"name":"task_get","arguments":{"id":"todo_..."}}.`
+
 // foldUsageInstruction is appended to initialize.instructions only when the live list reply engages folding.
 const foldUsageInstruction = " This server advertises a small fixed core set plus two meta-tools: persona_tools_search and persona_tool_call. " +
 	"To use any other Persona tool, call persona_tools_search with a query or exact names to obtain its full input schema, " +
-	"then call persona_tool_call with the original tool name and arguments. Call the advertised core tools directly by name."
+	"then call persona_tool_call with the original tool name and arguments. Call the advertised core tools directly by name." + foldCallInstructionExample
 
 // foldInitProbeTimeout bounds the one discovery round trip initialize uses to learn whether folding is active. A
 // slow or unreachable node must never delay initialize beyond it; the server then answers with the base instructions.
@@ -215,8 +217,11 @@ func initializeInstructions(ctx context.Context, base, client string) string {
 		return base
 	}
 	base += assistantInstructions(snap.Tools)
+	if codexReadonlyRoutine() {
+		return base + " Use only the listed tools directly. For kb_update, append a project timeline entry with kind, id and log."
+	}
 	if snap.SOTA != nil {
-		base += " Use persona_tools_search to open deferred tools. Call their original names after the tool list refreshes, or use persona_tool_call with the tool name and arguments." + prompts.MCPLanguageGuidance(snap.ToolLanguage)
+		base += " Use persona_tools_search to open deferred tools. Call their original names after the tool list refreshes, or use persona_tool_call with the tool name and arguments." + foldCallInstructionExample + prompts.MCPLanguageGuidance(snap.ToolLanguage)
 	} else if snap.Fold != nil {
 		base += foldUsageInstruction
 	}
@@ -238,6 +243,49 @@ func foldSnapshot(ctx context.Context) (toolSnapshot, error) {
 	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	return listTools(callCtx)
+}
+
+// resolveFoldSnapshot fetches a live tool snapshot and falls back to the connection's cached folded snapshot
+// when discovery fails. Otherwise it preserves the discovery error rather than reporting folding as inactive.
+func resolveFoldSnapshot(ctx context.Context) (toolSnapshot, error) {
+	snap, err := foldSnapshot(ctx)
+	if err == nil {
+		return snap, nil
+	}
+	if directory := sotaState(ctx); directory != nil {
+		if current := directory.current(); current.Fold != nil {
+			return current, nil
+		}
+	}
+	return toolSnapshot{}, err
+}
+
+func hasAdvertisedTool(tools []map[string]any, name string) bool {
+	return slices.ContainsFunc(tools, func(tool map[string]any) bool { return tool["name"] == name })
+}
+
+func directToolEntries(tools []map[string]any) []toolfold.Entry {
+	entries := make([]toolfold.Entry, 0, len(tools))
+	for _, tool := range tools {
+		name, _ := tool["name"].(string)
+		if name == "" || foldMetaNames[name] {
+			continue
+		}
+		desc, _ := tool["description"].(string)
+		var schema []byte
+		switch raw := tool["inputSchema"].(type) {
+		case json.RawMessage:
+			schema = raw
+		case []byte:
+			schema = raw
+		default:
+			if b, err := json.Marshal(raw); err == nil && string(b) != "null" {
+				schema = b
+			}
+		}
+		entries = append(entries, toolfold.NewEntry(name, foldGroup(name), desc, schema))
+	}
+	return entries
 }
 
 // foldRoute is the outcome of trying the protocol-layer meta-tool dispatch in tools/call.
@@ -271,17 +319,17 @@ func routeFoldCall(ctx context.Context, name string, rawArgs json.RawMessage) fo
 }
 
 func foldSearchRoute(ctx context.Context, rawArgs json.RawMessage, alias bool) foldRoute {
-	snap, err := foldSnapshot(ctx)
-	st := (*foldState)(nil)
-	if err == nil {
-		st = snap.Fold
-	}
-	if st == nil {
+	snap, err := resolveFoldSnapshot(ctx)
+	if err != nil {
 		if alias {
-			return foldRoute{} // folding inactive: let searchWorkTools handle work_tools_search as before
+			return foldRoute{}
 		}
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
-			foldSearchTool+" is unavailable because tool folding is not active for this session.", true))}
+			foldSearchTool+" is unavailable: "+describeDiscoveryError(err).Error(), true))}
+	}
+	st := snap.Fold
+	if st == nil && alias {
+		return foldRoute{} // folding inactive: let searchWorkTools handle work_tools_search as before
 	}
 	var in struct {
 		Query   string   `json:"query"`
@@ -298,6 +346,10 @@ func foldSearchRoute(ctx context.Context, rawArgs json.RawMessage, alias bool) f
 		compact = !*in.Full
 	} else if in.Compact != nil {
 		compact = *in.Compact
+	}
+	if st == nil {
+		direct := newFoldState(directToolEntries(snap.Tools), nil)
+		return foldRoute{matched: true, answer: renderFoldSearch(direct, in.Query, in.Names, in.Limit, compact)}
 	}
 	render := func(promoted []string) map[string]any {
 		result := renderFoldSearchWithPromotion(st, in.Query, in.Names, in.Limit, compact, promoted)
@@ -346,8 +398,160 @@ func formatFoldEnvelopeKeys(keys []string) string {
 	return string(raw)
 }
 
+// foldEnvelopeNameAliases and foldEnvelopeArgsAliases are the keys models send for the envelope's name and arguments:
+// Antigravity's own call_mcp_tool spelling (#35463) and the snake-case and short forms seen after it (#36517).
+var (
+	foldEnvelopeNameAliases = []string{"Name", "ToolName", "tool_name", "tool"}
+	foldEnvelopeArgsAliases = []string{"Arguments", "args"}
+)
+
+func normalizeFoldCallEnvelope(rawArgs json.RawMessage) (json.RawMessage, string) {
+	trimmed := bytes.TrimSpace(rawArgs)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return rawArgs, ""
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil {
+		return rawArgs, ""
+	}
+	if !slices.ContainsFunc(append(slices.Clone(foldEnvelopeNameAliases), foldEnvelopeArgsAliases...), func(k string) bool {
+		_, ok := top[k]
+		return ok
+	}) {
+		return rawArgs, ""
+	}
+	canonRaw, hasCanonName := top["name"]
+	for _, alias := range foldEnvelopeNameAliases {
+		aliasRaw, ok := top[alias]
+		if !ok {
+			continue
+		}
+		if hasCanonName && !foldEnvelopeNamesEqual(canonRaw, aliasRaw) {
+			return nil, `conflicting top-level tool name keys (` + alias + ` vs name)`
+		}
+		if !hasCanonName {
+			canonRaw, hasCanonName = aliasRaw, true
+			top["name"] = aliasRaw
+		}
+		delete(top, alias)
+	}
+	for _, alias := range foldEnvelopeArgsAliases {
+		capArgsRaw, ok := top[alias]
+		if v := bytes.TrimSpace(capArgsRaw); !ok || alias == "args" && (len(v) == 0 || v[0] != '{' && v[0] != '"') {
+			continue // a non-object args is a flattened tool parameter, refused as an extra key below
+		}
+		unwrapped, errMsg := unwrapFoldEnvelopeArguments(capArgsRaw)
+		if errMsg != "" {
+			return nil, alias + strings.TrimPrefix(errMsg, "Arguments")
+		}
+		if lowerArgsRaw, hasLower := top["arguments"]; hasLower {
+			if !foldEnvelopeJSONEqual(lowerArgsRaw, unwrapped) {
+				return nil, `conflicting top-level arguments keys (` + alias + ` vs arguments)`
+			}
+		} else {
+			top["arguments"] = unwrapped
+		}
+		delete(top, alias)
+	}
+	norm, err := json.Marshal(top)
+	if err != nil {
+		return rawArgs, ""
+	}
+	return norm, ""
+}
+
+func foldEnvelopeNamesEqual(a, b json.RawMessage) bool {
+	var sa, sb string
+	if json.Unmarshal(a, &sa) == nil && json.Unmarshal(b, &sb) == nil {
+		return strings.TrimSpace(sa) == strings.TrimSpace(sb)
+	}
+	return bytes.Equal(bytes.TrimSpace(a), bytes.TrimSpace(b))
+}
+
+func unwrapFoldEnvelopeArguments(raw json.RawMessage) (json.RawMessage, string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return raw, ""
+	}
+	var encoded string
+	if err := json.Unmarshal(trimmed, &encoded); err != nil {
+		return nil, "Arguments must be a JSON object or JSON-encoded object string"
+	}
+	inner := bytes.TrimSpace([]byte(encoded))
+	if len(inner) == 0 || inner[0] != '{' || !json.Valid(inner) {
+		return nil, "Arguments string must decode to a JSON object"
+	}
+	return json.RawMessage(inner), ""
+}
+
+func foldEnvelopeJSONEqual(a, b json.RawMessage) bool {
+	var va, vb any
+	if json.Unmarshal(a, &va) != nil || json.Unmarshal(b, &vb) != nil {
+		return bytes.Equal(bytes.TrimSpace(a), bytes.TrimSpace(b))
+	}
+	ca, errA := json.Marshal(va)
+	cb, errB := json.Marshal(vb)
+	return errA == nil && errB == nil && bytes.Equal(ca, cb)
+}
+
+// advertisedSchema is the input schema the snapshot advertises for the direct tool name, nil when it lists none.
+func advertisedSchema(tools []map[string]any, name string) []byte {
+	for _, tool := range tools {
+		if tool["name"] != name {
+			continue
+		}
+		if raw, err := json.Marshal(tool["inputSchema"]); err == nil && string(raw) != "null" {
+			return raw
+		}
+		return nil
+	}
+	return nil
+}
+
+// foldGuessTool is the one folded tool whose parameters a nameless envelope's top-level keys are: every key is one of
+// its properties and every required property is there (#36517). "" when the session has no folding snapshot, or when
+// no tool or more than one fits.
+func foldGuessTool(ctx context.Context, keys []string) string {
+	snap, err := resolveFoldSnapshot(ctx)
+	if err != nil || len(keys) == 0 {
+		return ""
+	}
+	var entries []toolfold.Entry
+	if snap.Fold != nil {
+		entries = snap.Fold.entries
+	} else {
+		entries = directToolEntries(snap.Tools)
+	}
+	guess := ""
+	for _, e := range entries {
+		var schema struct {
+			Properties map[string]json.RawMessage `json:"properties"`
+			Required   []string                   `json:"required"`
+		}
+		if json.Unmarshal(e.Schema(), &schema) != nil || len(schema.Properties) == 0 {
+			continue
+		}
+		fits := !slices.ContainsFunc(keys, func(k string) bool { _, ok := schema.Properties[k]; return !ok }) &&
+			!slices.ContainsFunc(schema.Required, func(k string) bool { return !slices.Contains(keys, k) })
+		if !fits || e.Name() == guess {
+			continue
+		}
+		if guess != "" {
+			return ""
+		}
+		guess = e.Name()
+	}
+	return guess
+}
+
 func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage) foldRoute {
 	// Syntactic validation first, before any node round trip: the meta envelope is {name, arguments}.
+	var normErr string
+	rawArgs, normErr = normalizeFoldCallEnvelope(rawArgs)
+	if normErr != "" {
+		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602,
+			Message: metaName + ": " + normErr + "; expected " + foldCallEnvelopeExample}}
+	}
 	allowQuery := metaName == legacyAgyCallName
 	extraKeys := unexpectedFoldEnvelopeKeys(rawArgs, allowQuery)
 	var env struct {
@@ -364,6 +568,10 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 		msg := metaName + ": name is required"
 		if len(extraKeys) > 0 {
 			msg += " (received unexpected top-level keys " + formatFoldEnvelopeKeys(extraKeys) + ` instead of "name")`
+		}
+		if guess := foldGuessTool(ctx, extraKeys); guess != "" {
+			quotedName, _ := json.Marshal(guess)
+			msg += "; these keys are " + guess + `'s parameters: send {"name": ` + string(quotedName) + `, "arguments": {...}} with them inside "arguments"`
 		}
 		msg += "; expected " + foldCallEnvelopeExample + ". Call persona_tools_search first if unsure of the exact tool name."
 		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602, Message: msg}}
@@ -386,14 +594,27 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 		return foldRoute{matched: true, rpcErr: &rpcError{Code: -32602,
 			Message: metaName + ": arguments must be a JSON object; expected " + example}}
 	}
-	snap, err := foldSnapshot(ctx)
-	st := (*foldState)(nil)
-	if err == nil {
-		st = snap.Fold
-	}
-	if st == nil {
+	snap, err := resolveFoldSnapshot(ctx)
+	if err != nil {
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
-			"Tool folding is not active for this session, so "+metaName+" cannot dispatch a folded tool; call the original tool by name.", true))}
+			metaName+" is unavailable: "+describeDiscoveryError(err).Error(), true))}
+	}
+	st := snap.Fold
+	if st == nil {
+		if inner == "" {
+			direct := newFoldState(directToolEntries(snap.Tools), nil)
+			return foldRoute{matched: true, answer: renderFoldSearch(direct, env.Query, nil, 0, true)}
+		}
+		if foldMetaNames[inner] {
+			return foldRoute{matched: true, answer: toolResult(proto.TextResult(
+				inner+" is a discovery or dispatch meta-tool and cannot be invoked through persona_tool_call; call it directly.", true))}
+		}
+		if hasAdvertisedTool(snap.Tools, inner) {
+			return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.Tools, inner), via: assistantwire.MCPCallViaFold,
+				compactSurface: snap.SOTA != nil}
+		}
+		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
+			"Unknown or unavailable tool "+inner+": it is not in this session's permitted tool set. Use persona_tools_search to inspect available tools.", true))}
 	}
 	if inner == "" {
 		result := renderFoldSearch(st, env.Query, nil, 0, true)
@@ -405,10 +626,14 @@ func foldCallRoute(ctx context.Context, metaName string, rawArgs json.RawMessage
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
 			inner+" is a discovery or dispatch meta-tool and cannot be invoked through persona_tool_call; call it directly.", true))}
 	}
-	// ⑤ Direct core tools must be called by their own names (preserves the client's per-name rules and cards).
-	if st.core[inner] {
+	// ⑤ Direct core tools must be called by their own names (preserves the client's per-name rules and cards), except
+	// the supervising supplement's, which come and go with the conversation's open tasks (toolfold.FoldCallableCore).
+	if st.core[inner] && !toolfold.FoldCallableCore(inner) {
 		return foldRoute{matched: true, answer: toolResult(proto.TextResult(
 			inner+" is a core tool advertised directly in tools/list; call "+inner+" directly instead of through persona_tool_call.", true))}
+	} else if st.core[inner] {
+		return foldRoute{matched: true, inner: inner, args: innerArgs, schema: advertisedSchema(snap.Tools, inner), via: assistantwire.MCPCallViaFold,
+			compactSurface: snap.SOTA != nil}
 	}
 	// ③ The inner name must be in this session's permitted folded set.
 	entry, ok := st.byName[inner]

@@ -3,14 +3,13 @@ package node
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -20,9 +19,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec"
-	"github.com/nwverse/persona/server/internal/agentexec/remotedriver"
+	"github.com/nwverse/persona/server/internal/agentexec/bridgehub"
+	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/node/bridgehub"
+	"github.com/nwverse/persona/server/internal/errreport"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/remotedriver"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/runtimerelay"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -87,7 +89,7 @@ func (rh *RuntimeHost) waitDone() {
 
 // NewRuntimeHost takes the node's data directory and the runtime endpoint address. Attach starts it.
 func NewRuntimeHost(version, dataDir, path string) *RuntimeHost {
-	rh := &RuntimeHost{reg: newRuntimeRegistry(), dataDir: dataDir, path: path, version: version, logger: log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix)}
+	rh := &RuntimeHost{reg: newRuntimeRegistry(), dataDir: dataDir, path: path, version: version, logger: log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix)}
 	rh.reg.logf = rh.logger.Printf
 	rh.registerBridges()
 	return rh
@@ -105,7 +107,7 @@ type bridgeDriver struct {
 // bridgeDrivers is the single catalog in preserved shutdown order: companions
 // (reverse of bridgeCompanionStart), then engines in engine order.
 var bridgeDrivers = []bridgeDriver{
-	{family: cursorACPRuntimeID, newState: func() any { return &cursorACPBridgeState{} }, enable: (*RuntimeHost).setCursorACPBridge, stop: (*RuntimeHost).stopCursorACPBridge},
+	{family: cursor.ECursorACPRuntimeID, newState: func() any { return &cursorACPBridgeState{} }, enable: (*RuntimeHost).setCursorACPBridge, stop: (*RuntimeHost).stopCursorACPBridge},
 	{family: agyDesktopRuntimeID, newState: func() any { return &agyDesktopBridge{} }, enable: (*RuntimeHost).setAgyDesktopBridge, stop: func(rh *RuntimeHost, _ string) { rh.setAgyDesktopBridge(false) }},
 	{family: kiroRuntimeID, newState: func() any { return &kiroBridge{} }, enable: (*RuntimeHost).setKiroBridge, stop: func(rh *RuntimeHost, _ string) { rh.setKiroBridge(false) }},
 	{family: opencodeRuntimeID, newState: func() any { return &opencodeBridge{} }, enable: (*RuntimeHost).setOpencodeBridge, stop: func(rh *RuntimeHost, _ string) { rh.setOpencodeBridge(false) }},
@@ -117,7 +119,7 @@ var bridgeDrivers = []bridgeDriver{
 }
 
 // bridgeCompanionStart is the preserved auto-companion startup order.
-var bridgeCompanionStart = []string{agyRuntimeID, opencodeRuntimeID, kiroRuntimeID, agyDesktopRuntimeID, cursorACPRuntimeID}
+var bridgeCompanionStart = []string{agyRuntimeID, opencodeRuntimeID, kiroRuntimeID, agyDesktopRuntimeID, cursor.ECursorACPRuntimeID}
 
 func (rh *RuntimeHost) registerBridges() {
 	for _, d := range bridgeDrivers {
@@ -153,7 +155,7 @@ func (rh *RuntimeHost) kiro() *kiroBridge {
 	return bridgehub.StateAs[kiroBridge](&rh.bridges, bridgehub.LocalKey(kiroRuntimeID))
 }
 func (rh *RuntimeHost) cursorACP() *cursorACPBridgeState {
-	return bridgehub.StateAs[cursorACPBridgeState](&rh.bridges, bridgehub.LocalKey(cursorACPRuntimeID))
+	return bridgehub.StateAs[cursorACPBridgeState](&rh.bridges, bridgehub.LocalKey(cursor.ECursorACPRuntimeID))
 }
 
 // bridgeContext returns the cancellable context a bridge loop runs under,
@@ -283,24 +285,6 @@ func (rh *RuntimeHost) releaseSessionGates(sessions []string) {
 	}
 }
 
-func mergeUniqueStrings(a, b []string) []string {
-	out := make([]string, 0, len(a)+len(b))
-	seen := make(map[string]struct{}, len(a)+len(b))
-	for _, list := range [][]string{a, b} {
-		for _, s := range list {
-			if s == "" {
-				continue
-			}
-			if _, ok := seen[s]; ok {
-				continue
-			}
-			seen[s] = struct{}{}
-			out = append(out, s)
-		}
-	}
-	return out
-}
-
 func (rh *RuntimeHost) scheduleSessionGateRelease(h *runtimeConn, procID osproc.ProcIdentity, released []string) {
 	if len(released) == 0 {
 		return
@@ -323,7 +307,7 @@ func (rh *RuntimeHost) scheduleSessionGateRelease(h *runtimeConn, procID osproc.
 		if prev := rh.pendingReleases[id]; prev != nil {
 			prev.timer.Stop()
 			delete(rh.pendingReleases, id)
-			immediate = mergeUniqueStrings(prev.sessions, immediate)
+			immediate = runtimeextras.MergeUniqueStrings(prev.sessions, immediate)
 		}
 	} else {
 		if rh.pendingReleases == nil {
@@ -335,7 +319,7 @@ func (rh *RuntimeHost) scheduleSessionGateRelease(h *runtimeConn, procID osproc.
 			if prev.instance != "" && instance != "" && prev.instance != instance {
 				immediate = prev.sessions
 			} else {
-				sessions = mergeUniqueStrings(prev.sessions, sessions)
+				sessions = runtimeextras.MergeUniqueStrings(prev.sessions, sessions)
 			}
 		}
 		entry := &pendingLeaseRelease{instance: instance, sessions: sessions}
@@ -375,7 +359,7 @@ func (rh *RuntimeHost) onRuntimeHello(id, instance string, replacedSessions []st
 		}
 	}
 	rh.mu.Unlock()
-	toRelease = mergeUniqueStrings(toRelease, replacedSessions)
+	toRelease = runtimeextras.MergeUniqueStrings(toRelease, replacedSessions)
 	rh.releaseSessionGates(toRelease)
 }
 
@@ -718,8 +702,16 @@ func (rh *RuntimeHost) attachRuntimeDriver(h *runtimeConn, hello runtimeHello) {
 	if rh.remoteBridge == nil || h.relayExt == "" || h.peer == nil {
 		return
 	}
-	if _, err := rh.remoteBridge.AttachNode(remotedriver.NewNodeHello(h.peer, hello.Runtime, hello.Agent, hello.Name, hello.Caps.Start, hello.Caps.Send, hello.Caps.Interrupt, hello.Caps.Close, hello.Caps.DriverSPI, hello.Driver)); err != nil {
-		rh.logger.Printf("runtime %s #%d driver registry failed: %v", hello.Runtime, h.serial, err)
+	// A reconnect marks this conn superseded before its async close; skip a
+	// late hello so the older lower-serial Attach cannot preempt the new owner.
+	rh.reg.mu.Lock()
+	superseded := h.superseded
+	rh.reg.mu.Unlock()
+	if superseded {
+		return
+	}
+	if _, err := rh.remoteBridge.AttachNode(remotedriver.NewNodeHello(h.peer, hello.Runtime, hello.Agent, hello.Name, hello.Caps.Start, hello.Caps.Send, hello.Caps.Interrupt, hello.Caps.Close, hello.Caps.DriverSPI, hello.Driver, h.serial)); err != nil {
+		runtimeextras.LogRuntime(rh.logger.Printf, "driver_attach_failed", hello.Runtime, h.serial, "", err)
 	}
 }
 
@@ -740,8 +732,9 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	defer stop()
 	defer c.Close()
 	peer := rpc.New("r", c)
+	runtimeextras.ApplyRuntimeLimits(peer, "runtime", rh.logger.Printf)
 	peer.TrackReplies = true
-	peer.Cancels = map[string]bool{"session.start": true, "session.items": true, "session.item": true, "session.image": true}
+	peer.Cancels = map[string]bool{"session.start": true, "session.items": true, "session.item": true, "session.image": true, "session.close": true, "session.archive_guarded": true}
 	pid := 0
 	sameUser := false
 	var procID osproc.ProcIdentity
@@ -760,12 +753,7 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	}
 	h := rh.reg.add(peer)
 	h.mu.Lock()
-	h.drop = cancel
-	h.daemon = daemon
-	h.relayExt = relayExt
-	h.pid = pid
-	h.procID = procID
-	h.sameUser = sameUser
+	h.drop, h.daemon, h.relayExt, h.pid, h.procID, h.sameUser = cancel, daemon, relayExt, pid, procID, sameUser
 	h.mu.Unlock()
 	peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		return rh.request(ctx, h, method, params)
@@ -773,14 +761,27 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	peer.OnEvent = func(event string, params json.RawMessage) { rh.event(h, event, params) }
 	err := peer.Serve(ctx, c)
 	released := rh.reg.remove(h)
+	if binding := rh.hub.Snapshot(); binding.Current() {
+		if n := binding.Value(); n != nil {
+			if inv, ok := n.(interface {
+				invalidateRuntimeConnFlights(*runtimeConn)
+				purgeRuntimeTrackers(*runtimeConn, uint64)
+			}); ok {
+				inv.invalidateRuntimeConnFlights(h)
+				inv.purgeRuntimeTrackers(h, math.MaxUint64)
+			}
+		}
+	}
 	peer.Close(err)
 	cancel()
 	rh.remoteBridge.DetachPeer(h.peer)
 	h.mu.Lock()
 	h.hubClosed = true
 	h.mu.Unlock()
+	h.stopLiveness()
 	rh.scheduleSessionGateRelease(h, procID, released)
 	if id := h.id(); id != "" {
+		relaunched := id == agyRuntimeID || h.isAgyDesktopRuntime() || h.isOpencodeRuntime() || h.isKiroRuntime()
 		if id == agyRuntimeID {
 			rh.wakeAgyBridge()
 		}
@@ -793,7 +794,10 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 		if h.isKiroRuntime() {
 			rh.wakeKiroBridge()
 		}
-		rh.logger.Printf("runtime %s #%d left: %v", id, h.serial, err)
+		if relaunched && rh.autoCompanions { // its bridge brings it back: it is restarting, not away (runtime_away)
+			rh.reg.rejoins.Left(time.Now(), id, h.label())
+		}
+		runtimeextras.LogRuntime(rh.logger.Printf, "left", id, h.serial, "", err)
 	}
 	clearedLive := rh.reg.reconcileLive()
 	if n := rh.current(); n != nil {
@@ -829,8 +833,8 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 				return previous.Instance != instance && !old.isDaemon() && rh.outdatedExternalAgy(previous)
 			}
 		} else if rh.autoCompanions || instance != "" {
-			if builtinHash := builtinAgyPackageHash(); isOutdatedExternalAgy(hello, builtinHash) {
-				if canSelfUpdateExternalAgy(hello, builtinHash) {
+			if builtinHash := builtinAgyPackageHash(); runtimeextras.IsOutdatedExternalAgy(hello.CompanionHash, builtinHash) {
+				if hello.Package != nil && runtimeextras.CanSelfUpdateExternalAgy(hello.Package.Name, hello.Package.Hash, builtinHash, agyPackage) {
 					h.mu.Lock()
 					alreadyReady := h.ready
 					if !alreadyReady {
@@ -840,11 +844,11 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 					}
 					h.mu.Unlock()
 					if !alreadyReady {
-						rh.logger.Printf("agy runtime: accepting outdated external companion #%d (hash %s) in update-only mode to self-update to %s", h.serial, hello.CompanionHash, builtinHash)
+						runtimeextras.LogRuntime(rh.logger.Printf, "update_only_accept", hello.Runtime, h.serial, hello.CompanionHash, nil)
 						return true, nil
 					}
 				}
-				rh.logger.Printf("agy runtime: preempting outdated external companion (hash %s) with builtin %s", hello.CompanionHash, builtinHash)
+				runtimeextras.LogRuntime(rh.logger.Printf, "preempt_outdated", hello.Runtime, h.serial, hello.CompanionHash, nil)
 				return false, &rpc.Error{Code: "runtime_conflict", Message: "outdated external agy companion; builtin takes precedence"}
 			}
 		}
@@ -995,10 +999,17 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 	case isKiroRuntimeHello(hello) && !h.isDaemon():
 		rh.noteKiroHello(hello.Instance)
 	}
-	rh.onRuntimeHello(hello.Runtime, hello.Instance, replacedSessions)
-	if yieldedAgyDesktop != nil && !slices.Contains(stale, yieldedAgyDesktop) {
-		stale = append(stale, yieldedAgyDesktop)
+	if yieldedAgyDesktop != nil {
+		for _, sid := range rh.reg.purgeReplacedDesktop(yieldedAgyDesktop) {
+			if !slices.Contains(replacedSessions, sid) {
+				replacedSessions = append(replacedSessions, sid)
+			}
+		}
+		if !slices.Contains(stale, yieldedAgyDesktop) {
+			stale = append(stale, yieldedAgyDesktop)
+		}
 	}
+	rh.onRuntimeHello(hello.Runtime, hello.Instance, replacedSessions)
 	if yieldedOpencode != nil && !slices.Contains(stale, yieldedOpencode) {
 		stale = append(stale, yieldedOpencode)
 	}
@@ -1018,8 +1029,22 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 		h.hostProcIDs = identifyHostPIDs(cleaned, nil)
 	}
 	h.mu.Unlock()
+	var inv interface {
+		invalidateRuntimeConnFlights(*runtimeConn)
+		purgeRuntimeTrackers(*runtimeConn, uint64)
+	}
+	if n := rh.current(); n != nil {
+		inv, _ = n.(interface {
+			invalidateRuntimeConnFlights(*runtimeConn)
+			purgeRuntimeTrackers(*runtimeConn, uint64)
+		})
+	}
 	for _, old := range stale {
 		rh.reg.drainWorkersToClosed(old)
+		if inv != nil {
+			inv.invalidateRuntimeConnFlights(old)
+			inv.purgeRuntimeTrackers(old, math.MaxUint64)
+		}
 		old.mu.Lock()
 		drop := old.drop
 		old.mu.Unlock()
@@ -1051,11 +1076,11 @@ func (rh *RuntimeHost) registerRuntime(ctx context.Context, h *runtimeConn, hell
 
 // request answers a runtime's call.
 func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method string, params json.RawMessage) (any, error) {
-	if method != "runtime.hello" && method != "runtime.package" && h.isUpdateOnly() {
+	if method != runtimeextras.MethodRuntimeHello && method != "runtime.package" && h.isUpdateOnly() {
 		return nil, &rpc.Error{Code: "runtime_conflict", Message: "outdated external agy companion; update-only connection"}
 	}
 	switch method {
-	case "runtime.hello":
+	case runtimeextras.MethodRuntimeHello:
 		var hello runtimeHello
 		if err := json.Unmarshal(params, &hello); err != nil {
 			return nil, fmt.Errorf("bad runtime.hello: %w", err)
@@ -1085,7 +1110,7 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		updateOnly, err := rh.registerRuntime(ctx, h, hello)
 		if err != nil {
 			rh.releaseHubAfterHello(h)
-			rh.logger.Printf("runtime %s #%d refused: %v", hello.Runtime, h.serial, err)
+			runtimeextras.LogRuntime(rh.logger.Printf, "refused", hello.Runtime, h.serial, "", err)
 			return nil, err
 		}
 		// Features this node speaks beyond the first protocol; each maps to its handler file:
@@ -1093,8 +1118,15 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		// codex_thread (runtimecodex.go), agy_conversation (runtimeagy.go, socket only), unlisted_transcripts,
 		// launchers/start_params/modes, resume (runtimecontrol.go), workspaces (runtimeworkspaces.go), runtime_pools (socket only), codex_claims.
 		features := []string{"prefer_running", "resume_argv", "handover", "transcript", "launchers", "start_params", "modes", "resume", "codex_thread", "unlisted_transcripts", "workspaces", "usage", "session_live"}
+		var agyReadonlySandbox []string
 		if !h.isDaemon() {
 			features = append(features, append([]string{"usage_windows", "leader_tools", "supervision_policy", "a2a_mcp", "remote_agent", "memory_tools", "codex_claims", "input", "runtime_pools", "keep_sessions", "agy_conversation"}, rh.remoteBridge.DriverSPIFeatures()...)...)
+			if cur, ok := rh.current().(*Node); !updateOnly && ok && cur != nil && cur.runtimeSupportsEnforcedReadonly(h) {
+				if sb, sbErr := cur.agyReadonlySandbox(nil); sbErr == nil && len(sb) > 0 {
+					features = append(features, "enforce_readonly")
+					agyReadonlySandbox = sb
+				}
+			}
 			if hello.Caps.Assistant {
 				features = append(features, "assistant_pids")
 				if hello.Caps.AssistantEnvironment && !hello.Caps.RemoteAgent {
@@ -1115,7 +1147,7 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			return res, nil
 		}
 		rh.attachRuntimeDriver(h, hello)
-		rh.logger.Printf("runtime %s %s #%d connected", hello.Runtime, hello.Version, h.serial)
+		runtimeextras.LogRuntime(rh.logger.Printf, "connected", hello.Runtime, h.serial, hello.Version, nil)
 		rh.claimCodex(h, hello.CodexClaims)
 		if rh.autoCompanions && (hello.Launcher != "" || len(hello.Launchers) > 0) {
 			if n := rh.current(); n != nil && n.runtimePeer() != nil {
@@ -1127,6 +1159,7 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 		helloKeepSeq, helloKeep := rh.keepSeq, slices.Clone(rh.keepSessions)
 		rh.mu.Unlock()
 		h.mu.Lock()
+		builtinAgy := h.builtinAgy
 		h.hubStateInit = true
 		h.hubLastConnected = helloHub
 		h.hubLastEpoch = helloEpoch
@@ -1143,10 +1176,24 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			}
 		}
 		h.mu.Unlock()
-		if !rpc.AfterReply(ctx, func() { rh.releaseHubAfterHello(h) }) {
+		afterHello := func() {
 			rh.releaseHubAfterHello(h)
+			if !h.isDaemon() {
+				var onQuarantine func()
+				if builtinAgy {
+					onQuarantine = rh.wakeAgyBridge
+				}
+				runner := runtimeextras.NewRuntimeProbeRunner(hello.Runtime, h.serial, h.peer, runtimeextras.LivenessConfigFromEnv(), rh.logger.Printf, onQuarantine)
+				h.startLiveness(context.Background(), runner)
+			}
+		}
+		if !rpc.AfterReply(ctx, afterHello) {
+			afterHello()
 		}
 		res := map[string]any{"protocol": RuntimeProtocol, "node_version": rh.version, "hub": helloHub, "features": features}
+		if len(agyReadonlySandbox) > 0 {
+			res["readonly_sandbox"] = agyReadonlySandbox
+		}
 		if !h.isDaemon() && len(helloKeep) > 0 {
 			res["keep_sessions"] = helloKeep
 		}
@@ -1210,6 +1257,28 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 		}
 		return
 	}
+	if event == "runtime.data_dir" {
+		if !h.isDaemon() {
+			var p struct {
+				DataDir string `json:"data_dir"`
+			}
+			if json.Unmarshal(params, &p) == nil {
+				if dir := strings.TrimSpace(p.DataDir); dir != "" && filepath.IsAbs(dir) {
+					if rh.reg.invalidateDataDir(h, filepath.Clean(dir)) {
+						if binding := rh.hub.Snapshot(); binding.Current() {
+							if n := binding.Value(); n != nil {
+								if inv, ok := n.(interface{ invalidateRuntimeConnFlights(*runtimeConn) }); ok {
+									inv.invalidateRuntimeConnFlights(h)
+								}
+								n.notifySessionsSoon()
+							}
+						}
+					}
+				}
+			}
+		}
+		return
+	}
 	if event == "runtime.session_pids" {
 		if !h.isDaemon() {
 			var p struct {
@@ -1223,7 +1292,9 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 	}
 	if event == "runtime.assistant_pids" {
 		var p struct {
-			PIDs map[string]int `json:"pids"`
+			PIDs           map[string]int    `json:"pids"`
+			WriteSandboxed map[string]bool   `json:"write_sandboxed"`
+			WriteProfiles  map[string]string `json:"write_profiles"`
 		}
 		if json.Unmarshal(params, &p) == nil {
 			rh.mu.Lock()
@@ -1235,6 +1306,10 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			rh.reg.setAssistantPIDs(h, p.PIDs, func(id string) bool {
 				return n != nil && (!n.recordsLoaded() || n.runtimeWorkerBoundToSession(h, id))
 			})
+			if p.WriteSandboxed != nil || p.WriteProfiles != nil {
+				node, _ := n.(*Node)
+				node.syncRuntimeWriteSandboxed(h, p.PIDs, p.WriteSandboxed, p.WriteProfiles)
+			}
 		}
 		return
 	}
@@ -1271,7 +1346,7 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			Pools []runtimePoolReport `json:"pools"`
 		}
 		if !h.isDaemon() && json.Unmarshal(params, &p) == nil {
-			h.setPools(cleanRuntimePools(p.Pools))
+			h.setPools(runtimereg.CleanPoolReports(p.Pools))
 		}
 		return
 	}
@@ -1345,6 +1420,19 @@ func (rh *RuntimeHost) event(h *runtimeConn, event string, params json.RawMessag
 			return
 		}
 		n.publishRuntimeList(h, params, list, moved, rewatch, rh.reg.reconcileLive())
+		return
+	}
+	if event == "driver.descriptor.changed" { // W7-3b-2: hot descriptor refresh for relay drivers
+		// A reconnect marks the old conn superseded before its async close; its
+		// buffered event must not reach the bridge and overwrite the new owner.
+		rh.reg.mu.Lock()
+		superseded := h.superseded
+		rh.reg.mu.Unlock()
+		if !superseded && rh.remoteBridge != nil && h.relayExt != "" && h.peer != nil && !h.isDaemon() {
+			if err := rh.remoteBridge.UpdateDescriptor(h.peer, params); err != nil {
+				rh.logger.Printf("runtime %s #%d driver descriptor update rejected: %v", h.id(), h.serial, err)
+			}
+		}
 		return
 	}
 	if n != nil {
@@ -1446,7 +1534,7 @@ func (rh *RuntimeHost) packageOffer(h *runtimeConn, hello runtimeHello) map[stri
 	if pkg == nil || pkg.Hash == hello.Package.Hash {
 		return nil
 	}
-	rh.logger.Printf("runtime %s #%d: offering package %s %s (it runs %s)", hello.Runtime, h.serial, pkg.Name, pkgHash(pkg.Hash), pkgHash(hello.Package.Hash))
+	rh.logger.Printf("runtime %s #%d: offering package %s %s (it runs %s)", hello.Runtime, h.serial, pkg.Name, runtimeextras.PkgHash(pkg.Hash), runtimeextras.PkgHash(hello.Package.Hash))
 	return map[string]any{"name": pkg.Name, "hash": pkg.Hash, "version": rh.version}
 }
 
@@ -1476,15 +1564,12 @@ func (rh *RuntimeHost) servePackage(h *runtimeConn, params json.RawMessage) (any
 	if pkg == nil {
 		return nil, &rpc.Error{Message: "this personad carries no package " + p.Name, Code: "not_found"}
 	}
-	files := make([]map[string]string, len(pkg.Files))
-	for i, f := range pkg.Files {
-		files[i] = map[string]string{"path": f.Path, "data": base64.StdEncoding.EncodeToString(f.Data)}
-	}
+	files := runtimeextras.EncodePackageFiles(pkg.Files)
 	logID := id
 	if logID == "" {
 		logID = updateRuntime
 	}
-	rh.logger.Printf("runtime %s #%d: sent package %s %s", logID, h.serial, pkg.Name, pkgHash(pkg.Hash))
+	rh.logger.Printf("runtime %s #%d: sent package %s %s", logID, h.serial, pkg.Name, runtimeextras.PkgHash(pkg.Hash))
 	return map[string]any{"name": pkg.Name, "hash": pkg.Hash, "version": rh.version, "files": files}, nil
 }
 
@@ -1502,14 +1587,4 @@ func (rh *RuntimeHost) attestSessionGuest(h *runtimeConn, params json.RawMessage
 		return nil, &rpc.Error{Message: "no hub connected", Code: "node_gone"}
 	}
 	return n.attestSessionGuest(rh.reg, h, params)
-}
-
-func pkgHash(hash string) string {
-	if len(hash) > 12 {
-		return hash[:12]
-	}
-	if hash == "" {
-		return "none"
-	}
-	return hash
 }

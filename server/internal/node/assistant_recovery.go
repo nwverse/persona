@@ -18,7 +18,7 @@ type assistantTurnRecovery struct {
 	retried  map[string]bool // one same-model continuation per model
 	used     map[string]bool // models this request has already tried, never selected again
 	proc     *assistantProc  // working-status placeholder while a model switch has no registered process
-	done     chan struct{}   // non-nil while runAssistantRecovery can still send; cleared after its final state update
+	done     chan struct{}   // non-nil while runAssistantRecovery can still send; cleared after its final state update. Guarded by the shared assistantrecovery.Registry mutex (a cross-generation chain field), not by one Node's mutex.
 	running  bool
 	finished bool // a result completed while handover still owned the process; adopt must not migrate it
 	pending  *assistantPendingFailure
@@ -55,6 +55,41 @@ func (n *Node) newAssistantRecovery(id, launcher string, execution modelExecutio
 	r := n.buildAssistantRecovery(id, launcher, execution, key, current, replyModel)
 	n.recoveryReg().Set(id, r)
 	return r
+}
+
+// setTurnRecoveryDone publishes the worker's completion channel. The channel is
+// a chain field shared across Node generations (adopt resets it and a new
+// generation's worker clears it), so it is guarded by the cross-generation
+// Registry mutex rather than the mutex of the Node that spawned the worker.
+// Callers hold n.mu and the lock order stays node-mu -> registry-mu.
+func setTurnRecoveryDone(reg *assistantrecovery.Registry[*assistantTurnRecovery], r *assistantTurnRecovery, done chan struct{}) {
+	reg.Lock()
+	r.done = done
+	reg.Unlock()
+}
+
+// clearTurnRecoveryDone clears r.done only when it still names done, so an
+// adopt reset or a newer worker's channel is never removed. The compare and
+// clear are one registry critical section. It returns whether this call
+// cleared the field.
+func clearTurnRecoveryDone(reg *assistantrecovery.Registry[*assistantTurnRecovery], r *assistantTurnRecovery, done chan struct{}) bool {
+	reg.Lock()
+	defer reg.Unlock()
+	if r.done != done {
+		return false
+	}
+	r.done = nil
+	return true
+}
+
+// turnRecoveryDone snapshots r.done under the registry mutex.
+func turnRecoveryDone(reg *assistantrecovery.Registry[*assistantTurnRecovery], r *assistantTurnRecovery) chan struct{} {
+	reg.Lock()
+	defer reg.Unlock()
+	if r == nil {
+		return nil
+	}
+	return r.done
 }
 
 // buildAssistantRecovery begins a chain and spends its opening budget without inserting it; the caller stores it (#3788). n.mu held.
@@ -424,12 +459,11 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 		p.mu.Unlock()
 		return true
 	}
-	if toolSearch && !r.toolSearchRetried {
+	if toolSearch && assistantrecovery.ToolSearchRetry(&r.toolSearchRetried) {
 		// The same model in a new process (runAssistantRecovery restarts a stale one); no other budget spent.
-		r.toolSearchRetried = true
 		r.running = true
 		done := make(chan struct{})
-		r.done = done
+		setTurnRecoveryDone(reg, r, done)
 		n.mu.Unlock()
 		p.mu.Lock()
 		p.busy = true
@@ -437,11 +471,7 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 		n.logger.Printf("assistant %s: resent once with every tool loaded", short(p.id))
 		go func() {
 			defer func() {
-				n.mu.Lock()
-				if r.done == done {
-					r.done = nil
-				}
-				n.mu.Unlock()
+				clearTurnRecoveryDone(reg, r, done)
 				close(done)
 			}()
 			n.runAssistantRecovery(p, r, launcher, cwd, execution, current, true)
@@ -461,16 +491,13 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 	if unavailable || p.agent == "claude" && assistantSafeguardsRefusal(result) {
 		// Claude Code continues a safeguards refusal once by itself ("continuing once with that noted"): a resend on the
 		// same model would be the third try at it (#4283).
-		r.retried[key] = true
+		assistantrecovery.SpendRetry(r.retried, key)
 	}
-	same := !r.retried[key]
+	same := assistantrecovery.SameModelRetry(r.retried, key)
 	if !same && execution.Strict {
 		// Leave the chain for the result handler to clear from both the Node and the process.
 		n.mu.Unlock()
 		return false
-	}
-	if same {
-		r.retried[key] = true
 	}
 	if current != "" {
 		r.used[current] = true
@@ -487,7 +514,7 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 	}
 	r.running = true
 	done := make(chan struct{})
-	r.done = done
+	setTurnRecoveryDone(reg, r, done)
 	n.mu.Unlock()
 
 	if unavailable {
@@ -502,11 +529,7 @@ func (n *Node) recoverAssistantResultFor(p *assistantProc, expected *assistantTu
 	p.mu.Unlock()
 	go func() {
 		defer func() {
-			n.mu.Lock()
-			if r.done == done {
-				r.done = nil
-			}
-			n.mu.Unlock()
+			clearTurnRecoveryDone(reg, r, done)
 			close(done)
 		}()
 		n.runAssistantRecovery(p, r, launcher, cwd, execution, current, same)

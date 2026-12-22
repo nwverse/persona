@@ -41,12 +41,7 @@ func TestToolLoadingMarksAssistantTools(t *testing.T) {
 	}
 	// list is the tool list as the node gets it (JSON), by name: whether each is deferred.
 	list := func(session string, assistant, guest bool) map[string]bool {
-		raw, _ := json.Marshal(map[string]any{"assistant": assistant, "session_id": session, "guest": guest})
-		out, handled, err := s.NodeRequest(ctx, "mac", "mcp.tools", raw)
-		if err != nil || !handled {
-			t.Fatal(err, handled)
-		}
-		b, _ := json.Marshal(out)
+		b, _ := json.Marshal(privacyRequest(t, s, "mac", "mcp.tools", map[string]any{"assistant": assistant, "session_id": session, "guest": guest}))
 		var res struct {
 			Tools []proto.Tool `json:"tools"`
 		}
@@ -130,7 +125,7 @@ func TestLoadAllToolsSetting(t *testing.T) {
 	}
 	word := map[bool]string{true: i18n.T(i18n.Default, "assistant-settings_tool.on"), false: i18n.T(i18n.Default, "assistant-settings_tool.off")}
 	card := i18n.T(i18n.Default, "assistant-settings_tool.change_load_all_tools", i18n.Args{"before": word[false], "after": word[true]})
-	go func() {
+	testGo(t, func() {
 		q, ok := awaitCard(s)
 		if !ok || cardChange(q.Summary) != card {
 			t.Errorf("card %q (%v), want %q", q.Summary, ok, card)
@@ -140,7 +135,7 @@ func TestLoadAllToolsSetting(t *testing.T) {
 		if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: q.ID, Answer: raw}); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	if out, _ := tool(`{"action":"set","key":"assistant.load_all_tools","value":true}`); !strings.HasPrefix(out, "assistant.load_all_tools is true") {
 		t.Fatalf("approved: %s", out)
 	}
@@ -241,11 +236,7 @@ func TestToolLoadingUsesTheConversationRole(t *testing.T) {
 		{"ordinary", "side0001", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, _ := json.Marshal(map[string]any{"assistant": true, "session_id": tc.session})
-			out, handled, err := s.NodeRequest(t.Context(), "mac", "mcp.tools", raw)
-			if err != nil || !handled {
-				t.Fatalf("tool list: %v, handled %v", err, handled)
-			}
+			out := privacyRequest(t, s, "mac", "mcp.tools", map[string]any{"assistant": true, "session_id": tc.session})
 			b, _ := json.Marshal(out)
 			var res struct {
 				Tools []proto.Tool `json:"tools"`

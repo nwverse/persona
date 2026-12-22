@@ -181,6 +181,15 @@ export interface PendingSwitch {
   at?: string;
 }
 
+/** Session.pending_model (docs/protocol/protocol.md "Queuing a model change"): a model, and maybe its effort, picked while
+ *  the session worked, which it switches to once the turn is over; `error` says the switch did not happen. */
+export interface QueuedModel {
+  model: string;
+  effort?: string;
+  at?: string;
+  error?: string;
+}
+
 /** One earlier stretch of a conversation that moved between Claude Code and Codex (Session.engine_history, #5054): the
  *  session that ran it, its engine ("claude" / "codex"), and when the conversation was switched away from it. */
 export interface EngineLeg {
@@ -197,6 +206,8 @@ export interface SessionCapabilities {
   read?: boolean;
   send?: boolean;
   interrupt?: boolean;
+  /** A model picked while it works waits for the turn to end (pending_model) instead of being refused (#38181). */
+  model_queue?: boolean;
   queue_edit?: boolean;
   queue_send_now?: boolean;
   approve?: boolean;
@@ -382,6 +393,8 @@ export interface Session {
    *  with now). `launcher` above stays the one it runs on until then (docs/protocol/protocol.md "Switching a running Agent
    *  to another provider"). */
   pending_switch?: PendingSwitch;
+  /** A model picked while it works, for after this turn (`capabilities.model_queue`, #38181). */
+  pending_model?: QueuedModel;
   /** The model its transcript says answered, which a gateway may name otherwise than the one asked for. */
   model?: string;
   /** A Persona-managed session: the last model ID its process was started with, "" its launcher's default; absent from
@@ -608,6 +621,8 @@ export interface Session {
   /** The extension whose token opened it, by id (docs/protocol/protocol.md "Origin of assistant chats"): noted when it
    *  opened, never backfilled; absent for any other and on older hubs. */
   opened_by?: string;
+  /** Eligible Lark-originated assistant conversation moved from Persona chats into the Agents sidebar section (#37843). */
+  listed_in_agents?: boolean;
   /** The channels messages came into it from, newest first (docs/extensions/channels.md "Source markers"). */
   channels?: string[];
   todo?: { id: string; title: string };
@@ -651,9 +666,24 @@ export interface ConversationTopicSummary {
   version?: number;
 }
 
+export interface ContextMCPServer {
+  name: string;
+  eager_tools: number;
+  lazy_tools: number;
+  estimated_tokens: number;
+  configured_only?: boolean;
+}
+
+export interface ContextRuleSource {
+  label: string;
+  estimated_tokens: number;
+}
+
 /** Structured context window occupancy split with exact/estimated honesty marker (proto.ContextBreakdown, #12542).
  *  Omitted categories are unavailable; explicit 0 means genuinely zero. */
 export interface ContextBreakdown {
+  mcp_servers?: ContextMCPServer[];
+  rule_sources?: ContextRuleSource[];
   source: "exact" | "estimated";
   system_and_rules?: number;
   tools_and_mcp?: number;
@@ -863,6 +893,12 @@ export interface FoldToolView {
   view: Record<string, unknown>;
 }
 
+/** One category count inside a server-side background fold (proto.FoldCategoryCount). */
+export interface FoldCategoryCount {
+  kind: string;
+  count: number;
+}
+
 /** What model requests used (proto.TokenUsage): tokens by kind, `in` without the cache; `cache_write_1h` is the part of
  *  `cache_write` written for an hour; `fast`: Claude Code's fast speed. Entries with the same `id` (and model) are one
  *  report, counted once. */
@@ -896,6 +932,7 @@ export interface Botmux {
 }
 
 export interface Item {
+  stored?: { machine_id?: string; session_id?: string; history?: string; item_id?: string; complete?: boolean };
   id: string;
   seq: number;
   ts?: string;
@@ -919,7 +956,7 @@ export interface Item {
   narration?: boolean;
   codex_heartbeat_quiet?: boolean;
   task?: TaskNote;
-  fold?: { items: number; tools: number; thoughts: number; until?: string; through_seq: number; through_id?: string; images?: FoldImage[]; tasks?: FoldTaskSnapshot[]; plan_snapshot?: PlanSnapshot; latest_thinking?: Item; supervision_user?: boolean; changes?: FoldChange[] | null; usage?: TokenUsage[]; sources?: FoldSource[]; botmux?: Botmux[]; tool_views?: FoldToolView[] };
+  fold?: { items: number; tools: number; thoughts: number; errors?: number; tool_names?: string[]; until?: string; through_seq: number; through_id?: string; scope?: "work" | "background" | (string & {}); rounds?: number; categories?: FoldCategoryCount[]; images?: FoldImage[]; tasks?: FoldTaskSnapshot[]; plan_snapshot?: PlanSnapshot; latest_thinking?: Item; supervision_user?: boolean; owner_alert?: "none" | "attempt" | (string & {}); unrecovered_error?: "none" | "unrecovered" | (string & {}); changes?: FoldChange[] | null; usage?: TokenUsage[]; sources?: FoldSource[]; botmux?: Botmux[]; tool_views?: FoldToolView[] };
   /** Out-of-band declarative UI views returned by a tool call (#14730); never sent to model runtimes. */
   tool_views?: unknown[];
   image?: { mime: string; data?: string; lazy?: boolean; size?: number; width?: number; height?: number; version?: string; source_machine?: string };
@@ -975,6 +1012,12 @@ export interface Item {
   branch_ref?: BranchRef;
   /** Client-only promotion evidence transferred from a removed Fold.supervision_user during an overlapping merge. */
   supervisionUser?: boolean;
+  /** Client-only alert-attempt evidence transferred from a removed Fold.owner_alert during an overlapping merge. */
+  ownerAlertAttempt?: boolean;
+  /** Client-only unrecovered-error evidence transferred from a removed Fold during an overlapping merge (B06). */
+  unrecoveredError?: boolean;
+  /** Client-only protected fold span retained while a flagged fold is only partially replaced or reconciled. */
+  protectedSpan?: { from: { seq: number; id?: string }; through: { seq: number; id?: string } };
   /** The wire field behind it (proto.Item.SupervisionUser, `supervision_user`): a user's visible action folded into this
    *  work item. Absent from older nodes; either spelling promotes a round. */
   supervision_user?: boolean;
@@ -1327,6 +1370,8 @@ export interface Interaction {
   message_preview?: ApprovalMessagePreview;
   /** The manager proved this shell card's command only reads (`docs/protocol/protocol.md`, "Read-only commands"). */
   read_only_command?: boolean;
+  /** Asked only because its computer did not confirm every path this read-only command reads is in its workspace (`docs/protocol/protocol.md`, "Read-only commands"). */
+  read_paths_unconfirmed?: boolean;
   /** A trusted connector gate marked this as an outward write on behalf of the owner. */
   outward_write?: boolean;
   /** The decision class from a trusted server-produced card. Older servers can omit it. */
@@ -1703,6 +1748,26 @@ export interface FormerMain {
 /** The hub returns null until a choice is saved. Older hubs omit unsupported fields. */
 export type UILabChoice = boolean | null;
 
+/** How early an assistant turns on new features (docs/architecture/feature-channels.md). */
+export type FeatureChannel = "stable" | "beta" | "dev";
+
+/** Where a feature with a Labs discovery window is presented for the manager's projected calendar day. */
+export type FeatureDisplayPlacement = "labs" | "advanced";
+
+/** What the manager decides for one registered feature on GET /api/v1/assistant, while it names `feature_channels`. */
+export interface FeatureDecision {
+  id: string;
+  stage: "dev" | "beta" | "stable" | "deprecated";
+  effective: boolean;
+  source: "lock" | "dependency" | "override" | "file_default" | "kept_previous" | "channel";
+  /** Omitted by managers from before it: read as "none". */
+  cost?: "model" | "none";
+  /** Omitted by older managers or features without a Labs discovery window. */
+  display_placement?: FeatureDisplayPlacement;
+  /** Named advanced settings destination (for example, "appearance.sidebar-keep-place" or "agents.highlights"). */
+  settings_target?: string;
+}
+
 /** Optional Hub GitHub authentication status for PR delivery checks (read-only; omitted on older hubs). */
 export interface GitHubAuthStatus {
   state: "ready" | "missing" | "error";
@@ -1718,7 +1783,6 @@ export interface AssistantInfo extends TodoReadMetadata {
   /** Opt in to the Sorting model for complex approval explanations. Omitted by older managers. */
   approval_plain_explain?: boolean;
   auto_approve_reversible_settings?: boolean;
-  todo_detail_layout?: UILabChoice;
   verify_drawer?: UILabChoice;
   review_report?: UILabChoice;
   health_main_chat?: UILabChoice;
@@ -1726,8 +1790,16 @@ export interface AssistantInfo extends TodoReadMetadata {
   code_projects?: UILabChoice;
   /** Hide the pinned Focused/Full log switch bar in direction conversations (#33228); null until a choice is saved. */
   hide_leader_view_bar?: UILabChoice;
+  /** Derived-sidebar chat rows open the derived work popover on plain click; null means the historical default (on). */
+  sidebar_derived_click_popover?: UILabChoice;
+  /** The feature channel and what it decides; omitted by managers without `feature_channels`. */
+  feature_channel?: FeatureChannel;
+  features?: FeatureDecision[];
+  feature_channel_changes?: Partial<Record<FeatureChannel, { on: string[]; off: string[] }>>;
   /** The manager that answered, including the default whose request carried no manager header. */
   manager?: string;
+  /** Owner switch for the usage page's task outcomes section (#33451); off/absent hides it and issues no queries. */
+  usage_task_outcomes?: boolean;
   dictation_transcription_mode?: "auto" | "hub" | "device";
   dictation_transcription_extension?: string;
   dictation_transcription_ready?: boolean;
@@ -1762,6 +1834,14 @@ export interface AssistantInfo extends TodoReadMetadata {
   interject_background?: boolean;
   /** Opt-in to fold routine relay replies and skip their finished notification in the main conversation. */
   fold_routine_relay_replies?: boolean;
+  /** Opt-in to detach routine background rounds and scheduled conclusions out of main chat (#24004); default off. */
+  main_background_to_notifications?: boolean;
+  /** Server-persisted monotonic read watermarks for detached background surfaces (#24004). */
+  background_seen?: {
+    main_seen_at?: string;
+    main_seen_by_session?: Record<string, string>;
+    routines_seen_at?: string;
+  };
   /** "Show scheduled task chats" in the sidebar's Recent (#8324, lib/recent-task-chats.ts): one value on the hub for all
    *  of the user's devices, off by default; absent from an older hub (no switch, and Recent leaves them out). */
   recent_task_chats?: boolean;

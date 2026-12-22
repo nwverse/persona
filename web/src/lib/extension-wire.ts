@@ -464,6 +464,7 @@ export interface Contributes {
   secret_providers?: SecretProviderItem[];
   lark_token_providers?: LarkTokenProviderItem[];
   repository_providers?: RepositoryProviderItem[];
+  deployment_verifiers?: DeploymentVerifierItem[];
   text_lookup?: TextLookupItem[];
   memory_sources?: MemorySourceItem[];
   disk_offload?: DiskOffloadItem[];
@@ -875,6 +876,39 @@ export interface RepositoryProviderItem {
    * (repo.pr_status). Without it the manager reads repo.describe's state. Each at most once.
    */
   capabilities?: RepositoryCapability[];
+}
+
+/**
+ * Identifies one deployment_verifiers contribution within its extension.
+ */
+export type DeploymentVerifierContributionID = string & { readonly __brand: "DeploymentVerifierContributionID" };
+/** A DeploymentVerifierContributionID from its raw string. */
+export function deploymentVerifierContributionID(raw: string): DeploymentVerifierContributionID {
+  return raw as DeploymentVerifierContributionID;
+}
+
+/**
+ * A read-only external deployment verifier for the declared environments and hosts or repositories: the manager asks
+ * the program (deploy.check; deployment.schema.json) and re-checks every answer. Needs the program to speak the
+ * protocol. Reserved environment local_hub is refused, and any (environment, repository) or (environment, host) pair
+ * already claimed by another installed extension or item fails validation.
+ */
+export interface DeploymentVerifierItem {
+  id: DeploymentVerifierContributionID;
+  /** Display name for this deployment verifier (1 to 80 characters, not only spaces, no control characters). */
+  name: string;
+  /** The deployment environments this verifier checks (1 to 16 distinct identifiers; local_hub is reserved). */
+  environments: string[];
+  /**
+   * Exact lowercase repository host names this verifier covers (1 to 16; not an IP address). At least one of hosts or
+   * repositories is required.
+   */
+  hosts?: string[];
+  /**
+   * Exact canonical repositories (<host>/<path>) this verifier covers (1 to 64). At least one of hosts or
+   * repositories is required.
+   */
+  repositories?: string[];
 }
 
 /**
@@ -1526,6 +1560,8 @@ export interface ModelChannelItem {
 export interface APIItem {
   id: string;
   prefix: string;
+  /** Optional "<METHOD> /<subpath>" routes relative to /api/v1/<prefix>; empty keeps the whole prefix. */
+  routes?: string[];
   features?: string[];
   events?: string[];
   receipts?: APIReceipt[];
@@ -1918,10 +1954,11 @@ export interface AuthStatus {
 }
 
 /**
- * What an auth.step prompt shows: device_code, qr, or loopback_oauth. Absent (or empty in Go) means fields to fill.
+ * What an auth.step prompt shows: device_code, qr, loopback_oauth, or fixed-path oauth2. Absent (or empty in Go)
+ * means fields to fill.
  */
-export type AuthPromptKind = "device_code" | "qr" | "loopback_oauth";
-export const AUTH_PROMPT_KINDS: readonly AuthPromptKind[] = ["device_code", "qr", "loopback_oauth"];
+export type AuthPromptKind = "device_code" | "qr" | "loopback_oauth" | "oauth2";
+export const AUTH_PROMPT_KINDS: readonly AuthPromptKind[] = ["device_code", "qr", "loopback_oauth", "oauth2"];
 
 /** A AuthPromptKind this app does not know, kept as it came. */
 export interface UnknownAuthPromptKind {
@@ -1939,21 +1976,20 @@ export function parseAuthPromptKind(raw: string): AuthPromptKind | UnknownAuthPr
 }
 
 /**
- * Opaque CSRF state returned on a loopback_oauth prompt and echoed back on the loopback callback. Free text, not a
- * closed set.
+ * Opaque CSRF state returned on a browser OAuth prompt and echoed back on the callback. Free text, not a closed set.
  */
 export type AuthPromptState = string;
 
 /**
- * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional loopback HTTP
- * callback URL offered by a client that supports loopback_oauth.
+ * auth.step: step "" starts over; values are the fields of the step before; callback_url is an optional host-provided
+ * fixed OAuth redirect URI or an explicit client loopback callback.
  */
 export interface AuthStepParams {
   step: string;
   values?: Record<string, string>;
   /**
-   * Optional loopback HTTP callback URL (http://127.0.0.1:<port>/..., http://localhost:<port>/..., or
-   * http://[::1]:<port>/...) for loopback_oauth.
+   * Optional host-provided HTTPS or local loopback fixed OAuth redirect URI, or an explicit loopback HTTP callback
+   * for loopback_oauth.
    */
   callback_url?: string;
 }
@@ -1968,17 +2004,18 @@ export interface AuthField {
 /**
  * auth.step's answer, the connectors' Prompt: fields to fill, a device code (url to open, user_code to enter), a QR
  * code (url, scanned with another app), loopback_oauth (url to open in the browser and opaque state checked on
- * callback), or done. For device_code and qr the app asks the same step again (no values) every interval seconds.
+ * callback), or done. For device_code, qr and oauth2 the app asks the same step again (no values) every interval
+ * seconds.
  */
 export interface AuthPrompt {
   step?: string;
   fields?: AuthField[];
-  /** Absent or empty: fields to fill; device_code; qr; loopback_oauth. */
+  /** Absent or empty: fields to fill; device_code; qr; loopback_oauth; oauth2. */
   kind?: AuthPromptKind;
   url?: string;
   /**
-   * Opaque state for loopback_oauth, echoed on the loopback callback and verified before submitting the authorization
-   * code.
+   * Opaque state for loopback_oauth or oauth2, echoed on the callback and verified before submitting the
+   * authorization code.
    */
   state?: AuthPromptState;
   user_code?: string;
@@ -2469,8 +2506,8 @@ export interface NotifyActionInput {
 /**
  * Which part of Persona an error report comes from.
  */
-export type ErrorSource = "hub" | "manager" | "web" | "android" | "ios" | "mac" | "watch" | "vision" | (string & {});
-export const ERROR_SOURCES = ["hub", "manager", "web", "android", "ios", "mac", "watch", "vision"] as const;
+export type ErrorSource = "hub" | "manager" | "web" | "android" | "ios" | "mac" | "watch" | "vision" | "node" | (string & {});
+export const ERROR_SOURCES = ["hub", "manager", "web", "android", "ios", "mac", "watch", "vision", "node"] as const;
 
 /**
  * What an error report is: a caught exception, a crash (the app died), an ANR (it hung), a Go panic, an error line of
@@ -2493,6 +2530,28 @@ export interface ErrorFrame {
   column?: number;
   /** Persona's own code, not a library's or the system's. */
   in_app?: boolean;
+  /**
+   * A native frame's instruction address, lowercase hexadecimal: with the report's images, a backend that has the
+   * debug symbols symbolicates it.
+   */
+  address?: string;
+}
+
+/**
+ * A binary image a native stack ran through: which build of it (its UUID, by which debug symbols such as a dSYM are
+ * found) and where it was loaded.
+ */
+export interface ErrorImage {
+  /** The image's file name, never a path. */
+  name?: string;
+  /** The image's build UUID (Mach-O LC_UUID), lowercase. */
+  uuid: string;
+  /** Where the image was loaded, lowercase hexadecimal. */
+  address: string;
+  /** The image's size in bytes, when known. */
+  size?: number;
+  /** The CPU architecture, such as arm64e. */
+  arch?: string;
 }
 
 /**
@@ -2541,6 +2600,8 @@ export interface ErrorReport {
   tags?: Record<string, string>;
   /** It happened in an earlier run of the app and is sent now. */
   previous_launch?: boolean;
+  /** The binary images the frames' addresses fall in, for symbolication. */
+  images?: ErrorImage[];
   /** Set by the manager: reports with the same one are the same problem. */
   fingerprint?: string;
   /** Set by the manager: how many of this fingerprint it folded into this one (1 or more). */
@@ -3060,10 +3121,11 @@ export const BUTTON_ROLES = ["normal", "destructive"] as const;
 /**
  * A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI version
  * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page. side_panel is a
- * page the Web opens in the right-hand panel beside any page; clients that do not know it ignore it.
+ * page the Web opens in the right-hand panel beside any page; meetings_section is a section on the Meetings page;
+ * clients that do not know either ignore it.
  */
-export type Placement = "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "extension_page" | "widget" | "capsule_card" | "side_panel" | (string & {});
-export const PLACEMENTS = ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel"] as const;
+export type Placement = "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "extension_page" | "widget" | "capsule_card" | "side_panel" | "meetings_section" | (string & {});
+export const PLACEMENTS = ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel", "meetings_section"] as const;
 
 /**
  * How much room a view has: compact (a card), full (a page, a section), or for a widget the family it is drawn for

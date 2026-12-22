@@ -2,6 +2,7 @@ package persona.core.domain.tasks
 
 import persona.core.contracts.Item
 import persona.core.contracts.MessageSource
+import persona.core.domain.isOwnMessage
 import persona.core.domain.sourceMetadata
 import persona.core.domain.sourceOf
 import persona.core.domain.lines.ChatLine
@@ -40,8 +41,33 @@ data class AssistantConversation(
             // The folded round each item belongs to (its first input's id), and each such round's source and items.
             val roundOf = mutableMapOf<String, String>()
             val rounds = mutableMapOf<String, Pair<MessageSource, MutableList<Item>>>()
+            // A supervision round absorbed into an unanswered owner exchange must not hide that exchange's final reply.
+            val answeredAbsorbedRounds = mutableSetOf<String>()
+            val absorbedOwnerIdsByRound = mutableMapOf<String, Set<String>>()
+            var ownerAwaitingReply = false
+            var ownerReplyCandidate = false
+            var inOwnerExchange = false
+            val ownerInputIds = mutableSetOf<String>()
+            var ownerExchange: String? = null
+            var absorbedRound: String? = null
             var round: String? = null
             items.sortedBy { it.seq }.forEach { item ->
+                val ownInput = !item.withdrawn && (item.kind == "text" || item.kind == "image") &&
+                    item.toolUseId == null && isOwnMessage(item)
+                if (ownInput) {
+                    // A composer message's text and images share its client id, or its entry prefix on older hubs.
+                    // A different owner message starts a new exchange and must keep the earlier one's fallback intact.
+                    val exchange = item.clientMsgId?.takeIf { it.isNotEmpty() } ?: item.id.substringBefore('#')
+                    if (exchange != ownerExchange) {
+                        ownerInputIds.clear()
+                        ownerExchange = exchange
+                    }
+                    ownerInputIds += item.id
+                    ownerAwaitingReply = true
+                    ownerReplyCandidate = false
+                    inOwnerExchange = true
+                    absorbedRound = null
+                }
                 if (item.kind == "text" && item.role == "user") {
                     val injected = item.injected
                     val metadata = sourceMetadata(item.text.orEmpty())
@@ -55,6 +81,12 @@ data class AssistantConversation(
                     val systemHint = injected?.kind == "system" && injected.state != "supervise"
                     if (systemHint) hints += item.id
                     else {
+                        if (!ownInput) {
+                            if (ownerReplyCandidate) ownerAwaitingReply = false
+                            ownerReplyCandidate = false
+                            inOwnerExchange = false
+                            absorbedRound = null
+                        }
                         val isSupervision = source?.kind == "supervision" || injected?.kind == "supervision"
                         val isScheduledOrFollowup = injected?.kind != "limit_continue" &&
                             injected?.state !in setOf("limit_continue", "wake") &&
@@ -64,6 +96,12 @@ data class AssistantConversation(
                                 injected?.kind in setOf("routine", "patrol", "schedule"))
                         val ownerVisible = source?.ownerVisible == true
                         val roleActivity = collaborationRoles && isSupervision
+                        val absorbed = ownerAwaitingReply && isSupervision
+                        if (absorbed) {
+                            inOwnerExchange = true
+                            absorbedRound = item.id
+                            if (ownerInputIds.isNotEmpty()) absorbedOwnerIdsByRound[item.id] = ownerInputIds.toSet()
+                        }
                         val quietCandidate = !ownerVisible && !inline && (isSupervision || (supervisingConversation && isScheduledOrFollowup))
                         // A round lasts until the next genuine input, a queued one included; a folded one is drawn, not moved.
                         // A routed internal card review (web #22683) folds whatever the background rounds switch says.
@@ -82,6 +120,12 @@ data class AssistantConversation(
                         } else null
                     }
                 } else if (item.kind == "image" && item.role == "user" && item.toolUseId == null) {
+                    if (!ownInput) {
+                        if (ownerReplyCandidate) ownerAwaitingReply = false
+                        ownerReplyCandidate = false
+                        inOwnerExchange = false
+                        absorbedRound = null
+                    }
                     quietRound = null
                     round = null
                 }
@@ -93,6 +137,27 @@ data class AssistantConversation(
                     item.modelRefusal == null &&
                     item.modelSwitch == null
                 ) hints += item.id
+                // A reply answers the owner only at an exchange boundary: later work makes earlier text an update.
+                if (ownerAwaitingReply && inOwnerExchange && item.role == "assistant") {
+                    val isReply = when (item.kind) {
+                        "text" -> item.narration != true && item.codexHeartbeatQuiet != true && !item.text.isNullOrBlank()
+                        "image" -> item.image != null && item.toolUseId == null
+                        "visualization" -> item.toolUseId == null
+                        else -> false
+                    }
+                    if (isReply) ownerReplyCandidate = true
+                    else if (item.kind in setOf("text", "image", "visualization", "tool_use", "thinking", "fold")) {
+                        ownerReplyCandidate = false
+                    }
+                    absorbedRound?.let { id ->
+                        if (ownerReplyCandidate) answeredAbsorbedRounds += id else answeredAbsorbedRounds -= id
+                    }
+                }
+            }
+            // ChatLines closes a tool-only owner turn at a non-queued supervision input and may emit EmptyResponse.
+            // An absorbed final reply resolves that owner's fallback only; unrelated unanswered owners keep theirs.
+            val resolvedEmptyResponseOwners = answeredAbsorbedRounds.flatMapTo(mutableSetOf()) {
+                absorbedOwnerIdsByRound[it].orEmpty()
             }
             if (quietRounds.isNotEmpty()) {
                 val results = items.filter { it.kind == "tool_result" && it.toolUseId != null }.associateBy { it.toolUseId!! }
@@ -104,7 +169,7 @@ data class AssistantConversation(
                                 line.steps.any { quietRoundOf[it.originalId()] == id }
                             )
                     }
-                    if (!supervisionVisible(ordered, results, live)) ordered.mapTo(quiet) { it.id }
+                    if (id !in answeredAbsorbedRounds && !supervisionVisible(ordered, results, live)) ordered.mapTo(quiet) { it.id }
                 }
             }
             val quietGroups = lines.filterIsInstance<ChatLine.Work>().filter { line ->
@@ -113,6 +178,7 @@ data class AssistantConversation(
             if (quietRound != null && quietRound in quiet) quietGroups += persona.core.domain.lines.LiveWorkId
             val record = mutableListOf<ChatLine>()
             val visible = lines.mapNotNull { line ->
+                if (line is ChatLine.EmptyResponse && line.user.id in resolvedEmptyResponseOwners) return@mapNotNull null
                 val hidden = when (line) {
                     is ChatLine.Row -> line.id in quiet || line.id in hints
                     is ChatLine.UserImages -> line.images.all { it.id in quiet }
@@ -134,20 +200,26 @@ data class AssistantConversation(
                     if (clean.isEmpty() && !line.live) null else line.copy(steps = clean)
                 } else line
             }
-            if (folding == null || rounds.isEmpty()) return AssistantConversation(visible, record)
+            if (folding == null) return AssistantConversation(visible, record)
+            // A server scope="background" fold at the tail has no client round of its own; still run the fold pass so
+            // it is represented as a lazy unified member instead of a raw work line (#35466).
+            val hasUnifiedServerFolds = folding.unified &&
+                items.any { it.kind == "fold" && it.fold?.scope == "background" }
+            if (rounds.isEmpty() && !hasUnifiedServerFolds) return AssistantConversation(visible, record)
             val activities = mutableMapOf<String, SupervisionActivity>()
-            val foreground = fold(visible, items, folding, roundOf, rounds, liveRound = round,
+            val foreground = fold(visible, items, folding, roundOf, rounds, answeredAbsorbedRounds, liveRound = round,
                 activities = activities.takeIf { collaborationRoles })
             return AssistantConversation(foreground, record, activities)
         }
 
         /**
          * Each folded round's lines, which are consecutive, become one [BackgroundRound] line followed by them while it is
-         * open; a round that must stay shown ([supervisionVisible]) keeps its lines as they are.
+         * open; a round that must stay shown ([supervisionVisible]) keeps its lines as they are. With
+         * [BackgroundFolding.unified], consecutive folded rounds coalesce into one [UnifiedBackgroundGroup] summary row.
          */
         private fun fold(
             lines: List<ChatLine>, items: List<Item>, folding: BackgroundFolding, roundOf: Map<String, String>,
-            rounds: Map<String, Pair<MessageSource, List<Item>>>, liveRound: String?,
+            rounds: Map<String, Pair<MessageSource, List<Item>>>, answeredAbsorbedRounds: Set<String>, liveRound: String?,
             activities: MutableMap<String, SupervisionActivity>?,
         ): List<ChatLine> {
             val workRound = mutableMapOf<String, String>()
@@ -169,18 +241,109 @@ data class AssistantConversation(
             val owners = lines.map(::of)
             val results = items.filter { it.kind == "tool_result" && it.toolUseId != null }.associateBy { it.toolUseId!! }
             val out = ArrayList<ChatLine>(lines.size)
+
+            /** One foldable run ready to be emitted or coalesced into a unified group. */
+            class FoldedBlock(
+                val member: UnifiedFoldMember,
+                val lineId: String,
+                val round: BackgroundRound?,
+                val members: List<ChatLine>,
+                val open: Boolean,
+            )
+
+            fun emitRoundBlock(block: FoldedBlock) {
+                val round = block.round ?: return
+                out += ChatLine.Extra(block.lineId, round)
+                if (block.open) out += block.members
+                else out += block.members.filterIsInstance<ChatLine.Collaboration>()
+            }
+
+            var groupBuffer = ArrayList<FoldedBlock>()
+            fun flushGroup() {
+                if (groupBuffer.isEmpty()) return
+                val blocks = groupBuffer
+                groupBuffer = ArrayList()
+                if (!folding.unified) {
+                    blocks.forEach { emitRoundBlock(it) }
+                    return
+                }
+                val members = blocks.map { it.member }
+                if (members.size == 1) {
+                    val only = blocks.single()
+                    when (val member = members.single()) {
+                        is UnifiedFoldMember.Round -> emitRoundBlock(only)
+                        is UnifiedFoldMember.ServerFold -> out += ChatLine.Extra(member.id, member)
+                    }
+                    return
+                }
+                val group = coalesceUnifiedGroups(members, folding.open, folding.reveal).single()
+                out += ChatLine.Extra(group.id, group)
+                if (group.open) {
+                    // Timeline expansion: each member keeps its own header and per-round disclosure.
+                    blocks.forEach { b ->
+                        when (val member = b.member) {
+                            is UnifiedFoldMember.Round -> emitRoundBlock(b)
+                            is UnifiedFoldMember.ServerFold -> out += ChatLine.Extra(member.id, member)
+                        }
+                    }
+                } else {
+                    // Keep the rare role-activity collaboration rows visible under the summary.
+                    blocks.forEach { b -> out += b.members.filterIsInstance<ChatLine.Collaboration>() }
+                }
+            }
+
+            /**
+             * A server `scope="background"` placeholder arrives as a `fold` step inside a Work line. Only a line that
+             * consists solely of such placeholders is absorbed into the unified run; mixed work lines keep their normal
+             * fold rendering so no tool step is lost.
+             */
+            fun serverBackgroundBlocks(line: ChatLine.Work): List<FoldedBlock>? {
+                if (!folding.unified) return null
+                val folded = line.steps.mapNotNull { step ->
+                    (step as? persona.core.domain.lines.WorkItem.Folded)?.item?.item?.takeIf {
+                        it.kind == "fold" && it.fold?.scope == "background"
+                    }
+                }
+                if (folded.isEmpty() || folded.size != line.steps.size) return null
+                return folded.map { foldItem ->
+                    val fold = foldItem.fold!!
+                    val member = UnifiedFoldMember.ServerFold(
+                        foldItem = foldItem,
+                        category = serverFoldCounts(fold).firstOrNull()?.kind ?: BackgroundFoldCategories.NOTICE,
+                        rounds = serverFoldRounds(fold),
+                        categories = serverFoldCounts(fold),
+                    )
+                    FoldedBlock(member = member, lineId = foldItem.id, round = null, members = emptyList(), open = false)
+                }
+            }
+
             var i = 0
             while (i < lines.size) {
                 val id = owners[i]
-                if (id == null) { out += lines[i]; i++; continue }
+                if (id == null) {
+                    val serverBlocks = (lines[i] as? ChatLine.Work)?.let(::serverBackgroundBlocks)
+                    if (serverBlocks != null) {
+                        // Absorb the placeholder(s) into the current unified run; a later real line flushes it.
+                        groupBuffer += serverBlocks
+                        i++; continue
+                    }
+                    flushGroup()
+                    out += lines[i]; i++; continue
+                }
                 // Up to the round's last line, so a round is one fold whatever is drawn between its parts.
                 val end = owners.lastIndexOf(id)
                 val members = lines.subList(i, end + 1)
                 i = end + 1
                 val live = members.any { (it is ChatLine.Work && it.live) || (it is ChatLine.Collaboration && it.live) }
                 val (source, ordered) = rounds.getValue(id)
+                val isReview = source.kind == InternalCardReview.KIND
                 // Card reviews always fold. Owner-visible replies and requests keep their regular chat rows.
-                val promoted = source.kind != InternalCardReview.KIND && supervisionVisible(ordered, results, live)
+                val legacyPromoted = !isReview && supervisionVisible(ordered, results, live)
+                val category = if (folding.unified) {
+                    unifiedRoundCategory(ordered, results, source, folding.active, folding.leaderFocused)
+                } else null
+                val promoted = !isReview && (id in answeredAbsorbedRounds ||
+                    if (folding.unified) category == null else legacyPromoted)
                 val lineId = BackgroundFolding.lineId(id)
                 val disclosureId = if (promoted) id else lineId
                 val open = disclosureId in folding.open || ordered.any { it.id == folding.reveal }
@@ -198,13 +361,27 @@ data class AssistantConversation(
                     activities[id] = activity
                     if (!promoted) activities[lineId] = activity
                 }
-                if (promoted) { out += members; continue }
+                if (promoted) {
+                    flushGroup()
+                    out += members; continue
+                }
                 val record = members.filterNot { it is ChatLine.Collaboration }
                 val summary = if (live) null else backgroundSummary(ordered, results, source)
-                out += ChatLine.Extra(lineId, BackgroundRound(lineId, source, live, open, record, summary))
-                if (open) out += members
-                else out += members.filterIsInstance<ChatLine.Collaboration>()
+                val round = BackgroundRound(lineId, source, live, open, record, summary)
+                val resolvedCategory = category ?: BackgroundFoldCategories.NOTICE
+                groupBuffer += FoldedBlock(
+                    member = UnifiedFoldMember.Round(
+                        round = round,
+                        category = resolvedCategory,
+                        settledApproval = resolvedCategory == BackgroundFoldCategories.SETTLED_APPROVAL,
+                    ),
+                    lineId = lineId,
+                    round = round,
+                    members = members,
+                    open = open,
+                )
             }
+            flushGroup()
             return out
         }
     }

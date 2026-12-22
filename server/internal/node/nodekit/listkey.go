@@ -75,11 +75,11 @@ func ListKeyWithCompleteness(list []proto.Session, size int, incomplete bool) st
 			w.b.WriteString("lineage:")
 			w.quote(h.AskingParentSessionID, '/')
 			w.int(unixOf(&h.StartedAt), '/')
-			if h.RuntimeFollowup {
-				w.b.WriteString("followup|")
-			}
-			if h.ScheduledRun {
-				w.b.WriteString("scheduled|")
+			// Keep the existing key for ordinary rows and encode each runtime hint independently.
+			if h.RuntimeFollowup || h.RuntimeDispatch || h.ScheduledRun {
+				w.str(strconv.FormatBool(h.RuntimeFollowup), '/')
+				w.str(strconv.FormatBool(h.RuntimeDispatch), '/')
+				w.str(strconv.FormatBool(h.ScheduledRun), '/')
 			}
 			w.str(strconv.FormatBool(h.AgentIntroduced), '\n')
 		}
@@ -391,6 +391,17 @@ func writeContextBreakdownKey(w *keyWriter, bd *proto.ContextBreakdown) {
 		} else {
 			w.int(int64(*p), '/')
 		}
+	}
+	for _, server := range bd.MCPServers {
+		w.quote(server.Name, '/')
+		w.int(int64(server.EagerTools), '/')
+		w.int(int64(server.LazyTools), '/')
+		w.int(int64(server.EstimatedTokens), '/')
+		w.str(strconv.FormatBool(server.ConfiguredOnly), '/')
+	}
+	for _, source := range bd.RuleSources {
+		w.quote(source.Label, '/')
+		w.int(int64(source.EstimatedTokens), '/')
 	}
 	w.b.WriteByte('\n')
 }

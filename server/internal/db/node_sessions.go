@@ -66,6 +66,7 @@ type NodeSession struct {
 	LaunchTranscript     string          `json:"launch_transcript,omitempty"`
 	StopCause            proto.StopCause `json:"stop_cause,omitempty"`
 	StopCauseAt          int64           `json:"stop_cause_at,omitempty"`
+	ReclaimedHerdr       bool            `json:"reclaimed_herdr,omitempty"`
 	RanAt                int64           `json:"ran_at,omitempty"` // the node's last sighting of it running (node interrupted.go)
 	Tasks                []string        `json:"tasks,omitempty"`  // an assistant conversation's running background tasks
 	// The permission mode / effort on an assistant conversation (node/modes.go); kept with the model.
@@ -77,6 +78,7 @@ type NodeSession struct {
 	// Requested initial Codex App settings still awaiting desktop readback before first-message delivery.
 	DesktopPendingModel  string `json:"desktop_pending_model,omitempty"`
 	DesktopPendingEffort string `json:"desktop_pending_effort,omitempty"`
+	DesktopSeedRetry     *bool  `json:"desktop_seed_retry,omitempty"`
 	// Opaque node-owned process observation, not a preference for later starts.
 	UltracodeProcess json.RawMessage `json:"ultracode_process,omitempty"`
 	// Guest and GuestKind: a guest conversation's tools and kind (node/assistant_guest.go), kept with the model: every
@@ -152,6 +154,8 @@ type NodeSession struct {
 	CompactInstructions string `json:"compact_instructions,omitempty"`
 	RecoveryPending     string `json:"recovery_pending,omitempty"`
 	RecoveryHookPending bool   `json:"recovery_hook_pending,omitempty"`
+	// ContentTaint records active external content taint provenance persisted across state.put / state.load.
+	ContentTaint *proto.ContentTaint `json:"content_taint,omitzero"`
 }
 
 // startedAtUnknown is the effective unknown-start projection for a state, including the private override set by
@@ -202,7 +206,7 @@ const putNodeSessionSQL = `WITH saved AS (
 			|| jsonb_build_object('recovery_pending', $59::text, 'recovery_hook_pending', $60::boolean,
 				'segment_retired', $61::boolean) || jsonb_build_object('side_of', $62::text, 'side_promoted', $63::boolean, 'mcp_policy', $64::jsonb,
 				'compact_profile', $65::text, 'compact_instructions', $66::text, 'discussion_ledger', NULLIF($67::text, ''),
-				'discussion_revision', $68::bigint) || jsonb_build_object('pending_model', $69::jsonb), now() FROM saved
+				'discussion_revision', $68::bigint) || jsonb_build_object('pending_model', $69::jsonb, 'desktop_seed_retry', $70::boolean, 'content_taint', $71::jsonb, 'reclaimed_herdr', $72::boolean), now() FROM saved
 		ON CONFLICT (key) DO UPDATE SET value = (CASE
 			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
 				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
@@ -321,6 +325,13 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 			return err
 		}
 	}
+	var contentTaint json.RawMessage
+	if s.ContentTaint.Active() {
+		contentTaint, err = json.Marshal(s.ContentTaint.Clone())
+		if err != nil {
+			return err
+		}
+	}
 	_, err = d.pool.Exec(ctx, putNodeSessionSQL,
 		machine, id, s.Pane, s.Launcher, s.Cwd, startedAt, tasks, s.Model, s.ModelFingerprint, s.ModelEffort, s.AppMode, s.AppEffort,
 		s.UltracodeProcess, unknownStart, s.CreationID, s.Incarnation, guest, s.GuestKind, s.ConfigDir, pendingSwitch, engineHistory, pendingHandoff,
@@ -329,7 +340,7 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 		jsonOrNil(segmentInputs), jsonOrNil(s.OrcaTerminal), s.RuntimeAssistant, jsonOrNil(s.AgyIdleUncompactable), s.ExternalResume, s.LaunchTranscript, s.AppModeAt,
 		jsonOrNil(s.AgyIdleCompacted), s.IsSubagent, s.ParentSessionID, s.ParentMachineID, s.SubagentOrigin, s.GuestRoomID, s.SegmentOperation, s.AutomaticCompacts,
 		s.FreshFork, s.InheritedTitle, s.TodoCreationID, s.RevokedGuestRoomID, jsonOrNil(s.CodexGoalPause), s.RecoveryPending,
-		s.RecoveryHookPending, s.SegmentRetired, s.SideOf, s.SidePromoted, jsonOrNil(s.MCPPolicy), s.CompactProfile, s.CompactInstructions, s.DiscussionLedger, discussionRevision(s.DiscussionLedger), jsonOrNil(s.PendingModel))
+		s.RecoveryHookPending, s.SegmentRetired, s.SideOf, s.SidePromoted, jsonOrNil(s.MCPPolicy), s.CompactProfile, s.CompactInstructions, s.DiscussionLedger, discussionRevision(s.DiscussionLedger), jsonOrNil(s.PendingModel), s.DesktopSeedRetry, jsonOrNil(contentTaint), s.ReclaimedHerdr && s.Pane == "")
 	return err
 }
 
@@ -378,6 +389,7 @@ type nodeModel struct {
 	AppEffort            string          `json:"app_effort"`
 	DesktopPendingModel  string          `json:"desktop_pending_model"`
 	DesktopPendingEffort string          `json:"desktop_pending_effort"`
+	DesktopSeedRetry     *bool           `json:"desktop_seed_retry"`
 	ConfigDir            string          `json:"config_dir"`
 	ModelSource          json.RawMessage `json:"model_source"`
 	// UltracodeProcess and StartedAtUnknown: the ultracode observation of the session's process, and a row stored
@@ -407,6 +419,7 @@ type nodeModel struct {
 	FollowsSetting       bool            `json:"follows_setting"`
 	StopCause            proto.StopCause `json:"stop_cause"`
 	StopCauseAt          int64           `json:"stop_cause_at"`
+	ReclaimedHerdr       bool            `json:"reclaimed_herdr"`
 	RanAt                int64           `json:"ran_at"`
 
 	// Kept until the node confirms its first actual message was delivered.
@@ -423,11 +436,12 @@ type nodeModel struct {
 	SegmentRetired   bool            `json:"segment_retired"`
 	OrcaTerminal     json.RawMessage `json:"orca_terminal"`
 	// The pending compaction checkpoint; a row written before it was kept has none (#24652).
-	DiscussionLedger    string `json:"discussion_ledger"`
-	CompactProfile      string `json:"compact_profile"`
-	CompactInstructions string `json:"compact_instructions"`
-	RecoveryPending     string `json:"recovery_pending"`
-	RecoveryHookPending bool   `json:"recovery_hook_pending"`
+	DiscussionLedger    string              `json:"discussion_ledger"`
+	CompactProfile      string              `json:"compact_profile"`
+	CompactInstructions string              `json:"compact_instructions"`
+	RecoveryPending     string              `json:"recovery_pending"`
+	RecoveryHookPending bool                `json:"recovery_hook_pending"`
+	ContentTaint        *proto.ContentTaint `json:"content_taint"`
 }
 
 // jsonOrNil is raw, or nil when it holds nothing (empty, or a JSON null).
@@ -459,6 +473,7 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.AppModeExplicit = m.AppModeExplicit
 		s.AppModeAt = m.AppModeAt
 		s.DesktopPendingModel, s.DesktopPendingEffort = m.DesktopPendingModel, m.DesktopPendingEffort
+		s.DesktopSeedRetry = m.DesktopSeedRetry
 		s.Origin = m.Origin
 		s.OriginKnown = m.OriginKnown
 		s.SideOf, s.SidePromoted = m.SideOf, m.SidePromoted
@@ -495,8 +510,10 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.CompactProfile, s.CompactInstructions = m.CompactProfile, m.CompactInstructions
 		s.DiscussionLedger = m.DiscussionLedger
 		s.RecoveryPending, s.RecoveryHookPending = m.RecoveryPending, m.RecoveryHookPending
+		s.ContentTaint = m.ContentTaint.Clone()
 		s.StopCause, s.StopCauseAt = m.StopCause, m.StopCauseAt
 		s.RanAt = m.RanAt
+		s.ReclaimedHerdr = m.ReclaimedHerdr && s.Pane == ""
 		if m.StartedAtUnknown {
 			s.StartedAt = time.Time{}
 		}
@@ -529,4 +546,67 @@ func (d *DB) OlderPersonaStarts(ctx context.Context, machine string) ([]string, 
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// personaStartedSessionRows joins launch aliases only after selecting bounded session candidates.
+const personaStartedSessionRows = `SELECT n.machine_id, origin.id, n.started_at,
+			COALESCE((model.value->>'started_at_unknown') = 'true', false)
+		FROM candidates n
+		LEFT JOIN settings model ON model.key = 'node_model.' || n.machine_id || '.' || n.session_id
+		CROSS JOIN LATERAL (VALUES (n.session_id), (model.value->>'launch_transcript')) origin(id)
+		WHERE (model.value->>'external_resume') IS DISTINCT FROM 'true'
+		AND (n.launcher <> '' OR n.cwd <> '' OR (model.value->>'started_at_unknown') IS DISTINCT FROM 'true')
+		AND origin.id <> ''`
+
+const personaStartedSessionsRecentSQL = `WITH candidates AS MATERIALIZED (
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND started_at >= $3
+		UNION
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND updated_at >= $3
+		UNION
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1) AND session_id = ANY($2)
+	) ` + personaStartedSessionRows
+
+const personaStartedSessionsAllSQL = `WITH candidates AS MATERIALIZED (
+		SELECT machine_id, session_id, started_at, launcher, cwd FROM node_sessions
+		WHERE machine_id = ANY($1)
+	) ` + personaStartedSessionRows
+
+// PersonaStartedSessions returns Persona-started sessions and launch aliases on the batch's machines.
+// Recent starts and updates use machine-leading indexes; older rows are read only for session IDs in the batch.
+// A zero cutoff deliberately reads all sessions on those machines. An empty machine scope reads nothing.
+func (d *DB) PersonaStartedSessions(ctx context.Context, since time.Time, machines, sessions []string) (map[[2]string]time.Time, error) {
+	ctx = Background(ctx)
+	if len(machines) == 0 {
+		return map[[2]string]time.Time{}, nil
+	}
+	query, args := personaStartedSessionsRecentSQL, []any{machines, sessions, since}
+	if since.IsZero() {
+		query, args = personaStartedSessionsAllSQL, []any{machines}
+	}
+	rows, err := d.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[[2]string]time.Time{}
+	for rows.Next() {
+		var key [2]string
+		var startedAt time.Time
+		var unknown bool
+		if err := rows.Scan(&key[0], &key[1], &startedAt, &unknown); err != nil {
+			return nil, err
+		}
+		if unknown {
+			startedAt = time.Time{}
+		} else {
+			startedAt = startedAt.UTC()
+		}
+		if prev, ok := out[key]; !ok || (!startedAt.IsZero() && (prev.IsZero() || startedAt.Before(prev))) {
+			out[key] = startedAt
+		}
+	}
+	return out, rows.Err()
 }

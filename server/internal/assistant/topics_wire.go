@@ -4,8 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
-	"net/http"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -13,9 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/topics"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The conversation topics component's side of the root package (internal/assistant/topics): the component on first
@@ -53,10 +49,6 @@ func (h topicsHost) HistoryEligible(ctx context.Context, machine string, sid str
 	return h.s.historyEligible(ctx, machine, sid)
 }
 
-func (h topicsHost) HistoryNotReady(ctx context.Context, err error) bool {
-	return isConversationTopicHistoryNotReady(ctx, err)
-}
-
 func (h topicsHost) HistorySession(ctx context.Context, machine string, sid string) (proto.Session, bool) {
 	return h.s.historySession(ctx, machine, sid)
 }
@@ -71,10 +63,10 @@ func (h topicsHost) IsGuest(ctx context.Context, machine string, session string)
 
 func (h topicsHost) KnowledgeModel() topics.JSONModel { return h.s.models().PurposeModel("kb") }
 
-func (h topicsHost) LogicalChanged() { h.s.logicalChanged() }
+func (h topicsHost) LogicalChanged() { h.s.logicalHistory().LogicalChanged() }
 
 func (h topicsHost) LogicalConversationSpace(ctx context.Context, c *db.LogicalConversation) (string, bool) {
-	return h.s.logicalConversationSpace(ctx, c)
+	return h.s.logicalHistory().LogicalConversationSpace(ctx, c)
 }
 
 func (h topicsHost) LogicalFullItem(ctx context.Context, c *db.LogicalConversation, method string, p historyParams) (json.RawMessage, error) {
@@ -157,41 +149,3 @@ func (s *Service) conversationTopicNoteSpace(ctx context.Context, machine, id st
 	}
 	return false
 }
-
-func isConversationTopicHistoryNotReady(ctx context.Context, err error) bool {
-	if err == nil {
-		return false
-	}
-	if isLogicalRefusal(err, "missing_generation") ||
-		errors.Is(err, errHistoryGenerationUnavailable) ||
-		errors.Is(err, db.ErrConversationHistoryChanged) ||
-		errors.Is(err, db.ErrConversationSwitchBusy) {
-		return true
-	}
-	var callErr *rpc.Error
-	if errors.As(err, &callErr) {
-		if callErr.Code == "missing_generation" {
-			return true
-		}
-		if callErr.Message == i18n.T(i18n.From(ctx), "assistant-conversation_segments.missing_generation") {
-			return true
-		}
-	}
-	return false
-}
-
-// The names profile.go (Settings v2) uses, kept until it can name the component.
-
-func (s *Service) attachConversationTopicSummaries(ctx context.Context, defaultMachine, space string, convs []proto.Session) (bool, error) {
-	return s.topics().AttachSummaries(ctx, defaultMachine, space, convs)
-}
-
-const conversationTopicsFilterNeedsAction = topics.FilterNeedsAction
-
-var errConversationTopicsUnavailable = topics.ErrUnavailable
-
-func filterConversationsByTopics(convs []proto.Session, filter string) []proto.Session {
-	return topics.FilterConversations(convs, filter)
-}
-
-func writeConversationTopicError(w http.ResponseWriter, err error) { topics.WriteError(w, err) }

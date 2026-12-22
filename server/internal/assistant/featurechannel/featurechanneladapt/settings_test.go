@@ -33,7 +33,7 @@ func settingsWith(t *testing.T, name, choice string) (assistantwire.UILabs, Reco
 // manager read these settings before featurechannel: no choice and off are off. A feature that needs a module is off
 // while the manager says it runs none.
 func TestOnTheStableChannelAChoiceIsWhatTheSettingSays(t *testing.T) {
-	needsModule := map[string]bool{"health_main_chat": true}
+	needsModule := map[string]bool{"health_main_chat": true, "health_strength_atlas": true}
 	for _, field := range managerFields() {
 		for _, tc := range []struct {
 			choice string
@@ -66,5 +66,29 @@ func TestTheChannelDecidesWhatTheOwnerDidNotChoose(t *testing.T) {
 	}
 	if !beta.On(featurechannel.FeatureVerifyDrawer()) {
 		t.Error("a beta feature nobody chose is off on the beta channel")
+	}
+}
+
+// The retired hide_leader_view_bar and todo_detail_layout Labs keys still decode from old stored
+// profiles and old clients may send them, but they no longer back a feature: every historical value is
+// ignored without tripping the settings/spec drift defect, and the listed feature set is unchanged
+// (#35466, #36568).
+func TestRetiredLabsChoiceIsToleratedAndIgnored(t *testing.T) {
+	wantCount := len(managerFields()) + len(deviceFeatures())
+	for _, name := range []string{"hide_leader_view_bar", "todo_detail_layout"} {
+		for _, choice := range []string{"null", "false", "true"} {
+			labs, _ := settingsWith(t, name, choice)
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("%s=%s raised %v", name, choice, r)
+					}
+				}()
+				view := Channels(labs, Record{FeatureChannel: "stable"}, true)
+				if got := len(view.Features); got != wantCount {
+					t.Fatalf("%s=%s listed %d features, want %d", name, choice, got, wantCount)
+				}
+			}()
+		}
 	}
 }

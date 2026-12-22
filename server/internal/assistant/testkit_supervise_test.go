@@ -461,7 +461,7 @@ func waitReportQueue(t *testing.T, s *Service) {
 		defer s.reports.sending.Unlock()
 		s.reports.mu.Lock()
 		defer s.reports.mu.Unlock()
-		return s.reports.timer == nil && len(s.reports.pending) == 0
+		return !s.reports.timer.Armed() && len(s.reports.pending) == 0
 	})
 }
 
@@ -1201,13 +1201,7 @@ func failedStartReviewService(t *testing.T, withStore bool) (*Service, *fakeHub,
 	s.reports.mu.Lock()
 	s.reports.delay = time.Hour
 	s.reports.mu.Unlock()
-	t.Cleanup(func() {
-		s.reports.mu.Lock()
-		defer s.reports.mu.Unlock()
-		if s.reports.timer != nil {
-			s.reports.timer.Stop()
-		}
-	})
+	t.Cleanup(func() { s.reports.timer.Cancel() })
 	return s, f, st
 }
 
@@ -2061,7 +2055,6 @@ func heldSuperviseTimings() superviseTimings {
 func superviseTimed(t testing.TB, s *Service, times superviseTimings) {
 	t.Helper()
 	s.superviseTimes = times
-	trackTestTimers(t, s)
 	t.Cleanup(s.stopSuperviseTimers)
 }
 
@@ -2444,4 +2437,19 @@ func requireSupervisionOK(t testing.TB, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// keptVisible: a silent supervision_finish on a promoted turn got the visible downgraded no-op (#35468), never a silent receipt.
+func keptVisible(raw string, err error) bool {
+	return err == nil && strings.Contains(raw, `"downgraded":true`) && strings.Contains(raw, `"visibility":"user"`) && !strings.Contains(raw, `"visibility":"silent"`)
+}
+
+func installStaleTestTodo(s *Service, task Todo) {
+	s.todos.mu.Lock()
+	defer s.todos.mu.Unlock()
+	if s.todos.todos == nil {
+		s.todos.todos = map[string]*Todo{}
+	}
+	s.todos.todos[task.ID] = &task
+	s.todos.loaded = true
 }

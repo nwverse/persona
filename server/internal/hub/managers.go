@@ -135,6 +135,9 @@ type managerInfo struct {
 	TasksSummaryV2 bool `json:"tasks_summary_v2,omitempty"`
 	// TasksRoundsV1: this manager serves GET /api/v1/tasks/{id}/rounds (assistantwire.CapabilityTaskRounds).
 	TasksRoundsV1 bool `json:"tasks_rounds_v1,omitempty"`
+	// TasksWriteAckV2: this manager's TaskWritten receipt carries the v2 scalars due_at/priority/project/cancelled_at
+	// (assistantwire.CapabilityTaskWriteAckV2), so a mixed-version fleet can be negotiated per manager (#34745, W2-S2).
+	TasksWriteAckV2 bool `json:"tasks_write_ack_v2,omitempty"`
 	// ExtensionInfoAccessScoped signals support for per-Assistant extension trust on the live connection.
 	ExtensionInfoAccessScoped bool `json:"extension_info_access_scoped,omitempty"`
 	// ModuleFeatures lists the connected assistant's "modules" marker and active "module.<id>" flags.
@@ -226,6 +229,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.TasksSearchV1 = p.offersTaskSearch()
 			m.TasksSummaryV2 = p.offersTaskSummaryV2()
 			m.TasksRoundsV1 = p.offersTaskRounds()
+			m.TasksWriteAckV2 = p.offersTaskWriteAckV2()
 			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
 			m.AssistantNewSegment = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantNewSegment)
 			m.AssistantSegments = slices.Contains(p.Capabilities, assistantwire.CapabilityAssistantSegments)
@@ -563,6 +567,9 @@ func (h *Hub) refusePlaintext(w http.ResponseWriter, r *http.Request, code strin
 // not answering counts nothing (as on the bus: an outage must not lock an address out), and is logged at most once
 // a minute.
 func (h *Hub) voidPlaintextCode(ctx context.Context, key, code string) {
+	if h.drQuarantined() {
+		return
+	}
 	s := h.managerStore()
 	if s == nil || code == "" {
 		return
@@ -1004,7 +1011,11 @@ func (h *Hub) managerJoinRoutes(mux *http.ServeMux) {
 			return
 		}
 		// Trading a code issues a bus token in the hub's database, before the
-		// code is spent: refused while a snapshot pauses writes.
+		// code is spent: refused while in DR quarantine safe mode or paused for a snapshot.
+		if h.drQuarantined() {
+			writeErrCode(w, http.StatusServiceUnavailable, h.admin.dr.ErrorCode(), errors.New("hub is in disaster-recovery quarantine safe mode"))
+			return
+		}
 		if !h.quiesce.begin() {
 			writeErr(w, http.StatusServiceUnavailable, i18n.Err("hub-selfupdate.err_quiesced"))
 			return
@@ -1043,6 +1054,13 @@ func (h *Hub) managerJoinRoutes(mux *http.ServeMux) {
 			writeErr(w, http.StatusServiceUnavailable, errJoinUnavailable)
 			return
 		}
-		writeJSON(w, map[string]any{"id": id, "name": name, "token": tok, "hub_id": h.hubID()})
+		reply := map[string]any{"id": id, "name": name, "token": tok, "hub_id": h.hubID()}
+		if _, fp, fpNext := h.tlsPins(); fp != "" {
+			reply["fp"] = fp
+			if fpNext != "" {
+				reply["fp_next"] = fpNext
+			}
+		}
+		writeJSON(w, reply)
 	})
 }

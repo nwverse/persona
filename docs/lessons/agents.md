@@ -1,5 +1,27 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Check a returned Claude prompt under the send's input lock (#38633)
+
+Escape before the first text or tool call can return the prompt to the terminal, even after thinking.
+An idle host reading can arrive before the turn starts. A bounded background check can also miss every
+attempt while a send owns the input lock. Recheck on the send path using that lock directly. The background
+checker uses a nonblocking acquisition and cannot acquire it again on behalf of the send.
+
+A withdrawal in history can outlive its turn or pane. Revalidate the latest prompt and visible draft after
+publishing the verdict. Test a space-only edit, a new sibling with the same words, and the original sender
+deliberately sending the same words again. A paste may already have been replaced before the first read.
+Its label and line count cannot authorize clearing. A queue receipt needs a new enqueue for this input.
+Only count replies on the visible turn. A late reply on an abandoned branch can still update retry metadata.
+
+## An Antigravity input box can follow an eligibility refusal (#36447)
+
+Check a fresh terminal start separately from a working ACP session. A resident terminal server has its own
+environment. The companion can discover a system proxy even when the shell has none. Apply a system default only
+to the plain command in its private start file and respect explicit choices, including an empty proxy variable.
+The CLI can still refuse access and paint its usual footer. Look for the current warning before typing and while
+confirming an unacknowledged submission. A refused start and an uncertain paste need different recovery text.
+Never include the account diagnostic in that text.
+
 ## Run companion fixtures with and without the runtime package (#34520)
 
 An empty package hash can pass in a source checkout and fail during the handshake after packaging.
@@ -310,6 +332,11 @@ Keep routing and `interaction_answer` admission aligned: a zero-push test alone 
 Exercise the actual answer, its assistant attribution, origin reload and expiry, with the interactive side chat as a
 negative control. Bypass still permits a conservative command gate to ask about an unresolved executable expansion;
 that card's recipient is a separate decision from whether the shell command was classified.
+A route can name a reviewer for a source the Agent list never shows (a desktop runtime's headless child agent):
+admission that resolves the source through `findAgent` then strands the card. Answer it from the card, and keep the
+private, unattended and hidden-folder refusals on the lookup. Resolve only the caller's machine by name; the card's
+machine id is an id, and an old one can be another computer's name. Treat a conversation the manager started
+(`startedAssistantOn`) as an assistant conversation before any list shows it: its folder and the card's may say nothing.
 
 For native Codex children, test the reply at the app-server boundary too (#26078). Approval can arrive before the
 first inventory update. The same-home parent can identify the dispatch, while the original child and card occurrence
@@ -422,7 +449,7 @@ the new snapshot decides whether the record still belongs to the pane's Agent.
 
 - Codex 0.169 and later take `/model <model> --reasoning=<level>` for this session only. `/model <model>` alone does not keep the effort: Codex
   puts the new model on that model's default level. To keep the user's effort, type it with the model when the new model takes it
-  (`setCodexTerminalSettings` in `server/internal/node/codex_terminal_modes.go`).
+  (`setCodexTerminalSettings` in `server/internal/node/codex_terminal_modes_shim.go`).
 - Confirm the change from the rollout, not the screen: Codex writes `thread_settings_applied` with the thread's `model` and `reasoning_effort` as
   soon as it applies them, between turns and mid-turn. The screen's `Model changed to …` line can scroll away or be a line from earlier; read the
   screen only for Codex's refusal, and only lines that are new since the typing (a repeated refusal is printed again below the first).
@@ -789,6 +816,11 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   in-person decision (P0). A blocked status that asks nothing must therefore be recognized and get no card. Claude Code's usage-limit wait
   (`Usage limit reached · … Continuing automatically at <time>` / `Continuing shortly`, below the input box) rang phones at every
   5-hour reset until `screen.LimitAutoContinue` recognized it (#29724).
+- A Codex terminal can be waiting for input before its app-server has a turn (#36594). A history scan gap can
+  hide that terminal. Ending its card also closes the channel message and releases the notification guard, so
+  recreating the same dialog with a new creation time rings again. Keep the occurrence through short gaps.
+  Handing a card back sends no keys and cannot confirm an interrupt. Set the startup update override only for
+  explicit remote terminals because a config flag on plain local Codex changes shared daemon selection.
 - A Codex thread can have a live pane and an app-server write lease (#21618). After checking the lease epoch, send
   terminal keys and close to the session's verified pane. If a screen answer returns `codex_read_only`, record the
   failed delivery and suppress the same dialog as a hand-back to the computer.
@@ -1108,9 +1140,13 @@ Measured with `claude plugin … --json` in throwaway `CLAUDE_CONFIG_DIR`s while
   `claude plugin list --json` plus `claude plugin marketplace list --json` showing that plugin on at the bundled
   version from the node's own folder, whose files are compared with the bundle. The screen is read again right before
   the key goes, so a dialog that changed in between is not answered.
-- The free-text field trap: the question picker's parser reads the choice above "Chat about this" as
-  AskUserQuestion's free-text field with typed text in it (`screen.typedOption`), so "Turn it on" arrives as
-  `Kind: type_something, Text: "Turn it on"` rather than as its label. Matching on the label alone never fired.
+- The free-text field trap: the question picker's parser used to read the choice above "Chat about this" as
+  AskUserQuestion's free-text field with typed text in it by its place alone, so "Turn it on" arrived as
+  `Kind: type_something, Text: "Turn it on"` and the card offered it as a row to type into (#38023). Claude Code asks
+  its own questions with the same picker and no field, so `screen.freeText` now takes that place for the field only
+  when it is labelled "Type something" or the dialog shows it has one (check boxes, the tab bar, the "ctrl+g to edit
+  in Vim" hint). Not captured yet: a one-question, single-choice field with typed text and the cursor elsewhere. If
+  Claude Code shows no hint there, that text reads as a choice, since nothing else on the screen tells it from one.
 
 ## A plugin update reaches only sessions that start again; the inbox can lose a message silently (2026-11-22)
 
@@ -1760,7 +1796,9 @@ Closing is not durable merely because the card vanished: persist the interaction
     `settled` + `not_running`, or `turn_over_background` when background work still runs (#10828). Working, blocked and
     unknown states still take Esc; idle/done must also have a transcript with no open turn, so a stale host status cannot
     swallow a real Stop. The same guard covers host agents discovered during route refresh and outside tmux Claudes, and
-    `agent_interrupt` re-reads session status after phone confirmation.
+    `agent_interrupt` re-reads session status after phone confirmation. A caller that counts every error as a failed stop
+    misreads `turn_over_background`, which is an outcome: custody release reports the turn as over, and the node recovery
+    sweep's freeze leaves that Agent at work instead of reporting it as unresumable to the supervisor (#35533).
   - Not guarded: the `/effort` picker (`node/modes.go`) sends `esc` when it could not recognize the picker within its own
     timeout (`_ = n.sendKeys(ctx, pane, "esc")` before returning "没打开思考强度的选择器…"), right after `/effort` was typed
     and submitted. On a version without `/effort` the box is idle at that moment — exactly the case above. It also sends
@@ -2104,6 +2142,13 @@ recorded turn when the catalog still advertises it. Use the configured default w
 Retry persisting the accepted model after the turn because the native brain directory can appear after `session/new`.
 Leave history reads passive and announce a model only after ACP accepts it.
 
+`settings.json` can keep a label from before the catalog renamed the model (`Gemini 4 Neon (XHigh)` for
+`Gemini Neon (XHigh)`). agy still resolves it, but ACP `session/set_model` accepts only IDs (#35881). Map an exact ID or
+name, else the one catalog ID the label's words spell (`gemini-4-neon-xhigh`). Send only an ID the catalog lists, refreshing
+a cold catalog first, whatever the value looks like, and derive effort siblings and rollbacks only from an ID ACP accepted:
+with no unique match, keep ACP's model and warn. An ordinary discovery failure keeps its retry backoff; a sign-in failure
+or timeout is probed again on the next request and lifts once the sign-in changes.
+
 ## A long-running agy acp keeps the account it saw (#10368)
 
 `agy acp` kept the model list it read when the plan lapsed after the user renewed and signed in again: `session/set_model`
@@ -2118,8 +2163,14 @@ Signals that only cover a sign-out or a missing model miss the common case (#178
 account because the first one ran out of quota, discovery never fails, and every turn fails with `RESOURCE_EXHAUSTED`.
 A caller that retries every few minutes keeps the stale process from ever idling out. On macOS the sign-in lives in the
 login keychain, so a check on `antigravity-oauth-token` never fires there. Stamp where the CLI keeps its sign-in by
-metadata only (file stat, keychain item dates), compare it per process, treat quota and sign-in errors as a reason to
-replace, rate-limit that, and remember that terminal `agy` sessions on the old account write it back too.
+metadata only (file stat, keychain item dates) and compare it per process. Rate-limit replacement on a sign-in
+failure and remember that terminal `agy` sessions on the old account write it back too.
+
+Quota alone can leave perfectly good credentials in the worker (#19409). Recycling it on every quota error
+disrupts other conversations and spends the same exhausted account again. Pause automatic compaction across
+the affected launcher's conversations. A concurrency limit still lets a long queue run back to back, so reserve
+one recovery probe before starting it and pace the backlog only after its final success. Keep that decision
+outside the session record, which can change or disappear during the pause.
 
 ## Saving to the keyring deletes agy's token file (#19904)
 
@@ -2929,7 +2980,7 @@ Once every conversation ran in a runner, the node's test fixtures had to change 
 ## Cursor CLI panes: hooks, approvals and what herdr sees
 
 Checked against cursor-agent 2026.12.04 and herdr 0.9.5 while linking Persona's Cursor panes to their conversations
-(`server/internal/agentexec/cursor/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
+(`server/internal/node/agentexec/cursor/cursor_pane.go`, `cursorask.go`, `cursorhooks.go`).
 
 - **A `beforeShellExecution` hook that answers `allow` does not skip Cursor's own allowlist.** Only `skipApproval`
   skips it; `allow` just adds no requirement, `ask` forces the box and `deny` refuses. A hook can be the only gate only
@@ -3013,3 +3064,12 @@ published idle row. Include that change in the session list key even when no rec
   footer changes between versions (2.1.325: `←/→ to adjust · Enter to confirm · s for this session only · Esc to
   cancel`), so recognise it by the `Effort` heading and the `←/→ … adjust … Esc … cancel` footer, not by the keys in
   between.
+
+## A host without colors refuses every colored read (2026-12-22, herdr-core 0.1.16)
+
+A first message held back by Claude Code's trust dialog was never typed after the user answered it: each look at the
+input box was a colored read, which a herdr-core without `resize_notifications` always refuses, and a refused read
+counted as "not ready yet". The session stayed listed as blocked by a dialog no longer on screen, with an empty
+screen card. A send from the phone worked, because it falls back to the plain screen. So a check that waits on
+`readPaneANSI` asks `plainScreen(pane)` first and reads the plain screen there, where any text in the box but the
+new-session tip counts as a draft.

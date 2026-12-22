@@ -165,6 +165,19 @@ func (b *Starts) Aside(machine string, recorded bool) (parent string, known bool
 	return "", false
 }
 
+// AsideStarting reports whether the manager has a side-chat start in flight on canonical machine, whatever its source.
+// A conversation that appears there without an origin meanwhile may be that side under the id its runtime chose. The
+// origin backfill leaves it unjudged, so the start's own record is the first the book holds: a guess noted before it
+// would make the id a recorded non-side, and Aside would refuse the side's first discovery (#35008).
+func (b *Starts) AsideStarting(machine string) bool {
+	if machine == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.aside[machine]) > 0
+}
+
 // Space reports the target space of an in-flight start on canonical machine (and sessionID when pre-assigned).
 // known is true when all matching in-flight starts agree on one space ("" for main space); ambiguous is true when
 // concurrent starts on machine span different spaces so an older node without cwd must not receive the main snapshot.
@@ -233,16 +246,14 @@ func IsGuestCwd(cwd, machineHome, machineDataDir string) bool {
 			return true
 		}
 	}
-	for p := clean; ; {
-		if filepath.Base(p) == "guest" && compat.IsStateDir(filepath.Base(filepath.Dir(p))) {
+	// One pass over the path components: walking parents with filepath.Dir re-cleans the whole path at each level.
+	parts := strings.Split(clean, "/")
+	for i := 1; i < len(parts); i++ {
+		if parts[i] == "guest" && compat.IsStateDir(parts[i-1]) {
 			return true
 		}
-		parent := filepath.Dir(p)
-		if parent == p {
-			return false
-		}
-		p = parent
 	}
+	return false
 }
 
 // AllowsStartedCustomCwd reports whether a headless conversation explicitly started by manager on a machine

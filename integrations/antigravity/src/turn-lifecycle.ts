@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { capturePendingInput } from "./prompt-session.js";
+import { backgroundNotice } from "./background.js";
 import { completedReply, modelWork } from "./map.js";
 
 export const BG_WAIT_GRACE_MS = 5_000;
@@ -28,6 +29,7 @@ interface TurnActivity {
   wakeCheckedMax?: number;
   bgSettledIndex?: number;
   foregroundAt: number;
+  foregroundWorkAt?: number;
   streamingText: string;
   activeThoughtStep: TurnStep | null;
   pendingThought: string;
@@ -143,9 +145,27 @@ function isDoneStepStatus(status: string | undefined): boolean {
   return norm === "DONE" || norm === "FINISHED";
 }
 
-function hasForegroundWork(turn: Pick<TurnActivity, "activeThoughtStep" | "pendingThought" | "liveSteps">): boolean {
+// A stale live planner is harmless only when the export proves its planner done, a later reply
+// exists, and every call has either finished or produced a tracked background-task notice.
+function exportedBackgroundOrFinishedTools(step: TurnStep, exported: ExportedTurn): boolean {
+  const index = step.step_index;
+  if (index === undefined || !Number.isInteger(index)) return false;
+  const planner = exported.steps.find(candidate => candidate.step_index === index && candidate.type === "PLANNER_RESPONSE");
+  if (!planner || !isDoneStepStatus(planner.status) || planner.tool_calls?.length !== step.tool_calls?.length) return false;
+  if (!exported.steps.some(candidate => (candidate.step_index ?? -Infinity) > index && completedReply(candidate))) return false;
+  return step.tool_calls!.every((_, offset) => {
+    const result = exported.steps.find(candidate => candidate.step_index === index + 1 + offset && candidate.type === "GENERIC");
+    if (!result) return false;
+    const status = normalizeStepStatus(result.status);
+    return isDoneStepStatus(status) || status === "RUNNING" && !!backgroundNotice(result.content);
+  });
+}
+
+export function hasForegroundWork(turn: Pick<TurnActivity, "activeThoughtStep" | "pendingThought" | "liveSteps">,
+  exported?: ExportedTurn): boolean {
   return turn.activeThoughtStep != null || !!turn.pendingThought.trim() ||
-    turn.liveSteps.some((step) => normalizeStepStatus(step.status) === "RUNNING" && !!step.tool_calls?.length);
+    turn.liveSteps.some((step) => normalizeStepStatus(step.status) === "RUNNING" && !!step.tool_calls?.length &&
+      !(exported && exportedBackgroundOrFinishedTools(step, exported)));
 }
 
 function canSettle(turn: TurnActivity): boolean {
@@ -188,16 +208,21 @@ export function selectForegroundCompletion(turn: TurnActivity & { inputCount: nu
   since: number;
   tasks: () => BackgroundTasks;
   nativeIdle?: (stepIndex: number) => boolean;
+  onReject?: (reason: string, detail: Record<string, unknown>) => void;
 }): ForegroundCompletion | undefined {
-  const { now = Date.now(), graceMs, quietMs, since } = options;
+  const { now = Date.now(), graceMs, quietMs, since, onReject } = options;
+  const reject = (reason: string, detail: Record<string, unknown> = {}) => {
+    onReject?.(reason, detail);
+    return undefined;
+  };
   const base = turn.exportedBaseMax;
-  if (base === undefined || !canSettle(turn)) return undefined;
+  if (base === undefined || !canSettle(turn)) return reject("unsettled_or_no_base");
   const stream = turn.streamingText.trim();
   const silence = now - turn.foregroundAt;
   const latestEnded = turn.latestPromptEndedAt !== undefined;
   const fastDue = !!stream && silence >= graceMs;
   const quietDue = options.forceAfter !== undefined || quietMs > 0 && silence >= quietMs;
-  if (!latestEnded && !fastDue && !quietDue) return undefined;
+  if (!latestEnded && !fastDue && !quietDue) return reject("not_due", { silence_ms: silence });
 
   const cursor = {
     baseMaxIndex: Math.max(base, turn.wakeCheckedMax ?? base, turn.lastBgReplyIndex ?? base),
@@ -205,15 +230,37 @@ export function selectForegroundCompletion(turn: TurnActivity & { inputCount: nu
     branch: turn.exportBranch,
   };
   const last = lastRelevantStep(exported.steps);
-  if (!last || !completedReply(last) ||
-      hasForegroundWork(turn) && !(Date.parse(last.created_at ?? "") > (options.forceAfter ?? Infinity)) ||
-      !alignedStep(last, exported, cursor)) return undefined;
+  const foregroundWork = hasForegroundWork(turn, exported);
+  const lastDetail = {
+    has_foreground_work: foregroundWork,
+    last_step_index: last?.step_index,
+    last_step_type: last?.type,
+    last_step_status: last?.status,
+  };
+  if (!last || !completedReply(last)) return reject("no_completed_reply", lastDetail);
+  const lastCreatedMs = Date.parse(last.created_at ?? "");
+  if (foregroundWork && !(lastCreatedMs > (options.forceAfter ?? Infinity))) {
+    return reject("foreground_work_active", {
+      ...lastDetail,
+      last_created_ms: Number.isFinite(lastCreatedMs) ? lastCreatedMs : undefined,
+      force_after_ms: options.forceAfter,
+    });
+  }
+  if (!alignedStep(last, exported, cursor)) {
+    return reject("step_unaligned", {
+      ...lastDetail,
+      base_max_index: cursor.baseMaxIndex,
+      input_count: cursor.inputCount,
+      exported_inputs: inputCount(exported.steps),
+      branch_match: exported.branch === cursor.branch,
+    });
+  }
 
   const streamMatches = !!stream && replyMatchesStep(last, stream);
   if (!quietDue && !latestEnded) {
-    if (!streamMatches) return undefined;
+    if (!streamMatches) return reject("stream_mismatch", lastDetail);
     if (!options.tasks().runningAll.some(task => Date.parse(task.started_at ?? "") >= since) &&
-        !options.nativeIdle?.(last.step_index)) return undefined;
+        !options.nativeIdle?.(last.step_index)) return reject("no_bg_or_native_idle", lastDetail);
   }
 
   // Keep a complete stream that the truncated export proves. A complete export already has the authoritative text.
@@ -383,7 +430,7 @@ export function createTurnCompletions(markers: MarkerAccess) {
       persistedKey: "",
     };
     const last = exported && lastRelevantStep(exported.steps);
-    const exportedReply = !hasForegroundWork(turn) &&
+    const exportedReply = !hasForegroundWork(turn, exported ?? undefined) &&
       exported && last && completedReply(last) && alignedStep(last, exported, receipt) ? last : undefined;
     const replyText = turn.streamingText.trim() || exportedReply?.content.trim() || "";
     if (replyText) {

@@ -15,10 +15,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	localws "github.com/nwverse/persona/server/internal/taskworkspace/local"
 )
 
 // maxFileBytes caps what the phone can pull in one request: a bigger text file comes in pages (`offset`, `next`).
@@ -270,9 +270,7 @@ func (n *Node) readFile(path, cwd string, offset int64, stream bool) (*FileConte
 	return fc, nil
 }
 
-func sameFileRead(a, b os.FileInfo) bool {
-	return os.SameFile(a, b) && a.Mode() == b.Mode() && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
-}
+func sameFileRead(a, b os.FileInfo) bool { return nodekit.SameFileRead(a, b) }
 
 // A zero-byte read does not distinguish the end from an offset past it. Check the preceding byte, without reading
 // the whole file or assuming that the reported size is the true size.

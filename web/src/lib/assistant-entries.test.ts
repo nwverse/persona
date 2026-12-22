@@ -11,6 +11,18 @@ import type { FeedItem, TaskPlan } from "./feed";
 import type { Todo } from "./todos";
 import type { Interaction, Session } from "./types";
 
+it("keeps a partially started plan with deferred tasks in Needs you", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const partial: TaskPlan = { id: "partial", conversation: "main", state: "started", created_at: at, tasks: [
+    { title: "Started work", prompt: "p", cwd: "/w", machine: "box", todo_id: "t1" },
+    { title: "Deferred work", prompt: "p", cwd: "/w", machine: "box", permission_deferred: true },
+  ] };
+  const started: Todo = { id: "t1", title: "Started work", origin: "main", plan_id: "partial", created_at: at, updated_at: at,
+    agents: [{ machine_id: "box", session_id: "s1", linked_at: at }] };
+  const got = assistantEntries({ conversation: "main", main: "main", todos: [started], sessions: [], interactions: [], plans: { partial }, feed: [], now: Date.parse(at) });
+  expect(got.needsYou.some((item) => item.kind === "plan" && item.key === "plan:partial")).toBe(true);
+});
+
 it("keeps a closed to-do with a stale Needs you view out of the tray", () => {
   const at = "2026-11-10T08:00:00Z";
   const closed: Todo = {
@@ -992,5 +1004,49 @@ describe("expired ask_user todo stays in its asking conversation's Needs you (#1
     const { got } = run("c-asker");
     expect(got.running).toEqual([]);
     expect(got.parked).toEqual([]);
+  });
+
+  it("keeps a quiet owner decision ask with an open PR in Needs you rather than spilling it to Parked", () => {
+    const quietDecisionWithPR: Todo = {
+      id: "todo_quiet_pr_decide",
+      title: "Merge or fix blocking finding?",
+      origin: "dir-meridian",
+      quiet: true,
+      created_at: at,
+      updated_at: at,
+      ask: { verdict: "Approve merge or rework?", outcome: "decide", asked_at: at },
+      pr_url: "https://github.com/example/app/pull/42",
+      pr_status: { url: "https://github.com/example/app/pull/42", state: "open", checks: "failure", checked_at: at },
+      supervision: { supervisor: "dir-meridian", state: "rework" },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    } as Todo;
+    for (const conversation of ["main", "dir-meridian"]) {
+      const got = assistantEntries({ conversation, main: "main", todos: [quietDecisionWithPR], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+      expect(got.needsYou.map((i) => i.key)).toEqual(["task:todo_quiet_pr_decide"]);
+      expect(got.parked).toEqual([]);
+      expect(directUserWaiting(got.needsYou).map((i) => i.key)).toEqual(["task:todo_quiet_pr_decide"]);
+    }
+  });
+
+  it("keeps quiet delivery approval in Needs you even when its prior user_check review was deferred or dismissed", () => {
+    const quietDeliveryAfterDeferredReview: Todo = {
+      id: "todo_quiet_delivery_after_defer",
+      title: "Deploy release PR",
+      origin: "dir-meridian",
+      quiet: true,
+      created_at: at,
+      updated_at: at,
+      ask: { verdict: "Verify earlier preview?", asked_at: at },
+      decision_later: { round_at: at, later_until: "2099-01-01T00:00:00Z", receipt: "dl_1" as Todo["decision_later"] extends infer T ? T extends { receipt: infer R } ? R : never : never },
+      delivery: { state: "pr", unblock: "user", gate: "Merge release PR" },
+      pr_url: "https://github.com/example/app/pull/43",
+      pr_status: { url: "https://github.com/example/app/pull/43", state: "open", checks: "success", checked_at: at },
+      supervision: { supervisor: "dir-lead", state: "user_check", reviews: [{ at, verdict: "accepted" }] },
+      decision_review: { dismissal_id: "dis_1", review_at: at },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
+    } as Todo;
+    const got = assistantEntries({ conversation: "main", main: "main", todos: [quietDeliveryAfterDeferredReview], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+    expect(got.needsYou.map((i) => i.key)).toEqual(["task:todo_quiet_delivery_after_defer"]);
+    expect(directUserWaiting(got.needsYou).map((i) => i.key)).toEqual(["task:todo_quiet_delivery_after_defer"]);
   });
 });

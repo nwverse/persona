@@ -34,6 +34,10 @@ func Summary(manager assistantwire.TaskManagerID, facts *todoview.Facts, view as
 		task.Wait = waitOf(wait, gate)
 	case assistantwire.CoreTaskPhaseIdle:
 		task.Idle = idleOf(facts, view)
+	case assistantwire.CoreTaskPhaseWorking:
+		task.Working = workingOf(facts, view)
+	case assistantwire.CoreTaskPhaseNeedsYou:
+		task.Needs = needsOf(view)
 	}
 	return task
 }
@@ -69,11 +73,18 @@ func utcPtr(at *time.Time) time.Time {
 // own marker time was never stored (the legacy done_by=cancelled or review-verdict rows) takes the closed row's
 // done_at, so the flat Core summary and the wide to-do/detail reads carry one cancelled_at for the same cancelled task.
 func cancelledAtOf(facts *todoview.Facts, phase assistantwire.CoreTaskPhase) *time.Time {
-	if facts.CancelledAt != nil {
-		return facts.CancelledAt
+	return cancelledAtValue(facts.CancelledAt, facts.DoneAt, phase == assistantwire.CoreTaskPhaseCancelled)
+}
+
+// cancelledAtValue is the shared cancellation boundary normalization behind both TaskSummary and the committed
+// TaskWritten receipt: the stored marker wins; a cancelled row without its own marker borrows the closed row's done_at;
+// an open row yields nil.
+func cancelledAtValue(marked, doneAt *time.Time, cancelled bool) *time.Time {
+	if marked != nil {
+		return marked
 	}
-	if phase == assistantwire.CoreTaskPhaseCancelled {
-		return facts.DoneAt
+	if cancelled {
+		return doneAt
 	}
 	return nil
 }
@@ -136,6 +147,39 @@ func idleOf(f *todoview.Facts, view assistantwire.TodoSummary) *assistantwire.Co
 		return idle(assistantwire.CoreTaskIdleReasonStopped, last)
 	}
 	return idle(assistantwire.CoreTaskIdleReasonNotStarted, time.Time{})
+}
+
+// workingOf says why a working task works (#38669), from the view its phase came from: its Agent starting, waiting on
+// its own background work, else the supervisor checking a reported result, else someone working on it now. Since is
+// the view's moment for a start or the background (the state's start, which holds while the state does) and the stored
+// report time for a review; a running Agent's moment is left out, as its session's own activity says what it last did
+// and would change the row, and so the task revision, at every step.
+func workingOf(f *todoview.Facts, view assistantwire.TodoSummary) *assistantwire.CoreTaskWorking {
+	working := func(reason assistantwire.CoreTaskWorkingReason, at time.Time) *assistantwire.CoreTaskWorking {
+		return &assistantwire.CoreTaskWorking{Reason: reason, Since: utcTime(at)}
+	}
+	switch {
+	case view.Reason == assistantwire.TodoReasonStarting:
+		return working(assistantwire.CoreTaskWorkingReasonStarting, view.Since)
+	case view.Reason == assistantwire.TodoReasonBackground:
+		return working(assistantwire.CoreTaskWorkingReasonBackground, view.Since)
+	case view.Reason != assistantwire.TodoReasonAgentRunning && f.Supervision != nil && f.Supervision.State == "pending_review":
+		return working(assistantwire.CoreTaskWorkingReasonReviewing, utcPtr(f.Supervision.PendingSince))
+	}
+	return working(assistantwire.CoreTaskWorkingReasonRunning, time.Time{})
+}
+
+// needsOf says what a needs_you task asks of the owner (#38669): the kind of the view's most urgent ask, since the view's
+// moment. Nil when no ask is listed or its kind is one the Core contract does not know.
+func needsOf(view assistantwire.TodoSummary) *assistantwire.CoreTaskNeeds {
+	if len(view.Asks) == 0 {
+		return nil
+	}
+	kind := assistantwire.CoreTaskNeedsKind(view.Asks[0].Kind)
+	if !kind.Valid() {
+		return nil
+	}
+	return &assistantwire.CoreTaskNeeds{Kind: kind, Since: utcTime(view.Since)}
 }
 
 func startFailed(f *todoview.Facts) bool {

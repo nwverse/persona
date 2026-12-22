@@ -260,8 +260,8 @@ func TestPreparedApprovalsRestartPostgres(t *testing.T) {
 				}
 
 				allow := scenario != "deny"
-				if err := restarted.resolve(card.ID, proto.Resolution{Allow: &allow}); err != nil {
-					t.Fatalf("resolve after restart failed: %v", err)
+				if err := restarted.resolve(card.ID, proto.Resolution{Allow: &allow}); (scenario == "stale") != errors.Is(err, errNotPending) || (scenario != "stale" && err != nil) {
+					t.Fatalf("resolve after restart (%s) err = %v", scenario, err)
 				}
 				result := waitFakeApprovalResult(t, ft.f, card.ID)
 				switch scenario {
@@ -466,7 +466,7 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 		ft.s.fleet.mu.Lock()
 		crashed := ft.s.fleet.interactions[live.ID].prepared
 		stopPreparedTimersLocked(crashed)
-		close(crashed.release) // release crashed process's goroutine cleanly inside synctest bubble without mutating store
+		close(crashed.Release) // release crashed process's goroutine cleanly inside synctest bubble without mutating store
 		ft.s.fleet.mu.Unlock()
 		<-done
 
@@ -538,7 +538,7 @@ func TestPreparedExtmgrConnectorCardSurvivesRestartAndInterruptedCrashFailsClose
 		ft.s.fleet.mu.Lock()
 		crashed := ft.s.fleet.interactions[ix.ID].prepared
 		stopPreparedTimersLocked(crashed)
-		close(crashed.release) // release crashed process's goroutine cleanly inside synctest bubble without mutating store
+		close(crashed.Release) // release crashed process's goroutine cleanly inside synctest bubble without mutating store
 		ft.s.fleet.mu.Unlock()
 		<-done
 

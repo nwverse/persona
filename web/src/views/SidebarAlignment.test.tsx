@@ -6,6 +6,7 @@
 // 2. The paged session tally row ("N sessions") shares the px-2 horizontal rail with group headers and session rows.
 // 3. Group header counts use a 16px right-aligned tabular slot (min-w-4 text-right tabular-nums), matching SourceTag.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // the screen's width, read through matchMedia (lib/viewport.ts keeps one list per query and reads `matches` each time):
@@ -22,7 +23,7 @@ import { resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
 import { connect, reset } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
 import { Sidebar } from "./shell/navigation/Sidebar";
-import { SidebarFooterLink } from "./shell/navigation/SidebarRows";
+import { SessionRow, SidebarFooterLink } from "./shell/navigation/SidebarRows";
 import { GroupCount } from "./SidebarSection";
 import { MachineSection, SessionTally } from "./SidebarTree";
 
@@ -61,6 +62,7 @@ const flush = async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   reset();
   setSidebarCollapsed(false);
   FakeSocket.all = [];
@@ -199,5 +201,29 @@ describe("sidebar alignment (#14892)", () => {
     expect(classes(recentFooter)).not.toContain("sidebar-branch-start");
     expect(classes(directionFooter)).toEqual(expect.arrayContaining(["sidebar-branch-start", "pr-2"]));
     expect(classes(directionFooter)).not.toContain("px-2");
+  });
+
+  it("places origin marks directly beside the conversation title and keeps timestamps free of fixed flex-basis gaps", () => {
+    const noop = () => {};
+    const now = new Date().toISOString();
+    const forkChat = session("c-fork", { assistant: true, title: "sec Agent", origin: "fork", updated_at: now });
+    const plainChat = session("c-plain", { assistant: true, title: "persona", updated_at: now });
+    act(() => root.render(
+      <>
+        <SessionRow s={forkChat} k="c-fork" to={{ name: "persona", sid: "c-fork" }} reg={() => noop} hover={noop} active={false} go={() => noop} showState={false} icon="chat" />
+        <SessionRow s={plainChat} k="c-plain" to={{ name: "persona", sid: "c-plain" }} reg={() => noop} hover={noop} active={false} go={() => noop} showState={false} icon="chat" />
+      </>,
+    ));
+
+    const forkLink = host.querySelector<HTMLAnchorElement>('a[href="/persona/c-fork"]')!;
+    const origin = forkLink.querySelector<HTMLElement>("[data-origin-mark]")!;
+    expect(origin).not.toBeNull();
+    expect(origin.parentElement?.textContent).toContain("sec Agent");
+    const times = [...host.querySelectorAll<HTMLElement>("time")];
+    expect(times.length).toBe(2);
+    for (const timeEl of times) {
+      expect(classes(timeEl)).toEqual(expect.arrayContaining(["min-w-6", "shrink-[20]", "truncate"]));
+      expect(timeEl.className).not.toMatch(/basis-\[/);
+    }
   });
 });

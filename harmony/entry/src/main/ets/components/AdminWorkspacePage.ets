@@ -34,6 +34,7 @@ import { AdminManager, AdminMemory, AdminSnapshot, AdminWorkspace } from '../mod
 import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
 import { Tokens } from '../design/Tokens';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
@@ -566,8 +567,9 @@ export struct AdminWorkspacePage {
       }, (client: HubUpgradeAffectedClient, index: number) => 'v:' + client.name + ':' + client.platform + ':' + client.version + ':' + String(index))
       if (decision.collapsedClients.length > 0) {
         Button(
-          tr(this.workspace.showCollapsedClients ? 'hub_upgrade_collapsed_hide' : 'hub_upgrade_collapsed_show')
-            .replace('{count}', String(decision.collapsedClients.length)),
+          this.workspace.showCollapsedClients
+            ? formatCount(tr, 'hub_upgrade_collapsed_hide_one', 'hub_upgrade_collapsed_hide', decision.collapsedClients.length)
+            : formatCount(tr, 'hub_upgrade_collapsed_show_one', 'hub_upgrade_collapsed_show', decision.collapsedClients.length),
           { buttonStyle: ButtonStyleMode.TEXTUAL }
         )
           .constraintSize({ minHeight: Tokens.controlBar })
@@ -599,6 +601,37 @@ export struct AdminWorkspacePage {
       })
       Scroll() {
         Column({ space: Tokens.gap }) {
+          if (this.workspace.hubUpgradeDecision().affectsInitiatingClient) {
+            Column({ space: Tokens.spaceXs }) {
+              Row({ space: Tokens.spaceS }) {
+                SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+                  .fontSize('15vp')
+                  .fontColor([Colors.danger])
+                  .accessibilityLevel('no')
+                Text(tr('hub_upgrade_confirm_self_lockout_title'))
+                  .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.danger)
+                  .layoutWeight(1)
+              }.width('100%').alignItems(VerticalAlign.Center)
+              Text(tr('hub_upgrade_confirm_self_lockout_body'))
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+                .fontColor(Colors.ink)
+                .width('100%')
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .padding(Tokens.spaceM)
+            .backgroundColor(Colors.dangerWash)
+            .borderRadius(Tokens.radiusCard)
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.danger, radius: Tokens.radiusCard })
+            .id('admin.hub_update.compat_confirm.self_lockout')
+          }
           Text(tr('hub_upgrade_confirm_body'))
             .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('bodyUi'))
@@ -2046,6 +2079,8 @@ export struct AdminWorkspacePage {
               .maxFontScale(Tokens.typeMaxScale('secondary'))
               .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
               .fontColor(Colors.ink).width('100%')
+              .copyOption(CopyOptions.LocalDevice)
+              .id('admin.hub_update.latest.notes')
             if (Wire.text(Wire.object(this.workspace.hubUpdate, 'latest'), 'held')) Text(tr('admin_update_held') + ': ' + Wire.text(Wire.object(this.workspace.hubUpdate, 'latest'), 'held'))
               .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('secondary'))

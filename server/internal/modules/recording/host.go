@@ -26,15 +26,15 @@ type Host interface {
 	TodoPort
 	ModelPort
 	FleetPort
-	GuestOriginPort
+	OriginPort
 	TranscriptionPort
 	SpacePort
 	SessionPort
 }
 
-// SessionPort is the core's authoritative meeting-session hot-state book (the same methods as recordinghost.SessionPort,
-// kept identical so the two Host interfaces align). The module delegates turn and Just-me marks here instead of
-// owning duplicate maps.
+// SessionPort is the core's authoritative meeting-session book (the same methods as recordinghost.SessionPort, kept
+// identical so the two Host interfaces align): turns, Just-me marks, guests and rooms all reach the one resident
+// service instead of duplicate maps.
 type SessionPort interface {
 	SessionTurnSent(ctx context.Context, machine, session, domain string, persona bool) (time.Time, error)
 	SessionTurnUnsent(machine, session string, at time.Time)
@@ -42,6 +42,11 @@ type SessionPort interface {
 	SessionTurnRunning(ctx context.Context, machine, session string) (bool, error)
 	SessionTurnAgentRunning(ctx context.Context, machine string) (bool, error)
 	SessionJustMeMark(machine, session string) func()
+	GuestOf(ctx context.Context, machine, session string) ([]string, bool, error)
+	RoomOf(ctx context.Context, machine, session string) (string, bool, error)
+	GuestSetRoom(ctx context.Context, machine, id, recording string, tools ...string) error
+	GuestDrop(ctx context.Context, id string) error
+	IsRoom(session string) bool
 }
 
 // RuntimePort is logging, routes, the service's life and its event feed.
@@ -85,8 +90,8 @@ type SettingsPort interface {
 
 // NotifyPort is pushes and channels.
 type NotifyPort interface {
-	Notify(ctx context.Context, n assistantwire.Notification) error
-	NoteCard(ctx context.Context, source string, n assistantwire.Notification)
+	Notify(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error)
+	NoteCard(ctx context.Context, source string, n assistantwire.Notification, result assistantwire.NotifyResult)
 	ChannelsPushed(machine, session, title, body string)
 	FeishuPushKeyed(ctx context.Context, machine, session, title, body, key string) error
 	ChannelPushTo(ctx context.Context, machine, session, title, body, ref string, took func(id string) bool) (map[string]error, error)
@@ -127,13 +132,8 @@ type FleetPort interface {
 	LastSeq(ctx context.Context, machine, sid string) int
 }
 
-// GuestOriginPort is guest conversations and the conversations' origins.
-type GuestOriginPort interface {
-	GuestOf(ctx context.Context, machine, session string) ([]string, bool, error)
-	RoomOf(ctx context.Context, machine, session string) (string, bool, error)
-	GuestSetRoom(ctx context.Context, machine, id, recording string, tools ...string) error
-	GuestDrop(ctx context.Context, id string) error
-	IsRoom(session string) bool
+// OriginPort is the conversations' origins. Guest and room membership is SessionPort's.
+type OriginPort interface {
 	ConversationOrigins() (map[string]Origin, bool)
 	OriginsOf(ctx context.Context, origin string) []Origin
 	OriginSet(ctx context.Context, machine, id, origin, ref, ext string)
@@ -193,8 +193,8 @@ func (s *Recordings) meetingPolicy(ctx context.Context) recordingwire.MeetingPol
 // store is the manager's settings rows (the narrow SettingsPort; nil store: none written, none read).
 func (s *Recordings) store() SettingsPort { return s.h }
 
-func (s *Recordings) noteCard(ctx context.Context, source string, n Notification) {
-	s.h.NoteCard(ctx, source, n)
+func (s *Recordings) noteCard(ctx context.Context, source string, n Notification, result assistantwire.NotifyResult) {
+	s.h.NoteCard(ctx, source, n, result)
 }
 func (s *Recordings) channelsPushed(machine, session, title, body string) {
 	s.h.ChannelsPushed(machine, session, title, body)

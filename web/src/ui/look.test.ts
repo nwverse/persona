@@ -5,8 +5,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { contrast, pageToken } from "./extension-theme";
 import {
   ACCENT_PRESETS, accentChoice, accentCSS, accentTokens, applyLook, DEFAULT_GLASS_TRANSLUCENCY, glassTranslucency, personaAccent,
-  PRESET_COLORS, savedPersonaAccent, setAccentChoice, setExtensionThemeActive, setGlassTranslucency, setPersonaAccent,
-  setSurfaceStyle, setTextSize, setUiPreset, surfaceStyle, textSize, UI_PRESET_KEY, uiPreset,
+  PRESET_COLORS, replyHighlight, REPLY_HIGHLIGHT_KEY, savedPersonaAccent, setAccentChoice, setExtensionThemeActive, setGlassTranslucency, setPersonaAccent,
+  setReplyHighlight, setSurfaceStyle, setTextSize, setUiPreset, surfaceStyle, textSize, UI_PRESET_KEY, uiPreset,
   setTrayHeight, trayHeight, TRAY_HEIGHT_KEY,
   CHAT_WIDTH_KEY, CHAT_COMPOSER_WIDTH_KEY,
 } from "./look";
@@ -89,6 +89,51 @@ describe("主题色", () => {
     expect(document.getElementById("persona-accent")!.textContent).toContain("--user-bubble");
   });
 
+  it("keeps Reply highlighting independent of the interface accent", () => {
+    setAccentChoice("coral");
+    setReplyHighlight("auto");
+    expect(document.documentElement.dataset.accent).toBe("coral");
+    expect(document.documentElement.dataset.replyHighlight).toBe("auto");
+    expect(document.getElementById("persona-accent")!.textContent).toContain("--accent:");
+    setAccentChoice("default");
+    expect(document.documentElement.dataset.accent).toBeUndefined();
+    expect(document.documentElement.dataset.replyHighlight).toBe("auto");
+    setReplyHighlight("off");
+    expect(document.documentElement.dataset.replyHighlight).toBeUndefined();
+    expect(localStorage.getItem(REPLY_HIGHLIGHT_KEY)).toBe("off");
+  });
+
+  it("migrates the old accent-only opt-in once without reopening an explicit Off choice", () => {
+    localStorage.setItem("persona.accent", "reply-highlight");
+    expect(replyHighlight()).toBe("auto");
+    expect(localStorage.getItem(REPLY_HIGHLIGHT_KEY)).toBe("auto");
+    expect(localStorage.getItem("persona.accent")).toBeNull();
+    expect(accentChoice()).toBe("default");
+
+    localStorage.setItem("persona.accent", "reply-highlight");
+    setReplyHighlight("off");
+    expect(replyHighlight()).toBe("off");
+    applyLook();
+    expect(document.documentElement.dataset.replyHighlight).toBeUndefined();
+  });
+
+  it("follows storage events and stays off in Safe UI without deleting the saved preference", () => {
+    setReplyHighlight("auto");
+    localStorage.setItem(REPLY_HIGHLIGHT_KEY, "off");
+    dispatchEvent(new StorageEvent("storage", { key: REPLY_HIGHLIGHT_KEY, newValue: "off" }));
+    expect(replyHighlight()).toBe("off");
+    expect(document.documentElement.dataset.replyHighlight).toBeUndefined();
+
+    history.replaceState(null, "", "/?safe_ui=1");
+    localStorage.setItem(REPLY_HIGHLIGHT_KEY, "auto");
+    applyLook();
+    expect(document.documentElement.dataset.replyHighlight).toBeUndefined();
+    expect(replyHighlight()).toBe("auto");
+    history.replaceState(null, "", "/");
+    applyLook();
+    expect(document.documentElement.dataset.replyHighlight).toBe("auto");
+  });
+
   it("follows the persona's accent, and is the default while the persona brings none", () => {
     setAccentChoice("persona");
     expect(document.documentElement.dataset.accent).toBeUndefined();
@@ -165,7 +210,7 @@ describe("对话列宽", () => {
     expect(css).toContain(':root[data-chat-width="focus"] { --chat-stream-max: 760px; }');
     expect(css).toContain(':root[data-chat-width="wide"] { --chat-stream-max: 1160px; }');
     expect(css).toContain(':root[data-chat-composer="wide"] { --chat-composer-max: calc(var(--chat-stream-max) + 64px); }');
-    expect(css).toContain("[data-chat-call]:has(> [data-chat-stage-cover]:not(:empty)) [data-chat-dock] { position: relative; z-index: 21; max-width: 680px; }");
+    expect(css).toContain("[data-chat-call][data-chat-covered] [data-chat-dock] { position: relative; z-index: 21; max-width: 680px; }");
   });
 });
 

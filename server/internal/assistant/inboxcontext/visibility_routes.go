@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -15,10 +16,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const (
-	visibleDoneMaxPages  = 200
 	visibleDonePageFloor = 50
 	visibleDaysPageSize  = 200
 
@@ -29,6 +30,9 @@ const (
 )
 
 var (
+	// VisibleDoneMaxPages bounds how many raw done-history pages an extension request scans before reporting truncated=true.
+	VisibleDoneMaxPages = 200
+
 	errExtensionConfirmForbidden = i18n.ErrEnglish("inbox-errors.extension_confirm_forbidden")
 	errExtensionRuleForbidden    = i18n.ErrEnglish("inbox-errors.extension_rule_forbidden")
 )
@@ -38,6 +42,7 @@ type bulkVisibilityKey struct{}
 type bulkVisibilityOpt struct {
 	cfg     *assistantwire.InboxVisibilityConfig
 	allowed map[string]bool
+	extID   string
 }
 
 // WithBulkVisibility attaches an extension's live visibility snapshot to ctx for filter-mode bulk filing.
@@ -49,10 +54,49 @@ func WithBulkVisibility(
 	return context.WithValue(ctx, bulkVisibilityKey{}, bulkVisibilityOpt{cfg: cfg, allowed: allowed})
 }
 
+// WithExtensionRuleContext attaches an extension's live visibility snapshot and extension ID to ctx
+// for rule creation/editing routes.
+func WithExtensionRuleContext(
+	ctx context.Context,
+	cfg *assistantwire.InboxVisibilityConfig,
+	allowed map[string]bool,
+	extID string,
+) context.Context {
+	return context.WithValue(ctx, bulkVisibilityKey{}, bulkVisibilityOpt{cfg: cfg, allowed: allowed, extID: strings.TrimSpace(extID)})
+}
+
 // BulkVisibility returns the active extension visibility snapshot attached to ctx, if any.
 func BulkVisibility(ctx context.Context) (*assistantwire.InboxVisibilityConfig, map[string]bool, bool) {
 	v, ok := ctx.Value(bulkVisibilityKey{}).(bulkVisibilityOpt)
 	return v.cfg, v.allowed, ok
+}
+
+// RuleCreator returns the extension ID recorded on ctx for an extension rule mutation, or "" for owner callers.
+func RuleCreator(ctx context.Context) string {
+	v, _ := ctx.Value(bulkVisibilityKey{}).(bulkVisibilityOpt)
+	return v.extID
+}
+
+// SuggestedReplyChainText returns the localized handling-chain label for a reply suggestion card,
+// naming the publishing extension when publishedBy is non-empty instead of attributing it to the assistant.
+func SuggestedReplyChainText(l i18n.Lang, publishedBy, publishedByName string) string {
+	if publishedBy != "" {
+		label := ExtensionLabel(publishedByName)
+		if label == "" {
+			label = ExtensionLabel(publishedBy)
+		}
+		return i18n.T(l, "assistant-inbox_chain.suggested_reply_extension", i18n.Args{"extension": label})
+	}
+	return i18n.T(l, "assistant-inbox_chain.suggested_reply")
+}
+
+// extensionLabelMax caps an extension's name where the Inbox shows it: a manifest's display name has no length limit.
+const extensionLabelMax = 64
+
+// ExtensionLabel is an extension's display name as the Inbox shows it (a reply card's published_by_extension_name,
+// the handling chain): on one line and cut at a rune boundary to extensionLabelMax runes, an ellipsis marking the cut.
+func ExtensionLabel(name string) string {
+	return textfmt.Clip(textfmt.OneLine(name), extensionLabelMax)
 }
 
 // ParseDoneDaysZone validates an IANA timezone name for GET /api/v1/inbox/done/days.
@@ -85,6 +129,9 @@ func CountDoneDays[D any](times []time.Time, loc *time.Location, makeDay func(da
 
 // CollectVisibleDone pages through a done-history source and keeps only items allowed by keep,
 // up to limit items, returning the next cursor without exposing hidden item IDs when full.
+// When the scan hits VisibleDoneMaxPages before filling limit while more history exists past its last page,
+// truncated is true and hasNext is false (no hidden item cursor is exposed); a last full page that ends the
+// history is not truncated.
 func CollectVisibleDone[T any](
 	limit int,
 	before time.Time,
@@ -92,17 +139,18 @@ func CollectVisibleDone[T any](
 	fetch func(before time.Time, beforeID string, fetchLimit int) (items []T, lastAt time.Time, lastID string, rawCount int, err error),
 	keep func(*T) bool,
 	itemKey func(*T) (time.Time, string),
-) (kept []T, nextAt time.Time, nextID string, hasNext bool, err error) {
+) (kept []T, nextAt time.Time, nextID string, hasNext, truncated bool, err error) {
 	kept = []T{}
 	if limit <= 0 {
-		return kept, time.Time{}, "", false, nil
+		return kept, time.Time{}, "", false, false, nil
 	}
 	fetchLimit := max(limit, visibleDonePageFloor)
 	curBefore, curBeforeID := before, beforeID
-	for range visibleDoneMaxPages {
+	maxPages := max(VisibleDoneMaxPages, 1)
+	for range maxPages {
 		batch, lastAt, lastID, rawCount, err := fetch(curBefore, curBeforeID, fetchLimit)
 		if err != nil {
-			return nil, time.Time{}, "", false, err
+			return nil, time.Time{}, "", false, false, err
 		}
 		for i := range batch {
 			if !keep(&batch[i]) {
@@ -111,30 +159,46 @@ func CollectVisibleDone[T any](
 			kept = append(kept, batch[i])
 			if len(kept) == limit {
 				at, id := itemKey(&batch[i])
-				return kept, at, id, true, nil
+				return kept, at, id, true, false, nil
 			}
 		}
 		if rawCount < fetchLimit || lastAt.IsZero() {
-			return kept, time.Time{}, "", false, nil
+			return kept, time.Time{}, "", false, false, nil
 		}
 		curBefore, curBeforeID = lastAt, lastID
 	}
-	return kept, time.Time{}, "", false, nil
+	more, err := moreDone(fetch, curBefore, curBeforeID)
+	if err != nil {
+		return nil, time.Time{}, "", false, false, err
+	}
+	return kept, time.Time{}, "", false, more, nil
+}
+
+// moreDone reports whether the source holds any row past the cursor where a scan stopped at VisibleDoneMaxPages: a
+// one-row read, so a page budget that ends exactly on the history's last full page is not reported as truncated.
+func moreDone[T any](
+	fetch func(before time.Time, beforeID string, fetchLimit int) (items []T, lastAt time.Time, lastID string, rawCount int, err error),
+	before time.Time, beforeID string,
+) (bool, error) {
+	_, _, _, rawCount, err := fetch(before, beforeID, 1)
+	return rawCount > 0, err
 }
 
 // CollectVisibleDoneTimes walks a done-history source and collects DoneAt timestamps of visible items.
+// When the scan hits VisibleDoneMaxPages while more history exists past its last page, truncated is true.
 func CollectVisibleDoneTimes[T any](
 	fetch func(before time.Time, beforeID string, fetchLimit int) (items []T, lastAt time.Time, lastID string, rawCount int, err error),
 	keep func(*T) bool,
 	doneAt func(*T) *time.Time,
-) ([]time.Time, error) {
+) ([]time.Time, bool, error) {
 	var times []time.Time
 	var curBefore time.Time
 	var curBeforeID string
-	for range visibleDoneMaxPages {
+	maxPages := max(VisibleDoneMaxPages, 1)
+	for range maxPages {
 		batch, lastAt, lastID, rawCount, err := fetch(curBefore, curBeforeID, visibleDaysPageSize)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		for i := range batch {
 			if !keep(&batch[i]) {
@@ -145,11 +209,15 @@ func CollectVisibleDoneTimes[T any](
 			}
 		}
 		if rawCount < visibleDaysPageSize || lastAt.IsZero() {
-			return times, nil
+			return times, false, nil
 		}
 		curBefore, curBeforeID = lastAt, lastID
 	}
-	return times, nil
+	more, err := moreDone(fetch, curBefore, curBeforeID)
+	if err != nil {
+		return nil, false, err
+	}
+	return times, more, nil
 }
 
 // FilterInboxTree enforces ai_visible filtering on an inbox tree response: if the target inbox item
@@ -508,15 +576,15 @@ func LoadDonePage[T any](
 	limit int, before time.Time, beforeID string, extVis bool,
 	load func(before time.Time, beforeID string, fetchLimit int) ([]T, time.Time, string, int, error),
 	itemKey func(*T) (time.Time, string),
-) (items []T, nextAt time.Time, nextID string, hasNext bool, err error) {
+) (items []T, nextAt time.Time, nextID string, hasNext, truncated bool, err error) {
 	if extVis {
 		return CollectVisibleDone(limit, before, beforeID, load, func(*T) bool { return true }, itemKey)
 	}
 	items, lastAt, lastID, rawCount, err := load(before, beforeID, limit)
 	if err != nil {
-		return nil, time.Time{}, "", false, err
+		return nil, time.Time{}, "", false, false, err
 	}
-	return items, lastAt, lastID, rawCount == limit && !lastAt.IsZero(), nil
+	return items, lastAt, lastID, rawCount == limit && !lastAt.IsZero(), false, nil
 }
 
 // LoadDoneDays loads calendar-day counts from DB or visible-filtered DB batches.
@@ -526,19 +594,19 @@ func LoadDoneDays[T any, D any](
 	loadBatch func(before time.Time, beforeID string, fetchLimit int) ([]T, time.Time, string, int, error),
 	doneAt func(*T) *time.Time,
 	makeDay func(day string, count int) D,
-) ([]D, error) {
+) ([]D, bool, error) {
 	if !extVis {
 		days, err := loadDB()
 		if days == nil && err == nil {
 			days = []D{}
 		}
-		return days, err
+		return days, false, err
 	}
-	times, err := CollectVisibleDoneTimes(loadBatch, func(*T) bool { return true }, doneAt)
+	times, truncated, err := CollectVisibleDoneTimes(loadBatch, func(*T) bool { return true }, doneAt)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return CountDoneDays(times, loc, makeDay), nil
+	return CountDoneDays(times, loc, makeDay), truncated, nil
 }
 
 // ServeInboxGroups handles GET /api/v1/inbox/groups with fail-closed live visibility config,
@@ -636,22 +704,97 @@ func ChatVisibleGroup[I any](
 	return found
 }
 
+// VisibleGroupChats precomputes a lookup for chats that have at least one item in items
+// and no item excluded by visCfg, so rule-list filtering runs in O(items + rules) instead of O(rules * items).
+func VisibleGroupChats[I any](
+	items map[string]I,
+	chatOf func(I) (source, chatID string, ok bool),
+	excluded func(I) bool,
+) func(source, chatID string) bool {
+	type chatKey struct{ source, chatID string }
+	state := make(map[chatKey]bool)
+	for _, it := range items {
+		src, chatID, ok := chatOf(it)
+		if !ok {
+			continue
+		}
+		k := chatKey{src, strings.TrimSpace(chatID)}
+		if k.chatID == "" {
+			continue
+		}
+		if excluded(it) {
+			state[k] = false
+		} else if _, seen := state[k]; !seen {
+			state[k] = true
+		}
+	}
+	return func(source, chatID string) bool {
+		return state[chatKey{source, strings.TrimSpace(chatID)}]
+	}
+}
+
+// FilterVisibleRules returns all when caller (the calling extension's id) is "", the owner's request. For an
+// extension it holds the book lock once, builds the visible-group lookup, keeps only the rules ExtensionRuleVisible
+// allows and shows each kept rule's creator (the field creator points at) only when it is the caller (ShownCreator):
+// one extension never learns another's id or which rules it made.
+func FilterVisibleRules[R any](
+	all []R,
+	caller string,
+	book sync.Locker,
+	groupVis func() func(source, chatID string) bool,
+	keyOf func(*R) (source, tag, value string),
+	creator func(*R) *string,
+	visCfg *assistantwire.InboxVisibilityConfig,
+	allowed map[string]bool,
+) []R {
+	if caller == "" {
+		return all
+	}
+	book.Lock()
+	defer book.Unlock()
+	gv := groupVis()
+	out := make([]R, 0, len(all))
+	for _, rule := range all {
+		if src, tag, val := keyOf(&rule); !ExtensionRuleVisible(src, tag, val, visCfg, allowed, gv) {
+			continue
+		}
+		by := creator(&rule)
+		*by = shownCreator(caller, *by)
+		out = append(out, rule)
+	}
+	return out
+}
+
+// ShownCreator is the created_by_extension a rule mutation's response shows: any creator to the owner, and to an
+// extension (RuleCreator on ctx) only its own id, so a POST on a target another extension's rule holds names no one.
+func ShownCreator(ctx context.Context, createdBy string) string {
+	return shownCreator(RuleCreator(ctx), createdBy)
+}
+
+func shownCreator(caller, createdBy string) string {
+	if caller == "" || createdBy == caller {
+		return createdBy
+	}
+	return ""
+}
+
 // ExtensionRuleVisible reports whether an inbox mute or policy keyed by (source, tag, value)
-// is visible and editable by an extension caller under a live visibility snapshot. When a
-// visibility boundary applies to source, cross-chat rules (sender, repo) and hidden chats are
-// excluded; when DirectChats is enabled, chatIsVisibleGroup must positively confirm that the
-// chat is a visible non-direct chat (fail-closed when unknown).
+// is visible and editable by an extension caller under a live visibility snapshot. Sources without
+// an active visibility boundary are always visible; when a visibility boundary applies to source,
+// undeclared providers, cross-chat rules (sender, repo), and hidden chats are excluded; when
+// DirectChats is enabled, chatIsVisibleGroup must positively confirm that the chat is a visible
+// non-direct chat (fail-closed when unknown).
 func ExtensionRuleVisible(
 	source, tag, value string,
 	visCfg *assistantwire.InboxVisibilityConfig,
 	providerAllowed map[string]bool,
 	chatIsVisibleGroup func(source, chatID string) bool,
 ) bool {
-	if providerAllowed != nil && !providerAllowed[source] {
-		return false
-	}
 	if !VisibilityBoundaryActive(visCfg, source) {
 		return true
+	}
+	if providerAllowed != nil && !providerAllowed[source] {
+		return false
 	}
 	if tag != connector.TagChat {
 		return false
@@ -665,15 +808,365 @@ func ExtensionRuleVisible(
 	return true
 }
 
-// FilterRules returns the subset of rules visible to an extension caller under the live snapshot.
-func FilterRules[R any](all []R, visible func(R) bool) []R {
-	out := make([]R, 0, len(all))
-	for _, rule := range all {
-		if visible(rule) {
-			out = append(out, rule)
+// RuleVisSnapshot holds a live visibility snapshot for evaluating extension-created inbox rules.
+// When uninitialized or unreadable (known == false), Allows fails closed so extension rules never apply to hidden rows.
+type RuleVisSnapshot struct {
+	set     bool
+	known   bool
+	cfg     *assistantwire.InboxVisibilityConfig
+	allowed map[string]bool
+}
+
+// Allows reports whether an extension-created rule may apply to an item under this snapshot.
+func (s RuleVisSnapshot) Allows(visible func(*assistantwire.InboxVisibilityConfig, map[string]bool) bool) bool {
+	return s.set && s.known && visible(s.cfg, s.allowed)
+}
+
+// ResolveRuleVis returns the live visibility snapshot for applying extension-created rules:
+// reuses any extension BulkVisibility snapshot already on ctx, otherwise calls loadCfg + providers
+// (failing closed on error). Returns immediately without calling loadCfg when hasExtRules is false.
+func ResolveRuleVis(
+	ctx context.Context,
+	hasExtRules bool,
+	loadCfg func(context.Context) (*assistantwire.InboxVisibilityConfig, error),
+	providers func(*assistantwire.InboxVisibilityConfig) map[string]bool,
+) (RuleVisSnapshot, bool) {
+	if !hasExtRules {
+		return RuleVisSnapshot{}, false
+	}
+	if visCfg, allowed, ok := BulkVisibility(ctx); ok {
+		return RuleVisSnapshot{set: true, known: true, cfg: visCfg, allowed: allowed}, true
+	}
+	visCfg, err := loadCfg(ctx)
+	if err != nil {
+		return RuleVisSnapshot{set: true, known: false}, true
+	}
+	var allowed map[string]bool
+	if providers != nil {
+		allowed = providers(visCfg)
+	}
+	return RuleVisSnapshot{set: true, known: true, cfg: visCfg, allowed: allowed}, true
+}
+
+// ChatTagOf extracts an item's (source, chatID) pair without allocating mute options.
+func ChatTagOf(
+	source string,
+	connTags []connector.Tag,
+	hasConnector bool,
+	larkFeed string,
+	hasLarkChat bool,
+) (string, string, bool) {
+	if hasConnector {
+		for _, t := range connTags {
+			if t.Key == connector.TagChat && t.Value != "" {
+				return source, t.Value, true
+			}
 		}
+		return "", "", false
+	}
+	if hasLarkChat && larkFeed != "" {
+		return source, larkFeed, true
+	}
+	return "", "", false
+}
+
+// ExtractMuteOptions builds the deduplicated list of mute/policy options for an inbox item.
+func ExtractMuteOptions[O any](
+	mutableTags []string,
+	hasConnector bool, connTags []connector.Tag,
+	hasLarkChat bool, larkFeed, larkChatName string, larkIsGroup bool, larkSenderID, larkSenderName string,
+	hasMail bool, mailFromEmail, mailFromName string,
+	makeOpt func(tag, value, name string) O,
+	tagOf func(O) string,
+) []O {
+	var out []O
+	add := func(tag, value, name string) {
+		if value == "" || slices.ContainsFunc(out, func(m O) bool { return tagOf(m) == tag }) {
+			return
+		}
+		if name == "" {
+			name = value
+		}
+		out = append(out, makeOpt(tag, value, name))
+	}
+	switch {
+	case hasConnector:
+		for _, t := range connTags {
+			if slices.Contains(mutableTags, t.Key) {
+				add(t.Key, t.Value, t.Name)
+			}
+		}
+	case hasLarkChat:
+		add(connector.TagChat, larkFeed, larkChatName)
+		if larkIsGroup {
+			add(connector.TagSender, larkSenderID, larkSenderName)
+		}
+	case hasMail:
+		add(connector.TagSender, strings.ToLower(mailFromEmail), mailFromName)
 	}
 	return out
+}
+
+// MatchMute finds the first mute matching any option of an item, skipping owner-assigned larkcli sender mutes
+// and skipping extension-created mutes whenever extAllows returns false.
+func MatchMute[M any, O any](
+	mutes []M,
+	opts []O,
+	itemSource string,
+	skipLarkSender bool,
+	optFields func(O) (tag, value string),
+	muteFields func(*M) (source, tag, value, createdByExt string),
+	extAllows func() bool,
+) *M {
+	extChecked, extOK := false, false
+	for _, o := range opts {
+		oTag, oVal := optFields(o)
+		if oTag == connector.TagSender && skipLarkSender {
+			continue
+		}
+		for i := range mutes {
+			m := &mutes[i]
+			src, tag, val, byExt := muteFields(m)
+			if src != itemSource || tag != oTag || val != oVal {
+				continue
+			}
+			if byExt != "" {
+				if !extChecked {
+					extChecked, extOK = true, extAllows()
+				}
+				if !extOK {
+					continue
+				}
+			}
+			return m
+		}
+	}
+	return nil
+}
+
+// ResolveProviders evaluates allowed(src) for every source in sources when visCfg has an active boundary.
+func ResolveProviders(
+	visCfg *assistantwire.InboxVisibilityConfig,
+	sources map[string]bool,
+	allowed func(*assistantwire.InboxVisibilityConfig, string) bool,
+) map[string]bool {
+	if visCfg == nil || !visCfg.DirectChats && len(visCfg.Chats) == 0 {
+		return nil
+	}
+	for src := range sources {
+		sources[src] = allowed(visCfg, src)
+	}
+	return sources
+}
+
+// UpsertMute finds or inserts m in current, promoting an extension-created mute to owner-owned when
+// an owner re-mutes the same target. Returns the updated slice, resolved mute, and whether persistence is needed.
+func UpsertMute[M any](
+	current []M,
+	m M,
+	same func(M, M) bool,
+	createdByExt func(M) string,
+	clearCreator func(*M),
+	initNew func(*M),
+) (next []M, resolved M, persist bool) {
+	i := slices.IndexFunc(current, func(x M) bool { return same(x, m) })
+	if i >= 0 {
+		x := current[i]
+		if createdByExt(x) != "" && createdByExt(m) == "" {
+			clearCreator(&x)
+			next = slices.Clone(current)
+			next[i] = x
+			return next, x, true
+		}
+		return current, x, false
+	}
+	initNew(&m)
+	return append(slices.Clone(current), m), m, true
+}
+
+// UpsertPolicy updates or inserts a policy into current, returning the new slice, resolved policy, and found=false
+// only when editing by explicit ID that no longer exists.
+func UpsertPolicy[P any](
+	current []P,
+	p P,
+	hasID func(P) bool,
+	match func(existing, incoming P) bool,
+	merge func(existing, incoming P) (updated P, remove bool),
+	initNew func(*P),
+) (next []P, resolved P, found bool) {
+	next = slices.Clone(current)
+	i := slices.IndexFunc(next, func(x P) bool { return match(x, p) })
+	if i >= 0 {
+		updated, remove := merge(next[i], p)
+		if remove {
+			next = slices.Delete(next, i, i+1)
+		} else {
+			next[i] = updated
+		}
+		return next, updated, true
+	}
+	if hasID(p) {
+		return nil, p, false
+	}
+	initNew(&p)
+	return append(next, p), p, true
+}
+
+// ExcludedWithMembers walks an inbox item and its merged/retained-content refs to report whether
+// the item or any contributor is excluded under cfg, breaking cycles safely.
+func ExcludedWithMembers[I comparable, R any](
+	root I,
+	zero I,
+	cfg *assistantwire.InboxVisibilityConfig,
+	resolve func(I) I,
+	isExcluded func(I) bool,
+	mergedFrom func(I) []R,
+	contentRefs func(I) []R,
+	refInfo func(R) (id, source string),
+	lookup func(id string) (I, bool),
+	mergedInto func(member, parent I) bool,
+) bool {
+	if root == zero {
+		return false
+	}
+	root = resolve(root)
+	visiting := map[I]bool{}
+	var walk func(I) bool
+	walk = func(cur I) bool {
+		if cur == zero || visiting[cur] {
+			return false
+		}
+		if isExcluded(cur) {
+			return true
+		}
+		visiting[cur] = true
+		defer delete(visiting, cur)
+		for _, ref := range mergedFrom(cur) {
+			id, _ := refInfo(ref)
+			if m, ok := lookup(id); ok && mergedInto(m, cur) && walk(m) {
+				return true
+			}
+		}
+		for _, ref := range contentRefs(cur) {
+			id, src := refInfo(ref)
+			m, ok := lookup(id)
+			if !ok {
+				if VisibilityBoundaryActive(cfg, src) {
+					return true
+				}
+				continue
+			}
+			if walk(m) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(root)
+}
+
+// ParseRepoMutes validates owner/repo names and builds a lowercased keep-set for InboxRepoMutes.
+func ParseRepoMutes(repos []string) (map[string]bool, error) {
+	keep := make(map[string]bool, len(repos))
+	for _, r := range repos {
+		if !strings.Contains(r, "/") {
+			return nil, i18n.ErrEnglish("inbox-errors.muted_repository", i18n.Args{"repo": strconv.Quote(r)})
+		}
+		keep[strings.ToLower(r)] = true
+	}
+	return keep, nil
+}
+
+// FindMuteOption selects the first option matching tag from opts.
+func FindMuteOption[O any](opts []O, tag string, tagOf func(O) string) (O, bool) {
+	if idx := slices.IndexFunc(opts, func(o O) bool { return tagOf(o) == tag }); idx >= 0 {
+		return opts[idx], true
+	}
+	var zero O
+	return zero, false
+}
+
+// CollectDoneTimes extracts DoneAt timestamps for items matching keep and buckets them by calendar day in loc.
+func CollectDoneTimes[I any, D any](
+	items map[string]I,
+	loc *time.Location,
+	keep func(I) (*time.Time, bool),
+	makeDay func(day string, count int) D,
+) []D {
+	var times []time.Time
+	for _, it := range items {
+		if at, ok := keep(it); ok && at != nil {
+			times = append(times, *at)
+		}
+	}
+	return CountDoneDays(times, loc, makeDay)
+}
+
+// BuildDonePage builds one done-history page either from an in-memory filtered slice (when hasDB is false)
+// or from the database batch loader (handling extension multi-page visibility filtering and truncation).
+func BuildDonePage[I any, C any](
+	hasDB bool,
+	limit int,
+	before time.Time,
+	beforeID string,
+	extVis bool,
+	memItems func() []I,
+	dbBatch func(before time.Time, beforeID string, fetchLimit int) ([]I, time.Time, string, int, error),
+	itemKey func(*I) (time.Time, string),
+	makeCursor func(time.Time, string) *C,
+) (items []I, next *C, truncated bool, err error) {
+	if !hasDB {
+		items = memItems()
+		if items == nil {
+			items = []I{}
+		}
+		if last := len(items) - 1; last >= 0 && len(items) == limit {
+			if at, id := itemKey(&items[last]); !at.IsZero() {
+				next = makeCursor(at, id)
+			}
+		}
+		return items, next, false, nil
+	}
+	var nextAt time.Time
+	var nextID string
+	var hasNext bool
+	items, nextAt, nextID, hasNext, truncated, err = LoadDonePage(limit, before, beforeID, extVis, dbBatch, itemKey)
+	if err != nil {
+		return []I{}, nil, false, err
+	}
+	if hasNext && !nextAt.IsZero() {
+		next = makeCursor(nextAt, nextID)
+	}
+	return items, next, truncated, nil
+}
+
+// CheckStoredOrLiveItem checks visibility for an inbox item ID against live memory first (including
+// merged-away raw items) and falls back to stored history when the item is no longer in memory.
+func CheckStoredOrLiveItem[I any](
+	lock func(),
+	unlock func(),
+	mergedAwayHidden func() bool,
+	liveSnapshot func() (I, bool),
+	loadStored func() (I, bool, error),
+	allowed func(*I) bool,
+) (bool, error) {
+	lock()
+	if mergedAwayHidden() {
+		unlock()
+		return false, nil
+	}
+	c, ok := liveSnapshot()
+	if !ok {
+		unlock()
+		var err error
+		if c, ok, err = loadStored(); err != nil || !ok {
+			return !ok, err
+		}
+		lock()
+	}
+	vis := allowed(&c)
+	unlock()
+	return vis, nil
 }
 
 // ServeInboxItemRule handles item-backed rule creation routes (POST /inbox/mutes and
@@ -723,7 +1216,7 @@ func ServeInboxItemRule[In any, Opt any](
 			apierr.Write(w, http.StatusNotFound, g.noItemErr)
 			return
 		}
-		ctx = WithBulkVisibility(ctx, visCfg, allowed)
+		ctx = WithExtensionRuleContext(ctx, visCfg, allowed, ExtensionID(r))
 	}
 	src, opt, ok, hasOpt := lookup(in)
 	if !ok {
@@ -746,26 +1239,33 @@ func ServeInboxItemRule[In any, Opt any](
 	apierr.WriteJSON(w, out)
 }
 
-// ServeInboxRuleList handles GET /api/v1/inbox/mutes and GET /api/v1/inbox/policies, filtering out
-// rules covering hidden chats, cross-chat rules under an active boundary, and undeclared sources
-// for extension callers (503 on unreadable config) while keeping owner behaviour unchanged.
+// ServeInboxRuleList handles GET /api/v1/inbox/mutes and GET /api/v1/inbox/policies. The owner gets every rule list
+// returns. For extension callers (503 on unreadable config) FilterVisibleRules leaves out rules covering hidden chats,
+// cross-chat rules under an active boundary and undeclared sources, and shows created_by_extension only on the
+// caller's own rules. groupVis is VisibleGroupChats for the live config, called under book.
 func ServeInboxRuleList[R any](
 	g VisGate, w http.ResponseWriter, r *http.Request,
 	key string,
-	list func(*assistantwire.InboxVisibilityConfig, map[string]bool, bool) []R,
+	list func() []R,
+	book sync.Locker,
+	groupVis func(*assistantwire.InboxVisibilityConfig) func(source, chatID string) bool,
+	keyOf func(*R) (source, tag, value string),
+	creator func(*R) *string,
 ) {
 	if !g.inboxUp(w, r) {
 		return
 	}
 	if !IsExtensionRequest(r) {
-		apierr.WriteJSON(w, map[string]any{key: list(nil, nil, false)})
+		apierr.WriteJSON(w, map[string]any{key: list()})
 		return
 	}
 	visCfg, allowed, ok := g.FilterConfig(w, r.Context(), true)
 	if !ok {
 		return
 	}
-	apierr.WriteJSON(w, map[string]any{key: list(visCfg, allowed, true)})
+	rules := FilterVisibleRules(list(), ExtensionID(r), book,
+		func() func(string, string) bool { return groupVis(visCfg) }, keyOf, creator, visCfg, allowed)
+	apierr.WriteJSON(w, map[string]any{key: rules})
 }
 
 // ServeInboxRuleDelete handles DELETE /api/v1/inbox/mutes/{id} and DELETE /api/v1/inbox/policies/{id},
@@ -829,7 +1329,7 @@ func ServeInboxPolicyPatch[In any](
 		if !ok {
 			return
 		}
-		ctx = WithBulkVisibility(ctx, visCfg, allowed)
+		ctx = WithExtensionRuleContext(ctx, visCfg, allowed, ExtensionID(r))
 	}
 	id := r.PathValue("id")
 	if !exists(id, visCfg, allowed, ext) {
@@ -1137,8 +1637,8 @@ func ServeInboxDone[Q any, P any](
 // ServeInboxDoneDays handles GET /api/v1/inbox/done/days with fail-closed ai_visible filtering for extension callers.
 func ServeInboxDoneDays[D any](
 	g VisGate, w http.ResponseWriter, r *http.Request,
-	loadDays func(context.Context, string, *time.Location, bool, bool, *assistantwire.InboxVisibilityConfig, map[string]bool) ([]D, error),
-	makeResp func(tz string, days []D) any,
+	loadDays func(context.Context, string, *time.Location, bool, bool, *assistantwire.InboxVisibilityConfig, map[string]bool) ([]D, bool, error),
+	makeResp func(tz string, days []D, truncated bool) any,
 	logErr func(error),
 	zoneErr error,
 ) {
@@ -1156,13 +1656,13 @@ func ServeInboxDoneDays[D any](
 		apierr.Write(w, http.StatusBadRequest, zoneErr)
 		return
 	}
-	days, err := loadDays(r.Context(), tz, loc, r.URL.Query().Get("sources") == "all", extVis, visCfg, allowed)
+	days, truncated, err := loadDays(r.Context(), tz, loc, r.URL.Query().Get("sources") == "all", extVis, visCfg, allowed)
 	if err != nil {
 		logErr(err)
 		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, g.unavailErr)
 		return
 	}
-	apierr.WriteJSON(w, makeResp(tz, days))
+	apierr.WriteJSON(w, makeResp(tz, days, truncated))
 }
 
 // ServeInboxTree handles GET /api/v1/inbox/tree/{kind}/{id...} with fail-closed ai_visible filtering for extensions.

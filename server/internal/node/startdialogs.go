@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
@@ -135,8 +136,8 @@ func unknownDialogError(d *screen.Dialog) error {
 	if q == "" {
 		q = strings.TrimSpace(d.Header)
 	}
-	return &claudeStalled{fmt.Errorf("an unrecognized dialog blocks the start: %q (choices: %s); "+
-		"the tab is kept: read its screen and answer it, or retry", q, strings.Join(labels, " / "))}
+	return claude.NewStalled(fmt.Errorf("an unrecognized dialog blocks the start: %q (choices: %s); "+
+		"the tab is kept: read its screen and answer it, or retry", q, strings.Join(labels, " / ")))
 }
 
 // autoModeDefaultShown: the screen offers to make auto mode the default permission mode (Claude Code 2.1.330 asks "Make

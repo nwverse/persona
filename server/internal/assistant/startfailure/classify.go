@@ -170,12 +170,15 @@ func codedFact(code, where, problem string) Fact {
 				f.problem = ProblemPermissionDenied()
 			}
 		}
-	case proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.TurnErrorNotLoggedIn:
+	case proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.CodeAgyNotLoggedIn, proto.TurnErrorNotLoggedIn:
 		f.kind = KindSignedOut()
-		if code == proto.CodeClaudeNotLoggedIn {
+		switch code {
+		case proto.CodeClaudeNotLoggedIn:
 			f.command = CommandClaude()
-		} else if code == proto.CodeCodexNotLoggedIn {
+		case proto.CodeCodexNotLoggedIn:
 			f.command = CommandCodex()
+		case proto.CodeAgyNotLoggedIn:
+			f.command = CommandAgy()
 		}
 	case proto.TurnErrorAuthFailed:
 		f.kind = KindAuth()
@@ -189,7 +192,7 @@ func codedFact(code, where, problem string) Fact {
 		f.kind = KindUpstreamUnavailable()
 	case "bad_request", "codex_needs_prompt", "codex_resume", "codex_read_only", "orca_resume", "open_elsewhere",
 		"runtime_session", "native_archive_failed", "native_archive_busy", "native_archive_live", proto.CodeResumeUnknown,
-		"identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable,
+		"identity_conflict", "ultracode_unsupported", "readonly_unsupported", proto.CodeDirectoryUntypable, proto.CodeDirectoryUnavailable,
 		proto.CodeCodexInvalidConfigModel, proto.CodeNodeOutdated, proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeModelNotOffered,
 		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive:
 		f.kind = KindRequestRejected()

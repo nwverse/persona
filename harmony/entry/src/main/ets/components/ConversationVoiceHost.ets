@@ -152,7 +152,8 @@ export class ConversationVoiceCoordinator {
       },
       onSwitchKeyboard: (): void => {
         onRequestInputFocus();
-      }
+      },
+      prepareHubDictation: () => model.prepareHubDictationSocketFactory()
     };
   }
 
@@ -210,6 +211,17 @@ export struct ConversationVoiceHost {
   @BuilderParam replyGlowOverlay: () => void;
   @Event onComposerAreaChange: (width: number, height: number) => void = () => {};
   @Event onOpenVoiceSettings: (page: string, row: ResourceRow) => void = (_page: string, _row: ResourceRow): void => {};
+
+  private releaseAudioHost: (() => void) | undefined;
+
+  aboutToAppear(): void {
+    this.releaseAudioHost = this.device.attachVoiceAudioHost();
+  }
+
+  aboutToDisappear(): void {
+    this.releaseAudioHost?.();
+    this.releaseAudioHost = undefined;
+  }
 
   @Monitor('model.selected', 'model.profile')
   voiceContextChanged(): void {
@@ -390,7 +402,8 @@ export struct ConversationTalkCapsuleStrip {
       onSwitchKeyboard: () => {
         this.coordinator.talkMode = false;
         this.onRequestInputFocus();
-      }
+      },
+      prepareHubDictation: () => this.model.prepareHubDictationSocketFactory()
     })
   }
 }
@@ -499,6 +512,7 @@ export struct ConversationDictationButton {
       onListeningIn: (locale: string) => this.model.rememberDictationLocale(locale),
       allowed: (owner: string) => owner === this.coordinator.dictationOwner(this.model) && this.canSendCurrent() && this.isComposerAvailable(),
       keyboard: () => this.onRequestInputFocus(),
+      prepareHubDictation: () => this.model.prepareHubDictationSocketFactory(),
       insert: (text: string, owner: string): boolean => {
         const admitted = this.canSendCurrent() && this.isComposerAvailable() && !this.sending;
         return this.coordinator.insertDictationText(this.model, owner, text, admitted);

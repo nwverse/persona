@@ -12,6 +12,8 @@ import (
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/compaction/discussion"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
@@ -37,8 +39,10 @@ type stateFile struct {
 	// list and the runtime host's events ask once per session: a scan of every record per call made those O(records x
 	// sessions) under mu (#31687). Built by the first lookup; storeLocked and dropLocked set it to nil (rebuild) when a
 	// write changes or removes a record's GuestRoomID, which only meeting rooms have.
-	guestRooms map[string]string
-	persist    func(id string, v sessionState)
+	guestRooms   map[string]string
+	pendingTaint nodekit.PendingTaintBook
+	persist      func(id string, v sessionState)
+	onDelete     func(id string)
 	// loading: the hub's copy has yet to come (Serve opens it before loadState runs, which closes it). Until then a
 	// session missing from Sessions may still be Persona's. Nil once loaded.
 	loading chan struct{}
@@ -58,17 +62,19 @@ type sessionState struct {
 	// RetiredAtEpoch and MinSegmentEpoch are the segment's optional monotonic fence (#18578): the logical epoch its
 	// last retirement named, and the lowest epoch a restore or send may still name once an activation sealed it.
 	// A manager from before sends no segment_epoch and is never refused by them; neither ever goes down.
-	RetiredAtEpoch         int64    `json:"retired_at_epoch,omitempty"`
-	MinSegmentEpoch        int64    `json:"min_segment_epoch,omitempty"`
-	SegmentOperation       string   `json:"segment_operation,omitempty"`
-	SegmentInputs          []string `json:"segment_inputs,omitempty"`
-	TaskInstructions       string   `json:"task_instructions,omitempty"`
-	TaskInstructionFile    string   `json:"task_instruction_file,omitempty"`
-	TaskInstructionChannel string   `json:"task_instruction_channel,omitempty"`
-	CreationID             string   `json:"creation_id,omitempty"`
-	Incarnation            string   `json:"incarnation,omitempty"`
-	TodoCreationID         string   `json:"todo_creation_id,omitempty"`
-	Pane                   string   `json:"pane,omitempty"`
+	RetiredAtEpoch         int64      `json:"retired_at_epoch,omitempty"`
+	MinSegmentEpoch        int64      `json:"min_segment_epoch,omitempty"`
+	SegmentOperation       string     `json:"segment_operation,omitempty"`
+	SegmentInputs          []string   `json:"segment_inputs,omitempty"`
+	TaskInstructions       string     `json:"task_instructions,omitempty"`
+	TaskInstructionFile    string     `json:"task_instruction_file,omitempty"`
+	TaskInstructionChannel string     `json:"task_instruction_channel,omitempty"`
+	CreationID             string     `json:"creation_id,omitempty"`
+	Incarnation            string     `json:"incarnation,omitempty"`
+	TodoCreationID         string     `json:"todo_creation_id,omitempty"`
+	Pane                   string     `json:"pane,omitempty"`
+	paneRun                *time.Time // local to this node, a distinct identity per confirmed terminal launch
+	ReclaimedHerdr         bool       `json:"reclaimed_herdr,omitempty"` // routing hint only, never a live binding
 	// PersonaTab reports that Pane was opened by Persona itself (not adopted via Run Agent Here), so a herdr restart
 	// that drops pane metadata tokens can safely restore persona_tab while the Agent is live there.
 	PersonaTab        bool   `json:"persona_tab,omitempty"`
@@ -153,6 +159,8 @@ type sessionState struct {
 	// window's readback. They survive partial creation/restarts and must be confirmed before its first message.
 	DesktopPendingModel  string `json:"desktop_pending_model,omitempty"`
 	DesktopPendingEffort string `json:"desktop_pending_effort,omitempty"`
+	// Queue-only seeds may retry a failed write (true) or only verify it (false). Other starts omit the flag.
+	DesktopSeedRetry *bool `json:"desktop_seed_retry,omitempty"`
 	// Tasks: the assistant conversation's background tasks and monitors running right now (node/assistant.go).
 	Tasks []string `json:"tasks,omitempty"`
 	// Compaction: the latest reported manual or idle compaction (assistant_compact.go).
@@ -238,17 +246,24 @@ type sessionState struct {
 	InheritedTitle string `json:"inherited_title,omitempty"`
 	// PendingRewindAnchor, PendingRewindCutUUID, and PendingRewindReset persist an assistant conversation
 	// rewind until the next user message opens the replacement branch (assistant_rewind.go, #18238).
-	PendingRewindAnchor  string `json:"pending_rewind_anchor,omitempty"`
-	PendingRewindCutUUID string `json:"pending_rewind_cut_uuid,omitempty"`
-	PendingRewindReset   bool   `json:"pending_rewind_reset,omitempty"`
+	PendingRewindAnchor  string              `json:"pending_rewind_anchor,omitempty"`
+	PendingRewindCutUUID string              `json:"pending_rewind_cut_uuid,omitempty"`
+	PendingRewindReset   bool                `json:"pending_rewind_reset,omitempty"`
+	ContentTaint         *proto.ContentTaint `json:"content_taint,omitzero"`
+	contentTaintCleared  bool                `json:"-"`
 }
 
 func newState() *stateFile { return &stateFile{Sessions: map[string]sessionState{}} }
 
 // merge adds sessions loaded from the hub without overwriting ones touched since the node started.
+// Callers holding persistMu (such as fetchState) invoke merge directly; persist callbacks run after releasing s.mu.
 func (s *stateFile) merge(m map[string]sessionState) {
+	type pendingWrite struct {
+		id string
+		v  sessionState
+	}
+	var overrides []pendingWrite
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for id, v := range m {
 		if observationOnly(v) {
 			continue // not Persona's, and what it says of the user's session is not kept either (observationOnly)
@@ -298,6 +313,9 @@ func (s *stateFile) merge(m map[string]sessionState) {
 					prevRoom := s.revokedGuestRooms[revRoomID]
 					s.revokedGuestRooms[revRoomID] = revokedGuest{kind: cmp.Or(specificGuestKind(prevRoom.kind, effKind), guestMeeting), cwd: cmp.Or(prevRoom.cwd, strings.TrimSpace(v.Cwd))}
 				}
+			}
+			if s.pendingTaint.Reconcile(id, &v.ContentTaint, &v.contentTaintCleared) {
+				overrides = append(overrides, pendingWrite{id: id, v: v})
 			}
 			s.storeLocked(id, v)
 		} else {
@@ -354,9 +372,19 @@ func (s *stateFile) merge(m map[string]sessionState) {
 				cur.RevokedGuestRoomID = cmp.Or(cur.RevokedGuestRoomID, v.RevokedGuestRoomID)
 			}
 			cur.RemoteAgent = cur.RemoteAgent || v.RemoteAgent
+			if s.pendingTaint.Reconcile(id, &cur.ContentTaint, &cur.contentTaintCleared) {
+				overrides = append(overrides, pendingWrite{id: id, v: cur})
+			}
 			s.storeLocked(id, cur)
 		}
 		s.indexStartAlias(id, s.Sessions[id].LaunchTranscript)
+	}
+	persist := s.persist
+	s.mu.Unlock()
+	if persist != nil {
+		for _, ov := range overrides {
+			persist(ov.id, ov.v)
+		}
 	}
 }
 
@@ -372,6 +400,48 @@ func (v *sessionState) keepLaunchMetadata(previous sessionState) {
 	}
 	if v.MCPPolicy == nil {
 		v.MCPPolicy = cloneAgentMCPPolicy(previous.MCPPolicy)
+	}
+	if !v.contentTaintCleared {
+		v.ContentTaint = proto.MergeContentTaint(v.ContentTaint, previous.ContentTaint)
+	}
+}
+
+func (s *stateFile) contentTaint(id string) *proto.ContentTaint {
+	if s == nil || id == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v, ok := s.Sessions[id]; ok {
+		return v.ContentTaint.Clone()
+	}
+	return s.pendingTaint.Get(id)
+}
+
+func (s *stateFile) setContentTaint(id string, ct *proto.ContentTaint, clear bool) {
+	if s == nil || id == "" || (!ct.Active() && !clear) {
+		return
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		s.pendingTaint.Record(id, ct, clear)
+		s.mu.Unlock()
+		return
+	}
+	s.pendingTaint.Delete(id)
+	if ct.Active() {
+		v.ContentTaint, v.contentTaintCleared = proto.MergeContentTaint(v.ContentTaint, ct), false
+	} else if clear {
+		v.ContentTaint, v.contentTaintCleared = nil, true
+	}
+	s.storeLocked(id, v)
+	persist := s.persist
+	s.mu.Unlock()
+	if persist != nil {
+		persist(id, v)
 	}
 }
 
@@ -556,6 +626,9 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 		if len(v.SegmentInputs) > 0 {
 			cur.SegmentInputs = assistant.Merge(cur.SegmentInputs, v.SegmentInputs)
 		}
+		if v.ContentTaint.Active() {
+			cur.ContentTaint, cur.contentTaintCleared = proto.MergeContentTaint(cur.ContentTaint, v.ContentTaint), false
+		}
 		v = cur
 	}
 	s.storeLocked(id, v)
@@ -670,7 +743,7 @@ func (s *stateFile) get(id string) (sessionState, bool) {
 
 func (s *stateFile) personaStart(id string) (sessionState, bool) {
 	row, ok := s.get(id)
-	if ok && row.Launcher == "" && (isCodexWaitID(id) || isCursorSessionID(id) || row.ExternalResume) {
+	if ok && row.Launcher == "" && (isCodexWaitID(id) || cursor.EIsCursorSessionID(id) || row.ExternalResume) {
 		return sessionState{}, false // a manually discovered waiting/Cursor pane row or external stopped mode pick
 	}
 	return row, ok
@@ -685,7 +758,7 @@ func (s *stateFile) launchOrigin(id string) (owned, known bool) {
 	if s.olderStarts[id] {
 		return true, true
 	}
-	if row, ok := s.Sessions[id]; ok && (!(isCodexWaitID(id) || isCursorSessionID(id)) || row.Launcher != "") {
+	if row, ok := s.Sessions[id]; ok && (!(isCodexWaitID(id) || cursor.EIsCursorSessionID(id)) || row.Launcher != "") {
 		return !row.ExternalResume, true
 	}
 	if alias := s.startAliases[id]; alias != "" {
@@ -783,8 +856,16 @@ func (s *stateFile) hasGuestRoomID(roomID string) (sessionState, bool) {
 
 // storeLocked writes v as session id's record (mu held), keeping guestRooms right.
 func (s *stateFile) storeLocked(id string, v sessionState) {
-	if s.Sessions[id].GuestRoomID != v.GuestRoomID {
+	old := s.Sessions[id]
+	v.paneRun = nil
+	if v.Pane != "" && old.Pane == v.Pane && old.StartedAt.Equal(v.StartedAt) && old.Incarnation == v.Incarnation {
+		v.paneRun = old.paneRun
+	}
+	if old.GuestRoomID != v.GuestRoomID {
 		s.guestRooms = nil
+	}
+	if !v.contentTaintCleared {
+		s.pendingTaint.Reconcile(id, &v.ContentTaint, &v.contentTaintCleared)
 	}
 	s.Sessions[id] = v
 }
@@ -847,12 +928,23 @@ func (s *stateFile) panes() map[string]string {
 	return out
 }
 
+// confirmPaneRun follows actual readiness. Neither a restored binding nor a
+// provisional start proves that this node ran the session.
+func (s *stateFile) confirmPaneRun(id, pane string, boot time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if v, ok := s.Sessions[id]; ok && pane != "" && v.Pane == pane {
+		v.paneRun = &boot
+		s.Sessions[id] = v
+	}
+}
+
 func (s *stateFile) setPane(id, pane string) {
 	s.update(id, func(v *sessionState) bool {
 		if v.Pane == pane {
 			return false
 		}
-		v.Pane = pane
+		v.Pane, v.ReclaimedHerdr = pane, false
 		v.OrcaTerminal = nil
 		return true
 	})
@@ -873,10 +965,107 @@ func (s *stateFile) forgetPane(pane string) {
 			if v.Pane != pane {
 				return false // bound to another pane since
 			}
-			v.Pane = ""
-			v.OrcaTerminal = nil
+			v.Pane, v.OrcaTerminal = "", nil
 			return true
 		})
+	}
+}
+
+// preserveLocked applies state.put's rules for an existing record to v (mu held).
+func (s *stateFile) preserveLocked(id string, v sessionState) (sessionState, bool) {
+	if _, revoked := s.revokedGuests[id]; revoked {
+		return v, false
+	}
+	if !v.contentTaintCleared {
+		s.pendingTaint.Reconcile(id, &v.ContentTaint, &v.contentTaintCleared)
+	}
+	if old, ok := s.Sessions[id]; ok {
+		v.mergeExisting(old)
+	} else if len(v.SegmentInputs) > 0 {
+		v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
+	}
+	return v, true
+}
+
+func (v *sessionState) mergeExisting(old sessionState) {
+	if old.contentTaintCleared && !v.ContentTaint.Active() {
+		v.contentTaintCleared = true
+	}
+	v.keepLaunchMetadata(old)
+	v.ExternalResume = old.ExternalResume
+	if old.LaunchTranscript != "" {
+		v.LaunchTranscript = old.LaunchTranscript
+	}
+	v.SegmentRetired = old.SegmentRetired
+	v.RetiredAtEpoch = max(v.RetiredAtEpoch, old.RetiredAtEpoch)
+	v.MinSegmentEpoch = max(v.MinSegmentEpoch, old.MinSegmentEpoch)
+	if old.SegmentOperation != "" {
+		v.SegmentOperation = old.SegmentOperation
+	}
+	if len(old.SegmentInputs) > 0 {
+		v.SegmentInputs = old.SegmentInputs
+	} else if len(v.SegmentInputs) > 0 {
+		v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
+	}
+	// Owned by state.update: older process snapshots cannot replace the
+	// idle clock, the latest compaction result, or the compaction latches.
+	v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
+	v.AutomaticCompacts = old.AutomaticCompacts
+	v.DiscussionLedger = old.DiscussionLedger
+	v.CodexGoalPause = old.CodexGoalPause
+	v.AgyIdleUncompactable = old.AgyIdleUncompactable
+	v.AgyIdleCompacted = old.AgyIdleCompacted
+	if old.IsSubagent && !v.IsSubagent {
+		v.IsSubagent = true
+		v.ParentSessionID = cmp.Or(v.ParentSessionID, old.ParentSessionID)
+		v.ParentMachineID = cmp.Or(v.ParentMachineID, old.ParentMachineID)
+		v.SubagentOrigin = cmp.Or(v.SubagentOrigin, old.SubagentOrigin)
+	}
+	if v.OrcaTerminal == nil && v.Pane == old.Pane {
+		v.OrcaTerminal = old.OrcaTerminal
+	}
+	if v.Pane == old.Pane {
+		v.OrcaBackendWorkspace = v.OrcaBackendWorkspace || old.OrcaBackendWorkspace
+	}
+	if old.CreationID != "" {
+		v.CreationID, v.Incarnation = old.CreationID, old.Incarnation
+	}
+	if old.TodoCreationID != "" {
+		v.TodoCreationID = old.TodoCreationID
+	}
+	// A send can save its metadata after an interrupt recorded a newer Stop.
+	if v.StopCauseAt < old.StopCauseAt {
+		v.StopCause, v.StopCauseAt = old.StopCause, old.StopCauseAt
+	}
+	if v.RanAt == 0 {
+		v.RanAt = old.RanAt // owned by recordRunning
+	}
+	if v.StartOpID == "" && old.StartOpID != "" {
+		v.StartOpID = old.StartOpID
+	}
+	if old.RemoteAgent {
+		v.RemoteAgent = true // latch-only security posture: never cleared by later writes
+	}
+	if old.RuntimeAssistant && v.Pane == "" {
+		v.RuntimeAssistant = true // latch-only runtime assistant identity unless replaced by a terminal pane
+	}
+	if old.Guest != nil {
+		v.Guest = slices.Clone(old.Guest) // latch-only security posture: never cleared or altered by later writes
+	}
+	if k := specificGuestKind(old.GuestKind, v.GuestKind); k != "" {
+		v.GuestKind = k
+	} else if old.GuestKind != "" {
+		v.GuestKind = old.GuestKind
+	}
+	if old.GuestWebRead != nil {
+		wr := *old.GuestWebRead
+		v.GuestWebRead = &wr
+	}
+	if old.GuestRoomID != "" {
+		v.GuestRoomID = old.GuestRoomID
+	}
+	if old.RevokedGuestRoomID != "" {
+		v.RevokedGuestRoomID = old.RevokedGuestRoomID
 	}
 }
 
@@ -886,89 +1075,10 @@ func (s *stateFile) put(id string, v sessionState) bool {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
-	if _, revoked := s.revokedGuests[id]; revoked {
+	v, ok := s.preserveLocked(id, v)
+	if !ok {
 		s.mu.Unlock()
 		return false
-	}
-	if old, ok := s.Sessions[id]; ok {
-		v.keepLaunchMetadata(old)
-		v.ExternalResume = old.ExternalResume
-		if old.LaunchTranscript != "" {
-			v.LaunchTranscript = old.LaunchTranscript
-		}
-		v.SegmentRetired = old.SegmentRetired
-		v.RetiredAtEpoch = max(v.RetiredAtEpoch, old.RetiredAtEpoch)
-		v.MinSegmentEpoch = max(v.MinSegmentEpoch, old.MinSegmentEpoch)
-		if old.SegmentOperation != "" {
-			v.SegmentOperation = old.SegmentOperation
-		}
-		if len(old.SegmentInputs) > 0 {
-			v.SegmentInputs = old.SegmentInputs
-		} else if len(v.SegmentInputs) > 0 {
-			v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
-		}
-		// Owned by state.update: older process snapshots cannot replace the
-		// idle clock, the latest compaction result, or the compaction latches.
-		v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
-		v.AutomaticCompacts = old.AutomaticCompacts
-		v.DiscussionLedger = old.DiscussionLedger
-		v.CodexGoalPause = old.CodexGoalPause
-		v.AgyIdleUncompactable = old.AgyIdleUncompactable
-		v.AgyIdleCompacted = old.AgyIdleCompacted
-		if old.IsSubagent && !v.IsSubagent {
-			v.IsSubagent = true
-			v.ParentSessionID = cmp.Or(v.ParentSessionID, old.ParentSessionID)
-			v.ParentMachineID = cmp.Or(v.ParentMachineID, old.ParentMachineID)
-			v.SubagentOrigin = cmp.Or(v.SubagentOrigin, old.SubagentOrigin)
-		}
-		if v.OrcaTerminal == nil && v.Pane == old.Pane {
-			v.OrcaTerminal = old.OrcaTerminal
-		}
-		if v.Pane == old.Pane {
-			v.OrcaBackendWorkspace = v.OrcaBackendWorkspace || old.OrcaBackendWorkspace
-		}
-		if old.CreationID != "" {
-			v.CreationID, v.Incarnation = old.CreationID, old.Incarnation
-		}
-		if old.TodoCreationID != "" {
-			v.TodoCreationID = old.TodoCreationID
-		}
-		// A send can save its metadata after an interrupt recorded a newer Stop.
-		if v.StopCauseAt < old.StopCauseAt {
-			v.StopCause, v.StopCauseAt = old.StopCause, old.StopCauseAt
-		}
-		if v.RanAt == 0 {
-			v.RanAt = old.RanAt // owned by recordRunning
-		}
-		if v.StartOpID == "" && old.StartOpID != "" {
-			v.StartOpID = old.StartOpID
-		}
-		if old.RemoteAgent {
-			v.RemoteAgent = true // latch-only security posture: never cleared by later writes
-		}
-		if old.RuntimeAssistant && v.Pane == "" {
-			v.RuntimeAssistant = true // latch-only runtime assistant identity unless replaced by a terminal pane
-		}
-		if old.Guest != nil {
-			v.Guest = slices.Clone(old.Guest) // latch-only security posture: never cleared or altered by later writes
-		}
-		if k := specificGuestKind(old.GuestKind, v.GuestKind); k != "" {
-			v.GuestKind = k
-		} else if old.GuestKind != "" {
-			v.GuestKind = old.GuestKind
-		}
-		if old.GuestWebRead != nil {
-			wr := *old.GuestWebRead
-			v.GuestWebRead = &wr
-		}
-		if old.GuestRoomID != "" {
-			v.GuestRoomID = old.GuestRoomID
-		}
-		if old.RevokedGuestRoomID != "" {
-			v.RevokedGuestRoomID = old.RevokedGuestRoomID
-		}
-	} else if len(v.SegmentInputs) > 0 {
-		v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
 	}
 	s.indexStartAlias(id, v.LaunchTranscript)
 	s.storeLocked(id, v)
@@ -1092,17 +1202,17 @@ func (s *stateFile) delete(id string) {
 			s.revokedGuestRooms[roomID] = revokedGuest{kind: cmp.Or(specificGuestKind(prevRoom.kind, effKind), guestMeeting), cwd: cmp.Or(prevRoom.cwd, effectiveCwd)}
 		}
 	}
-	persist := s.persist
+	persist, onDelete := s.persist, s.onDelete
 	s.mu.Unlock()
 	if wasGuest && persist != nil {
-		old.Guest = []string{}
-		old.GuestKind = tombstoneKind
-		old.GuestRoomID = ""
+		old.Guest, old.GuestKind, old.GuestRoomID = []string{}, tombstoneKind, ""
 		old.RevokedGuestRoomID = cmp.Or(roomID, strings.TrimSpace(old.RevokedGuestRoomID))
 		if old.Cwd == "" && effectiveCwd != "" {
 			old.Cwd = effectiveCwd
 		}
 		persist(id, old)
+	} else if !wasGuest && onDelete != nil {
+		onDelete(id)
 	}
 }
 

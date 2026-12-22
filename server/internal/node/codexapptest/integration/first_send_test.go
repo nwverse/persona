@@ -80,7 +80,26 @@ func newCatalogHarness(t *testing.T, launch string, alternate bool) *catalogHarn
 	if alternate {
 		profile = t.TempDir()
 	}
-	harness := &catalogHarness{t: t, home: filepath.Join(profile, ".codex"), trace: t.TempDir(), cwd: identity.HealthDir(home), digest: launch, states: map[string]json.RawMessage{}}
+	codexHome := filepath.Join(profile, ".codex")
+	trace := t.TempDir()
+	for name, value := range map[string]string{
+		"PERSONA_AGENT": "", "PERSONA_ASSISTANT": "", "PERSONA_CURSOR_HOME": "", "PERSONA_CONFIG": "",
+		"HERDR_SOCKET_PATH": filepath.Join(home, "herdr.sock"), "HERDR_SESSION": "", "CLAUDE_CONFIG_DIR": "",
+		"XDG_CONFIG_HOME": filepath.Join(home, ".config"), "XDG_DATA_HOME": filepath.Join(home, ".local", "share"), "XDG_CACHE_HOME": filepath.Join(home, ".cache"),
+		"HOME": home, "ZDOTDIR": home, "SHELL": "/bin/sh", "PATH": filepath.Join(home, "bin") + ":/usr/bin:/bin",
+		"CODEX_HOME": codexHome, "PERSONA_HOME": "", "PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES": "1",
+		"PERSONA_FAKE_CODEX_THREAD":  rawThread,
+		"PERSONA_FAKE_CODEX_ADDRESS": filepath.Join(home, "address"), "PERSONA_FAKE_CODEX_TRACE": trace,
+		"PERSONA_FAKE_CODEX_COMPLETE": "1", "PERSONA_FAKE_CODEX_LAZY": "1", "PERSONA_FAKE_CODEX_LOOKUP_HOME": "",
+		"PERSONA_SKILLS_DIR": filepath.Join(home, "skills"), "PERSONA_PLUGIN_SKILLS_DIR": filepath.Join(home, "plugin-skills"),
+	} {
+		t.Setenv(name, value)
+		if strings.HasPrefix(name, "PERSONA_") {
+			_, legacy := compat.EnvNames(name)
+			t.Setenv(legacy, value)
+		}
+	}
+	harness := &catalogHarness{t: t, home: codexHome, trace: trace, cwd: identity.HealthDir(home), digest: launch, states: map[string]json.RawMessage{}}
 	for _, directory := range []string{filepath.Join(home, "bin"), harness.cwd} {
 		if err := os.MkdirAll(directory, 0o700); err != nil {
 			t.Fatal(err)
@@ -92,22 +111,6 @@ func newCatalogHarness(t *testing.T, launch string, alternate bool) *catalogHarn
 	}
 	script := "#!/bin/sh\nexec '" + strings.ReplaceAll(executable, "'", "'\\''") + "' -test.run='^TestFakeCodexAppServer$'\n"
 	fakeexe.Write(t, filepath.Join(home, "bin", "codex"), script)
-	for name, value := range map[string]string{
-		"PERSONA_AGENT": "", "PERSONA_ASSISTANT": "", "PERSONA_CURSOR_HOME": "", "PERSONA_CONFIG": "",
-		"HERDR_SOCKET_PATH": filepath.Join(home, "herdr.sock"), "HERDR_SESSION": "", "CLAUDE_CONFIG_DIR": "",
-		"XDG_CONFIG_HOME": filepath.Join(home, ".config"), "XDG_DATA_HOME": filepath.Join(home, ".local", "share"), "XDG_CACHE_HOME": filepath.Join(home, ".cache"),
-		"HOME": home, "ZDOTDIR": home, "SHELL": "/bin/sh", "PATH": filepath.Join(home, "bin") + ":/usr/bin:/bin",
-		"CODEX_HOME": harness.home, "PERSONA_HOME": "", "PERSONA_FAKE_CODEX_THREAD": rawThread,
-		"PERSONA_FAKE_CODEX_ADDRESS": filepath.Join(home, "address"), "PERSONA_FAKE_CODEX_TRACE": harness.trace,
-		"PERSONA_FAKE_CODEX_COMPLETE": "1", "PERSONA_FAKE_CODEX_LAZY": "1", "PERSONA_FAKE_CODEX_LOOKUP_HOME": "",
-		"PERSONA_SKILLS_DIR": filepath.Join(home, "skills"), "PERSONA_PLUGIN_SKILLS_DIR": filepath.Join(home, "plugin-skills"),
-	} {
-		t.Setenv(name, value)
-		if strings.HasPrefix(name, "PERSONA_") {
-			_, legacy := compat.EnvNames(name)
-			t.Setenv(legacy, value)
-		}
-	}
 	native, err := node.New("fixture")
 	if err != nil {
 		t.Fatal(err)
@@ -346,5 +349,83 @@ func TestCodexAssistantPendingFirstTurnCannotResumeWithoutRollout(t *testing.T) 
 	})
 	if harness.count("initialize") != 1 || harness.count("thread/start") != 1 || harness.count("thread/resume") != 0 || harness.count("turn/start") != 0 {
 		t.Fatal("unverified cold resume sent native traffic")
+	}
+}
+
+func TestCodexSessionSendPropagatesEffort(t *testing.T) {
+	harness := newCatalogHarness(t, "starting", false)
+	var reply struct {
+		SessionID string `json:"session_id"`
+	}
+	if err := harness.call("assistant.send", map[string]any{
+		"cwd":               harness.cwd,
+		"launcher":          "codex",
+		"effort":            "low",
+		"model_fingerprint": "fp-low",
+		"proc_fingerprint":  "pfp-codex",
+		"text":              "",
+	}, &reply); err != nil || reply.SessionID == "" {
+		t.Fatalf("start codex with low effort: id=%q err=%v", reply.SessionID, err)
+	}
+	id := reply.SessionID
+	harness.persist()
+
+	waitIdle := func() proto.Session {
+		t.Helper()
+		var got proto.Session
+		waitFor(t, func() bool {
+			var list struct {
+				Sessions []proto.Session `json:"sessions"`
+			}
+			if err := harness.call("sessions.list", nil, &list); err != nil {
+				return false
+			}
+			for _, sess := range list.Sessions {
+				if sess.SessionID == id {
+					got = sess
+					return sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone
+				}
+			}
+			return false
+		})
+		return got
+	}
+
+	// Send via session.send with an updated effort and model_fingerprint (the inbox retry/resume path).
+	if err := harness.call("session.send", map[string]any{
+		"session_id":        id,
+		"launcher":          "codex",
+		"effort":            "high",
+		"model_fingerprint": "fp-high",
+		"proc_fingerprint":  "pfp-codex",
+		"text":              "retry with high effort",
+	}, nil); err != nil {
+		t.Fatalf("session.send high effort: %v", err)
+	}
+	sess := waitIdle()
+	var frame struct {
+		Params struct {
+			Effort string `json:"effort"`
+		} `json:"params"`
+	}
+	data, err := os.ReadFile(filepath.Join(harness.trace, "turn-start"))
+	if err != nil || json.Unmarshal(data, &frame) != nil || frame.Params.Effort != "high" {
+		t.Fatalf("session.send did not deliver updated effort=high to turn/start: data=%s err=%v", data, err)
+	}
+	if sess.Effort != "high" {
+		t.Fatalf("session.send did not persist updated effort on session row: got %q, want %q", sess.Effort, "high")
+	}
+
+	// Subsequent bare session.send must keep the persisted effort=high without oscillating.
+	if err := harness.call("session.send", map[string]any{
+		"session_id": id,
+		"text":       "bare followup",
+	}, nil); err != nil {
+		t.Fatalf("bare followup session.send: %v", err)
+	}
+	waitIdle()
+	data, err = os.ReadFile(filepath.Join(harness.trace, "turn-start"))
+	if err != nil || json.Unmarshal(data, &frame) != nil || frame.Params.Effort != "high" {
+		t.Fatalf("bare followup did not retain persisted effort=high: data=%s err=%v", data, err)
 	}
 }

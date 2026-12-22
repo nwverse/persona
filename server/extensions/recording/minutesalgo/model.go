@@ -78,6 +78,45 @@ type (
 	CardConclusion = minuteswire.CardConclusion
 	Overview       = minuteswire.Overview
 	TopicDraft     = minuteswire.TopicDraft
+
+	// Built/stored debate shapes and the merge-note citation contracts
+	// (Wave B2-3c).
+	SpeakerID           = minuteswire.SpeakerID
+	Span                = minuteswire.Span
+	StoredAlso          = minuteswire.StoredAlso
+	StoredPosition      = minuteswire.StoredPosition
+	StoredOutcome       = minuteswire.StoredOutcome
+	StoredDebate        = minuteswire.StoredDebate
+	MergeDebateAlso     = minuteswire.MergeDebateAlso
+	MergeDebatePosition = minuteswire.MergeDebatePosition
+	MergeDebate         = minuteswire.MergeDebate
+	NotedCitation       = minuteswire.NotedCitation
+	NotedAlso           = minuteswire.NotedAlso
+	NotedPosition       = minuteswire.NotedPosition
+	NotedDebate         = minuteswire.NotedDebate
+	NotedPart           = minuteswire.NotedPart
+	CalendarItem        = minuteswire.CalendarItem
+	CalendarWindow      = minuteswire.CalendarWindow
+	PeopleInput         = minuteswire.PeopleInput
+	TodoID              = minuteswire.TodoID
+	TodoAction          = minuteswire.TodoAction
+	DebateLabels        = minuteswire.DebateLabels
+	DebateRenderOptions = minuteswire.DebateRenderOptions
+
+	// Merge-notes and the B2-4b build/render contracts.
+	MergeNote        = minuteswire.MergeNote
+	MergePart        = minuteswire.MergePart
+	ActionID         = minuteswire.ActionID
+	ArtifactKind     = minuteswire.ArtifactKind
+	BuiltPoint       = minuteswire.BuiltPoint
+	BuiltItem        = minuteswire.BuiltItem
+	BuiltAction      = minuteswire.BuiltAction
+	ReferenceSource  = minuteswire.ReferenceSource
+	MinutesReference = minuteswire.MinutesReference
+	Minutes          = minuteswire.Minutes
+	BuildInput       = minuteswire.BuildInput
+	RenderLabels     = minuteswire.RenderLabels
+	RenderOptions    = minuteswire.RenderOptions
 )
 
 // Debate statuses re-export the wire contract's closed vocabulary under the
@@ -85,4 +124,20 @@ type (
 const (
 	DebateOpen    = minuteswire.DebateOpen
 	DebateSettled = minuteswire.DebateSettled
+)
+
+// Shared-material kinds re-export the wire contract's closed vocabulary.
+const (
+	ArtifactDoc   = minuteswire.ArtifactDoc
+	ArtifactImage = minuteswire.ArtifactImage
+	ArtifactFile  = minuteswire.ArtifactFile
+	ArtifactLink  = minuteswire.ArtifactLink
+)
+
+// Merge-note and minutes-build limits, copied verbatim from the writers.
+const (
+	// MergeNoteRunes caps a merge-call note's text (writers minutesNoteRunes).
+	MergeNoteRunes = 160
+	// MaxItems is the per-section cap after spreading (writers minutesMaxItems).
+	MaxItems = 100
 )

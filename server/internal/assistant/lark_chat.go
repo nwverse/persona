@@ -57,6 +57,9 @@ func (s *Service) FeishuAction(ctx context.Context, p FeishuAction) (*botcard.Ca
 	if err := json.Unmarshal(p.Event, &a); err != nil {
 		return nil, badRequest(err)
 	}
+	if p.VerifiedOwnerButton {
+		ctx = botcard.WithVerifiedOwnerProof(ctx)
+	}
 	if p.VerifiedOwnerButton && a.Str("a") == "accept" && a.Context.MessageID != "" && a.Str("asked_at") == "" {
 		ctx = withOwnerFindingDrop(ctx)
 	}
@@ -207,8 +210,11 @@ func (h larkHost) Allowed(l i18n.Lang, f FeishuFeatures, t botTarget) error {
 func (h larkHost) StartRun(ctx context.Context, rt assistantwire.ChatResolved, t botTarget, messageID, text string, images []proto.Image, probe, reaction string, ext map[string]string, start *proto.ExecutionSpec) error {
 	r := resolvedTarget{machine: rt.Machine, machineName: rt.MachineName, session: rt.Session, label: rt.Label, secondary: rt.Secondary,
 		main: rt.Main, isNew: rt.IsNew}
-	return h.s.startBotRun(ctx, r, t, messageID, text, images, probe, reaction, ext, start)
+	return h.s.startBotRun(ctx, r, t, messageID, botcard.PVactReplyTo(messageID, ext), text, images, probe, reaction, ext, start)
 }
+
+// PVactKey derives the pvact callback HMAC key from the models secret box (nil = fail closed: no buttons, presses rejected).
+func (h larkHost) PVactKey(context.Context) []byte { return h.s.models().PVactSigningKey() }
 
 func (h larkHost) Hello(ctx context.Context) Hello        { return h.s.hello(ctx) }
 func (h larkHost) AnswerLanguage(locale string) string    { return answerLanguage(locale) }
@@ -400,9 +406,10 @@ func (h larkHost) AcceptAction(ctx context.Context, a *botcard.CardAction) (stri
 			ask.Chosen = "" // the recommended one: taken as OK takes it
 		}
 	} else if at := a.Str("asked_at"); at != "" { // a button of a briefing card: it accepts the round it was asked in (briefing.go)
-		result, err = s.acceptReviewRound(withOwnerDecisionAnswer(withoutCompositeOneShot(ctx)), id, at)
+		passCtx := ownerPassContext(s, withOwnerDecisionAnswer(withoutCompositeOneShot(ctx)), id, "", at)
+		result, err = s.acceptReviewRound(passCtx, id, at)
 	} else {
-		result, err = s.acceptTry(answerCtx, id, card)
+		result, err = s.acceptTry(ownerPassContext(s, answerCtx, id, card, ""), id, card)
 	}
 	if errors.Is(err, errAcceptStore) { // the asks could not be read or saved: not accepted, the button works again
 		return "error", i18n.T(l, "http-status.unavailable")
@@ -457,7 +464,7 @@ func (h larkHost) StartAgent(ctx context.Context, machine string, params map[str
 // startChatAgent starts the coding agent the owner asked for on the Lark bot's /start card.
 func (s *Service) startChatAgent(ctx context.Context, machine string, params map[string]any) (proto.Session, error) {
 	str := func(k string) string { v, _ := params[k].(string); return strings.TrimSpace(v) }
-	resolved, _, err := s.models().ResolveLaunch(ctx, models.LaunchResolveReq{
+	resolved, _, err := s.models().ResolveLaunch(models.WithPersonStart(ctx), models.LaunchResolveReq{
 		Draft: assistantwire.LaunchDraftInput{
 			Machine: machine, Workdir: str("cwd"), Host: str("host"), Preset: str("tier"),
 			Runtime: str("runtime"), Channel: str("channel"), Launcher: str("launcher"),
@@ -510,6 +517,7 @@ func (h larkHost) TodoOfThread(chatID, threadID string) (assistantwire.ChatTodo,
 		return assistantwire.ChatTodo{}, false
 	}
 	out := assistantwire.ChatTodo{ID: t.ID, Title: t.Title, Done: t.DoneAt != nil}
+	_, out.Isolated = taskConversationBinding(t)
 	if t.Thread != nil {
 		out.ThreadTitle = t.Thread.Title
 	}
@@ -670,6 +678,6 @@ func (h larkHost) AlertLarkUndelivered(ctx context.Context, chatID, threadID, me
 			return err
 		},
 		func(title, body string) {
-			s.push(ctx, Notification{Kind: NotifyPush, Subtitle: "Persona", SessionID: main, Title: title, Body: body})
+			s.push(withCard(ctx, cardLarkUndelivered), Notification{Kind: NotifyPush, Subtitle: "Persona", SessionID: main, Title: title, Body: body})
 		})
 }

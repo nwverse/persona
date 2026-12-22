@@ -503,3 +503,72 @@ func TestSessionLineageWireRoundTrip(t *testing.T) {
 		t.Fatalf("decoded lineage session = %+v (pm=%q)", decoded, decoded.ParentMachineID())
 	}
 }
+
+func TestSessionListedInAgentsWireRoundTrip(t *testing.T) {
+	plain := Session{SessionID: "conv-plain", Assistant: true}
+	pb, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(pb, []byte(`"listed_in_agents"`)) {
+		t.Fatalf("plain assistant session unexpectedly emitted listed_in_agents: %s", pb)
+	}
+
+	moved := Session{SessionID: "conv-lark", Assistant: true, Origin: "lark_agent"}
+	moved.SetListedInAgents(true)
+	checkWire(t, "listed_in_agents session", moved)
+	b, err := json.Marshal(moved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(b, []byte(`"listed_in_agents":true`)) {
+		t.Fatalf("marshaled moved session missing listed_in_agents: %s", b)
+	}
+	var decoded Session
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.IsListedInAgents() || !decoded.Assistant || decoded.Origin != "lark_agent" {
+		t.Fatalf("decoded moved session = %+v (listed=%v)", decoded, decoded.IsListedInAgents())
+	}
+	decoded.SetListedInAgents(false)
+	if decoded.IsListedInAgents() || decoded.Hierarchy != nil {
+		t.Fatalf("clearing listed_in_agents should release empty hierarchy: %+v", decoded.Hierarchy)
+	}
+}
+
+func TestProjectUnreadQuietMatrix(t *testing.T) {
+	mk := func(intro bool) Session {
+		s := Session{SessionID: "s1", State: StateUnread, Status: StatusDone}
+		s.Hierarchy = &SessionHierarchy{AgentIntroduced: intro, ScheduledRun: true, RuntimeFollowup: true}
+		return s
+	}
+	for _, tc := range []struct {
+		name      string
+		intro     bool
+		selective bool
+		quiet     bool
+		promoted  bool
+		want      OptionalBool
+	}{
+		{"quiet folds ordinary", false, false, true, false, BoolTrue},
+		{"quiet folds introduced", true, false, true, false, BoolTrue},
+		{"selective keeps handoff visible", true, true, false, false, BoolFalse},
+		{"non-selective preserves broad mode", true, false, false, false, BoolUnset},
+		{"promoted clears quiet on ordinary", false, true, true, true, BoolUnset},
+		{"promoted overrides broad on introduced", true, false, true, true, BoolFalse},
+	} {
+		s := mk(tc.intro)
+		s.ProjectUnreadQuiet(tc.selective, tc.quiet, tc.promoted)
+		got := BoolUnset
+		if s.Hierarchy != nil {
+			if s.Hierarchy.ScheduledRun || s.Hierarchy.RuntimeFollowup {
+				t.Errorf("%s: runtime hints not cleared", tc.name)
+			}
+			got = s.Hierarchy.BackgroundUnread
+		}
+		if got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

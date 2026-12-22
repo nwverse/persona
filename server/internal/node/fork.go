@@ -401,22 +401,15 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 			params["env"] = env
 		}
 	}
-	if h.agent() == agyAgent && st.Launcher != "" {
-		ch, err := n.agyChannelForRuntime(ctx, h, st.Launcher)
-		if err != nil {
-			return "", err
-		}
-		if ch != nil {
-			params["channel"] = ch
-		}
+	if err := n.applyAgySessionParams(ctx, h, source.SessionID, st.Launcher, params, false, true); err != nil {
+		return "", err
 	}
 	if h.agent() == agyAgent && assistant && st.IsMain && st.Guest == nil {
-		profile, err := n.runtimeWriteBoundary(ctx, h, n.runtimeAssistantCwd(source.SessionID, source.Cwd, st), true)
-		if err != nil {
+		if err := n.applyRuntimeWriteProfile(ctx, h, source.SessionID, source.Cwd, st, params); err != nil {
 			return "", err
 		}
-		profile.apply(params, h)
 	}
+	startGen := h.currentProfileGen()
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.fork", source.SessionID)
 	err := h.peer.Call(ctx, "session.fork", params, &out)
 	finishAgy(err, false)
@@ -426,49 +419,60 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 	if !runtimeIDRe.MatchString(out.ID) || out.ID == source.SessionID || out.Session != nil && out.Session.SessionID != out.ID {
 		return "", errors.New("runtime returned an invalid forked session")
 	}
-	n.runtimes.claim(h, out.ID)
-	if assistant || out.Session != nil && identity.IsAssistantDir(out.Session.Cwd) {
-		st.Cwd = firstNonEmpty(st.Cwd, source.Cwd)
-		st.Launcher = firstNonEmpty(st.Launcher, source.Launcher)
-		st.Model = firstNonEmpty(st.Model, source.Model)
-		if out.Session != nil {
-			st.Cwd = firstNonEmpty(st.Cwd, out.Session.Cwd)
-			st.Launcher = firstNonEmpty(st.Launcher, out.Session.Launcher)
+	if _, err := n.runtimes.claimAtGen(h, out.ID, isAgyDesktopSessionID(out.ID), startGen); err != nil {
+		return "", err
+	}
+	persistFork := func() {
+		if _, gerr := n.runtimes.checkPeerGen(h, isAgyDesktopSessionID(out.ID), startGen, true); gerr != nil {
+			return
 		}
-		if n.state != nil {
-			n.state.put(out.ID, sessionState{Cwd: st.Cwd, Launcher: st.Launcher, Model: st.Model,
-				ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, AppEffort: st.AppEffort,
-				MCPPolicy:        n.forkMCPPolicy(recorded, st.MCPPolicy, st.Launcher, st.Cwd),
-				RuntimeAssistant: true, RemoteAgent: st.RemoteAgent || h.remoteAgent(), Origin: st.Origin, OriginKnown: true, StartedAt: time.Now().UTC()})
-		}
-	} else if !h.isDaemon() {
-		branch := out.Session
-		if branch == nil {
-			branch = &proto.Session{SessionID: out.ID}
-		}
-		startParams := runtimeStartParams{
-			Cwd:            firstNonEmpty(st.Cwd, source.Cwd),
-			Launcher:       firstNonEmpty(st.Launcher, source.Launcher),
-			Model:          firstNonEmpty(st.Model, source.Model),
-			Effort:         firstNonEmpty(st.ModelEffort, source.Effort),
-			PermissionMode: st.AppMode,
-		}
-		n.recordAgyRuntimeStart(h, branch, startParams)
-		n.recordRuntimeStart(h, branch, startParams, "")
-		if st.RemoteAgent && n.state != nil {
-			n.state.update(out.ID, func(forked *sessionState) bool {
-				if forked.RemoteAgent {
-					return false
-				}
-				forked.RemoteAgent = true
-				return true
-			})
+		if assistant || out.Session != nil && identity.IsAssistantDir(out.Session.Cwd) {
+			st.Cwd = firstNonEmpty(st.Cwd, source.Cwd)
+			st.Launcher = firstNonEmpty(st.Launcher, source.Launcher)
+			st.Model = firstNonEmpty(st.Model, source.Model)
+			if out.Session != nil {
+				st.Cwd = firstNonEmpty(st.Cwd, out.Session.Cwd)
+				st.Launcher = firstNonEmpty(st.Launcher, out.Session.Launcher)
+			}
+			if n.state != nil {
+				n.state.put(out.ID, sessionState{Cwd: st.Cwd, Launcher: st.Launcher, Model: st.Model,
+					ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, AppEffort: st.AppEffort,
+					DispatchReadonly: st.DispatchReadonly,
+					MCPPolicy:        n.forkMCPPolicy(recorded, st.MCPPolicy, st.Launcher, st.Cwd),
+					RuntimeAssistant: true, RemoteAgent: st.RemoteAgent || h.remoteAgent(), Origin: st.Origin, OriginKnown: true, StartedAt: time.Now().UTC()})
+			}
+		} else if !h.isDaemon() {
+			branch := out.Session
+			if branch == nil {
+				branch = &proto.Session{SessionID: out.ID}
+			}
+			startParams := runtimeStartParams{
+				Cwd:             firstNonEmpty(st.Cwd, source.Cwd),
+				Launcher:        firstNonEmpty(st.Launcher, source.Launcher),
+				Model:           firstNonEmpty(st.Model, source.Model),
+				Effort:          firstNonEmpty(st.ModelEffort, source.Effort),
+				PermissionMode:  st.AppMode,
+				EnforceReadonly: st.DispatchReadonly,
+			}
+			n.recordAgyRuntimeStart(h, branch, startParams)
+			n.recordRuntimeStart(h, branch, startParams, "")
+			if st.RemoteAgent && n.state != nil {
+				n.state.update(out.ID, func(forked *sessionState) bool {
+					if forked.RemoteAgent {
+						return false
+					}
+					forked.RemoteAgent = true
+					return true
+				})
+			}
 		}
 	}
 	if out.Session != nil {
-		if _, err := n.listStarted(h, *out.Session, ""); err != nil {
+		if _, err := n.listStartedAtGenWith(h, startGen, *out.Session, "", func(*proto.Session) { persistFork() }); err != nil {
 			return "", err
 		}
+	} else {
+		persistFork()
 	}
 	return out.ID, nil
 }

@@ -16,9 +16,11 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/spendcap"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -102,7 +104,8 @@ func (s *Component) modelRun(ctx context.Context, c ai.Config, r ai.Request) (ai
 
 // modelRunOnce is one model.run of r with c's launcher; ctx carries its deadline.
 func (s *Component) modelRunOnce(ctx context.Context, c ai.Config, r ai.Request) (ai.Reply, error) {
-	p := proto.ModelRunParams{Launcher: c.RunLauncher, Model: c.Model, System: r.System, Prompt: runPrompt(r.Messages)}
+	_, callerSource := spendcap.CallerFromContext(ctx)
+	p := proto.ModelRunParams{Launcher: c.RunLauncher, Model: c.Model, System: r.System, Prompt: runPrompt(r.Messages), Purpose: modelhttp.NormalizePurpose(callerSource)}
 	if c.OrchestratorPlanner != "" || c.OrchestratorExecutor != "" {
 		p.Orchestrator = (&proto.OrchestratorConfig{
 			Planner:  c.OrchestratorPlanner,
@@ -110,6 +113,13 @@ func (s *Component) modelRunOnce(ctx context.Context, c ai.Config, r ai.Request)
 		}).Normalized()
 	}
 	p.Effort, p.EffortOptional = s.modelRunEffort(ctx, c, r)
+	if judgment(ctx) != nil && r.OnEffort != nil {
+		if p.EffortOptional {
+			r.OnEffort("low_optional")
+		} else {
+			r.OnEffort(p.Effort)
+		}
+	}
 	_, p.Configured = s.ConfiguredLauncher(ctx, c.ViaMachine, c.RunLauncher)
 	d, _ := ctx.Deadline()
 	p.TimeoutMS = max(time.Until(d).Milliseconds(), 1)

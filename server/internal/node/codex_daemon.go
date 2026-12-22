@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -25,17 +26,10 @@ import (
 // Background join throttling and retry backoff (#13578): cap concurrent joins per app-server so an app-server restart
 // with hundreds of resumable panes never stampedes the daemon, and space retries with capped exponential backoff + jitter.
 var (
-	codexJoinConcurrency = codexdaemon.JoinConcurrency
-	codexJoinRetry       = 30 * time.Second
-	codexJoinRetryMax    = 5 * time.Minute
-	codexJoinJitter      = defaultCodexJoinJitter
+	codexJoinRetry    = 30 * time.Second
+	codexJoinRetryMax = 5 * time.Minute
+	codexJoinJitter   = codexdaemon.DefaultJitter
 )
-
-func defaultCodexJoinJitter(base time.Duration) time.Duration { return codexdaemon.DefaultJitter(base) }
-
-func codexJoinBackoff(fails int) time.Duration {
-	return codexdaemon.Backoff(fails, codexJoinRetry, codexJoinRetryMax, codexJoinJitter)
-}
 
 // Routes of a live Codex pane (proto.Session.CodexRoute).
 const (
@@ -68,7 +62,7 @@ func (n *Node) joinCodexPanes(ctx context.Context) {
 	}
 	n.mu.Unlock()
 	n.codices.mu.Lock()
-	remotes := slices.Collect(mapRemoteValues(n.codices.remotes))
+	remotes := slices.Collect(maps.Values(n.codices.remotes))
 	n.codices.mu.Unlock()
 	for _, c := range remotes {
 		c.mu.Lock()
@@ -144,7 +138,7 @@ func (c *codexCards) endJoin(id string, err error) {
 	}
 	now := time.Now()
 	fails := c.joins[id].fails + 1
-	wait := codexJoinBackoff(fails)
+	wait := codexdaemon.Backoff(fails, codexJoinRetry, codexJoinRetryMax, codexJoinJitter)
 	c.joins[id] = codexJoinState{
 		fails:    fails,
 		failedAt: now,

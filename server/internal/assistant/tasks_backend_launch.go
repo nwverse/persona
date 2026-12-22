@@ -11,7 +11,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -294,6 +296,10 @@ func (s *Service) startBackendTask(ctx context.Context, t *PlanTask, params map[
 	if host := t.backendHost(); host != "" {
 		params["host"] = host
 	}
+	if p := t.PermissionConfirmation; p != nil && (params["permission_mode"] != p.Effective || params["cwd"] != p.Workspace) {
+		return permconfirm.ErrExecutionPermissionChanged
+	}
+	models.EnsurePlanModelSource(params, t.TodoID, t.Schedule)
 	var result json.RawMessage
 	if t.launchAttempted != nil {
 		t.launchAttempted.Store(true)

@@ -19,7 +19,7 @@ Help people understand an answer or explore a scenario in Assistant.
 
 ## Feishu / Lark delivery
 
-Feishu draws a `persona-view` fence in the final answer as a native Card 2.0 companion card for `chart` (bar/line/pie; donut→pie, area→line), `stat_grid`/`metric` KPI rows, and `table`. `html`, `diagram`, `control_bar`, `$expr`, actions, and pages have no Feishu renderer and keep only the `fallback` text. When the reader is on Feishu/Lark and a trend, comparison, or KPI helps, put ONE compact fence with those native components in the final message (a `view_show` live card alone never reaches Feishu); keep the conclusion and key numbers in prose and the `fallback` truthful. SVG/mechanism diagrams on Feishu use the image path, not a `diagram` component.
+Feishu draws a `persona-view` fence in the final answer as native Card 2.0 companion cards: `chart` (bar/line/pie; donut→pie, area→line), `stat_grid`/`metric` KPI rows, `table`, and static `diagram` components (rect/circle/line/path/text/group), which are rasterized to a PNG image in the owner's private chat. `html`, `control_bar`, `$expr`, non-reply actions, and pages still have no Feishu renderer and keep only the `fallback` text, as do diagrams in group, topic, push, and digest messages; `reply` actions become signed callback buttons in the owner DM. When the reader is on Feishu/Lark and a trend, comparison, KPI, or mechanism diagram helps, put ONE compact fence with those components in the final message (a `view_show` live card alone never reaches Feishu); keep the conclusion and key numbers in prose and the `fallback` truthful. For a `diagram`, use the exact geometry field names (`x`, `y`, `w`, `h` for `rect`; `x2`, `y2` for `line`; `text`/`text_anchor` for `text`) — see [Charts and diagrams](references/charts-and-diagrams.md#diagram), because unknown field names are silently dropped.
 
 ## Plan before building
 
@@ -30,6 +30,7 @@ Feishu draws a `persona-view` fence in the final answer as a native Card 2.0 com
 
 ## Pick a reference
 
+- [Activation matrix and worked examples](references/activation.md) — choose chart, stat, table, diagram, or plain Markdown for the question, with compact patterns.
 - [Charts and diagrams](references/charts-and-diagrams.md) for trends, KPIs, labeled graphs with steps, tile comparisons, and sortable tables.
 - [Interactive views](references/ui-v14-interactive.md) for `View.model`, `control_bar`, `$expr`, and UI v15 `visible` in tabs, steppers, filters, calculators, and the assigned `todo_visual` canvas.
 - [Optional follow-ups and live cards](references/forms-and-live.md) for forms, detail pages, read-only `context_view`, and live updates.

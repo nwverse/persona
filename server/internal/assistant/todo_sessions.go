@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -230,7 +229,7 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 		return false, err
 	}
 	s.todos.mu.Lock()
-	defer s.todos.mu.Unlock()
+	defer s.todos.unlockMutated()
 	for _, oid := range released {
 		other := s.todos.todos[oid]
 		if other == nil {
@@ -315,6 +314,8 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 			Cwd: c.Cwd, Agent: c.Agent, StartError: startError, Source: source, Via: via})
 		s.todos.activeBySession[[2]string{machine, c.SessionID}] = target.ID
 		target.UpdatedAt = now
+		s.tasks.turns.rounds.Linked(target.ID, c, now, time.Time{}, source == "assistant_start") // a start's session has no turn before it
+		s.todos.gen.Add(1)
 		pending = append(pending, pendingAutoLink{todoID: target.ID, machineID: machine, sessionID: c.SessionID, title: c.Title,
 			cwd: c.Cwd, agent: c.Agent, startError: startError, source: source, via: via, linkedAt: now, run: run, released: released})
 	}
@@ -402,7 +403,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 							if s.todos.undoAutoLink(item, time.Now().UTC()) {
 								undone = true
 							}
-							s.todos.mu.Unlock()
+							s.todos.unlockMutated()
 							s.todos.writing.Unlock()
 							continue // the move/unlink removed this pending link before it reached the store
 						}
@@ -411,6 +412,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 						item.agent, item.startError, item.source, item.via, item.linkedAt, item.run)
 					if err == nil && inserted {
 						s.todos.writing.Unlock()
+						s.markRound(ctx, item.todoID, time.Time{})
 						if item.source == "assistant_start" {
 							s.confirmPendingPlacement(ctx, item.todoID, item.machineID, item.sessionID)
 							s.retractStartUnknown(ctx, item.todoID)
@@ -423,7 +425,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 					if s.todos.undoAutoLink(item, time.Now().UTC()) {
 						undone = true
 					}
-					s.todos.mu.Unlock()
+					s.todos.unlockMutated()
 					s.todos.writing.Unlock()
 				}
 				if undone {
@@ -435,7 +437,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			for _, item := range pending {
-				if item.source == "assistant_start" {
+				if s.markRound(ctx, item.todoID, time.Time{}); item.source == "assistant_start" {
 					s.confirmPendingPlacement(ctx, item.todoID, item.machineID, item.sessionID)
 					s.retractStartUnknown(ctx, item.todoID)
 				}
@@ -760,9 +762,18 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return nil
 	}
+	return s.loadedTodoReport()
+}
+
+// loadedTodoReport is todoReport without loading: nil while the to-dos are not loaded (the snapshot's, under a lock a
+// load's hooks would take again).
+func (s *Service) loadedTodoReport() *TodoReport {
 	now := time.Now()
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
+	if !s.todos.loaded {
+		return nil
+	}
 	supervisedTask := func(t *Todo) bool {
 		return t != nil && t.Origin != "" && t.Supervision != nil && t.Supervision.Supervisor != ""
 	}
@@ -781,7 +792,7 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 		return latest
 	}
 	r := &TodoReport{Links: []TodoLink{}}
-	r.Origins = convworkapply.TodoWork(now, todoWorkSource(s.todos.todos))
+	r.Origins = s.todos.workCache.TodoWorkAt(now, s.todos.gen.Load(), todoWorkSource(s.todos.todos))
 	for key, id := range s.todos.activeBySession {
 		if t := s.todos.todos[id]; t != nil && t.DoneAt == nil {
 			link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Task: t.Origin != ""}
@@ -834,9 +845,7 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 
 // originWorkChanged reports whether the current todo-only conversation work differs from the last published report.
 func (s *Service) originWorkChanged() bool {
-	s.todos.mu.RLock()
-	next := convworkapply.TodoWork(time.Now(), todoWorkSource(s.todos.todos))
-	s.todos.mu.RUnlock()
+	next := s.todos.workCache.TodoWorkCached(time.Now(), s.todos.gen.Load(), s.withTodoWorkSource)
 	r := &s.fleet.rep
 	r.mu.RLock()
 	old := r.originWork

@@ -17,7 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -463,6 +464,11 @@ func TestAttachHookEventsDoNotWaitForAResume(t *testing.T) {
 	if err := next.Call(cctx, "ping", map[string]any{}, nil); err != nil {
 		t.Fatal(err)
 	}
+	// A manager's first call on a connection is node.info; its answer releases the stop-loss sync barrier.
+	var info proto.NodeInfo
+	if err := next.Call(cctx, "node.info", map[string]any{}, &info); err != nil {
+		t.Fatal(err)
+	}
 	waitFor(t, "the kept events on the next connection", func() bool { return len(replayed.all()) == 2 })
 	got := replayed.all()
 	if !slices.Equal(sessionsOf(got), []string{hookSessionID(4), hookSessionID(5)}) || got[0]["spool_id"] == nil {
@@ -542,6 +548,8 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	if err := d.Deliveries().Once("accepted", func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
+	tok := bindReadonlyReport(t, old, "w1:p2", sidA)
+	old.agents = map[string]host.Agent{sidA: {Agent: "codex", PaneID: "w1:p2"}}
 	m, c := net.Pipe()
 	defer m.Close()
 	r.extra <- c
@@ -562,6 +570,13 @@ func TestAttachReplacementPreservesSessionOwnership(t *testing.T) {
 	}
 	if next.execution() != d {
 		t.Fatal("replacement lost the resident session directory")
+	}
+	next.mu.Lock()
+	next.panes, next.agents = old.panes, old.agents
+	_, status := next.readonlyReports.Check(tok, next.readonlyPresenceLocked())
+	next.mu.Unlock()
+	if next.readonlyReports != old.readonlyReports || status != "live" {
+		t.Fatalf("replacement lost the carried reporting grant: status=%s", status)
 	}
 	if err := next.execution().Deliveries().Once("accepted", func() error { t.Fatal("resent accepted input"); return nil }); err != nil {
 		t.Fatal(err)

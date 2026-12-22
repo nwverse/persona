@@ -34,9 +34,11 @@ import type { Outgoing } from "../../../lib/composer-outgoing";
 import { FollowUpModeToggle, type FollowUpModeToggleProps } from "../../chat/FollowUpModeToggle";
 import { INPUT_MAX } from "../../chat/dock";
 import { ComposerStagedArea } from "../../chat/ComposerStagedArea";
-import { imageLimitsFor, MAX_PICTURE_SOURCE, pictureRoom } from "../../../lib/image-limits";
+import { imageLimitsFor, MAX_PICTURE_SOURCE, pictureBudget, pictureRoom } from "../../../lib/image-limits";
 import { filesBusy, getComposerFiles, readyFiles, removeFile, restoreFiles, splitFileTags, takeReadyFiles, useComposerFiles, withFiles } from "../../../lib/composer-files";
 import {
+  attachmentPictures,
+  canMarkUp,
   cancelPreparingComposerImage,
   composerImageOrder,
   finishPreparingComposerImage,
@@ -45,12 +47,18 @@ import {
   getComposerPreparingImages,
   moveComposerImages,
   preparingComposerImageKey,
+  sentPictureCount,
   setComposerImages,
+  stageAfterRemove,
+  stageOnAdd,
+  withMarkedUp,
   startPreparingComposerImage,
   takeComposerImages,
   useComposerImages,
   useComposerPreparingImages,
+  withSliceNotes,
   type Attachment,
+  type SlicedImage,
 } from "../../../lib/composer-images";
 import { hasImageDraft } from "../../../lib/composer-images-index";
 import { addComposerPasted, getComposerPasted, moveComposerPasted, removeComposerPasted, takeComposerPasted, useComposerPasted } from "../../../lib/composer-pasted";
@@ -153,6 +161,14 @@ export const Composer = memo(function Composer(props: React.ComponentProps<typeo
   return plan ? body : <StandaloneLayout>{body}</StandaloneLayout>;
 });
 
+
+/** The height of the last empty composer box of each kind (compact or not, an image's preview open or not). */
+const emptyBoxHeight = new Map<string, number>();
+/** A fresh page for the tests: every empty box is measured again. */
+export function resetEmptyBoxHeightsForTests() {
+  emptyBoxHeight.clear();
+}
+
 function ComposerBody({
   draftKey,
   commentImagesRef,
@@ -167,6 +183,7 @@ function ComposerBody({
   canSteer,
   followUpMode,
   disabled,
+  keepDraftFocus,
   commands = AGENT_COMMANDS,
   onSend = async () => false,
   onStop,
@@ -210,6 +227,8 @@ function ComposerBody({
   /** Subtle busy-turn toggle between Queue and Steer (synced with PUT /api/v1/assistant). Omitted when idle or guarded. */
   followUpMode?: FollowUpModeToggleProps;
   disabled?: boolean;
+  /** The active chat lost its send capability during editing. Keep only the local text field open. */
+  keepDraftFocus?: boolean;
   commands?: Command[];
   /** False: it did not go and nothing shows it (the chat keeps one that failed as a failed bubble, true), so the words go
    *  back into the box. */
@@ -272,12 +291,15 @@ function ComposerBody({
   const atts = useComposerImages(editingPrompt ? null : draftKey);
   const preparing = useComposerPreparingImages(editingPrompt ? null : draftKey);
   const preparingImages = preparing.length > 0;
-  const trayAttachments = useMemo(
-    () => (preparing.length
-      ? [...atts, ...preparing.map((item) => ({ ...item, preparing: true as const }))].sort((a, b) => composerImageOrder(a.id) - composerImageOrder(b.id))
-      : atts),
-    [atts, preparing],
-  );
+  // the pictures the markup stage shows and steps through: a long one is not marked up (#35218)
+  const stageAttachments = useMemo(() => atts.filter(canMarkUp), [atts]);
+  const trayAttachments = useMemo(() => {
+    // a long picture is one tile labelled with its slice count (#35106); it does not open the markup stage (#35218)
+    const ready = atts.map((a) => (a.slices ? { ...a, parts: a.slices.length, openable: false } : a));
+    return preparing.length
+      ? [...ready, ...preparing.map((item) => ({ ...item, preparing: true as const }))].sort((a, b) => composerImageOrder(a.id) - composerImageOrder(b.id))
+      : ready;
+  }, [atts, preparing]);
   // The suggestion just sent with its arrow: it stays on the hub until the agent starts, and each tap would be a new message.
   const [sentPill, setSentPill] = useState<string | null>(null);
   useEffect(() => {
@@ -410,13 +432,16 @@ function ComposerBody({
   const hasAttachments = atts.length > 0 || preparingImages || files.length > 0;
   const commentReads = useMemo(() => new Set<object>(), [draftKey]);
   const limits = () => imageLimitsFor(agent);
-  // whether a picture of `size` base64 characters fits beside those in the box and those being read (#12973)
-  const roomForImage = (size: number, excludePreparing = 0, key = draftKey) => {
+  // the base64 lengths of the pictures in the box (a long one's slices each, #35106), the comments' and those being read
+  const heldPictures = (excludePreparing: number, key: string) => {
     const comments = getQuotes(key).list.flatMap((q) => q.images ?? []);
-    const held = [...getComposerImages(key), ...comments].map((a) => a.data.length);
+    const held = [...getComposerImages(key).flatMap(attachmentPictures), ...comments].map((a) => a.data.length);
     const pending = Math.max(0, getComposerPreparingImages(key).length - excludePreparing) + (key === draftKey ? commentReads.size : 0);
-    return pictureRoom([...held, ...Array<number>(pending).fill(0)], size, limits());
+    return [...held, ...Array<number>(pending).fill(0)];
   };
+  // whether a picture of `size` base64 characters fits beside those in the box and those being read (#12973)
+  const roomForImage = (size: number, excludePreparing = 0, key = draftKey) => pictureRoom(heldPictures(excludePreparing, key), size, limits());
+  const sliceRoom = (excludePreparing: number, key: string) => pictureBudget(heldPictures(excludePreparing, key), limits());
   const imageRoomError = (why: "count" | "bytes") =>
     void loadComposerOverlays().then((m) => m.showImageRoomError(why, limits()));
   const imageTarget = { draftKey, machineId, uploadDest, limits };
@@ -424,21 +449,26 @@ function ComposerBody({
     setComposerImages(draftKey, [...getComposerImages(draftKey), a]);
     if (!mounted.current || keyNow.current !== draftKey) return;
     preloadComposerOverlay();
-    setImagePreview((cur) => (cur && !cur.closing ? { ...cur, id: a.id } : cur));
+    // an open stage moves to the new picture, unless it is a long one it does not show (#35244)
+    const pick = stageOnAdd(a);
+    if (pick) setImagePreview((cur) => (cur && !cur.closing ? { ...cur, id: pick } : cur));
   };
-  const attachPreparing = (id: string, image: DraftImage, original: File): boolean => {
+  const attachPreparing = (id: string, image: SlicedImage, original: File): boolean => {
     const targetKey = preparingComposerImageKey(id);
     const ready = finishPreparingComposerImage(id, image, original);
     if (!ready) return false;
     if (!mounted.current || keyNow.current !== (targetKey ?? draftKey)) return true;
     preloadComposerOverlay();
-    setImagePreview((cur) => (cur && !cur.closing ? { ...cur, id: ready.id } : cur));
+    const pick = stageOnAdd(ready);
+    if (pick) setImagePreview((cur) => (cur && !cur.closing ? { ...cur, id: pick } : cur));
     return true;
   };
   const closeImagePreview = () => {
     setImagePreview((cur) => (cur && ComposerOverlay.ready() ? { ...cur, closing: true } : null));
   };
   const openImagePreview = (id: string) => {
+    const picked = getComposerImages(draftKey).find((a) => a.id === id);
+    if (picked && !canMarkUp(picked)) return;
     preloadComposerOverlay();
     setExpanded(false);
     if (stageHandle.current && imageExpanded) stageHandle.current.select(id);
@@ -448,26 +478,27 @@ function ComposerBody({
     if (!canWriteDraft()) return;
     if (cancelPreparingComposerImage(id)) return;
     const images = getComposerImages(draftKey);
-    const idx = images.findIndex((a) => a.id === id);
-    if (idx < 0) return;
-    const next = images.filter((a) => a.id !== id);
-    setComposerImages(draftKey, next);
+    if (!images.some((a) => a.id === id)) return;
+    setComposerImages(draftKey, images.filter((a) => a.id !== id));
+    // the stage shows only pictures that can be marked up (#35218)
+    const after = stageAfterRemove(images, id);
     setImagePreview((cur) => {
       if (!cur) return null;
-      if (!next.length) return ComposerOverlay.ready() ? { ...cur, closing: true } : null;
+      if (!after) return ComposerOverlay.ready() ? { ...cur, closing: true } : null;
       if (cur.id !== id) return cur;
-      return { ...cur, id: next[Math.min(Math.max(idx, 0), next.length - 1)].id };
+      return { ...cur, id: after };
     });
   };
   const updateAttachment = (id: string, img: DraftImage, state: EditState) => {
     if (!canWriteDraft()) return;
     const images = getComposerImages(draftKey);
     const old = images.find((a) => a.id === id);
-    if (!old) return;
+    // a long picture is never marked up: the edit would send it whole, without its slices (#35218)
+    if (!old || !canMarkUp(old)) return;
     // the picture as it came stays the source (the first edit's tile URL, kept); the earlier result goes
     const source = old.edited?.source ?? old.url;
     const updated = fromDraftImage(img, old.id, { source, ...state }, old.original);
-    setComposerImages(draftKey, images.map((a) => (a.id === id ? updated : a)));
+    setComposerImages(draftKey, withMarkedUp(images, id, updated));
   };
   const keyNow = useRef(draftKey);
   keyNow.current = draftKey;
@@ -754,8 +785,9 @@ function ComposerBody({
     });
   }, [draftKey, canWriteDraft, editingPrompt, ime.tracker]);
 
-  // the words the box was last measured with: while it only grows past the cap, it is not measured again
-  const sizedFor = useRef({ draft: "", compact, imageExpanded });
+  // the words the box was last sized for, in which box and conversation: while it only grows past the cap, it is not
+  // measured again
+  const sizedFor = useRef({ draft: "", compact, imageExpanded, el: null as HTMLElement | null, key: draftKey });
   useLayoutEffect(() => {
     const el = input.current?.element;
     if (!el) return;
@@ -770,26 +802,49 @@ function ComposerBody({
       if (h > el.clientHeight) el.style.height = `${h}px`;
       return;
     }
+    // Under the cap, words only added to this box's words cannot make it shorter: while they still fit, it keeps its
+    // height unmeasured. The collapse below makes the page lay out four times, and in a heavy page that was most of a
+    // key's time (docs/lessons/web.md "Composer: one layout per key").
+    if (was.el === el && was.key === draftKey && grows && draft.length > was.draft.length && el.scrollHeight <= el.clientHeight) {
+      sizedFor.current = { ...was, draft };
+      return;
+    }
+    // An empty box (a switch to a chat with no draft, a message just sent) is as tall as the last empty box of its kind:
+    // written, not measured. Measuring after a switch read the new page, collapsed the box and read it again, two of the
+    // switch's layouts (#37046). The first empty box of a kind is measured below and kept.
+    const emptyKey = `${compact}|${imageExpanded}`;
+    const empty = draft === "" ? emptyBoxHeight.get(emptyKey) : undefined;
+    if (empty !== undefined) {
+      sizedFor.current = { draft, compact, imageExpanded, el, key: draftKey };
+      if (el.style.height !== `${empty}px`) el.style.height = `${empty}px`;
+      setGrow((g) => (g.over ? { cap: g.cap, over: false } : g));
+      return;
+    }
     // Measuring collapses the box to 0 for one layout: its parent holds its height meanwhile. Otherwise the chat above
     // grows by the box's height for that layout, the browser clamps the chat's scroll offset to the taller view, and
     // with the box back the chat sits that much above its newest line (#5375). Under the cap the chat's own
     // ResizeObserver brought the end back; at the cap the chat's height no longer changes, so every key left it there.
+    // Every read comes before the first write, so they share one layout; the collapse costs one more. Read after a
+    // write, each read laid the page out again: four layouts per measure, on every switch of conversation (#36378).
     const holder = el.parentElement;
     const held = holder?.style.minHeight ?? "";
-    if (holder) holder.style.minHeight = `${holder.getBoundingClientRect().height}px`;
-    sizedFor.current = { draft, compact, imageExpanded };
+    const holderHeight = holder?.getBoundingClientRect().height;
     // the collapse resets the box's own scroll: put it back, or a long draft jumps to its first line on every key
     const top = el.scrollTop;
+    const css = getComputedStyle(el);
+    const line = parseFloat(css.lineHeight) || 24;
+    const pad = (parseFloat(css.paddingTop) || 0) + (parseFloat(css.paddingBottom) || 0);
+    if (holder) holder.style.minHeight = `${holderHeight}px`;
+    sizedFor.current = { draft, compact, imageExpanded, el, key: draftKey };
     el.style.height = "0px";
     const h = el.scrollHeight;
     // Both widths use the measured six-line cap before paint; CSS leaves room for Send in very short viewports.
     // Longer drafts scroll inside the same native textarea.
     el.style.height = `${Math.max(h, 24)}px`;
-    el.scrollTop = top;
+    if (draft === "") emptyBoxHeight.set(emptyKey, Math.max(h, 24));
+    // writing a scroll offset lays the page out: a box at its top keeps it without one
+    if (top) el.scrollTop = top;
     if (holder) holder.style.minHeight = held;
-    const css = getComputedStyle(el);
-    const line = parseFloat(css.lineHeight) || 24;
-    const pad = (parseFloat(css.paddingTop) || 0) + (parseFloat(css.paddingBottom) || 0);
     const cap = COMPOSER_LINES * line + pad;
     const over = offersExpand(lineCount(h - pad, line), COMPOSER_LINES);
     setGrow((g) => (g.cap === cap && g.over === over ? g : { cap, over }));
@@ -1080,6 +1135,7 @@ function ComposerBody({
       preparingKey: preparingComposerImageKey,
       resolveKey: () => resolveCarriedKey(draftKey),
       imageScale: scalePromise,
+      sliceRoom,
     });
   };
 
@@ -1206,7 +1262,7 @@ function ComposerBody({
     setDismissed(true);
     setPlusOpen(false);
     const commentImages = q.flatMap((quote) => quote.images ?? []);
-    const images = [...sent, ...commentImages].map(({ mime, data }) => ({ mime, data }));
+    const images = [...sent.flatMap(attachmentPictures), ...commentImages].map(({ mime, data }) => ({ mime, data }));
     const lastImage = images.at(-1);
     if (lastImage) {
       const room = pictureRoom(images.slice(0, -1).map((a) => a.data.length), lastImage.data.length, limits());
@@ -1239,8 +1295,9 @@ function ComposerBody({
     if (hasFinePointer() && (!at || at === document.body || box.current?.contains(at))) input.current?.focus({ preventScroll: true });
     // picked contexts ride in front as <persona-context> tags (docs/protocol/protocol.md "Tags in messages"), the quote as `> ` lines,
     // files after the words as <persona-file> tags, the words as typed (with none, a line saying to look at them)
-    const said = !fullText.trim() && !images.length && sentFiles.length ? t("chat-composer.see_files") : fullText;
-    const body = withFiles(withQuoteBlock(q, said, sent.length), sentFiles);
+    const said = withSliceNotes(!fullText.trim() && !images.length && sentFiles.length ? t("chat-composer.see_files") : fullText, sent);
+    // a comment's pictures come after every sent picture, a long one counting each slice (#35218)
+    const body = withFiles(withQuoteBlock(q, said, sentPictureCount(sent)), sentFiles);
     const quoteReply = q.some((x) => !x.comment);
     const leading = [...refs.filter((r) => r.kind !== "skill" || !selected.some((s) => s.kind === "skill" && s.attrs?.ref === r.attrs?.ref)),
       ...selected.filter((r) => r.kind !== "file")];
@@ -1373,7 +1430,7 @@ function ComposerBody({
           <Suspense fallback={null}>
             <ComposerOverlay
               imageStage={{
-                attachments: atts,
+                attachments: stageAttachments,
                 activeId: imagePreview.id,
                 closing: Boolean(imagePreview.closing),
                 compact,
@@ -1510,7 +1567,7 @@ function ComposerBody({
           </ComposerStagedArea>
         )}
         {/* a field that turns disabled loses focus with no blur event: the keyboard is down, say so */}
-        <DisabledBlur disabled={Boolean(disabled)} focused={focused} onBlur={() => { setFocused(false); onFocusChange?.(false); }} />
+        <DisabledBlur disabled={Boolean(disabled)} focused={focused && !keepDraftFocus} onBlur={() => { setFocused(false); onFocusChange?.(false); }} />
         <div className="relative">
         <ComposerField
           inputRef={input}
@@ -1518,6 +1575,7 @@ function ComposerBody({
           value={doc}
           resetKey={editingPrompt ? undefined : draftKey}
           disabled={disabled}
+          keepDraftFocus={keepDraftFocus}
           {...ime.handlers}
           readOnly={loadingDraft || dictating}
           aria-haspopup={canMention ? "listbox" : undefined}
@@ -1548,7 +1606,7 @@ function ComposerBody({
           }}
           onSelectionChange={trackCaret}
           onPaste={(e) => {
-            if (editor) return;
+            if (editor || disabled) return;
             const files = Array.from(e.clipboardData.files ?? []);
             if (!files.length) {
               for (const item of Array.from(e.clipboardData.items ?? [])) {
@@ -1580,6 +1638,10 @@ function ComposerBody({
             if (ime.busy(e.nativeEvent)) {
               // the IME's own Escape (cancelling a candidate) must not reach ChatView's interrupt on the window
               if (e.key === "Escape") e.stopPropagation();
+              return;
+            }
+            if (disabled) {
+              if (enterSends(e, hasFinePointer())) e.preventDefault();
               return;
             }
             // Backspace in an empty box takes its last comment off (the owner, 2026-12-02), as a tag field drops its

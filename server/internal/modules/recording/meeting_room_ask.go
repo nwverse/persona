@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/recording/livealgo"
 	"github.com/nwverse/persona/server/internal/channel"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modules/recording/writers"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -64,18 +64,22 @@ func (s *Recordings) answerInRoom(ctx context.Context, w *writers.Writers, id st
 // unavailable or over; while it is starting (or about to) it waits. False when ctx ended first.
 func (s *Recordings) roomVia(ctx context.Context, w *writers.Writers, id string) (string, bool) {
 	for {
-		changed := s.room.wait(id)
+		changed, unwait := s.room.wait(id)
 		m, r, err := w.MeetingRead(id)
 		if err != nil || m.Room == nil {
+			unwait()
 			return recordingwire.AskViaMaterial, true
 		}
 		switch m.Room.State {
 		case recordingwire.RoomReady:
+			unwait()
 			return recordingwire.AskViaRoom, true
 		case recordingwire.RoomUnavailable, recordingwire.RoomEnded, recordingwire.RoomDeleted:
+			unwait()
 			return recordingwire.AskViaMaterial, true
 		case "", recordingwire.RoomNone:
 			if !r.Attending() {
+				unwait()
 				return recordingwire.AskViaMaterial, true
 			}
 			s.meetingKick(id) // its room is about to start
@@ -84,11 +88,13 @@ func (s *Recordings) roomVia(ctx context.Context, w *writers.Writers, id string)
 		select {
 		case <-ctx.Done():
 			t.Stop()
+			unwait()
 			return "", false
 		case <-changed:
 		case <-t.C:
 		}
 		t.Stop()
+		unwait()
 	}
 }
 
@@ -330,14 +336,6 @@ func roomAnswered(a recordingwire.LiveAsk, reply string, sources []recordingwire
 	return a
 }
 
-var (
-	mdLink    = lazyre.New(`\[([^\]]*)\]\([^)]*\)`)
-	mdHeading = lazyre.New(`(?m)^\s{0,3}(#{1,6}\s+|[-*+]\s+|\d+[.)]\s+|>\s?)`)
-)
-
-// stripMarkdown is a reply without Markdown: links as their text, no headings, list marks or quotes.
-func stripMarkdown(s string) string {
-	s = mdLink.ReplaceAllString(s, "$1")
-	s = mdHeading.ReplaceAllString(s, "")
-	return s
-}
+// stripMarkdown is a reply without Markdown: links as their text, no headings, list marks or quotes. The rule is
+// livealgo.StripMarkdown (its patterns are precompiled with the standard library).
+func stripMarkdown(s string) string { return livealgo.StripMarkdown(s) }

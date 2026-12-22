@@ -11,7 +11,7 @@ vi.mock("./image-scale", async () => {
   return { fitPicture: (b: Blob) => imagePayload(b) };
 });
 
-import { acknowledgeLaunch, deliverLaunch, discardLaunch, launchAgent, onOpenNewAgent, openNewAgent, presetPrompt, startKeys, type AgentLaunch } from "./new-agent";
+import { acknowledgeLaunch, deliverLaunch, dismissLaunch, launchAgent, onOpenNewAgent, openNewAgent, presetPrompt, startKeys, type AgentLaunch } from "./new-agent";
 import { getState, upsertSession } from "./store";
 import { navigate } from "./router";
 import { pickAttachment } from "./attachments";
@@ -553,12 +553,47 @@ describe("丢弃失败的启动", () => {
     const creating: AgentLaunch = { ...failed, id: "local-creating", phase: "creating", error: undefined };
     getState().launches[failed.id] = failed;
     getState().launches[creating.id] = creating;
-    discardLaunch(failed.id);
+    dismissLaunch(failed.id);
     expect(getState().launches[failed.id]).toBeUndefined();
-    discardLaunch(creating.id);
+    dismissLaunch(creating.id);
     expect(getState().launches[creating.id]).toBe(creating);
-    discardLaunch("local-missing");
+    dismissLaunch("local-missing");
     expect(Object.keys(getState().launches)).toEqual([creating.id]);
     expect(fetcher).not.toHaveBeenCalled();
   });
+});
+
+it("keeps the draft and lets the owner correct a missing folder after a definite refusal", async () => {
+  const removeItem = vi.fn();
+  vi.stubGlobal("localStorage", { getItem: (k: string) => k === "new.cwd.desktop" ? input.cwd : "test", removeItem });
+  const fetcher = vi.fn().mockResolvedValueOnce(response({ code: "directory_missing", error: "Choose a folder", delivered: "none" }, 400));
+  vi.stubGlobal("fetch", fetcher);
+  const id = launchAgent(input);
+  const original = getState().launches[id]!.startOpId;
+  await advanceDelivery(0);
+  expect(getState().launches[id]).toMatchObject({ phase: "failed", text: input.text, uncertain: false, correctFolder: true });
+  expect(getState().launches[id]!.startOpId).not.toBe(original);
+  expect(removeItem).toHaveBeenCalledWith("new.cwd.desktop");
+  expect(fetcher).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the refusal actionable even if browser storage rejects deletion", async () => {
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => key === "new.cwd.desktop" ? input.cwd : "test",
+    removeItem: () => { throw new Error("storage disabled"); },
+  });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({ code: "directory_missing", error: "Choose a folder", delivered: "none" }, 400)));
+  const id = launchAgent(input);
+  await advanceDelivery(0);
+  expect(getState().launches[id]).toMatchObject({ phase: "failed", text: input.text, correctFolder: true });
+});
+
+it("lets the owner correct an inaccessible folder without forgetting its location", async () => {
+  const removeItem = vi.fn();
+  vi.stubGlobal("localStorage", { getItem: (k: string) => k === "new.cwd.desktop" ? input.cwd : "test", removeItem });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({ code: "directory_unavailable", error: "No access", delivered: "none" }, 400)));
+  const id = launchAgent(input);
+  await advanceDelivery(0);
+  expect(getState().launches[id]).toMatchObject({ phase: "failed", text: input.text, correctFolder: true });
+  expect(removeItem).not.toHaveBeenCalled();
 });

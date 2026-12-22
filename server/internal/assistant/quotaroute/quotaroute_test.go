@@ -129,8 +129,8 @@ func TestBucketScore(t *testing.T) {
 		{"the coolest window weighs on the score", bucket("a", win(week, 9, 0.5), win(fiveH, 77.5, 0.05)), StateOK, 31.76, "underburn"},
 		{"a window past 85 is hot", bucket("a", win(week, 86, 0.02)), StateHot, 6.22, "underburn,hot"},
 		{"a window at its line blocks", bucket("a", win(week, 20, 0.5), win(fiveH, 85, 0.5)), StateBlocked, 0, "protect_line"},
-		{"no window: unknown, competes at the base", bucket("a"), StateOK, 25, ""},
-		{"only an unreadable window: unknown", bucket("a", Window{windowMinutes: week, usedPercent: 40}), StateOK, 25, ""},
+		{"no window: unknown at the bottom score", bucket("a"), StateOK, 0, ""},
+		{"only an unreadable window: unknown", bucket("a", Window{windowMinutes: week, usedPercent: 40}), StateOK, 0, ""},
 		{"not schedulable", AccountBucket{id: "a", windows: []Window{win(week, 9, 0.5)}}, StateBlocked, 0, "unschedulable"},
 		{"cooling down", AccountBucket{id: "a", schedulable: true, cooldownUntil: in(time.Hour), windows: []Window{win(week, 9, 0.5)}}, StateBlocked, 0, "cooldown"},
 		{"a cooldown that ended", AccountBucket{id: "a", schedulable: true, cooldownUntil: in(-time.Hour), windows: []Window{win(week, 45, 0.5)}}, StateOK, 25, "on_pace"},
@@ -148,8 +148,8 @@ func TestBucketScore(t *testing.T) {
 	}
 	stale := query("m")
 	stale.stale = true
-	if s := ScoreBucket(bucket("a", win(week, 95, 0.5)), stale); s.state != StateOK || !s.unknown || s.r != 25 || !slices.Equal(s.reasons, []string{ReasonStale}) {
-		t.Errorf("stale: %+v, want unknown at 25", s)
+	if s := ScoreBucket(bucket("a", win(week, 95, 0.5)), stale); s.state != StateOK || !s.unknown || s.r != 0 || !slices.Equal(s.reasons, []string{ReasonStale}) {
+		t.Errorf("stale: %+v, want unknown at 0", s)
 	}
 	blocked := ScoreBucket(bucket("a", win(week, 95, 0.5), win(fiveH, 90, 0.5)), query("m"))
 	if blocked.recoversAt == nil || !blocked.recoversAt.Equal(now.Add(84*time.Hour)) {
@@ -263,8 +263,8 @@ func TestRoutePolicies(t *testing.T) {
 	if s := ScorePool(capped, query("m")); s.r != 30 {
 		t.Errorf("the pool's own score caps the hub's: R=%v, want 30", s.r)
 	}
-	if s := ScorePool(Pool{id: "p", poolKind: KindPrepaid, healthy: true}, query("m")); s.state != StateOK || !s.unknown || s.r != 25 || s.autoEligible {
-		t.Errorf("a prepaid pool with no bucket: %+v, want unknown at 25", s)
+	if s := ScorePool(Pool{id: "p", poolKind: KindPrepaid, healthy: true}, query("m")); s.state != StateOK || !s.unknown || s.r != 0 || s.autoEligible {
+		t.Errorf("a prepaid pool with no bucket: %+v, want unknown at 0", s)
 	}
 }
 
@@ -289,8 +289,8 @@ func TestUnlimitedPool(t *testing.T) {
 	}
 	stale := query("m")
 	stale.stale = true
-	if s := ScorePool(pool, stale); s.r != 25 || !s.unknown || s.autoEligible || !slices.Equal(s.reasons, []string{ReasonStale}) {
-		t.Errorf("stale: %+v, want 25, unknown and not eligible", s)
+	if s := ScorePool(pool, stale); s.r != 0 || !s.unknown || s.autoEligible || !slices.Equal(s.reasons, []string{ReasonStale}) {
+		t.Errorf("stale: %+v, want 0, unknown and not eligible", s)
 	}
 	pool.healthy = false
 	if s := ScorePool(pool, query("m")); s.state != StateBlocked || s.autoEligible {
@@ -321,6 +321,73 @@ func TestSnapshotStale(t *testing.T) {
 		s := Snapshot{sampledAt: now.Add(-c.age), ttl: c.ttl}
 		if s.Stale(now) != c.stale {
 			t.Errorf("ttl %v age %v: stale %v, want %v", c.ttl, c.age, !c.stale, c.stale)
+		}
+	}
+}
+
+func TestParseGuardrailModels(t *testing.T) {
+	snap := parseGuardrailDoc(t, `{"schema":"quota/1","model_guardrails":[
+		{"id":"missing","provider":"example","mode":"hard_pool"},
+		{"id":"empty","provider":"example","mode":"soft_tiered","models":[]},
+		{"id":"invalid","provider":"example","mode":"soft_tiered","models":[null,42,""," bad"]},
+		{"id":"scalar","provider":"example","mode":"soft_tiered","models":"family-*"},
+		{"id":"null","provider":"example","mode":"soft_tiered","models":null},
+		{"provider":"example","mode":"hard_pool","models":["*"]},
+		{"id":"no-provider","mode":"hard_pool","models":["*"]},
+		{"id":"no-mode","provider":"example","models":["*"]},
+		{"id":"bad-percent","provider":"example","mode":"hard_pool","models":["*"],"observed_percent":101},
+		{"id":"scoped","provider":"example","mode":"hard_pool","level":"blocked","models":[false,"family-*",{},"family-*","variant-?"]},
+		{"id":"scoped","provider":"example","mode":"hard_pool","level":"blocked","models":["*"]}
+	]}`)
+	gs := snap.ModelGuardrails()
+	if len(gs) != 1 || gs[0].ID() != "scoped" || len(snap.Guardrails()) != 0 {
+		t.Fatalf("unexpected guardrails after filtering invalid scopes: %+v", gs)
+	}
+	globs := gs[0].Models()
+	if !slices.Equal(globs, []string{"family-*", "variant-?"}) {
+		t.Fatalf("model globs = %v", globs)
+	}
+	globs[0] = "*"
+	if gs[0].Models()[0] != "family-*" {
+		t.Fatal("Models exposed the guardrail's slice")
+	}
+	q := query("other").WithModelGuardrails(gs)
+	gs[0].models[0] = "*"
+	if snap.ModelGuardrails()[0].Models()[0] != "family-*" {
+		t.Fatal("ModelGuardrails exposed the snapshot's model globs")
+	}
+	if _, ok := ScorePool(guardrailPool("shared"), q).Guardrail(); ok {
+		t.Fatal("WithModelGuardrails retained the caller's slice")
+	}
+}
+
+func TestModelGuardrailLimitsAreIndependent(t *testing.T) {
+	var globs, rules []string
+	for i := 0; i <= PoolModelsMost; i++ {
+		globs = append(globs, fmt.Sprintf(`"family-%d"`, i))
+	}
+	for i := 0; i <= GuardrailsMost; i++ {
+		rules = append(rules, fmt.Sprintf(`{"id":"g%d","provider":"example","mode":"hard_pool","models":[%s]}`, i, strings.Join(globs, ",")))
+	}
+	snap := parseGuardrailDoc(t, `{"schema":"quota/1","guardrails":[`+minimalGuardrail("g0")+`],"model_guardrails":[`+strings.Join(rules, ",")+`]}`)
+	gs := snap.ModelGuardrails()
+	if len(gs) != GuardrailsMost || gs[0].ID() != "g0" || len(gs[0].Models()) != PoolModelsMost || len(snap.Guardrails()) != 1 {
+		t.Fatalf("unexpected guardrail limits or shared IDs: %d model rules, %d provider rules", len(gs), len(snap.Guardrails()))
+	}
+}
+
+func TestAttachedGuardrailIgnoresModelScope(t *testing.T) {
+	snap := parseGuardrailDoc(t, `{"schema":"quota/1","pools":[
+		{"id":"shared","provider":"example","pool_kind":"unlimited",
+		 "guardrail":{"mode":"hard_pool","level":"blocked","models":["large-*"]}}
+	]}`)
+	pool := snap.Pools()[0]
+	if g, ok := pool.Guardrail(); !ok || len(g.Models()) != 0 {
+		t.Fatalf("expected an attached guardrail without model globs, got %+v", g)
+	}
+	for _, model := range []string{"large-one", "other", ""} {
+		if got := ScorePool(pool, query(model)); got.State() != StateBlocked {
+			t.Errorf("model %q escaped the attached pool limit", model)
 		}
 	}
 }
@@ -497,6 +564,15 @@ func TestRank(t *testing.T) {
 	c := func(i int, e, r float64, s string) Candidate {
 		return Candidate{index: i, usable: true, e: e, r: r, state: s}
 	}
+	u := func(i int, e float64) Candidate {
+		return Candidate{index: i, usable: true, e: e, r: unknownScore, state: StateOK, unknown: true}
+	}
+	if got := NewCandidate(0, true, 30, UnreadScore(p, false)); !got.unknown || got.r != 0 {
+		t.Errorf("NewCandidate did not carry the unknown reading: %+v", got)
+	}
+	if s := UnreadScore(p, true); !s.Unknown() || s.R() != 0 || !slices.Equal(s.Reasons(), []string{ReasonStale}) {
+		t.Errorf("stale unread score: %+v", s)
+	}
 	if got := Total(30, 100, p); got != 30 {
 		t.Errorf("Total at R=100: %v, want the efficiency alone", got)
 	}
@@ -513,6 +589,11 @@ func TestRank(t *testing.T) {
 		{"the lower total wins", []Candidate{c(0, 30, 25, StateOK), c(1, 30, 60, StateOK)}, ClassExecution, 1, RankChosen},
 		{"efficiency can outweigh quota", []Candidate{c(0, 10, 25, StateOK), c(1, 30, 60, StateOK)}, ClassExecution, 0, RankChosen},
 		{"an ok candidate before a hot one, whatever the totals", []Candidate{c(0, 5, 90, StateHot), c(1, 60, 5, StateOK)}, ClassExecution, 1, RankChosen},
+		{"a known ok candidate before an unknown one, whatever the totals", []Candidate{u(0, 1), c(1, 1000, 10.2, StateOK)}, ClassExecution, 1, RankChosen},
+		{"a known ok candidate at R=0 before an unknown one", []Candidate{u(0, 1), c(1, 1000, 0, StateOK)}, ClassExecution, 1, RankChosen},
+		{"an unknown ok candidate before a hot one, whatever the totals", []Candidate{u(0, 1000), c(1, 1, 90, StateHot)}, ClassExecution, 0, RankChosen},
+		{"all unknown: the efficiency cost decides", []Candidate{u(0, 30), u(1, 10)}, ClassExecution, 1, RankChosen},
+		{"all unknown and level: the declared order decides", []Candidate{u(0, 30), u(1, 30)}, ClassExecution, 0, RankChosen},
 		{"hot when nothing is ok", []Candidate{c(0, 30, 5, StateHot), c(1, 30, 9, StateHot), c(2, 30, 0, StateBlocked)}, ClassExecution, 1, RankChosen},
 		{"within 3% the higher routing score wins", []Candidate{c(0, 30, 50, StateOK), c(1, 30.5, 51, StateOK)}, ClassExecution, 1, RankChosen},
 		{"level candidates keep the declared order", []Candidate{c(0, 30, 25, StateOK), c(1, 30, 25, StateOK)}, ClassExecution, 0, RankChosen},

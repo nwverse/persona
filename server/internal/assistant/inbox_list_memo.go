@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // Under inboxBook.mu, publishItem covers membership and replacement. Mutations forget
@@ -16,6 +17,9 @@ import (
 // and before intervening calls (chainAdd, putEvent, startInboxAgents). All invalidate both
 // the row bytes and the ordered list, including a list still encoding outside the lock.
 func (b *inboxBook) publishItem(id string, it *InboxItem) {
+	if prev := b.items[id]; prev != nil && prev != it {
+		b.closing.Finish(prev, false, nil)
+	}
 	b.items[id] = it
 	b.listMemo.forget(id)
 }
@@ -247,7 +251,10 @@ func (s *Service) writeInboxList(w http.ResponseWriter, r *http.Request, all, om
 		var hints inboxview.Hints
 		owner := fullRole(r)
 		shape := inboxShape{all: all, owner: owner, omitFolded: omitFolded}
-		if items, ids, asOf, ok := s.inboxListBytes(shape, owner && s.inboxTodoLinkReader() != nil, &hints); ok {
+		_, collected := telemetry.ListPhase(r.Context(), telemetry.ListInbox, telemetry.PhaseCollect)
+		items, ids, asOf, ok := s.inboxListBytes(shape, owner && s.inboxTodoLinkReader() != nil, &hints)
+		collected(len(items))
+		if ok {
 			if !s.projectInboxBytes(w, r, ids, hints, items) || inboxview.WriteList(w, items, asOf, s.inboxTriageJSON(), presence) {
 				return
 			}
@@ -272,7 +279,9 @@ func (s *Service) projectInboxBytes(w http.ResponseWriter, r *http.Request, ids 
 	if len(ids) == 0 || !fullRole(r) {
 		return true
 	}
-	projected, ok := s.readInboxProjection(w, r, ids, hints)
+	ctx, projectedSpan := telemetry.ListPhase(r.Context(), telemetry.ListInbox, telemetry.PhaseProject)
+	projected, ok := s.readInboxProjection(w, r.WithContext(ctx), ids, hints)
+	projectedSpan(len(ids))
 	inboxview.AppendProjections(raws, ids, projected)
 	return ok
 }

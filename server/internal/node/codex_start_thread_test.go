@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -35,19 +37,6 @@ func testCodexControlSocket(t *testing.T) (home, socket string) {
 		t.Fatal(err)
 	}
 	return home, filepath.Join(dir, "app-server-control.sock")
-}
-
-func listenCodexControlSocket(t *testing.T, socket string) *net.UnixListener {
-	t.Helper()
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: socket, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { listener.Close() })
-	if err := os.Chmod(socket, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return listener
 }
 
 func codexStartSettingsFixture(t *testing.T) (*Node, *fakeHerdr, string, *remoteFixture, string) {
@@ -221,7 +210,7 @@ func TestCodexStartThreadTracksImmediateFileChange(t *testing.T) {
 		return map[string]any{"thread": map[string]any{"id": remoteOther}}, method == "thread/start"
 	}
 	rf.mu.Unlock()
-	prepared, err := n.prepareCodexEffort(t.Context(), n.defaultHost().(host.Launcher), []string{"codex"}, cwd, modelExecution{})
+	prepared, err := n.prepareCodexEffort(t.Context(), n.defaultHost().(host.Launcher), []string{"codex"}, cwd, modelExecution{}, "")
 	if err != nil || prepared == nil || prepared.raw != remoteOther {
 		t.Fatalf("prepare new thread: %+v, %v", prepared, err)
 	}

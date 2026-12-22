@@ -346,6 +346,7 @@ func (n *Node) detachHostViews(kinds []string) map[string]*termStream {
 			delete(n.onAgentsList, id)
 		}
 	}
+	n.revokeExitedReadonlyReportsLocked()
 	return terms
 }
 
@@ -403,9 +404,9 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 	n.mu.Lock()
 	n.engEpoch++
 	epoch := n.engEpoch
-	n.traexEvidence = nil
 	n.agentsGen++
 	n.hostAgents, n.hostAgyRaw, n.hostLayoutSeq, n.hostAgentsSeq, n.layouts, n.agents, n.panePIDs, n.codexPanePIDs, n.lastList = nil, nil, nil, nil, nil, map[string]host.Agent{}, map[string]panePID{}, nil, ""
+	n.revokeExitedReadonlyReportsLocked()
 	n.processSessions, n.lastPanes, n.onAgentsList, n.agyBound, n.agyReports, n.agyCleared = nil, nil, nil, nil, nil, nil
 	n.sessionProbeList, n.sessionProbeAt = nil, time.Time{}
 	terms := n.terms
@@ -444,9 +445,7 @@ func (n *Node) useEngineChoice(ctx context.Context, c proto.EngineChoice) error 
 // finishTermStreams stops detached streams and tells the hub why. It runs outside the engine and node locks.
 func (n *Node) finishTermStreams(terms map[string]*termStream, why string) {
 	for id, s := range terms {
-		s.mu.Lock()
-		control := s.ctl != nil || s.fit != nil // a fit gives its size back as its drive ends (terminal_fit.go)
-		s.mu.Unlock()
+		control := s.Driver() != nil || s.IsFit() // a fit gives its size back as its drive ends (terminal_fit.go)
 		n.stopTermStream(s)
 		if n.peer != nil {
 			_ = n.peer.Notify("terminal.end", map[string]any{"session_id": id, "error": why, "control": control})

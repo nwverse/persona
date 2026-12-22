@@ -91,6 +91,7 @@ type fleetNode struct {
 	sessions          []proto.Session
 	lists             int // how many times its whole list was read (Sessions)
 	connected         time.Time
+	generation        *byte
 	// away: its node is not connected (Summary and List say not reachable); its sessions stay as last listed.
 	away bool
 	// shownUntil: shown as before until then while its node is away (Shown, devices.Shown.Until); unlisted: its node
@@ -168,7 +169,7 @@ func (d *fleetDevs) Has(id string) bool {
 }
 
 func (d *fleetDevs) NodeAnnounced(_, capability string) bool {
-	return capability == nodeproto.ParkWatch
+	return capability == nodeproto.ParkWatch || capability == nodeproto.StartSessionID // a node that takes the hub's session id
 }
 func (d *fleetDevs) SetKeep(map[string][]string) {}
 
@@ -266,7 +267,7 @@ func (d *fleetDevs) Shown(id string) (devices.Shown, bool) {
 	if n == nil {
 		return devices.Shown{}, false
 	}
-	return devices.Shown{Listed: !n.unlisted, Until: n.shownUntil}, true
+	return devices.Shown{Listed: !n.unlisted, Until: n.shownUntil, Generation: n.generation}, true
 }
 
 func (d *fleetDevs) AtomicSessionsSnapshot(dst []proto.Session, id string) ([]proto.Session, bool, bool) {
@@ -1015,6 +1016,7 @@ type fleetTest struct {
 }
 
 func (s *Service) snapshotWithCards(ctx context.Context) Snapshot {
+	s.loadWorkReport(ctx) // snapshot only reads the work: publishSnapshot loads it first
 	return s.addSnapshotCards(ctx, s.snapshot(ctx))
 }
 
@@ -1706,6 +1708,9 @@ func startCalls(f *fakeHub, routes ...bool) []map[string]any {
 		}
 		var p map[string]any
 		_ = json.Unmarshal(c.Params, &p)
+		if len(routes) == 0 {
+			delete(p, "model_source")
+		}
 		if id, _ := p["client_msg_id"].(string); len(routes) == 0 && (strings.HasPrefix(id, "agent-resume:") || strings.HasPrefix(id, "task-start:") || strings.HasPrefix(id, "asend_")) {
 			// Routing ids (agent-resume:/task-start:) and the random per-call agent_send fallback
 			// (#26924) are not part of the exact start-param contract under assertion.
@@ -1810,6 +1815,17 @@ func (m *planMemStore) TaskPlansByID(ctx context.Context, ids []string) ([]db.Ta
 		}
 	}
 	return out, nil
+}
+
+func (m *planMemStore) StartedTaskPlansForTodo(_ context.Context, todoID string) (out []db.TaskPlanRow, err error) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	for _, row := range m.plans {
+		if plan := planFromRow(row); plan.State == planStarted && slices.ContainsFunc(plan.Tasks, func(task PlanTask) bool { return task.TodoID == todoID }) {
+			out = append(out, row)
+		}
+	}
+	return
 }
 
 func (m *planMemStore) TaskPlansMadeSince(_ context.Context, since time.Time) ([]db.TaskPlanRow, error) {
@@ -4761,7 +4777,7 @@ func (e *privacyExt) AgentTools(_ context.Context, assistant bool) ([]proto.Tool
 
 func (e *privacyExt) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool) {
 	if name == "mail_search" {
-		e.called = append(e.called, name)
+		e.Called = append(e.Called, name)
 		return proto.TextResult("mail result", false), true
 	}
 	if !assistant {
@@ -4771,7 +4787,7 @@ func (e *privacyExt) CallTool(ctx context.Context, machine, session, name string
 }
 
 func (e *privacyExt) AssistantLark(context.Context) (proto.AssistantLark, error) {
-	e.called = append(e.called, "assistant.lark")
+	e.Called = append(e.Called, "assistant.lark")
 	return e.lark, nil
 }
 

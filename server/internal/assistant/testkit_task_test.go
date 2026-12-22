@@ -41,6 +41,18 @@ import (
 // holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard
 // build tag, so every shard build of this package compiles it.
 
+// waitSignal blocks until ch is closed or fails the test after a bounded deadline, without fixed sleeps.
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	select {
+	case <-ch:
+	case <-timeout.C:
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
 const (
 	delegateAnswer = "answer" // the assistant answers for the user
 	delegateAsk    = "ask"    // the user is asked
@@ -1347,12 +1359,6 @@ func repoMachine(f *fakeHub, offline *bool) {
 }
 
 var planIDPattern = regexp.MustCompile(`plan_[0-9a-f]+`)
-
-func fakeStarts(f *fakeHub) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.starts)
-}
 
 func trustFixture(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()

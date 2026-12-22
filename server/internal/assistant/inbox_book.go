@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -20,6 +21,7 @@ import (
 
 // inboxBook is the inbox's state.
 type inboxBook struct {
+	timings               inboxreconcile.Sessions
 	lang                  func() i18n.Lang // the user's language, for the reasons it writes on items (nil: the default)
 	larkAccount           int              // lark.account (InboxConfig.LarkAccount); zero is primary account 1
 	mu                    sync.Mutex
@@ -40,7 +42,7 @@ type inboxBook struct {
 	titling               sync.WaitGroup      // merged rows' titles being written (inbox_merge_title.go; tests wait for it)
 	handing               sync.Mutex          // one judge / agent pass at a time (inbox_agent.go)
 	handAgain             atomic.Bool         // a pass is asked for: the goroutine holding handing runs it (handInbox)
-	passHook              func()              // tests: runs as each pass starts
+	passHook, trHook      func()              // tests: pass start; translation pause before commit
 	waitHook              func()              // tests: replaces the poll sleep while suggestFrom waits for startup
 	workbenchDraftHook    func()              // tests: runs after Workbench generation and before its card item is reloaded
 	onDemandDraftSaveHook func()              // tests: runs after an on-demand draft save attempt, before its failure tombstone
@@ -55,6 +57,7 @@ type inboxBook struct {
 	mutesMu               sync.Mutex // one read-change-save of the kept mutes at a time
 	policies              []InboxPolicy
 	policiesMu            sync.Mutex // one read-change-save of the kept policies at a time (inbox_policies.go)
+	extRuleVis            inboxcontext.RuleVisSnapshot
 	folderCfg             InboxFolderConfig
 	folderCfgMu           sync.Mutex // one read-change-save of the folder settings at a time (inbox_folders.go)
 	foldering             sync.Mutex // one folder pass at a time
@@ -136,7 +139,8 @@ type inboxBook struct {
 	autoStartWake      inboxautoagent.WakeAlarm         // single coalesced timer waking checkInboxAutoAgents for sub-minute delays
 	deliveryWake       inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when deliveryAfter backoff elapses
 	activeChats        inboxautoagent.ActiveChatTracker // recent owner direct replies per chat for active-chat cooldown
-	hardBrakes         inboxautoagent.HardBrakeQueue    // post-commit interrupt / auto-agent stop queue & approval suppression
+	closing            inboxreconcile.Closures[*InboxItem]
+	hardBrakes         inboxautoagent.HardBrakeQueue // post-commit interrupt / auto-agent stop queue & approval suppression
 	sessionReuses      inboxautoagent.ChatSessionReuseTracker
 	draftAgentStarting inboxcontext.DraftAgentTracker
 }
@@ -220,6 +224,7 @@ func (b *inboxBook) sourceName(source string) string {
 // drop forgets an item, under b.mu, with its reply and delivery locks: they would otherwise stay for the life of the
 // hub. A delivery holding or waiting for the lock finds the item gone and stops (deliverNotes).
 func (b *inboxBook) drop(id string) {
+	b.closing.Finish(b.items[id], false, nil)
 	delete(b.items, id)
 	b.listMemo.forget(id)
 	delete(b.filing, id)

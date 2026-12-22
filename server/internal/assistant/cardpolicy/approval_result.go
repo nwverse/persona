@@ -110,7 +110,7 @@ func RestartInvalidationNotified(ix proto.Interaction) bool {
 // needed for a terminal or invalidation notice. It never reads ToolInput,
 // EditableText, Screen, full Plan text, or secret prompt/field content.
 func SafeInteractionSummary(ix proto.Interaction) string {
-	if ix.Secret || hasSecretField(ix) {
+	if ix.Secret || HasSecretField(ix) {
 		return textfmt.Clip(textfmt.OneLine(cmp.Or(ix.ToolTitle, ix.ToolName, "secret confirmation")), InvalidationsLabelRunes)
 	}
 	if ix.Kind == proto.IxQuestion && len(ix.Questions) > 0 {
@@ -132,8 +132,8 @@ func SafeInteractionSummary(ix proto.Interaction) string {
 	return textfmt.Clip(textfmt.OneLine(cmp.Or(ix.ToolTitle, ix.ToolName)), InvalidationsLabelRunes)
 }
 
-// hasSecretField reports whether the interaction carries a secret field value.
-func hasSecretField(ix proto.Interaction) bool {
+// HasSecretField reports whether the interaction carries a secret field value.
+func HasSecretField(ix proto.Interaction) bool {
 	for _, f := range ix.Fields {
 		if f.Secret {
 			return true
@@ -204,4 +204,73 @@ func ApplyStalenessNotice(ix proto.Interaction, lang i18n.Lang, now time.Time) p
 	}
 	ix.Summary = notice + "\n\n" + ix.Summary
 	return ix
+}
+
+// ApplyCoordinationNotice idempotently attaches a non-blocking coordination notice to a
+// message_send approval card's Summary without mutating EditableText, DraftSHA256, ToolInput,
+// or any W0 frozen payload hash input.
+func ApplyCoordinationNotice(ix proto.Interaction, lang i18n.Lang, notice string) proto.Interaction {
+	notice = strings.TrimSpace(notice)
+	if notice == "" {
+		return ix
+	}
+	if ix.Summary == "" {
+		ix.Summary = notice
+		return ix
+	}
+	if ix.Summary == notice || strings.Contains(ix.Summary, notice) {
+		return ix
+	}
+	bodyMarker := "\n\n" + i18n.T(lang, "assistant-outbound.send_body", i18n.Args{"text": ""})
+	if idx := strings.Index(ix.Summary, bodyMarker); idx >= 0 {
+		ix.Summary = ix.Summary[:idx] + "\n" + notice + ix.Summary[idx:]
+		return ix
+	}
+	ix.Summary = notice + "\n\n" + ix.Summary
+	return ix
+}
+
+// OriginSendWakeText builds the silent relay text delivered to an originating conversation when
+// another conversation sends to the same chat while this conversation still holds a waiting
+// message_send approval card. It carries only metadata and reminds the origin that it may
+// self-withdraw its own card with ask_user_withdraw if the pending send is now obsolete.
+func OriginSendWakeText(cardID, notice string) string {
+	id := strings.TrimSpace(cardID)
+	line := textfmt.Clip(textfmt.OneLine(notice), InvalidationsSummaryRunes)
+	if line != "" {
+		return fmt.Sprintf("Update for pending outbound approval %s: %s. Your approval card %s is still pending review; if it is now obsolete, you may withdraw it yourself via ask_user_withdraw.", id, line, id)
+	}
+	return fmt.Sprintf("Update for pending outbound approval %s: another message was just sent to the same chat. Your approval card %s is still pending review; if it is now obsolete, you may withdraw it yourself via ask_user_withdraw.", id, id)
+}
+
+// UserHandledResult is the owner's decision on a resolved permission or plan card.
+func UserHandledResult(res proto.Resolution) string {
+	switch {
+	case res.Allow != nil && *res.Allow:
+		return "allowed"
+	case res.Allow != nil:
+		return "denied"
+	case res.Approve != nil && *res.Approve:
+		return "approved"
+	case res.Approve != nil:
+		return "rejected"
+	default:
+		return "answered"
+	}
+}
+
+// InteractionEnded says how an interaction that is no longer pending ended (status, from the hub's history), or that
+// there is none.
+func InteractionEnded(id, status string) error {
+	switch status {
+	case "resolved":
+		return fmt.Errorf("interaction %s was already answered", id)
+	case "dismissed":
+		return fmt.Errorf("interaction %s was dismissed", id)
+	case "expired":
+		return fmt.Errorf("interaction %s expired", id)
+	case "cancelled":
+		return fmt.Errorf("interaction %s was cancelled", id)
+	}
+	return fmt.Errorf("no pending interaction %s (use agents_list)", id)
 }

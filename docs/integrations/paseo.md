@@ -436,7 +436,9 @@ launcher ran on another account, and a provider added in Persona never applied i
     Never the process's name: Paseo's processes rename themselves ("Paseo Supervisor"), which is also what `ps -o comm=` shows.
   - Otherwise node goes on down the list ("How the bridge runs"); a Mac with only the Paseo App finds the App's binary.
 - **Version**: Persona is tested with Paseo 0.15.0 and newer. The version comes from Paseo's answer to the bridge's hello (`server_info`); below 0.15.0 the engine still works, and its note asks to update Paseo.
-- **Password**: if Paseo has a password, log in using `local-credential` in its home (as Paseo's CLI does). With no password, Paseo skips the check.
+- **Password** (#38584): the bridge signs in as Paseo's own CLI does, so it never needs the password.
+  - `paseo.pid` has an `ownerEndpoint` (Paseo 0.21.4 and newer): connect there instead of to `listen`. It is a unix socket (a named pipe on Windows) only the user who runs Paseo can open, so Paseo asks for nothing.
+  - Otherwise: connect to `listen` and show the `local-credential` in its home. Paseo 0.22 no longer writes that file and asks for the password on loopback TCP. With no password, Paseo skips the check.
 - **Declared connection capabilities**: the bridge connects as a `cli` client and declares `owned_subscriptions`, receiving only replies to its own requests and messages from its own subscriptions, not broadcasts.
   Its hello names no app version: Paseo reads one as a version of its own app and decides what a client gets by it (#8129).
   It subscribes to four things:
@@ -480,6 +482,11 @@ launcher ran on another account, and a provider added in Persona never applied i
   - Tool calls: the call uses its start row; the result uses its completion row.
   - Text being written is delivered only as streaming text, becoming an item once complete.
   - If Paseo rewrites history (rewind), `history` changes and the App refetches the whole page.
+  - Timelines are read in bounded pages (#35026): a whole read takes the tail and then pages before it, a watch catches up with
+    pages after its cursor until Paseo has nothing newer, and a cursor Paseo no longer takes (another epoch, a gap) is read whole
+    again the same way. Paseo checks a message's size (100 MiB) before it splits frames, so an unbounded read of a long conversation
+    fails with `Logical message too large`; such a page is asked again from the same cursor with half the entries, and an entry too
+    large even alone ends the read with an error at that point: a watch keeps what it read before it and starts there next time.
   - The bridge's own words are Chinese, as node's own lines are, and the hub rewrites them in the reader's language (#8133, `docs/protocol/i18n.md`
     "Follow-up work"): an error's notice and the last words of an Agent that stopped on one (`出错了：` and the cause, `出错了` alone when Paseo says
     nothing more), a failed command's exit code after its output, and a call cancelled before it gave anything back. A compaction is node's own
@@ -626,12 +633,14 @@ launcher ran on another account, and a provider added in Persona never applied i
   streaming, sending, cards, creation, takeover, mode changes, workspaces and worktrees, Paseo restart, and disconnection. The fake loads an Agent it let
   go when its timeline is read, as Paseo does, and keeps which (`loads`). It holds a new subscription's updates while it builds the first page and sends
   them right after it, as Paseo 0.15 does, so a test can change things while a page is read (`duringPage`) and see what a reconnect leaves (#8129).
+  Its timeline pages follow Paseo 0.21's selection (tail, before, after, cursors, resets), and `messageLimit` makes it refuse a larger answer as
+  Paseo refuses one past its limit (#35026).
 - End to end: first `cd server && go generate ./internal/runtimepkg && go build -o /tmp/personad ./cmd/personad`, then run
   `PERSONAD=/tmp/personad CLAUDE_BIN=<a Claude Code executable> [PASEO_BIN=<a Paseo executable>] node integrations/paseo/e2e/run.mjs`. There are 65 checks;
   without `PASEO_BIN`, `paseo` must be installed locally. Its temporary directories go under `$TMPDIR` when it is set. A check waits, with a
   limit, for the state it asserts (the list the node pushes once the bridge is gone, a row naming its forks), rather than reading the
   last list once: node pushes its list a moment after what changed it (#8358).
-  - Start a real Paseo daemon with its own home and an unused port. The provider uses `extends: "claude"`; the model is a scripted
+  - Start a real Paseo daemon with its own home, an unused port and a password the bridge isn't given. The provider uses `extends: "claude"`; the model is a scripted
     Anthropic API in `e2e/model.mjs`.
   - Start a real `personad node --stdio`, with the SDK test tools acting as hub. After setting the engine to Paseo, node runs the bridge itself.
   - Test from creation through closing (the session stays listed under its ID, offering no rewind, mode or model change while archived), a message that continues it,
@@ -686,7 +695,7 @@ launcher ran on another account, and a provider added in Persona never applied i
 - **Engine is available, but the note says "Paseo is running, but Persona can’t connect to it: …"**: the bridge cannot start, or it exited; the rest is the reason, or the error the bridge printed
   last. Commonly a missing Node.js 22 (`no Node.js found (set PERSONA_NODEJS)`, or `no usable Node.js (…)` naming each one tried and why): set `PERSONA_NODEJS` to a node executable version 22 or newer.
 - **The note says "Paseo is running, but Persona still hasn’t connected to it: …"**: the bridge has run for 30 seconds without connecting. The rest is the last line it printed, such as
-  `paseo: Paseo refused the connection (…)` (Paseo did not accept the bridge's hello, or the `local-credential` of a Paseo with a password) or `persona: this personad node lacks …` (update personad).
+  `paseo: Paseo refused the connection (…)` (Paseo did not accept the bridge's hello, or the `local-credential` of a Paseo with a password; `password_required` or `incorrect_password` with Paseo 0.22 or newer: update personad) or `persona: this personad node lacks …` (update personad).
 - **The note says "Update Paseo: …"**: the Paseo there is older than 0.15.0. It still works, with the problems fixed since; update the Paseo App or CLI and restart its daemon.
 - **Which Node.js runs the bridge**: the line `paseo bridge: Node.js …` in node's log at each start says which, and where it was found.
 - **A note that seems out of date**: the engine list is what node reported when it last connected to the hub, so a bridge that started failing later shows its note after node reconnects.

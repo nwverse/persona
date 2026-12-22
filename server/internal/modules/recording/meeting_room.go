@@ -3,14 +3,13 @@ package recording
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
 	"errors"
-	"fmt"
 	"path"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/recording/livealgo"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -64,34 +63,32 @@ const (
 )
 
 // meetingSessionID is the session id of recording's conversation part: a UUID derived from both, so a creation asked
-// again after a restart asks for the same one.
+// again after a restart asks for the same one. The derivation is livealgo.MeetingSessionID.
 func meetingSessionID(recording, part string) string {
-	sum := sha256.Sum256([]byte("persona-meeting:" + part + ":" + strings.ToLower(recording)))
-	sum[6], sum[8] = sum[6]&0x0f|0x40, sum[8]&0x3f|0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", sum[:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
+	return livealgo.MeetingSessionID(recording, part)
 }
 
 // meetingEnd is when recording r's meeting is over for its room ("The meeting's end"): the first upload carrying both
 // ended_at and complete, else feedEndWait after the first one carrying ended_at; a meeting no upload ended is over
 // feedStale after its last upload, and a trimmed one has ended. Zero while none of these has come; due says it has.
+// The rule is livealgo.MeetingEnd; the stored recording/live shapes are mapped onto the pure snapshot.
 func meetingEnd(r recordingwire.Recording, l recordingwire.Live, now time.Time) (at time.Time, due bool) {
-	switch {
-	case r.Trimmed():
-		return now, true
-	case r.EndedAt != nil && r.Complete:
-		return cmp.Or(l.EndedAt, now), true
-	case !l.EndedAt.IsZero():
-		at = l.EndedAt.Add(feedEndWait)
-	default:
-		at = feedLatest(r.Updated, l.EndedAt).Add(feedStale)
-	}
-	return at, !now.Before(at)
+	return livealgo.MeetingEnd(livealgo.MeetingEndInput{
+		Trimmed:     r.Trimmed(),
+		EndedAtSet:  r.EndedAt != nil,
+		Complete:    r.Complete,
+		LiveEndedAt: l.EndedAt,
+		Updated:     r.Updated,
+	}, now)
 }
 
 // A room reads images from the same knowledge base that tracks their delivery.
 type roomStore struct {
-	writers                   *writers.Writers
-	photoImage, artifactImage func(id string, n int) (string, []byte, error)
+	writers *writers.Writers
+	// photoImage and artifactImage read one whole legacy media asset through
+	// KBDocStore.GetAsset (reserved photo-<n> / artifact-<n> ids), preserving
+	// the historical not-found/deleted error classifications.
+	photoImage, artifactImage func(ctx context.Context, id string, n int) (string, []byte, error)
 }
 
 // roomLook is attendLook for a room meeting: it moves the room along (starting it, retrying it, ending it) and feeds
@@ -137,9 +134,6 @@ func (s *Recordings) roomLook(ctx context.Context, store roomStore, id string, l
 		if now.Before(room.RetryAt) {
 			return feedEarliest(room.RetryAt, next)
 		}
-		s.roomSet(w, id, func(rm *recordingwire.MeetingRoom) {
-			rm.State, rm.StartingAt, rm.Pending = recordingwire.RoomStarting, now, true
-		})
 		return feedEarliest(s.roomStart(ctx, w, id, now), next)
 	case recordingwire.RoomReady:
 		if ended {
@@ -183,7 +177,10 @@ func (s *Recordings) roomStart(ctx context.Context, w *writers.Writers, id strin
 			rm.State, rm.StartingAt = recordingwire.RoomStarting, now
 		}
 		if !rm.Pending || rm.SessionID == "" {
-			rm.Pending, rm.MachineID, rm.SessionID = true, machine, sid
+			if rm.SessionID == "" || rm.MachineID == "" || !s.sameMachine(rm.MachineID, machine) {
+				rm.SessionID = sid
+			}
+			rm.Pending, rm.MachineID = true, machine
 		}
 	})
 	if !ok {
@@ -207,7 +204,7 @@ func (s *Recordings) roomStart(ctx context.Context, w *writers.Writers, id strin
 	if err != nil {
 		return time.Time{}
 	}
-	got, problem, err := s.roomCreate(ctx, machine, room.SessionID, r)
+	got, problem, err := s.roomCreate(ctx, machine, sid, r)
 	switch {
 	case problem != "":
 		return unavailable(problem)
@@ -281,8 +278,11 @@ func (s *Recordings) roomCreate(ctx context.Context, machine, sid string, r reco
 	if err := s.guestSetRoom(ctx, machine, sid, string(r.ID), roomTools...); err != nil {
 		return "", "", err // its tool calls could not be told from an ordinary guest's
 	}
-	s.originSet(ctx, machine, sid, OriginMeeting, string(r.ID), "")
-	s.titleFixed(machine, sid, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
+	adopted := r.Conv != nil && r.Conv.Room != nil && r.Conv.Room.SessionID != "" && r.Conv.Room.SessionID != sid
+	if !adopted {
+		s.originSet(ctx, machine, sid, OriginMeeting, string(r.ID), "")
+		s.titleFixed(machine, sid, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
+	}
 	text := prompts.RenderMeetingRoomHeader(roomHeader(r, lang, s.location(ctx)))
 	params := map[string]any{"cwd": prep.Cwd, "text": text, "new_session_id": sid, "is_main": false,
 		"guest":          map[string]any{"tools": roomTools, "kind": guestKindMeeting, "web_read": allowWebRead},
@@ -331,6 +331,10 @@ func (s *Recordings) roomCreate(ctx context.Context, machine, sid string, r reco
 		s.originDrop(ctx, sid)
 		s.titleFixed(machine, res.SessionID, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
 		return res.SessionID, "", nil
+	}
+	if adopted {
+		s.originSet(ctx, machine, sid, OriginMeeting, string(r.ID), "")
+		s.titleFixed(machine, sid, r.StartedAt, titleMeeting, feedMeetingName(r, s.location(ctx)))
 	}
 	return sid, "", nil
 }

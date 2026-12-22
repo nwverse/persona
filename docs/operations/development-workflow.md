@@ -53,13 +53,16 @@ People and Agents follow the same steps, each with their own GitHub account. Tem
 <!-- moved-from: CLAUDE.md "Build and verify" -->
 ## Build and verify
 
+- Verification scope: run the checks for what you changed once, and the affected-area entries once at the end; do not
+  re-run passing checks or benchmark unless asked. Hard-to-reproduce bugs and risky migrations are exempt and may be
+  checked as much as needed.
 - Portable CI: `scripts/ci/server.sh`, `scripts/ci/web.sh`, `scripts/ci/android.sh`, `scripts/ci/apple.sh`, `scripts/ci/scripts.sh`;
   runtime/SDK checks: `scripts/ci/runtimes.sh`. Same scripts locally and on hosted runners, no private config or signing secrets.
   Dependencies, optional path filters, coverage and cost: `docs/operations/testing.md` ("Hosted CI"). Manual dispatch defaults to all
   platform checks; PRs run the incremental checks described above.
 - Server: `scripts/test/test-server.sh` (real Postgres on the hub machine); portable CI creates its own disposable Postgres 18 container.
   Format changed Go files before pushing (`gofmt -w` / `python3 scripts/ci/gofmt.py server sdk/go`, also run by `scripts/test/check-fast.sh`).
-  Deploy with `scripts/deploy/deploy.sh [--platforms host|auto|list] [machine id…]` (see [platform selection](config.md)).
+  Deploy with `scripts/deploy/deploy.sh [--platforms host|auto|list] [--fast-web|--skip-web] [--go-jobs N] [machine id…]` (see [platform selection](config.md)).
 - iOS: `scripts/app/sim.sh [--with-watch] [-openSession <machine>/<session>]` builds, installs on your simulator and pairs it; without
   `--with-watch` it leaves out the watch app and share extension, and it builds only the Rust core's simulator slice
   (`docs/operations/testing.md`, "Development builds"). Before xcodegen / Xcode, run `python3 scripts/persona_config.py xcconfig`, and

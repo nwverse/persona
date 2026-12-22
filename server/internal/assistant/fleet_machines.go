@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -24,7 +24,7 @@ type fleetMachine struct {
 
 // assistantCwd is this manager's assistant directory on the machine, or "" while it has not reported its home.
 func (m fleetMachine) assistantCwd() string {
-	return stateDirOn(m.Home, m.DataDir, identity.AssistantDirName(m.manager))
+	return identity.StateDirOn(m.Home, m.DataDir, identity.AssistantDirName(m.manager))
 }
 
 // isAssistant: sess is one of this manager's assistant's conversations on the machine (isAssistantSession).
@@ -43,8 +43,8 @@ func (s *Service) listFleetMachines(useLastGood bool) []fleetMachine {
 		return nil
 	}
 	var list []devices.Summary
-	if d, ok := s.devs.(*logicalDevices); ok && useLastGood {
-		list = d.listMachines(true)
+	if d, ok := s.devs.(*logicalhistory.LogicalDevices); ok && useLastGood {
+		list = d.ListMachines(true)
 	} else {
 		list = s.devs.List()
 	}
@@ -68,8 +68,8 @@ func (s *Service) fleetMachineByID(id string, useLastGood bool) (fleetMachine, b
 	}
 	var d devices.Summary
 	var ok bool
-	if logical, wrapped := s.devs.(*logicalDevices); wrapped && useLastGood {
-		d, ok = logical.machineSummary(id, true)
+	if logical, wrapped := s.devs.(*logicalhistory.LogicalDevices); wrapped && useLastGood {
+		d, ok = logical.MachineSummary(id, true)
 	} else {
 		d, ok = s.devs.Summary(id)
 	}
@@ -108,10 +108,20 @@ func (s *Service) nodeCall(ctx context.Context, machine, method string, params, 
 
 // nodeSession is one of a machine's sessions as its node listed it.
 func (s *Service) nodeSession(machine, id string) (proto.Session, bool) {
+	row, found, err := s.readNodeSession(machine, id)
+	return row, found && err == nil
+}
+
+// readNodeSession returns an error when the logical conversation index cannot be read.
+func (s *Service) readNodeSession(machine, id string) (proto.Session, bool, error) {
 	if s.devs == nil {
-		return proto.Session{}, false
+		return proto.Session{}, false, nil
 	}
-	return s.devs.Session(machine, id)
+	if d, ok := s.devs.(*logicalhistory.LogicalDevices); ok {
+		return d.ReadSession(machine, id, false)
+	}
+	row, ok := s.devs.Session(machine, id)
+	return row, ok, nil
 }
 
 // assistantCwdConversation: machine's node lists session in this manager's assistant directory (isAssistant). The
@@ -144,22 +154,8 @@ func (s *Service) nodeSessions(machine string, buf []proto.Session, useLastGood 
 }
 
 func nodeSessionsSnapshot(s *Service, machine string, buf []proto.Session, useLastGood bool) ([]proto.Session, bool, bool) {
-	if s.devs == nil {
-		return buf[:0], true, true
-	}
-	if d, ok := s.devs.(*logicalDevices); ok {
-		list, found, complete, err := d.readSessionsSnapshot(buf[:0], machine, useLastGood)
-		if err != nil {
-			return buf[:0], false, false
-		}
-		return list, found || !d.Devices.Has(machine), complete
-	}
-	var dst []proto.Session
-	if buf != nil {
-		dst = buf[:0]
-	}
-	list, found, complete := fleetinventory.SnapshotDeviceSessions(s.devs, dst, machine)
-	return list, found || !s.devs.Has(machine), complete
+	list, known, complete, _ := logicalhistory.ReadSnapshot(s.devs, machine, buf, useLastGood, nil)
+	return list, known, complete
 }
 
 // nodeSessionsWhere are those of a machine's sessions keep accepts, copied out without the rest (Devices.SessionsWhere:
@@ -191,7 +187,7 @@ func (s *Service) assistantSessions(ctx context.Context, m fleetMachine) []proto
 		return (sess.LogicalPlaceholder && sess.Assistant) || isAssistantSession(sess, dir, m.manager) || bgMatch.matches(sess) || startedMatch.Matches(sess)
 	})
 	known := make([]bool, len(list))
-	s.resolvePlaceholderSpaces(ctx, m.ID, list, nil, known)
+	s.logicalHistory().ResolvePlaceholderSpaces(ctx, m.ID, list, nil, known)
 	out := list[:0]
 	for i := range list {
 		if list[i].LogicalPlaceholder && !known[i] {
