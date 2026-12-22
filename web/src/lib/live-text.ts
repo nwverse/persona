@@ -81,8 +81,8 @@ export function unlandedText(text: string, words: readonly Landed[]): string {
 }
 
 /** What of a live message the page's newest items do not hold: unlandedText against the latest message's words. A live
- *  text that is all of the message before them (its words, then a tool's result) is that message's copy come late: a
- *  message's final batch comes before its tool call, so a copy left from before its items landed is whole. */
+ *  text that exactly matches a whole text item earlier in this exchange is that item's copy come late, however many
+ *  tool calls have landed since. The exchange's opening stops the search so the previous exchange's words stay live. */
 export function unlandedLive(text: string, items: readonly Item[]): string {
   const rest = unlandedText(text, landedWords(items));
   if (!rest) return "";
@@ -90,7 +90,7 @@ export function unlandedLive(text: string, items: readonly Item[]): string {
   let i = items.length - 1;
   while (i >= 0 && items[i].role === "assistant") i--; // the latest message
   for (; i >= 0 && items[i].role !== "assistant"; i--) if (opens(items[i])) return rest; // what came between
-  for (; i >= 0 && items[i].role === "assistant"; i--) if (items[i].kind === "text" && !items[i].full_size && items[i].text?.trim() === whole) return "";
+  for (; i >= 0 && !opens(items[i]); i--) if (items[i].text?.trim() === whole && items[i].kind === "text" && !items[i].full_size && items[i].role === "assistant") return "";
   return rest;
 }
 

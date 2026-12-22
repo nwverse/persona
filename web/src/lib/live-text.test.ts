@@ -85,4 +85,27 @@ describe("the live text against the transcript", () => {
     expect(unlandedLive("Rename them and run the tests.", items.slice(0, 1))).toBe("Rename them and run the tests.");
     expect(unlandedLive("Done.", [at(1, "assistant", "text", "Done."), at(2, "user", "text", "Again?"), at(3, "assistant", "thinking", "…")])).toBe("Done.");
   });
+
+  it("drops a landed narration replay after several tool exchanges without hiding newer or final text", () => {
+    const narration = "I found the cause and am checking the fix.";
+    const items = [
+      at(1, "user", "text", "Find the cause and fix it."),
+      at(2, "assistant", "text", narration),
+      at(3, "assistant", "tool_use", undefined, { tool_use_id: "t1", tool_name: "Bash" }),
+      at(4, "user", "tool_result", "first ok", { tool_use_id: "t1" }),
+      at(5, "assistant", "tool_use", undefined, { tool_use_id: "t2", tool_name: "Bash" }),
+      at(6, "user", "tool_result", "second ok", { tool_use_id: "t2" }),
+      at(7, "assistant", "tool_use", undefined, { tool_use_id: "t3", tool_name: "Bash" }),
+      at(8, "user", "tool_result", "third ok", { tool_use_id: "t3" }),
+      at(9, "assistant", "tool_use", undefined, { tool_use_id: "t4", tool_name: "Bash" }),
+    ];
+    expect(unlandedLive(narration, items)).toBe("");
+    expect(unlandedLive("A new independent paragraph.", items)).toBe("A new independent paragraph.");
+    const cutItems = items.map((item, index) => index === 1 ? { ...item, full_size: 4000 } : item);
+    expect(unlandedLive(narration, cutItems)).toBe(narration);
+
+    const finalItems = [...items, at(10, "assistant", "text", "The final answer.")];
+    expect(unlandedLive("The final answer.", finalItems)).toBe("");
+    expect(unlandedLive("Another independent paragraph.", finalItems)).toBe("Another independent paragraph.");
+  });
 });

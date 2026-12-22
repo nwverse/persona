@@ -371,4 +371,27 @@ describe.each(["agents", "assistant"] as const)("%s: the timeline", (style) => {
     expect(occurrences("已经查到根因，正在验证修复。")).toBe(1);
     expect(detail()?.contains(slot())).toBe(true);
   });
+
+  it("keeps one narration through several tool exchanges and disclosure toggles", async () => {
+    const narrationText = "Intermediate narration after the first command.";
+    const steps = [tool(1), words(3, narrationText), tool(4), tool(6), tool(8, false)];
+    draw(seg(steps), true, style, narrationText);
+    expect(head(outer()).getAttribute("aria-expanded")).toBe("false");
+    expect(occurrences(narrationText)).toBe(1);
+
+    tap(head(outer()));
+    await loaded();
+    expect(head(outer()).getAttribute("aria-expanded")).toBe("true");
+    expect(occurrences(narrationText)).toBe(1);
+    expect(slot()).toBeNull();
+
+    draw(seg(steps), true, style, "A distinct newer paragraph.");
+    expect(occurrences(narrationText)).toBe(1);
+    expect(occurrences("A distinct newer paragraph.")).toBe(1);
+
+    tap(head(outer()));
+    expect(head(outer()).getAttribute("aria-expanded")).toBe("false");
+    expect(occurrences(narrationText)).toBe(1);
+    expect(occurrences("A distinct newer paragraph.")).toBe(1);
+  });
 });
