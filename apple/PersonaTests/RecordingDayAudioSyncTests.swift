@@ -35,6 +35,7 @@ private final class FakeDayAudioHub: Sendable {
     }
 
     private struct State: Sendable {
+        var putAttemptHubIDs: [String] = []
         var puts: [PutCall] = []
         var completes: [CompleteCall] = []
         var toggleCalls: [Bool] = []
@@ -48,6 +49,7 @@ private final class FakeDayAudioHub: Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
+    var putAttemptHubIDs: [String] { state.withLock { $0.putAttemptHubIDs } }
     var putCalls: [PutCall] { state.withLock { $0.puts } }
     var completeCalls: [CompleteCall] { state.withLock { $0.completes } }
     var toggleHistory: [Bool] { state.withLock { $0.toggleCalls } }
@@ -95,11 +97,11 @@ private final class FakeDayAudioHub: Sendable {
 
         if request.method == "PUT", request.path.hasSuffix("/audio") {
             return try state.withLock { s in
+                let hubID = String(request.path.split(separator: "/")[3])
+                s.putAttemptHubIDs.append(hubID)
                 if !s.putFailures.isEmpty {
                     throw s.putFailures.removeFirst()
                 }
-                let comps = request.path.split(separator: "/").map(String.init)
-                let hubID = comps[3]
                 let fromSample = Int64(request.query["from_sample"] ?? "") ?? -1
                 let body = request.body ?? Data()
                 s.puts.append(PutCall(
@@ -264,6 +266,20 @@ private final class FakeDayAudioHub: Sendable {
             }
         }
     }
+
+    func addClosedDayWithDuplicateParts(extraLivePart: Bool) async throws -> UUID {
+        try await addChunk(seq: 0, offsetSeconds: 0)
+        let expired = RecordingDayPart(hubID: UUID(), part: 1, startedAt: audioAnchor, created: true, expired: true)
+        let live = RecordingDayPart(hubID: UUID(), part: 1, startedAt: audioAnchor, created: true)
+        let duplicate = RecordingDayPart(hubID: UUID(), part: 1, startedAt: audioAnchor, created: true)
+        let parts = extraLivePart ? [expired, live, duplicate] : [expired, live]
+        await store.update(dayID) { record in
+            record.parts = parts
+            record.closedAt = audioAnchor.addingTimeInterval(10)
+            record.seqCount = 1
+        }
+        return live.hubID
+    }
 }
 
 @MainActor struct RecordingDayAudioSyncTests {
@@ -353,6 +369,35 @@ private final class FakeDayAudioHub: Sendable {
         let livePlan = try #require(livePlans.first)
         #expect(livePlan.part == duplicate)
         #expect(livePlan.pendingSlices.map(\.hubID) == [duplicate.hubID])
+    }
+
+    @Test(arguments: [false, true])
+    func uploadStartsAndSealsThePlannedLivePartWithDuplicateNumbers(extraLivePart: Bool) async throws {
+        let h = DayAudioHarness()
+        let liveHubID = try await h.addClosedDayWithDuplicateParts(extraLivePart: extraLivePart)
+        let sync = h.makeSync()
+
+        #expect(await sync.syncNow(h.dayID) == .done)
+        let wireID = liveHubID.uuidString.lowercased()
+        #expect(h.hub.putAttemptHubIDs == [wireID])
+        #expect(h.hub.completeCalls.map(\.hubID) == [wireID])
+        let record = try #require(await h.store.record(h.dayID))
+        #expect(record.parts.filter { $0.audioStartedAt != nil }.map(\.hubID) == [liveHubID])
+        #expect(record.parts.filter(\.audioSealed).map(\.hubID) == [liveHubID])
+    }
+
+    @Test(arguments: [false, true])
+    func transcriptionFinalClosesThePlannedLivePartWithoutRetry(extraLivePart: Bool) async throws {
+        let h = DayAudioHarness()
+        let liveHubID = try await h.addClosedDayWithDuplicateParts(extraLivePart: extraLivePart)
+        let sync = h.makeSync()
+        h.hub.failPut(audioRefusal(409, "transcription_final"))
+
+        #expect(await sync.syncNow(h.dayID) == .done)
+        let record = try #require(await h.store.record(h.dayID))
+        #expect(record.parts.filter(\.audioClosed).map(\.hubID) == [liveHubID])
+        #expect(await sync.syncNow(h.dayID) == .done)
+        #expect(h.hub.putAttemptHubIDs == [liveHubID.uuidString.lowercased()])
     }
 
     @Test func multiPartRoutesAuthoritativelyByChunkPositionsAndSplitsBoundaryChunk() async throws {

@@ -1044,7 +1044,7 @@ final class RecordingDayAudioSync {
         }
 
         if !outOfBoundsSeqs.isEmpty {
-            await markUploaded(id: id, partNumber: part.part, seqs: outOfBoundsSeqs, startedAt: nil)
+            await markUploaded(id: id, partNumber: part.part, hubID: part.hubID, seqs: outOfBoundsSeqs, startedAt: nil)
         }
 
         guard !pieces.isEmpty else {
@@ -1095,7 +1095,7 @@ final class RecordingDayAudioSync {
                     )
                 }
             } catch {
-                return await handleUploadError(error, id: id, partNumber: part.part, seqs: batch.seqs)
+                return await handleUploadError(error, id: id, partNumber: part.part, hubID: part.hubID, seqs: batch.seqs)
             }
 
             if let answer = try? JSONDecoder().decode(RecordingDayAudioPutAnswer.self, from: data),
@@ -1126,7 +1126,7 @@ final class RecordingDayAudioSync {
         }
 
         let uploadedAt = now()
-        await markUploaded(id: id, partNumber: part.part, seqs: Array(confirmedSeqs), startedAt: uploadedAt)
+        await markUploaded(id: id, partNumber: part.part, hubID: part.hubID, seqs: Array(confirmedSeqs), startedAt: uploadedAt)
         return .progressed
     }
 
@@ -1195,6 +1195,7 @@ final class RecordingDayAudioSync {
         _ error: Error,
         id: UUID,
         partNumber: Int,
+        hubID: UUID,
         seqs: [Int]
     ) async -> StepResult {
         let reaction = RecordingDayAudioReaction(error)
@@ -1203,7 +1204,7 @@ final class RecordingDayAudioSync {
             notHubPaused = true
             return .stop(.blocked)
         case .closed:
-            await markPartClosed(id: id, partNumber: partNumber, hubID: nil)
+            await markPartClosed(id: id, partNumber: partNumber, hubID: hubID)
             return .progressed
         case .forbidden:
             forbiddenPaused = true
@@ -1211,7 +1212,7 @@ final class RecordingDayAudioSync {
         case .notFound, .noDayAudio, .unsupported:
             return .stop(.done)
         case .audioFull:
-            await markUploaded(id: id, partNumber: partNumber, seqs: seqs, startedAt: nil)
+            await markUploaded(id: id, partNumber: partNumber, hubID: hubID, seqs: seqs, startedAt: nil)
             return .progressed
         case .cancelled:
             return .stop(.cancelled)
@@ -1220,7 +1221,7 @@ final class RecordingDayAudioSync {
         }
     }
 
-    private func markUploaded(id: UUID, partNumber: Int, seqs: [Int], startedAt: Date?) async {
+    private func markUploaded(id: UUID, partNumber: Int, hubID: UUID, seqs: [Int], startedAt: Date?) async {
         guard !seqs.isEmpty || startedAt != nil else { return }
         await store.update(id) { record in
             for seq in seqs {
@@ -1233,7 +1234,7 @@ final class RecordingDayAudioSync {
                     record.chunks[seq] = chunk
                 }
             }
-            if let startedAt, let i = record.parts.firstIndex(where: { $0.part == partNumber }) {
+            if let startedAt, let i = record.parts.firstIndex(where: { $0.part == partNumber && $0.hubID == hubID }) {
                 if record.parts[i].audioStartedAt == nil {
                     record.parts[i].audioStartedAt = startedAt
                 }
@@ -1241,11 +1242,9 @@ final class RecordingDayAudioSync {
         }
     }
 
-    private func markPartClosed(id: UUID, partNumber: Int, hubID: UUID?) async {
+    private func markPartClosed(id: UUID, partNumber: Int, hubID: UUID) async {
         await store.update(id) { record in
-            guard let i = record.parts.firstIndex(where: {
-                $0.part == partNumber && (hubID == nil || $0.hubID == hubID)
-            }) else { return }
+            guard let i = record.parts.firstIndex(where: { $0.part == partNumber && $0.hubID == hubID }) else { return }
             record.parts[i].audioClosed = true
         }
         _ = await store.flush(id)
