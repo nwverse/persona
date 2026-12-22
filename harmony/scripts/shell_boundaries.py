@@ -57,7 +57,13 @@ CONVERSATION = 'components/Conversation.ets'
 TRANSCRIPT = 'components/ConversationTranscriptList'
 ROW = 'components/ConversationMessageRow'
 STREAM = 'components/ConversationStreamOverlay'
+DOCK = 'components/ConversationDecisionDock'
+DOCK_MODEL = 'models/ConversationDecisionDockModel'
 MESSAGES = 'models/ConversationMessages.ets'
+CONVERSATION_MODELS = {DOCK_MODEL: 'ConversationDecisionDockModel', MESSAGES.removesuffix('.ets'): 'ConversationMessages'}
+MODELS[DOCK_MODEL] = CONVERSATION_MODELS[DOCK_MODEL]
+INPUTS[DOCK] = {(DOCK_MODEL, MODELS[DOCK_MODEL])}
+TYPE_INPUTS[DOCK_MODEL] = {(ARKUI, 'UIContext')}
 UI_PATHS = ('components/', 'pages/', 'modules/', 'features/')
 PRESENTATIONS = {'bindSheet', 'bindContextMenu', 'bindMenu', 'bindPopup', 'bindSelectionMenu', 'showAlertDialog'}
 
@@ -76,6 +82,7 @@ SLOT_CALLS = {
                                     *('message',) * 6, 'questionCard', 'questionCard',
                                     'workBody', 'workBody', 'processHeader', 'processHeader'),
                  'readingContent': ('latest',)},
+    DOCK: {'build': ('history', 'editor', 'tasks', 'fallback'), 'ConversationInteractionDock.build': ('controls',)},
     ROW: {'messageBody': ('inlineEdit',), 'MessageSurface.build': ('content',)},
     STREAM: {'readingContent': ('navigation',), 'ConversationLatestOverlay.build': ('latestControl',)},
     CONVERSATION.removesuffix('.ets'): {'MessageTimeTarget.build': ('content', 'content')},
@@ -84,6 +91,7 @@ SLOT_CALLS = {
 # Only Conversation may wire these exports. Each is imported and mounted exactly
 # once in its owning builder. Fragments inherit budgets, not host privileges.
 CONVERSATION_FRAGMENTS = {
+    DOCK: {'ConversationDecisionDock': 'decisionDock', 'ConversationInteractionDock': 'interactionPane'},
     TRANSCRIPT: {'ConversationTranscriptList': 'readingPane'},
     ROW: {'ConversationMessageRow': 'messageRow', 'ConversationMessageBubble': 'messageBody',
           'ConversationReplyAttribution': 'messageBody'},
@@ -93,7 +101,7 @@ CONVERSATION_FRAGMENTS = {
 TRACKED = HOSTS | CONVERSATION_FRAGMENTS.keys()
 CONVERSATION_FILES = {CONVERSATION} | {target + '.ets' for target in CONVERSATION_FRAGMENTS}
 # Index fragments share shell import restrictions but have their own transfer budget.
-GOVERNED = TRACKED | INDEX_FRAGMENTS.keys()
+GOVERNED = TRACKED | INDEX_FRAGMENTS.keys() | CONVERSATION_MODELS.keys()
 
 
 def conversation_wiring(target):
@@ -265,6 +273,8 @@ def slot_violations(path, source):
             if w[i + 1:i + 2] != ['(']:
                 yield f'{path}: invoke slot {name} directly in its builder'
                 continue
+            if path == DOCK + '.ets' and w[i + 2] != ')':
+                yield f'{path}: dock slot {name} must be parameterless'
         elif w[i + 1:i + 3] != ['(', ')']:
             yield f'{path}: invoke builder slot {name} directly'
         calls[scope, name] += 1
@@ -387,6 +397,8 @@ def destination(scope, target, name):
     """Map an original mount to the fragment and builder that inherit it, never a pooled budget."""
     if target in HOSTS or target in CONVERSATION_FRAGMENTS:
         return None
+    if (scope, target, name) == ('blockingContent', 'components/AgentPendingCards', 'AgentPendingCards'):
+        return DOCK, 'build'
     if scope == 'transcriptList' or (scope, target, name) == (
             'readingContent', 'components/ChatEdgeScrubOverlay', 'ChatEdgeScrubOverlay'):
         return TRANSCRIPT, scope
@@ -465,7 +477,7 @@ def message_model_imports(path, source):
 
 def model_ui(path, source):
     """Reject passive mounts and local components even when comparing against HEAD."""
-    message = path == MESSAGES
+    message = path.removesuffix('.ets') in CONVERSATION_MODELS
     label = 'message model' if message else 'non-UI fragment'
     decorators = {'Builder', 'LocalBuilder', 'BuilderParam', 'Component', 'ComponentV2'}
     conversions = {'Number', 'String', 'Boolean'}
@@ -490,7 +502,7 @@ def model_ui(path, source):
 
 def fragment_controls(path, source):
     # Check even an unchanged child: a shallow checkout must not grandfather actions.
-    conversation = path == MESSAGES or path in CONVERSATION_FILES
+    conversation = path.removesuffix('.ets') in CONVERSATION_MODELS or path in CONVERSATION_FILES
     for _, kind, name, _ in native.page_actions(source, set(), strict=True):
         if conversation:
             yield f'{path}: keep page action {kind} {name} in Conversation'
@@ -723,10 +735,57 @@ def check_index_fragments(files, before):
                 yield f'{path}: fragment cannot install an event handler {word}'
 
 
+def dock_dependencies(path, source, before):
+    """New dock inputs must come from Conversation, then ratchet against each leaf."""
+    owner = path.removesuffix('.ets')
+    original = path if path in before else CONVERSATION
+    prior = native.Source(before.get(original, ''), 'ets')
+    inputs = Counter(INPUTS.get(owner, set())) if path not in before else Counter()
+    allowed = imported_names(original, prior) + inputs
+    runtime = imported_names(original, prior, runtime_only=True) + inputs
+    for target, bindings, form in fragment_dependencies(path, source):
+        if form not in ('import', 'type') or not bindings or 'default' in bindings.values():
+            yield f'{path}: only explicit named imports are allowed from {target}'
+        if target == ARKUI or target.startswith('package:@ohos.arkui'):
+            if form != 'type' or any((target, name) not in TYPE_INPUTS.get(owner, set()) for name in bindings.values()):
+                yield f'{path}: no runtime ArkUI or unapproved ArkUI types from {target}'
+        if target.startswith(('components/', 'design/')) and any(k != v for k, v in bindings.items()):
+            yield f'{path}: do not alias imported UI from {target}'
+    for target, name in (imported_names(path, source) - allowed) | (imported_names(path, source, runtime_only=True) - runtime):
+        yield f'{path}: new import {target}.{name} outside the original owner'
+    yield from indirect_mounts(path, source)
+    if owner == DOCK:
+        if imported_names(path, source, runtime_only=True)[DOCK_MODEL, MODELS[DOCK_MODEL]] != 1:
+            yield f'{path}: expected one direct dock model input'
+        exported = Counter(source.words[i + 2] for i in range(len(source.words) - 2)
+                           if source.words[i:i + 2] == ['export', 'struct'])
+        if exported != Counter(CONVERSATION_FRAGMENTS[DOCK].keys()):
+            yield f'{path}: unexpected or missing exported dock fragments'
+        for name in exported:
+            if source.words.count(name) != 1:
+                yield f'{path}: only Conversation can mount {name}'
+
+
+def dock_wiring(source):
+    """Slots cannot be dropped or swapped while the fragment still calls each one once."""
+    for name, slots in {
+        'ConversationDecisionDock': {'history': 'branchReadOnlyComposer', 'editor': 'composer',
+                                     'tasks': 'taskDock', 'fallback': 'blockingContent'},
+        'ConversationInteractionDock': {'controls': 'interactionContent'},
+    }.items():
+        for call in direct_calls(source, name):
+            fields = source.fields(call + 2) if source.words[call + 2] == '{' else {}
+            for slot, builder in slots.items():
+                if fields.get(slot) != ['this', '.', builder]:
+                    yield f'{CONVERSATION}: bind {name}.{slot} directly to this.{builder}'
+
+
 def check(files, before):
     if INDEX in before and INDEX not in files:
         yield f'{INDEX}: missing fragment owner'
     yield from check_index_fragments(files, before)
+    if (DOCK + '.ets' in files or DOCK_MODEL + '.ets' in before) and DOCK_MODEL + '.ets' not in files:
+        yield f'{DOCK_MODEL}.ets: missing governed model'
     splitting = set()
     for target in CONVERSATION_FRAGMENTS:
         path = target + '.ets'
@@ -745,19 +804,23 @@ def check(files, before):
         yield from violations(path, source, path.startswith('components/') and path not in before)
         if path == INDEX:
             yield from index_wiring(source, files)
+        if path in (DOCK + '.ets', DOCK_MODEL + '.ets'):
+            yield from dock_dependencies(path, source, before)
         if path in CONVERSATION_FILES:
             yield from component_aliases(path, source)
         if path.removesuffix('.ets') in SLOT_CALLS:
             yield from slot_violations(path, source)
-        if path == MESSAGES:
+        if path.removesuffix('.ets') in CONVERSATION_MODELS:
             yield from message_model_imports(path, source)
             yield from model_ui(path, source)
-        if path == MESSAGES or path.removesuffix('.ets') in CONVERSATION_FRAGMENTS:
+        if path.removesuffix('.ets') in CONVERSATION_MODELS or path.removesuffix('.ets') in CONVERSATION_FRAGMENTS:
             yield from fragment_controls(path, source)
         if path.removesuffix('.ets') not in TRACKED:
             continue
         current = Counter(mounts(path, source))
         if path == CONVERSATION:
+            if DOCK + '.ets' in files:
+                yield from dock_wiring(source)
             for target, exports in CONVERSATION_FRAGMENTS.items():
                 actual = Counter({key: count for key, count in current.items() if key[1] == target})
                 present = target + '.ets' in files
@@ -766,7 +829,8 @@ def check(files, before):
                     yield f'{path}: expected one direct {Path(target).name} import and one mount in {scopes} with its fragment'
             # Only these new adapter builders are action-free. Existing registered
             # messageBody and readingContent retain their native action inventories.
-            adapters = {'readingPane': TRANSCRIPT, 'messageRow': ROW, 'readingLatestSlot': STREAM}
+            adapters = {'readingPane': TRANSCRIPT, 'messageRow': ROW, 'readingLatestSlot': STREAM,
+                        'decisionDock': DOCK, 'interactionPane': DOCK}
             for start, end, scope in builder_regions(path, source):
                 if scope in adapters and adapters[scope] + '.ets' in files:
                     for _, kind, name, _ in native.actions(ETS + path, source, start, end, scope, strict=True):

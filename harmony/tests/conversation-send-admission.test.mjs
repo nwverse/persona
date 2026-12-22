@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {stripTypeScriptTypes} from 'node:module';
 
-const source=readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets',import.meta.url),'utf8');
+const source=readFileSync(new URL('../entry/src/main/ets/models/ConversationDecisionDockModel.ets',import.meta.url),'utf8');
 function method(name){
- const match=new RegExp('  private (?:async )?'+name+'\\(').exec(source);assert.ok(match,name);
+ const match=new RegExp('^  (?:private )?(?:async )?'+name+'\\(', 'm').exec(source);assert.ok(match,name);
  const start=match.index,body=source.indexOf('{',start);let depth=1,quote='',escaped=false,end=body+1;
  for(;end<source.length&&depth;end++){
   const c=source[end];if(quote){if(escaped)escaped=false;else if(c==='\\')escaped=true;else if(c===quote)quote='';}
@@ -13,7 +13,7 @@ function method(name){
  }
  assert.equal(depth,0,name);return source.slice(start,end);
 }
-const Composer=new Function('return '+stripTypeScriptTypes('class Composer {'+['sendCurrent','sendAnchor','sendDraft'].map(method).join('\n')+'}'))();
+const Composer=new Function('return '+stripTypeScriptTypes('class Composer { get host() { return this; }'+['sendCurrent','sendAnchor','sendDraft'].map(method).join('\n')+'}'))();
 function deferred(){let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve};}
 function fixture(){
  const composer=new Composer();let writes=0,jumps=0,generation=1,target='original',admitted=true;

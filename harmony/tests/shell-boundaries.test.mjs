@@ -687,3 +687,106 @@ test('landed fragments ratchet independently and cannot publish new actions anyw
     [banner, "import { ShellTopScrim } from './ShellNavigationHost';", /private Index fragment/]
   ]) assert.match(checkTrees({ ...extractedIndex, [path]: extractedIndex[path] + delta }, extractedIndex).join(), reason);
 });
+
+const dock = 'components/ConversationDecisionDock.ets';
+const dockModel = 'models/ConversationDecisionDockModel.ets';
+const pending = "import { AgentPendingCards } from './AgentPendingCards';";
+const dockWire = "import { ConversationDecisionDock, ConversationInteractionDock } from './ConversationDecisionDock';";
+const dockInput = "import { ConversationDecisionDockModel } from '../models/ConversationDecisionDockModel';";
+const priorDock = { ...extracted, [host]: pending + "import { UIContext } from '@kit.ArkUI';" + newHost.replace('struct Conversation {', `struct Conversation {
+    @Builder blockingContent() { AgentPendingCards() Button('More').onClick(() => this.more()) }
+    @Builder interactionContent() { Button('Retry').onClick(() => this.retry()) }`) };
+const dockSplit = {
+  ...extracted,
+  [host]: dockWire + dockInput + newHost.replace('struct Conversation {', `struct Conversation {
+    @Builder decisionDock() { ConversationDecisionDock({ dock: this.dock, history: this.branchReadOnlyComposer, editor: this.composer, tasks: this.taskDock, fallback: this.blockingContent }) }
+    @Builder interactionPane() { ConversationInteractionDock({ dock: this.dock, controls: this.interactionContent }) }
+    @LocalBuilder blockingContent() { Button('More').onClick(() => this.more()) }
+    @LocalBuilder interactionContent() { Button('Retry').onClick(() => this.retry()) }`),
+  [dock]: pending + dockInput + `
+    @ComponentV2 export struct ConversationDecisionDock {
+      @BuilderParam history: () => void;
+      @BuilderParam editor: () => void;
+      @BuilderParam tasks: () => void;
+      @BuilderParam fallback: () => void;
+      build() { Column() { AgentPendingCards() this.history() this.editor() this.tasks() this.fallback() } }
+    }
+    @ComponentV2 export struct ConversationInteractionDock {
+      @BuilderParam controls: () => void;
+      build() { Column() { this.controls() } }
+    }`,
+  [dockModel]: `import type { UIContext } from '@kit.ArkUI';
+    @ObservedV2 export class ConversationDecisionDockModel {
+      @Trace height: number = 0;
+      measure(ui: UIContext): number { return ui.px2vp(this.height); }
+    }`
+};
+
+test('the decision dock inherits only the pending card; both action containers stay in Conversation', () => {
+  assert.deepEqual(checkTrees(dockSplit, priorDock), []);
+  assert.deepEqual(checkTrees(dockSplit, dockSplit), []);
+  const withoutModel = { ...dockSplit };
+  delete withoutModel[dockModel];
+  for (const before of [priorDock, dockSplit]) {
+    assert.match(checkTrees(withoutModel, before).join('\n'), /missing governed model/);
+  }
+  const cases = [];
+  for (const [file, from, to, error] of [
+    [dock, 'AgentPendingCards()', '', /split loses .*AgentPendingCards/],
+    [dock, 'AgentPendingCards()', 'AgentPendingCards() AgentPendingCards()', /new .*AgentPendingCards in build/],
+    [host, `Button('Retry').onClick(() => this.retry())`, '', /migration loses Button/],
+    [host, 'ConversationDecisionDock({', 'ConversationDecisionDock() ConversationDecisionDock({', /expected one direct ConversationDecisionDock/],
+    [host, 'interactionPane()', 'otherPane()', /expected one direct ConversationDecisionDock/],
+    [host, 'decisionDock() {', `decisionDock() { Button('More').onClick(() => this.more())`, /decisionDock wires the fragment/],
+    [host, 'editor: this.composer', 'editor: this.taskDock', /bind ConversationDecisionDock.editor directly/],
+    [host, 'controls: this.interactionContent', 'controls: this.blockingContent', /bind ConversationInteractionDock.controls directly/],
+    [dock, dockInput, '', /expected one direct dock model input/],
+    [dock, 'this.editor()', 'this.editor(this.dock)', /dock slot editor must be parameterless/],
+    [dock, 'this.editor()', 'this.editor() this.editor()', /expected 1 calls to slot editor in build, found 2/],
+    [dock, 'this.controls()', '', /expected 1 calls to slot controls in ConversationInteractionDock.build/],
+    [dock, 'this.tasks()', 'const extra = this.tasks;', /invoke slot tasks directly/],
+    [dock, 'this.history()', 'this.history() this.controls()', /expected 0 calls to slot controls in build/],
+    [dock, '@BuilderParam fallback', '@BuilderParam unexpected', /unexpected or missing @BuilderParam/],
+    [dock, pending, "import { AgentPendingCards as Cards } from './AgentPendingCards';", /do not alias imported UI/],
+    [dock, 'this.controls()', 'this.controls() const indirect = AgentPendingCards;', /do not alias imported control/],
+    [dock, 'this.controls()', 'this.controls() ConversationDecisionDock()', /only Conversation can mount/],
+  ]) {
+    const after = { ...dockSplit, [file]: dockSplit[file].replace(from, to) };
+    cases.push([after, priorDock, error, to || from]);
+  }
+  cases.push([{ ...dockSplit, 'components/Other.ets': dockWire }, dockSplit, /only Conversation/, 'foreign owner']);
+  assertRejected(cases);
+});
+
+test('a landed dock and model reject UI aliases, new inputs, controls and presentation leaks even at HEAD', () => {
+  const cases = [];
+  for (const file of [dock, dockModel]) {
+    for (const [code, error] of [
+      ...['bindSheet', 'bindContextMenu', 'bindMenu', 'bindPopup', 'bindSelectionMenu', 'showAlertDialog']
+        .map(name => [`this.ui?.${name}?.()`, new RegExp(`keep ${name} in Conversation`)]),
+      ["import { Button as B } from '@kit.ArkUI'; B()", /no runtime ArkUI/],
+      ["import { ComposeListItem } from '@ohos.arkui.advanced.ComposeListItem';", /no runtime ArkUI/],
+      ['Button().onClick(() => this.more())', /keep page action/],
+      ['MenuItem({ action: () => this.onDismiss() })', /keep MenuItem/],
+      ["this.actionIds.push('extra')", /keep shell display rule/]
+    ]) {
+      const after = { ...dockSplit, [file]: dockSplit[file] + code };
+      cases.push([after, after, error, code]);
+    }
+    cases.push([{ ...dockSplit, [file]: dockSplit[file] + "import { other } from '../core/Other';" }, dockSplit, /new import core\/Other/, file]);
+  }
+  for (const [code, error] of [
+    ...['components/Other', 'pages/Index', 'features/Chat', 'modules/Other', 'components/ConversationControllers']
+      .map(name => [`import type { View } from '../${name}';`, /cannot import UI/]),
+    ["import { LengthMetrics } from '@kit.ArkUI';", /no runtime ArkUI/],
+    ["import type { Button } from '@kit.ArkUI';", /unapproved ArkUI types/],
+    ['@Builder function extra() {}', /cannot declare @Builder/],
+    ['@ComponentV2 struct Extra { build() {} }', /cannot declare @ComponentV2/],
+    ['Column() { Text(1) }', /cannot mount Column/],
+    ['Repeat<Item>(rows)', /cannot mount Repeat/]
+  ]) {
+    const after = { ...dockSplit, [dockModel]: dockSplit[dockModel] + code };
+    cases.push([after, after, error, code]);
+  }
+  assertRejected(cases);
+});
