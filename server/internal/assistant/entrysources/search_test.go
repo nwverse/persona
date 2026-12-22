@@ -140,3 +140,53 @@ func TestPrimarySearchRecallExcludesTaskFromOwnerHTTPScene(t *testing.T) {
 		t.Fatalf("task memory passed without a task binding: %+v", got)
 	}
 }
+
+func TestPrimarySearchRevalidatesWorkerBinding(t *testing.T) {
+	for _, state := range []string{"stable", "unknown caller", "restricted space", "unlinked", "relinked", "project changed", "revoked"} {
+		t.Run(state, func(t *testing.T) {
+			reads := 0
+			r := &searchReader{read: func(ctx context.Context, _ wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
+				reads++
+				if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > MemorySceneTimeout {
+					t.Fatal("primary search has no bounded deadline")
+				}
+				return searchRows(wire.MemoryEntry{ID: "rule", Status: "active", Text: "Use pectin.", OriginSpace: "studio", SourceRef: "projects/jam/agent-notes.md"})
+			}}
+			got := SearchPrimary(t.Context(), r, searchPort(r), "worker-chat", true, 5, 3072, func(string) bool { return true },
+				func(context.Context) (string, bool) { return "studio", state != "unknown caller" },
+				func(context.Context, string) ([]string, bool) {
+					if state == "restricted space" {
+						return []string{"finance"}, true
+					}
+					return nil, true
+				},
+				func(context.Context) (string, string, bool) {
+					if reads > 0 {
+						switch state {
+						case "relinked":
+							return "todo-b", "jam", true
+						case "project changed":
+							return "todo-a", "other", true
+						case "revoked":
+							return "todo-a", "jam", false
+						}
+					}
+					return "todo-a", "jam", state != "unlinked"
+				},
+				func(_ context.Context, space, role, taskID, project string) (RecallScene, memoryapp.Assembly) {
+					scene := memoryapp.NewScene(space, "work", []string{project}, "track").ForTask()
+					return RecallSceneWorker(), searchAssembly(scene, space, project, taskID, role)
+				})
+			wantReads, wantMatches := 1, 0
+			switch state {
+			case "stable":
+				wantMatches = 1
+			case "unknown caller", "restricted space", "unlinked":
+				wantReads = 0
+			}
+			if reads != wantReads || len(got) != wantMatches {
+				t.Fatalf("read %d times, got %+v; want %d reads and %d matches", reads, got, wantReads, wantMatches)
+			}
+		})
+	}
+}

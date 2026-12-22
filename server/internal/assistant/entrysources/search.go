@@ -23,6 +23,48 @@ type PrimaryMemoryReader interface {
 	MemorySourcesGeneration() uint64
 }
 
+// SearchPrimary bounds the whole authorized search, including caller scope resolution
+// and checking that a worker still belongs to the same task before returning results.
+func SearchPrimary(ctx context.Context, source any, port RecallPort, conversation string, worker bool, limit, maxBytes int, acceptSource func(string) bool,
+	callerScope func(context.Context) (string, bool), trackFloor func(context.Context, string) ([]string, bool),
+	linkedTask func(context.Context) (id, project string, allowed bool),
+	prepare func(ctx context.Context, space, role, taskID, project string) (RecallScene, memoryapp.Assembly)) []assistantwire.KBSemanticMatch {
+	reader, ok := source.(PrimaryMemoryReader)
+	if !ok || !reader.PrimaryMemoryConfigured() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, MemorySceneTimeout)
+	defer cancel()
+	space, role, known := "", "main", true
+	if conversation != "" {
+		space, known = callerScope(ctx)
+		role = ""
+	}
+	if floor, registered := trackFloor(ctx, space); !known || !registered || len(floor) > 0 {
+		return nil
+	}
+	var taskID, project string
+	if worker {
+		taskID, project, ok = linkedTask(ctx)
+		if !ok {
+			return nil
+		}
+		role = "worker"
+	}
+	scene, assembly := prepare(ctx, space, role, taskID, project)
+	matches := Search(ctx, reader, port, scene, assembly, limit, maxBytes, acceptSource)
+	if worker && len(matches) > 0 {
+		id, currentProject, allowed := linkedTask(ctx)
+		if !allowed || id != taskID || currentProject != project {
+			return nil
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return matches
+}
+
 func MergeMemoryReads(reads []extmgr.MemorySourceRead) memoryapp.Merged {
 	sources := make([]memoryapp.SourceRead, 0, len(reads))
 	for _, r := range reads {

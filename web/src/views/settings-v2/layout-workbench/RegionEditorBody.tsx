@@ -188,7 +188,7 @@ export function RegionEditorBody({
     onFilterInteraction?.(region.id);
     commitVariantChange(r, id);
   };
-  const stepperController: WorkbenchController = onFilterInteraction
+  const regionControlsController: WorkbenchController = onFilterInteraction
     ? {
         ...controller,
         edits: {
@@ -196,6 +196,14 @@ export function RegionEditorBody({
           handleLimitChange: (r, next) => {
             onFilterInteraction(region.id);
             controller.edits.handleLimitChange(r, next);
+          },
+          handleIndentChange: (r, patch) => {
+            onFilterInteraction(region.id);
+            controller.edits.handleIndentChange(r, patch);
+          },
+          handleResetIndent: (r) => {
+            onFilterInteraction(region.id);
+            controller.edits.handleResetIndent(r);
           },
         },
       }
@@ -280,7 +288,7 @@ export function RegionEditorBody({
           }}
         >
           <div className="uil-linear-row-top">
-            <div className="uil-linear-main" title={t(item.descKey)}>
+            <div className="uil-linear-main">
               {supportsReorder && (
                 <button
                   type="button"
@@ -307,20 +315,26 @@ export function RegionEditorBody({
               <span className="uil-linear-icon">
                 <Icon name={item.icon} size={14} stroke={1.85} />
               </span>
-              <span className="uil-linear-name">{t(item.titleKey)}</span>
-              {entry.overridden && (
-                <span className="uil-modified-dot" title={t("settings-ui-layout.feed_modified_badge")} />
-              )}
-              {isAdoptable && visibility === "hidden" && (
-                <span
-                  className="uil-new-dot"
-                  data-default-hidden-badge={item.id}
-                  title={t("settings-ui-layout.default_hidden_hint")}
-                >
-                  {t("settings-ui-layout.new_badge")}
+              <div className="uil-linear-copy">
+                <div className="uil-linear-title-line">
+                  <span className="uil-linear-name">{t(item.titleKey)}</span>
+                  {entry.overridden && (
+                    <span className="uil-modified-dot" title={t("settings-ui-layout.feed_modified_badge")} />
+                  )}
+                  {isAdoptable && visibility === "hidden" && (
+                    <span
+                      className="uil-new-dot"
+                      data-default-hidden-badge={item.id}
+                      title={t("settings-ui-layout.default_hidden_hint")}
+                    >
+                      {t("settings-ui-layout.new_badge")}
+                    </span>
+                  )}
+                </div>
+                <span className="uil-linear-sub" data-deck-desc={item.id}>
+                  {t(item.descKey)}
                 </span>
-              )}
-              {!compact && <span className="uil-linear-sub">{t(item.descKey)}</span>}
+              </div>
             </div>
 
             <div className="uil-linear-rich-actions">
@@ -442,8 +456,8 @@ export function RegionEditorBody({
           setDropTarget(null);
         }}
       >
-        {/* Column 1: Drag handle + Icon + Concise Name */}
-        <div className="uil-linear-main" title={t(item.descKey)}>
+        {/* Column 1: Drag handle + Icon + Concise Name & Explanation */}
+        <div className="uil-linear-main">
           {supportsReorder && <button
             type="button"
             className="uil-drag-handle"
@@ -470,17 +484,23 @@ export function RegionEditorBody({
           <span className="uil-linear-icon">
             <Icon name={item.icon} size={14} stroke={1.85} />
           </span>
-          <span className="uil-linear-name">{t(item.titleKey)}</span>
-          {isAdoptable && visibility === "hidden" && (
-            <span
-              className="uil-new-dot"
-              data-default-hidden-badge={item.id}
-              title={t("settings-ui-layout.default_hidden_hint")}
-            >
-              {t("settings-ui-layout.new_badge")}
+          <div className="uil-linear-copy">
+            <div className="uil-linear-title-line">
+              <span className="uil-linear-name">{t(item.titleKey)}</span>
+              {isAdoptable && visibility === "hidden" && (
+                <span
+                  className="uil-new-dot"
+                  data-default-hidden-badge={item.id}
+                  title={t("settings-ui-layout.default_hidden_hint")}
+                >
+                  {t("settings-ui-layout.new_badge")}
+                </span>
+              )}
+            </div>
+            <span className="uil-linear-sub" data-deck-desc={item.id}>
+              {t(item.descKey)}
             </span>
-          )}
-          {!compact && <span className="uil-linear-sub">{t(item.descKey)}</span>}
+          </div>
         </div>
 
         {/* Column 2: Honest container-archetype placement switch (or host-protected lock) */}
@@ -635,13 +655,13 @@ export function RegionEditorBody({
       {!onlyHidden && region.limitConfig && (
         <div className="uil-limit-row" data-testid={compact ? "uil-limit-control" : `uil-limit-${region.id}`}>
           <span className="uil-limit-row-label">{t(region.limitConfig.labelKey)}</span>
-          <RegionLimitStepper resolved={resolved} controller={stepperController} />
+          <RegionLimitStepper resolved={resolved} controller={regionControlsController} />
         </div>
       )}
 
       {/* Scoped list indentation controls (shown only when Hub declares indent_choices for this scope & region) */}
       {!onlyHidden && resolved.indentChoices && resolved.indent && (
-        <RegionIndentControls resolved={resolved} controller={controller} />
+        <RegionIndentControls resolved={resolved} controller={regionControlsController} />
       )}
 
       {/* Archetype 1: Grouped Navigation (`core/navigation.sidebar-pages`) */}

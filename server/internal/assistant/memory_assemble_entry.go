@@ -43,22 +43,57 @@ func (s *Service) memoryEntrySrc() memoryEntrySource {
 const entryTrackUnknown = memoryapp.UnknownTrack
 
 func (s *Service) memoryEntryUses(ctx context.Context, entries []proto.AssistantEntry) func(proto.AssistantEntry) infoUse {
-	return entrysources.LedgerUses(entries, s.infoTagging(ctx), func(ids []string) func(string) (string, bool) {
-		spaces := s.conversationSpaces(ctx, ids)
-		return func(id string) (string, bool) { v := spaces[id]; return v.space, v.known }
-	}, func(ids []string) (map[string][]db.InfoCategory, bool) {
-		st, ok := s.store().(infoCategoryStore)
-		if !ok || len(ids) == 0 {
-			return nil, true
+	tagging := s.infoTagging(ctx)
+	type floor struct {
+		cats []string
+		ok   bool
+	}
+	floors := map[string]floor{}
+	floorOf := func(space string) floor {
+		if f, ok := floors[space]; ok {
+			return f
 		}
+		cats, ok := s.trackFloor(ctx, space)
+		floors[space] = floor{cats, ok}
+		return floors[space]
+	}
+	var sessions, untagged []string
+	seen, seenUntagged := map[string]bool{}, map[string]bool{}
+	for _, e := range entries {
+		sid := e.Source.Session
+		if sid == "" {
+			continue
+		}
+		if !seen[sid] {
+			seen[sid] = true
+			sessions = append(sessions, sid)
+		}
+		if len(e.Category) == 0 && !seenUntagged[sid] {
+			seenUntagged[sid] = true
+			untagged = append(untagged, sid)
+		}
+	}
+	var spaces map[string]spaceTold
+	if len(sessions) > 0 {
+		spaces = s.conversationSpaces(ctx, sessions)
+	}
+	var rows map[string][]db.InfoCategory
+	readOK := true
+	if st, durable := s.store().(infoCategoryStore); durable && len(untagged) > 0 {
 		rctx, cancel := context.WithTimeout(ctx, infoCategoryStoreTimeout)
-		defer cancel()
-		rows, err := st.InfoCategories(rctx, db.InfoCategoryConversation, ids)
+		var err error
+		rows, err = st.InfoCategories(rctx, db.InfoCategoryConversation, untagged)
+		cancel()
 		if err != nil {
 			s.logf("memory: entry categories: %v", err)
+			readOK = false
 		}
-		return rows, err == nil
-	}, func(space string) ([]string, bool) { return s.trackFloor(ctx, space) }, normalCategories, s.infoTagWaiting.Has)
+	}
+	return func(e proto.AssistantEntry) infoUse {
+		told := spaces[e.Source.Session]
+		return memoryapp.ClassifyEntry(e, told.space, told.known, tagging, readOK, s.infoTagWaiting.Has(e.Source.Session), rows[e.Source.Session],
+			func(space string) ([]string, bool) { f := floorOf(space); return f.cats, f.ok }, normalCategories)
+	}
 }
 
 // The memory extension is the assembler's second source (#13586): memory.entries supplies origin_space, categories, standing/rank and the optional applicability triple; memoryExtensionUses applies the same scene rules as the ledger.
