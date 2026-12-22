@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "memory-reflect.schema.json",
+  "title": "Memory reflection",
+  "description": "Lifecycle receipts and owner-reviewable proposals produced by memory reflection.",
+  "x-out": {
+    "go": "server/internal/assistantwire/memory_reflect_gen.go"
+  },
+  "$defs": {
+    "MemoryReflectVersionID": {
+      "type": "string",
+      "x-id": "MemoryReflectVersionID",
+      "description": "A retained project memory revision."
+    },
+    "MemoryReflectProposalID": {
+      "type": "string",
+      "x-id": "MemoryReflectProposalID",
+      "description": "A retained reflection proposal."
+    },
+    "MemoryReflectState": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["stale", "dormant", "retired", "merged"]
+    },
+    "MemoryReflectProcedure": {
+      "type": "object",
+      "description": "A reusable procedure proposed for one project.",
+      "required": ["preconditions", "steps", "success", "exceptions", "permissions", "rollback", "regression"],
+      "properties": {
+        "preconditions": {"type": "array", "items": {"type": "string"}},
+        "steps": {"type": "array", "items": {"type": "string"}},
+        "success": {"type": "string"},
+        "exceptions": {"type": "array", "items": {"type": "string"}},
+        "permissions": {"type": "array", "items": {"type": "string"}},
+        "rollback": {"type": "string"},
+        "regression": {"type": "string"}
+      }
+    },
+    "MemoryReflectCase": {
+      "type": "object",
+      "description": "An independently accepted task and the exact evidence of a met review criterion.",
+      "required": ["todo_id", "reviewed_at", "criterion", "evidence"],
+      "properties": {
+        "todo_id": {"type": "string", "x-id": "TodoID"},
+        "reviewed_at": {"type": "string"},
+        "criterion": {"type": "string"},
+        "evidence": {"type": "string"}
+      }
+    },
+    "MemoryReflectSOP": {
+      "type": "object",
+      "description": "A procedure with verified cases or an explicit owner nomination.",
+      "required": ["procedure", "cases", "owner_requested"],
+      "properties": {
+        "procedure": {"$ref": "#/$defs/MemoryReflectProcedure"},
+        "cases": {"type": "array", "items": {"$ref": "#/$defs/MemoryReflectCase"}},
+        "owner_requested": {"type": "boolean"}
+      }
+    },
+    "MemoryReflectProposalKind": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["conflict", "skill"]
+    },
+    "MemoryReflectProposalStatus": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["pending", "obsolete", "rejected"]
+    },
+    "MemoryReflectVersion": {
+      "type": "object",
+      "description": "The source version, time, and provenance of a project memory record.",
+      "required": ["id", "text", "observed_at", "verification"],
+      "properties": {
+        "id": {"type": "string", "x-id": "MemoryReflectVersionID"},
+        "text": {"type": "string"},
+        "observed_at": {"type": "string"},
+        "verification": {"type": "string"},
+        "todo_id": {"type": "string", "x-id": "TodoID"},
+        "agent": {"type": "string"},
+        "origin": {"type": "string"},
+        "supersedes": {"type": "string", "x-id": "MemoryReflectVersionID"},
+        "links": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "MemoryReflectProposal": {
+      "type": "object",
+      "description": "A retained proposal that may be reviewed by the owner. The project and proposal identifier can be supplied to skill import preview.",
+      "required": ["id", "kind", "project", "status", "created_at", "claim", "versions"],
+      "properties": {
+        "id": {"type": "string", "x-id": "MemoryReflectProposalID"},
+        "kind": {"$ref": "#/$defs/MemoryReflectProposalKind"},
+        "project": {"type": "string"},
+        "status": {"$ref": "#/$defs/MemoryReflectProposalStatus"},
+        "created_at": {"type": "string"},
+        "claim": {"type": "string"},
+        "versions": {"type": "array", "items": {"$ref": "#/$defs/MemoryReflectVersion"}},
+        "sop": {"$ref": "#/$defs/MemoryReflectSOP"}
+      }
+    }
+  }
+}

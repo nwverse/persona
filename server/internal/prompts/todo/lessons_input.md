@@ -97,4 +97,9 @@ Agent 最后的回复：
 {{end}}{{end}}{{if .Deleted}}
 用户已删除、不应重新学习的经验：
 {{range .Deleted}}- [{{.ID}}] {{.Kind}}：{{.Text}}
-{{end}}{{end}}{{end}}
+{{end}}{{end}}{{end}}{{if .Verified}}
+
+Verified acceptance checks:
+{{range .Verified}}- Criterion: {{.Criterion}}
+  Evidence: {{.Evidence}}
+{{end}}{{end}}

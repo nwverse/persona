@@ -148,10 +148,8 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 		f.MemoryPlace = memoryapp.CurrentPlace(memoryapp.SystemPersona, sp, project, task.ID)
 	}
 	f.MemoryLang = answerLanguage(s.hello(ctx).Locale)
-	if !check {
-		return
-	}
 	f.MemoryNow = time.Now().In(s.location(ctx))
+	closed := map[string]bool{}
 	f.MemoryTodoClosed = func(ref string) bool {
 		if ref == "" {
 			return false
@@ -160,8 +158,13 @@ func (s *Service) checkMemoryApplicability(ctx context.Context, f *assembleFor, 
 		if !ok {
 			return false
 		}
+		if value, read := closed[ref]; read {
+			return value
+		}
 		row, err := st.GetTodo(ctx, ref)
-		return err == nil && row != nil && row.DoneAt != nil
+		value := err == nil && row != nil && row.DoneAt != nil
+		closed[ref] = value
+		return value
 	}
 }
 

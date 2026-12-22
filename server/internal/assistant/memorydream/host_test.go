@@ -309,9 +309,14 @@ func TestRecoverSkipsInFlightApprovalAndUndo(t *testing.T) {
 	if err != nil || !ok || gotProp.Status != assistantwire.MemoryDreamProposalStatusApproved || gotProp.ApplyingRunID != "" {
 		t.Fatalf("stored proposal = (%+v, ok=%v, err=%v), want approved and unlocked", gotProp, ok, err)
 	}
-	status, err := At(bs).Status(ctx, true, "", time.Now())
+	// The fake binding has dreaming off. Recovery and manual approval/undo still work.
+	c.memoryDreamTick(ctx)
+	status, err := At(bs).Status(ctx, false, "", time.Now())
 	if err != nil || len(status.History) != 1 {
 		t.Fatalf("history = %+v (err=%v), want 1 changed entry", status.History, err)
+	}
+	if status.Current.State != assistantwire.MemoryDreamPhaseOff {
+		t.Fatalf("disabled dream status = %+v", status.Current)
 	}
 	if status.History[0].State != assistantwire.MemoryDreamStateChanged || status.History[0].Change == nil ||
 		status.History[0].Change.Undo != assistantwire.MemoryDreamUndoAvailable {

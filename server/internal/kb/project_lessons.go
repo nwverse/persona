@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 // Lessons learned from accepted tasks (#12295; docs/assistant/todos.md "Lessons from accepted tasks"). They are typed
@@ -142,7 +144,7 @@ func (s *Store) projectLessonsLocked(slug string) (ProjectLessons, error) {
 		if len(bytes.TrimSpace(line)) == 0 || json.Unmarshal(line, &r) != nil || r.ID == "" {
 			return true
 		}
-		if r.Type != ProjectMemoryLesson && r.Type != ProjectMemoryLessonRetired {
+		if r.Type != ProjectMemoryLesson && r.Type != ProjectMemoryLessonRetired && r.Type != ProjectMemoryLessonMerged {
 			return true
 		}
 		out.IDs[r.ID] = true
@@ -152,6 +154,14 @@ func (s *Store) projectLessonsLocked(slug string) (ProjectLessons, error) {
 		switch {
 		case r.Type == ProjectMemoryLessonRetired:
 			out.Retired = append(out.Retired, r)
+		case r.Type == ProjectMemoryLessonMerged:
+			// A duplicate was consolidated, not deleted by the owner.
+			// If the surviving lesson was later deleted, its duplicate must stay deleted as well.
+			if len(r.ReflectSources) > 0 {
+				if _, deleted := out.RetiredTextByID[r.ReflectSources[0]]; deleted {
+					out.RetiredTextByID[r.ID] = ""
+				}
+			}
 		case !superseded[r.ID] && strings.TrimSpace(r.Conclusion) != "":
 			out.Live = append(out.Live, r)
 		}
@@ -252,11 +262,18 @@ type FoundLesson struct {
 	kind   string
 	text   string
 	sameAs string
+	sop    *assistantwire.MemoryReflectSOP
 }
 
 // NewFoundLesson is a lesson of kind saying text; sameAs is the ID of the known lesson the model says it repeats, or "".
 func NewFoundLesson(kind, text, sameAs string) FoundLesson {
 	return FoundLesson{kind: kind, text: text, sameAs: sameAs}
+}
+
+// WithSOP attaches the structured procedure and the case verified by the task retrospective.
+func (l FoundLesson) WithSOP(sop assistantwire.MemoryReflectSOP) FoundLesson {
+	l.sop = &sop
+	return l
 }
 
 // Text is what the lesson says.
@@ -329,12 +346,17 @@ func PlanLessons(cur ProjectLessons, todoID, key string, now time.Time, found []
 			if len(r.Sources) > LessonSourcesMost {
 				r.Sources = r.Sources[len(r.Sources)-LessonSourcesMost:]
 			}
+			// same_as alone is insufficient evidence that two procedures are identical. In particular, an
+			// owner edit must never inherit a different procedure from a model's suggested match.
+			if old.Kind == l.kind && old.Verification != ProjectMemoryOwner && LessonKey(old.Conclusion) == k {
+				r.SOP = MergeReflectCases(old.SOP, l.sop)
+			}
 			live[target] = r
 			out = append(out, r)
 			continue
 		}
 		r := ProjectMemoryRecord{ID: id, Type: ProjectMemoryLesson, Kind: l.kind, Conclusion: l.text, TodoID: todoID,
-			Verification: ProjectMemoryAccepted, Origin: OriginAgent, RecordedAt: at, Seen: 1, FirstSeenAt: at, LastSeenAt: at, Sources: []string{todoID}}
+			Verification: ProjectMemoryAccepted, Origin: OriginAgent, RecordedAt: at, Seen: 1, FirstSeenAt: at, LastSeenAt: at, Sources: []string{todoID}, SOP: l.sop}
 		byKey[k] = len(live)
 		live = append(live, r)
 		out = append(out, r)
@@ -355,7 +377,7 @@ func LessonLastSeen(r ProjectMemoryRecord) (time.Time, bool) {
 // LessonStale reports whether r has not been taught again within LessonFresh (or lacks a valid timestamp).
 func LessonStale(r ProjectMemoryRecord, now time.Time) bool {
 	at, ok := LessonLastSeen(r)
-	return !ok || now.Sub(at) > LessonFresh
+	return !ok || now.Sub(at) > LessonFresh || ProjectMemoryExpired(r, now)
 }
 
 // LessonsInOrder orders lessons by repetition count descending, then most recently taught.

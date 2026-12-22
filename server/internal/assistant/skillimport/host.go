@@ -31,12 +31,12 @@ type Host interface {
 	// MissingAssistantMachine is the error a request gets when the assistant has no computer to use: one awaiting
 	// confirmation, or none.
 	MissingAssistantMachine(ctx context.Context) error
-	// AssistantCwd is the assistant's directory on d, or "" while d has not reported its home.
-	AssistantCwd(d assistantwire.Device) string
-	// AssistantRel is the assistant's directory on a computer, relative to its home: where the node imports a skill.
-	AssistantRel() string
+	// AssistantPaths returns the absolute assistant directory on d and its relative node import path.
+	AssistantPaths(d assistantwire.Device) (cwd, rel string)
 	// AssistantID is the manager this assistant is (Options.ID): "" or assistantwire.AssistantID for the built-in one.
 	AssistantID() string
+	// ReflectSkill resolves a current project-scoped pending proposal by its retained source revisions.
+	ReflectSkill(ctx context.Context, project, proposal string) (assistantwire.MemoryReflectProposal, error)
 	// SettingsChange is the lock every change of the settings holds. An import holds it from reading its target again
 	// to the node's answer, so the assistant's computer cannot change in between.
 	SettingsChange() sync.Locker

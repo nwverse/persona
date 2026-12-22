@@ -110,10 +110,12 @@ type Host interface {
 // Component is the memory dreaming. Persistent state lives in the store, while activeRuns and activeUndos track
 // in-process operations so periodic recovery does not abort a live approval or double-execute an in-flight undo.
 type Component struct {
-	host        Host
-	inFlightMu  sync.Mutex
-	activeRuns  map[assistantwire.MemoryDreamOperationID]int
-	activeUndos map[assistantwire.MemoryDreamOperationID]int
+	host          Host
+	inFlightMu    sync.Mutex
+	activeRuns    map[assistantwire.MemoryDreamOperationID]int
+	activeUndos   map[assistantwire.MemoryDreamOperationID]int
+	reflectMu     sync.Mutex
+	reflectCursor string
 }
 
 // New is the memory dreaming on h.

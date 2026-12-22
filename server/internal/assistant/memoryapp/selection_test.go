@@ -7,7 +7,36 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestMemoryLifecycleTaskCloseAndTTL(t *testing.T) {
+	now := time.Now()
+	closed := func(id string) bool { return id == "closed" }
+	task := proto.AssistantEntryPlace{Kind: proto.AssistantEntryPlaceTask, ID: "closed"}
+	project := proto.AssistantEntryPlace{Kind: proto.AssistantEntryPlaceProject, ID: "project"}
+	entries := []proto.AssistantEntry{
+		{ID: "closed-task", Text: "A task-specific decision", Tag: []string{"todo:closed"}},
+		{ID: "open-task", Text: "An open task", Tag: []string{"todo:open"}},
+		{ID: "expired", Text: "A temporary decision", ExpiresAt: now},
+		{ID: "explicit-task", Text: "Task-only memory", Where: &proto.AssistantEntryWhere{Mode: proto.AssistantEntryApplicabilityLimited, Places: []proto.AssistantEntryPlace{task}}},
+		{ID: "shared-project", Text: "Also valid for the project", Where: &proto.AssistantEntryWhere{Mode: proto.AssistantEntryApplicabilityLimited, Places: []proto.AssistantEntryPlace{task, project}}},
+		{ID: "end-on-close", Text: "Ends on task close", When: &proto.AssistantEntryWhen{End: &proto.AssistantEntryWhenEnd{Event: "todo_closed", Ref: "closed"}}},
+	}
+	f := standingMain.WithMemory(false, CurrentPlace(SystemPersona, "", "project", "open"), true, "main", now, "", closed)
+	got := selectTestEntries(entries, f, knownGeneral)
+	if ids := EntryIDs(got.Entries); !slices.Equal(ids, []string{"open-task", "shared-project"}) {
+		t.Fatalf("standing after close and expiry = %v", ids)
+	}
+	f.role = RoleRecall
+	got = selectTestEntries(entries, f, knownGeneral)
+	if ids := EntryIDs(got.Entries); !slices.Equal(ids, []string{"closed-task", "open-task", "shared-project"}) {
+		t.Fatalf("explicit recall after close and expiry = %v", ids)
+	}
+	if entries[0].Text == "" || entries[2].ExpiresAt.IsZero() {
+		t.Fatal("selection changed retained history")
+	}
+}
 
 func budgetEntries(prefix string, n, size int) []proto.AssistantEntry {
 	var out []proto.AssistantEntry
