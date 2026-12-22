@@ -77,6 +77,9 @@ def register(d):
             dict(base, id="ix_held_bash", kind="permission", created_at=hub.ago(minutes=1.2), tool_name="Bash",
                  delegating=True, tool_input={"command": "swift test --parallel", "description": "跑网络层的测试"}),
         ]
+        # A reset puts the held card back as it was: the handover below changes it in place (#38697).
+        hub.INTERACTIONS[:] = [x for x in hub.INTERACTIONS if x["id"] != "ix_held_bash"]
+        have.discard("ix_held_bash")
         hub.INTERACTIONS.extend(c for c in cards if c["id"] not in have)
 
     def handover(h, req):
