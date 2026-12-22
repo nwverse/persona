@@ -147,6 +147,8 @@ export struct AssistantCards {
   @Param mainDockSpace:number = -1;
   @Event onDockVisibility:(shown:boolean)=>void = (_shown:boolean)=>{};
   @Local private actionBarHeight: number = 28;
+  @Local private actionBarViewportWidth: number = 0;
+  @Local private actionBarContentWidth: number = 0;
   @Param detailOnly: boolean = false;
   @Param active: boolean = false;
   @Event onOpenResource: (row: ResourceRow) => void = () => {};
@@ -1671,7 +1673,7 @@ export struct AssistantCards {
             .maxLines(1)
           SymbolGlyph(Symbols.expand)
             .fontSize('11vp')
-            .fontColor([Colors.tertiary])
+            .fontColor([Colors.secondary])
             .accessibilityLevel('no')
         }
         .padding({ left: Tokens.spaceS, right: Tokens.spaceXs })
@@ -1813,6 +1815,11 @@ export struct AssistantCards {
       .responseRegion({x:0,y:-8,width:this.metric(44),height:this.metric(44)}).accessibilityText(tr(next ? 'decision_next' : 'decision_previous'))
       .enabled(this.canMoveDecision(next))
       .onClick(() => this.moveDecision(next ? 1 : -1)).id(next ? 'chat.decisions.next' : 'chat.decisions.previous')
+  }
+
+  private actionBarHasOverflow(): boolean {
+    return this.actionBarViewportWidth > 0 &&
+      this.actionBarContentWidth - (Tokens.spaceXl + Tokens.gap) > this.actionBarViewportWidth + 1;
   }
 
   private trayDotColor(bucket: string): ResourceColor {
@@ -2024,9 +2031,12 @@ export struct AssistantCards {
                 .onClick(() => { Haptics.tap(); this.openTray(bucket); }).id('chat.tasks.'+bucket)
             },(bucket:string) => bucket)
             if (this.hasSummaryEntry()) this.summaryEntry()
-          }.padding({ left: Tokens.fine, right: Tokens.spaceXl + Tokens.gap, top: 2, bottom: 3 })
+          }.onSizeChange((_before: SizeOptions, size: SizeOptions): void => {
+            this.actionBarContentWidth = Number(size.width);
+          }).padding({ left: Tokens.fine, right: Tokens.spaceXl + Tokens.gap, top: 2, bottom: 3 })
         }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%').align(Alignment.Start)
           .onAreaChange((_before:Area,area:Area):void => {
+            this.actionBarViewportWidth = Number(area.width);
             const h=Number(area.height);if (h>0 && Math.abs(h-this.actionBarHeight)>0.5) this.actionBarHeight=h;
           })
         Row()
@@ -2036,9 +2046,10 @@ export struct AssistantCards {
             direction: GradientDirection.Right,
             colors: [
               [Colors.canvasFogStart, 0],
-              [Colors.canvas, 1]
+              [Colors.stylePage || Colors.canvasFogEnd, 1]
             ]
           })
+          .opacity(this.actionBarHasOverflow() ? 1 : 0)
           .hitTestBehavior(HitTestMode.None)
           .accessibilityLevel('no')
           .id('chat.tasks.edge_fade')
