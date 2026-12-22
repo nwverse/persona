@@ -39,7 +39,10 @@ func (h *scheduledDefaultsRoutingHost) SpaceCwd(_ context.Context, _ assistantwi
 	return ""
 }
 
-func (h *scheduledDefaultsRoutingHost) PrepareSpace(_ context.Context, _, _ string) (string, error) {
+func (h *scheduledDefaultsRoutingHost) PrepareSpace(_ context.Context, _, space string) (string, error) {
+	if space == identity.SpaceHealth {
+		return "/health", nil
+	}
 	return "", nil
 }
 
@@ -194,7 +197,7 @@ func TestScheduleDefaultAndWorkoutDefaultRuntimeRouting(t *testing.T) {
 
 	// 3. End-to-end dispatch: workout with an existing Health chat on main-cli (no matching pick) must NOT silently
 	//    continue on main-cli; it starts a Health conversation on workout-cli/workout-model instead.
-	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "health-main-chat", Launcher: "main-cli", Model: "main-model", Space: identity.SpaceHealth})
+	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "health-main-chat", Assistant: true, Cwd: "/health", Launcher: "main-cli", Model: "main-model", Space: identity.SpaceHealth})
 	h.mu.Lock()
 	h.workoutRef = assistantwire.SessionRef{MachineID: "server", SessionID: "health-main-chat"}
 	h.mu.Unlock()
@@ -215,7 +218,7 @@ func TestScheduleDefaultAndWorkoutDefaultRuntimeRouting(t *testing.T) {
 	}
 
 	// 4. When the existing Health chat already carries a matching model_pick, the workout report continues in it.
-	seeded := proto.Session{MachineID: "server", SessionID: "health-workout-chat", Launcher: "workout-cli", Model: "workout-model", Effort: "medium", Space: identity.SpaceHealth}
+	seeded := proto.Session{MachineID: "server", SessionID: "health-workout-chat", Assistant: true, Cwd: "/health", Launcher: "workout-cli", Model: "workout-model", Effort: "medium", Space: identity.SpaceHealth}
 	c.host.Models().KeepStartPick(ctx, &seeded, "workout-cli", "workout-model", "medium", "", "", true)
 	f.setSessions("server", seeded)
 	h.mu.Lock()
