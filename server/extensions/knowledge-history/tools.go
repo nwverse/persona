@@ -114,9 +114,16 @@ func (s *Driver) Call(ctx context.Context, name string, args json.RawMessage) (s
 			return msg, nil
 		}
 		slow := a.Slow != nil && *a.Slow
-		resetBackoff := a.Slow != nil && !*a.Slow || a.ResetBackoff != nil && *a.ResetBackoff || a.Reset != nil && *a.Reset
-		if slow { // the two-hour slow start wins over a reset request
+		var resetBackoff bool
+		switch {
+		case slow: // the two-hour slow start wins over a reset request
 			resetBackoff = false
+		case a.ResetBackoff != nil:
+			resetBackoff = *a.ResetBackoff
+		case a.Reset != nil:
+			resetBackoff = *a.Reset
+		default:
+			resetBackoff = a.Slow != nil && !*a.Slow
 		}
 		return s.historyResume(ctx, l, e, sources[0], slow, resetBackoff, a.RequeueDeferred)
 	}

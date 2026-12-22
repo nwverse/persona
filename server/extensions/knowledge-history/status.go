@@ -211,8 +211,12 @@ func (st *sourceStatus) resetAdaptiveBackoff() {
 	clearResting := st.State != "paused" || st.hasPausedPace()
 	st.Pace.resetAdaptiveBackoff(clearResting)
 	st.LocalPace.resetAdaptiveBackoff(clearResting)
-	if st.State == "resting" && !st.hasPacedWait() {
-		st.State, st.Until = "idle", time.Time{}
+	if st.State == "resting" {
+		if wait, until := st.remainingPacedWait(); wait != "" {
+			st.State, st.Until = wait, until
+		} else {
+			st.State, st.Until = "idle", time.Time{}
+		}
 	}
 	st.BackoffResetVersion++
 }
@@ -226,29 +230,52 @@ func (st *sourceStatus) hasPausedPace() bool {
 	return false
 }
 
-func (st *sourceStatus) hasPacedWait() bool {
+// remainingPacedWait returns the surviving blocking wait after resting tracks are cleared: a source-wide pause
+// takes precedence (using the latest deadline, matching carriedPauseUntil), otherwise the earliest remaining wait.
+func (st *sourceStatus) remainingPacedWait() (string, time.Time) {
+	var bestState string
+	var bestUntil time.Time
 	for _, ps := range []*historyPaceState{st.Pace, st.LocalPace} {
-		if ps != nil && ps.Waiting != "" {
-			return true
+		if ps == nil || ps.Waiting == "" {
+			continue
+		}
+		if ps.Waiting == "paused" {
+			if bestState != "paused" || ps.NotBefore.After(bestUntil) {
+				bestState, bestUntil = "paused", ps.NotBefore.UTC()
+			}
+			continue
+		}
+		if bestState == "paused" {
+			continue
+		}
+		if bestState == "" || (!ps.NotBefore.IsZero() && (bestUntil.IsZero() || ps.NotBefore.Before(bestUntil))) {
+			bestState, bestUntil = ps.Waiting, ps.NotBefore.UTC()
 		}
 	}
-	return false
+	return bestState, bestUntil
 }
 
-// observeBackoffReset lets the single active writer adopt a resume request before its next status snapshot.
-// savePaceStates runs on the writer goroutine, so the pacers need no extra synchronization here.
-func (d *historyDriver) observeBackoffReset(st *sourceStatus) {
-	if st.BackoffResetVersion == d.backoffResetVersion {
-		return
+// observeBackoffReset lets the single active writer adopt a strictly newer resume request before its next status
+// snapshot. If an older writer stripped the optional version field back to a smaller number, preserve the driver's
+// watermark on st without triggering a spurious reset. savePaceStates runs on the writer goroutine, so the pacers
+// need no extra synchronization here.
+func (d *historyDriver) observeBackoffReset(st *sourceStatus) bool {
+	if st.BackoffResetVersion <= d.backoffResetVersion {
+		if st.BackoffResetVersion < d.backoffResetVersion {
+			st.BackoffResetVersion = d.backoffResetVersion
+		}
+		return false
 	}
 	d.backoffResetVersion = st.BackoffResetVersion
+	clearResting := st.State != "paused" || st.hasPausedPace()
 	for _, pc := range []*historyPacer{d.remotePacer, d.localPacer} {
 		if pc == nil {
 			continue
 		}
 		pc.mult = 1
 		pc.nextCall = time.Time{}
-		if st.State == "paused" && !st.hasPausedPace() {
+		pc.slowPending, pc.slowUntil = st.SlowPending, st.SlowUntil
+		if !clearResting {
 			continue
 		}
 		switch pc.waiting {
@@ -256,12 +283,21 @@ func (d *historyDriver) observeBackoffReset(st *sourceStatus) {
 			pc.notBefore, pc.waiting, pc.notBeforeLogged = time.Time{}, "", false
 		}
 	}
+	return true
 }
 
-// backoffResetPending reports a resume request written by a concurrent tool call. It is checked only during a
-// local resting wait: paused and quiet waits must run to their deadlines.
+// backoffResetPending reports a strictly newer resume request written by a concurrent tool call. It returns false
+// on read failures so transient disk/JSON errors never interrupt an active wait, and is checked only for local
+// resting waits: paused and quiet waits must run to their deadlines.
 func (d *historyDriver) backoffResetPending() bool {
-	return d.source != "" && d.status(d.source).BackoffResetVersion != d.backoffResetVersion
+	if d.source == "" {
+		return false
+	}
+	all, err := readStatusErr(d.data)
+	if err != nil {
+		return false
+	}
+	return all[d.source].BackoffResetVersion > d.backoffResetVersion
 }
 
 // paceStateOf snapshots one pacer with the driver's source-wide pause counter, for status.json.
@@ -274,15 +310,17 @@ func (d *historyDriver) paceStateOf(pc *historyPacer) *historyPaceState {
 	return &ps
 }
 
-// savePaceStates copies the active remote and local pacer snapshots onto st.
-func (d *historyDriver) savePaceStates(st *sourceStatus) {
-	d.observeBackoffReset(st)
+// savePaceStates copies the active remote and local pacer snapshots onto st and reports whether a newer
+// backoff reset was observed.
+func (d *historyDriver) savePaceStates(st *sourceStatus) bool {
+	reset := d.observeBackoffReset(st)
 	if d.remotePacer != nil {
 		st.Pace = d.paceStateOf(d.remotePacer)
 	}
 	if d.localPacer != nil && d.localPaceUsed {
 		st.LocalPace = d.paceStateOf(d.localPacer)
 	}
+	return reset
 }
 
 func (d *historyDriver) persistPaceStates() {
@@ -293,11 +331,21 @@ func historyStatusPath(data string) string { return filepath.Join(Dir(data), "st
 
 var historyStatusMu sync.Mutex
 
-func readStatus(data string) map[string]sourceStatus {
+func readStatusErr(data string) (map[string]sourceStatus, error) {
 	out := map[string]sourceStatus{}
-	_, _ = readJSONFile(historyStatusPath(data), &out)
+	if _, err := readJSONFile(historyStatusPath(data), &out); err != nil {
+		return nil, err
+	}
 	if out == nil {
 		out = map[string]sourceStatus{}
+	}
+	return out, nil
+}
+
+func readStatus(data string) map[string]sourceStatus {
+	out, err := readStatusErr(data)
+	if err != nil {
+		return map[string]sourceStatus{}
 	}
 	return out
 }
