@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { parseCardUri, widgetRouteParams } from '../entry/src/main/ets/core/CardRoutes.ts';
+import { parseHomeLaunchWant, encodeHomeShortcutRoute } from '../entry/src/main/ets/core/HomeShortcuts.ts';
 import {
   buildXiaoYiRouteUri,
   createXiaoYiRoute,
@@ -49,7 +51,7 @@ test('parseXiaoYiUri enforces URI length, control-char rejection, URL scheme all
   const safeShare = parseXiaoYiUri('persona://open?dest=share&url=https%3A%2F%2Fexample.com%2Fdoc&autoStart=1');
   assert.ok(safeShare);
   assert.equal(safeShare.url, 'https://example.com/doc');
-  assert.equal(safeShare.autoStart, true);
+  assert.equal(safeShare.autoStart, false);
 });
 
 test('buildXiaoYiRouteUri round-trips cleanly and parseXiaoYiWant reads Want parameters', () => {
@@ -65,7 +67,7 @@ test('buildXiaoYiRouteUri round-trips cleanly and parseXiaoYiWant reads Want par
   const fromParam = parseXiaoYiWant('', { personaDest: 'recording', autoStart: true });
   assert.ok(fromParam);
   assert.equal(fromParam.dest, 'recording');
-  assert.equal(fromParam.autoStart, true);
+  assert.equal(fromParam.autoStart, false);
 
   const fromParamUri = parseXiaoYiWant('', { personaXiaoYiUri: uri });
   assert.deepEqual(fromParamUri, route);
@@ -103,4 +105,97 @@ test('parseXiaoYiUri preserves literal + in /notifications/<id> path segment foc
   assert.ok(parsed);
   assert.equal(parsed.dest, 'inbox_history');
   assert.equal(parsed.focus, 'notif+42');
+});
+
+test('XiaoYiRoutes rejects unsafe HTTP URLs, fails closed on invalid Want IDs, and encodes lone surrogates safely', () => {
+  const unsafeUrls = [
+    'https://user:secret@example.com/private',
+    'https://admin@example.com/admin',
+    'https://example.com/path with spaces',
+    'https://evil.example/foo\\bar',
+    'https://example.com:0/doc',
+    'https://example.com:65536/doc',
+    'https://[2001:db8::1]:70000/doc',
+    'https://[invalid]/doc'
+  ];
+  for (const bad of unsafeUrls) {
+    assert.equal(formatSharedDraftText('Title', '', bad), 'Title', `expected rejected URL in draft: ${bad}`);
+    const parsed = parseXiaoYiUri('persona://open?dest=share&url=' + encodeURIComponent(bad));
+    assert.ok(parsed);
+    assert.equal(parsed.url, '', `expected rejected URL in URI: ${bad}`);
+  }
+
+  for (const good of [
+    'https://example.com:8443/doc?q=1',
+    'https://[2001:db8::1]:8443/doc',
+    'https://example.com/@alice/post'
+  ]) {
+    const parsed = parseXiaoYiUri('persona://open?dest=share&url=' + encodeURIComponent(good));
+    assert.ok(parsed);
+    assert.equal(parsed.url, good, `expected allowed URL: ${good}`);
+  }
+
+  // parseXiaoYiWant must fail closed on invalid explicit profile/manager/focus instead of stripping to ''
+  assert.equal(parseXiaoYiWant('', { personaDest: 'todos', profile: 'hub\u0000bad' }), undefined);
+  assert.equal(parseXiaoYiWant('', { personaDest: 'todos', manager: 'm'.repeat(300) }), undefined);
+  assert.equal(parseXiaoYiWant('', { personaDest: 'todos', focus: 'f\n1' }), undefined);
+  assert.equal(parseXiaoYiWant('', { personaDest: 'session', machine: 'm\t1', session: 's1' }), undefined);
+
+  // buildXiaoYiRouteUri must not throw URIError on unpaired UTF-16 surrogates
+  const route = createXiaoYiRoute('share');
+  route.title = 'Note \uD800 title';
+  route.text = 'Body \uDC00 text';
+  const uri = buildXiaoYiRouteUri(route);
+  const reparsed = parseXiaoYiUri(uri);
+  assert.ok(reparsed);
+  assert.equal(reparsed.title, 'Note \uFFFD title');
+  assert.equal(reparsed.text, 'Body \uFFFD text');
+});
+
+test('Quick Record is a separate FormKit action, never a property of a public launch URL', () => {
+  const params = widgetRouteParams('QuickRecordWidget', 'recording', 'hub', '', '', '', '', true);
+  const uri = params.personaCardUri;
+  assert.doesNotMatch(uri, /autoStart/);
+  const legacy = `${uri}&autoStart=1`;
+  assert.equal(parseCardUri(legacy, 'widget').autoStart, false);
+  assert.equal(parseHomeLaunchWant('', params).autoStart, false);
+  assert.equal(parseHomeLaunchWant('', params, [], () => true).autoStart, true);
+  for (const link of [uri, legacy, 'persona://open?dest=recording&autoStart=1', 'persona://open/recording?autoStart=true']) {
+    for (const route of [parseXiaoYiUri(link), parseXiaoYiWant(link, { autoStart: true }),
+      parseXiaoYiWant('', { personaXiaoYiUri: link, autoStart: true })]) {
+      assert.equal(route.dest, 'recording');
+      assert.equal(route.autoStart, false);
+    }
+  }
+  for (const launch of [{ uri }, { deep_link: uri }, { personaCardUri: uri }, { ...params, uri },
+    { ...params, deep_link: uri }, { personaWidgetDest: 'recording', autoStart: true }]) {
+    const route = parseHomeLaunchWant('', launch);
+    assert.equal(route.dest, 'recording');
+    assert.equal(route.autoStart, false);
+  }
+});
+
+test('reserved card paths never fall through to a secondary destination', () => {
+  for (const prefix of ['widget', 'liveview']) {
+    const malformed = `  PERSONA://OPEN//${prefix}?dest=unknown   `;
+    assert.equal(parseXiaoYiWant(malformed, { personaDest: 'recording' }), undefined);
+    for (const key of ['uri', 'deep_link', 'personaXiaoYiUri']) {
+      assert.equal(parseXiaoYiWant('', { [key]: malformed, personaDest: 'recording' }), undefined);
+    }
+    for (const key of ['uri', 'deep_link']) {
+      assert.equal(parseXiaoYiWant('', { [key]: `persona://open/${prefix}?dest=agents`, personaDest: 'recording' }), undefined);
+    }
+  }
+});
+
+test('legacy widget items require a profile and keep the card boundary when encoded', () => {
+  for (const field of ['manager', 'machine', 'session', 'meetingId', 'todoId', 'personaTodoId']) {
+    for (const profile of [undefined, '', ' ']) {
+      assert.equal(parseHomeLaunchWant('', { personaWidgetDest: 'meetings', profile, [field]: 'item' }), undefined, field);
+    }
+  }
+  assert.equal(parseHomeLaunchWant('', { personaWidgetDest: 'session', machine: 'm', session: 's' }), undefined);
+  const todo = parseHomeLaunchWant('', { personaWidgetDest: 'todos', profile: 'hub', personaTodoId: 't' });
+  assert.deepEqual(JSON.parse(encodeHomeShortcutRoute(todo)), { dest: 'todos', profile: 'hub', todoId: 't', cardRoute: true });
+  assert.equal(JSON.parse(encodeHomeShortcutRoute(parseHomeLaunchWant('', { personaWidgetDest: 'todos' }))).cardRoute, true);
 });

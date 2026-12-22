@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
@@ -29,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -286,7 +288,7 @@ func readTaskReviewArgs(ctx context.Context, args json.RawMessage, modelLed bool
 			if r := parkMisrouteRefusal(a); r != "" {
 				return taskReviewCall{}, errors.New(r)
 			}
-			p, err := readParkInput(a.Reason, a.Until, a.WaitingOn, a.Evidence, now, true)
+			p, err := readParkInput(a.Reason, a.Until, a.WaitingOn, a.Evidence, now, true, parkDeploymentAdmission{})
 			if err != nil {
 				return taskReviewCall{}, err
 			}
@@ -493,6 +495,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", err
 	}
 	verdict, note := a.Verdict, clip(a.Note, 2000)
+	if verdict == reviewRework {
+		if err := s.preflightRolePipelineRework(ctx, t, note, checks, time.Now().UTC()); err != nil {
+			return "", err
+		}
+	}
 	checkSource := scheduledCheckOf(ctx)
 	// A covered-by park is a wait on another task's terminal state, not the supervisor's own date postponement:
 	// #31238 keeps it out of the internal-delay consent card entirely.
@@ -572,9 +579,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", ferr
 		}
 		if err := s.acceptedGapError(ctx, t, a.Checks, note, a.Reason, gapDisposition); err != nil {
-			return "", err
-		}
-		if err := s.acceptLandingGuards(ctx, t, a, a.Checks, readonly); err != nil {
 			return "", err
 		}
 	}
@@ -742,9 +746,19 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		decisionDeadline = time.Now().Add(decisionDefaultAfter).UTC()
 		reversible = a.Reversible == nil || *a.Reversible
 	}
+	// In autonomous orchestration mode, routine reversible decisions without an irreversible, outward-visible,
+	// or explicit only-owner-knows reason hold for the briefing instead of sending a blocking real-time push.
+	autoHoldReversible := modelLed && mayRaiseDecision && !parkDelayConsent && reversible &&
+		!neverDefault(decision.WhyOwner) && decision.WhyOwner != whyOnlyOwnerKnow
 	held, notHeld := false, ""
-	if a.CanWait && mayRaiseDecision {
+	if (a.CanWait || autoHoldReversible) && mayRaiseDecision {
 		held, notHeld = s.decisionWaits(ctx, decision.WhyOwner, decisionDeadline, reversible, time.Now())
+		if !a.CanWait {
+			if !held && !cannotUndo(decision.WhyOwner, decisionDeadline, reversible) {
+				held = true
+			}
+			notHeld = ""
+		}
 	}
 	var preparedVisual map[int]preparedVisualShot
 	visualPreflightNotice := ""
@@ -812,6 +826,27 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if verdict == reviewAccepted && t.DoneAt == nil {
 		deferredScopeAdvisory += s.reviewNextStepAdvisory(ctx, t, a.Note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
+	}
+	var pipelineCommit *rolePipelineReviewCommit
+	var pipelineWrite *db.TodoRolePipelineWrite
+	pipelinePlannedVerdict := verdict
+	pipelineSkipped := false
+	if ledger && !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework) {
+		var planErr error
+		pipelineCommit, planErr = s.planRolePipelineReview(ctx, t, verdict, note, checks, "", time.Now().UTC(), verdict == reviewRework)
+		if planErr != nil {
+			if verdict == reviewRework || pipelineCommit == nil {
+				return "", planErr
+			}
+			s.logf("task %s: task_review pipeline plan: %v", t.ID, planErr)
+			pipelineCommit = nil
+		}
+		if pipelineCommit != nil && pipelineCommit.Write != nil {
+			pipelineWrite = pipelineCommit.Write
+			if closing != nil {
+				closing.expected.Pipeline = pipelineWrite
+			}
+		}
 	}
 	if ledger {
 		var ownerResultChanged, curOpen bool
@@ -1036,6 +1071,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				round, stalled := v.applyReworkAccounting(a.ReworkKind)
 				r.Round, r.ReworkKind, r.StalledReworkRounds, r.QualityDefect = round, a.ReworkKind, stalled, a.QualityDefect
 			}
+			if pipelineWrite != nil && verdict != pipelinePlannedVerdict {
+				pipelineWrite.Pipeline = nil
+				pipelineSkipped = true
+			}
 			if verdict == reviewParked {
 				r.Reason, r.Until, r.WaitingOn, r.Parks = park.Reason, park.Until, park.WaitingOn, park.Count
 				r.WaitReading = waitReading
@@ -1077,7 +1116,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				v.Reviews = v.Reviews[len(v.Reviews)-20:]
 			}
 			return true
-		}, closing, db.TodoSupervisionGuard{Run: run, Delivery: pendingGuard})
+		}, closing, func() db.TodoSupervisionGuard {
+			g := db.TodoSupervisionGuard{Run: run, Delivery: pendingGuard}
+			if closing == nil {
+				g.Pipeline = pipelineWrite
+			}
+			return g
+		}())
 		if verdict == reviewAccepted && closing == nil {
 			s.tasks.completionMu.Unlock()
 		}
@@ -1098,6 +1143,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		err = findingErr
 	}
 	if err != nil {
+		if errors.Is(err, db.ErrTodoRolePipelineConflict) {
+			s.rolePipelines.mu.Lock()
+			delete(s.rolePipelines.byTodo, t.ID)
+			s.rolePipelines.mu.Unlock()
+			return "", errors.New("the collaboration pipeline changed before the review could be applied; retry task_review; nothing was recorded")
+		}
 		if rechecking && (errors.Is(err, db.ErrTodoDeliveryChanged) || errors.Is(err, db.ErrTodoRepositoryRevision)) {
 			if retryErr := s.requestAcceptanceRecheck(ctx, t.ID); retryErr != nil {
 				s.logf("task %s: refresh acceptance recheck: %v", t.ID, retryErr)
@@ -1111,8 +1162,38 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if ledgerChanged {
 		s.markRound(ctx, t.ID, time.Time{}) // reviewed: a new round starts where its links are now
 	}
-	if ledgerChanged && !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework) {
-		s.syncRolePipelineTaskReview(ctx, t, verdict, note, reviewedAt)
+	pipelineSync := rolepipeline.TaskReviewSync{}
+	if pipelineCommit != nil && !pipelineSkipped {
+		pipelineSync = pipelineCommit.Plan.Sync
+	}
+	if ledgerChanged && pipelineCommit != nil && !pipelineSkipped {
+		var pipelineErr error
+		if pipelineWrite != nil && len(pipelineWrite.Pipeline) > 0 && s.supervisionDB() != nil && s.todoDB() != nil {
+			saved := rolepipeline.Clone(pipelineCommit.Plan.Next)
+			if saved != nil {
+				saved.Revision = pipelineWrite.ExpectedRevision + 1
+				saved.UpdatedAt = pipelineWrite.At
+				s.rolePipelines.mu.Lock()
+				if s.rolePipelines.byTodo == nil {
+					s.rolePipelines.byTodo = map[string]*assistantwire.RolePipeline{}
+				}
+				s.rolePipelines.byTodo[t.ID] = rolepipeline.Clone(saved)
+				s.rolePipelines.mu.Unlock()
+				s.todosChanged(ctx)
+				pipelineErr = s.finishRolePipelineReviewCommit(context.WithoutCancel(ctx), t, pipelineCommit, saved)
+			}
+		} else if !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework) {
+			pipelineSync, pipelineErr = s.syncRolePipelineTaskReviewRequest(ctx, t, verdict, note, checks, "", reviewedAt)
+		}
+		if pipelineErr == nil && verdict == reviewRework && pipelineCommit.Plan.Sync.Rerouted && !pipelineSync.Rerouted {
+			pipelineErr = errors.New("the collaboration pipeline changed before the rework could be applied; retry task_review")
+		}
+		if pipelineErr != nil {
+			if verdict == reviewRework {
+				return "", fmt.Errorf("recorded rework round %d, but the collaboration pipeline reroute failed: %v; the rework was not sent to the read-only reviewer. Retry task_review or finish the pipeline rework before continuing", v.Round, pipelineErr)
+			}
+			s.logf("task %s: task_review pipeline sync: %v", t.ID, pipelineErr)
+		}
 	}
 	if parkTargetErr != nil {
 		return "", parkTargetErr
@@ -1445,13 +1526,19 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		displayMax = reworkCap
 	}
 	text := prompts.RenderSuperviseRework(prompts.SuperviseRework{Round: v.Round, Max: displayMax, Checks: taskapp.ReworkChecks(checks), Note: note})
+	if pipelineSync.Rerouted || pipelineSync.ReadOnlyBlocked {
+		reason := "routed to the collaboration pipeline's writable producing stage"
+		stalled := v.stalledReworkRounds()
+		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, reason, a.ReworkKind, stalled, modelLed), nil
+	}
 	// The task's origin still owns delivery. Attribute an owner-only refusal to the supervisor who tried this rework.
 	deliveryCtx := context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self))
-	if action, done := s.reworkEscalate(deliveryCtx, t, v, reworkescalation.LadderKind(a.ReworkKind, a.QualityDefect), text); done {
+	action, handled, retryCtx := s.reworkEscalate(deliveryCtx, t, v, reworkescalation.LadderKind(a.ReworkKind, a.QualityDefect), text)
+	if handled {
 		stalled := v.stalledReworkRounds()
 		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, reworkescalation.SentNote(action), a.ReworkKind, stalled, modelLed), nil
 	}
-	sent, err := s.sendToTask(deliveryCtx, t, text)
+	sent, err := s.sendToTask(retryCtx, t, text)
 	if err != nil {
 		return "", fmt.Errorf("recorded rework round %d, but sending it to the agent failed: %v (send it with agent_send)", v.Round, err)
 	}
@@ -1459,21 +1546,16 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, sent, a.ReworkKind, stalled, modelLed), nil
 }
 
-// reworkEscalate reports the ladder action taken and whether it handled delivery or an owner handoff.
-func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) (string, bool) {
-	cfg, err := reworkescalation.Load(ctx, s.store())
-	if err != nil || !cfg.Enabled() {
-		return "", false
-	}
-	vs, ks := make([]string, len(v.Reviews)), make([]string, len(v.Reviews))
-	for i, r := range v.Reviews {
-		vs[i], ks[i] = r.Verdict, reworkescalation.LadderKind(r.ReworkKind, r.QualityDefect)
-	}
-	action, done, err := reworkescalation.NewBridge(s).Run(ctx, cfg, t.ID, "", kind, text, vs, ks)
-	if err != nil {
-		s.logf("task %s: rework escalation fell back to ordinary send: %v", t.ID, err)
-	}
-	return action, done
+// reworkEscalate reports the ladder action taken, whether it handled delivery or an owner handoff,
+// and the labeled context for a fallback ordinary send. The orchestration lives in dispatchcontrol so
+// the root package keeps only the thin review projection and delegation.
+func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) (string, bool, context.Context) {
+	_, publishSamples := ctx.Value(reworkReviewerKey{}).(resumeReview)
+	reviews := v.Reviews
+	return dc.ReworkEscalate(ctx, s.store(), s, t.ID, t.Project, t.ReopenedAt, len(reviews), func(i int) dc.ReworkReview {
+		r := reviews[i]
+		return dc.NewReworkReview(r.Verdict, r.ReworkKind, r.QualityDefect, r.Round, r.At, r.Checks)
+	}, kind, text, publishSamples, s.logf)
 }
 
 func (s *Service) ReworkRouting(ctx context.Context, id string) (*db.ModelRoutingRow, error) {
@@ -1488,8 +1570,8 @@ func (s *Service) ReworkProfile(ctx context.Context) (*models.ModelProfile, erro
 	return s.models().ActiveTiers(ctx)
 }
 
-func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, effort, tier, prompt, _ string, nextIndex, _ int) error {
-	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt}
+func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, effort, tier, prompt, action string, nextIndex, count int) error {
+	req := todoHandoffPostRequest{Launcher: launcher, Tier: tier, Model: model, Effort: effort, Prompt: prompt, qualityNext: dc.QualityNext(ctx, id, action, nextIndex, count)}
 	var pick *models.TierPick
 	var err error
 	if nextIndex >= 0 && !s.collaborationRolesEnabled(ctx) {
@@ -1943,6 +2025,7 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 		if err := s.call(ctx, c.MachineID, DeviceSessionSend, map[string]any{"session_id": c.SessionID, "text": text, "message_source": prompts.TaskInputSource(cmp.Or(t.Origin, supervisorOf(t)), text)}, nil); err != nil { // Persona's words, not the owner typing there (#28883)
 			return err
 		}
+		dc.RetrySent(ctx, s.store(), t.ID, c.MachineID, c.SessionID)
 		_, err := s.appendFeed(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID, map[string]string{"text": text, "from": routedFromAssistant,
 			"machine_id": c.MachineID, "session_id": c.SessionID}) // the run it told (#10465)
 		if err != nil && event != nil {

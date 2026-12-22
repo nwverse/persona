@@ -108,9 +108,11 @@ type attachment struct {
 		Name string `json:"name"` // kind "peer": the Claude session that sent it
 		Body string `json:"body"`
 	} `json:"origin"`
-	Content      json.RawMessage `json:"content"`      // skill listing, nested memory, hook context
-	Files        json.RawMessage `json:"files"`        // instruction files
-	AddedBlocks  json.RawMessage `json:"addedBlocks"`  // MCP instruction deltas
+	Content      json.RawMessage `json:"content"`     // skill listing, nested memory, hook context
+	Files        json.RawMessage `json:"files"`       // instruction files
+	AddedBlocks  json.RawMessage `json:"addedBlocks"` // MCP instruction deltas
+	AddedNames   json.RawMessage `json:"addedNames"`
+	RemovedNames json.RawMessage `json:"removedNames"`
 	AddedLines   json.RawMessage `json:"addedLines"`   // agent/tool listing deltas
 	SystemPrompt json.RawMessage `json:"systemPrompt"` // prompt snapshot
 	Context      json.RawMessage `json:"context"`      // session context
@@ -1178,7 +1180,15 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			}
 		}
 		meta.claudeReply(&e, blocks, len(out) > 0)
+		var round string
+		if mid := strings.TrimSpace(e.Message.ID); mid != "" && !e.IsAPIErrorMessage && !e.IsSidechain && !meta.Sidechain {
+			sum := sha256.Sum256([]byte("claude-message\x00" + mid))
+			round = hex.EncodeToString(sum[:])
+		}
 		for i := range out {
+			if out[i].Kind == proto.KindToolUse || out[i].Kind == proto.KindText {
+				out[i].AssistantRound = round
+			}
 			out[i].Model = model
 		}
 		if len(out) > 0 {
