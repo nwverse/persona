@@ -51,14 +51,14 @@ export function LarkOAuthReturn({ onToggleSidebar }: { onToggleSidebar: () => vo
         const purpose = res && typeof res === "object" && Object.hasOwn(res, "oauth_purpose")
           ? (res as { oauth_purpose?: unknown }).oauth_purpose
           : undefined;
-        if (live) setOutcome({ state: "done", calendar: purpose === "calendar" || back.purpose === "calendar" });
+        if (live) setOutcome({ state: "done", calendar: purpose === "calendar" });
       },
       (e) => {
         if (live) setOutcome({ state: "failed", error: errorText(e) });
       },
     );
     return () => void (live = false);
-  }, [query, back.manager, back.purpose]);
+  }, [query, back.manager]);
 
   const isCalendar = outcome.state === "done" ? outcome.calendar : back.purpose === "calendar";
   const goBack = async () => {

@@ -150,4 +150,24 @@ describe("Lark authorization return page", () => {
     expect(text()).toContain(t("settings-larksync.return_calendar_failed_title"));
     expect(text()).toContain(t("settings-larksync.return_back_meetings"));
   });
+
+  it("trusts only the hub's oauth_purpose on success, ignoring a leftover local calendar marker", async () => {
+    rememberReturn("/meetings", undefined, "calendar");
+    finish.mockResolvedValue({ available: true, schedule_hour: 3, accounts: [], bots: [], bindings: [] });
+    at("/lark-oauth?code=c-sync-leftover&state=s-sync-leftover");
+    await draw();
+    expect(text()).toContain(t("settings-larksync.return_done_title"));
+    expect(text()).not.toContain(t("settings-larksync.return_calendar_done_title"));
+    expect(text()).toContain(t("settings-larksync.return_back"));
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    rememberReturn("/meetings", undefined, "calendar");
+    sessionStorage.clear(); // leftover localStorage marker in a new tab
+    finish.mockResolvedValue({ available: true, schedule_hour: 3, accounts: [], bots: [], bindings: [] });
+    at("/lark-oauth?code=c-sync-leftover-ls&state=s-sync-leftover-ls");
+    await draw();
+    expect(text()).toContain(t("settings-larksync.return_done_title"));
+    expect(text()).not.toContain(t("settings-larksync.return_calendar_done_title"));
+  });
 });
