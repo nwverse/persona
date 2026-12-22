@@ -600,8 +600,8 @@ type kbEventRecording struct {
 	StartAt        time.Time         `json:"start_at,omitzero"`
 	EndAt          time.Time         `json:"end_at,omitzero"`
 	Duration       float64           `json:"duration,omitempty"`
-	MinutesVersion int               `json:"minutes_version,omitempty"`
-	MinutesState   string            `json:"minutes_state,omitempty"`
+	MinutesVersion int                 `json:"minutes_version,omitempty"`
+	MinutesState   kbwire.MinutesState `json:"minutes_state,omitempty"`
 }
 
 // kbEventItem is an event row of GET /api/v1/kb/events with any linked recordings attached.
