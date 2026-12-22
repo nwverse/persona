@@ -205,15 +205,25 @@ func (ps *historyPaceState) resetAdaptiveBackoff(clearResting bool) {
 
 // resetAdaptiveBackoff applies an explicit normal resume to both tracks and records the request for a writer that
 // is already running. The version is additive and optional in status.json; the reset fields themselves are what
-// older versions read. A source-level pause conservatively keeps every pace deadline.
+// older versions read. When a paused top-level state has no paused track (an older document), keep its resting
+// deadlines; when any track carries the pause, other tracks may clear their ordinary local rests.
 func (st *sourceStatus) resetAdaptiveBackoff() {
-	clearResting := st.State != "paused"
+	clearResting := st.State != "paused" || st.hasPausedPace()
 	st.Pace.resetAdaptiveBackoff(clearResting)
 	st.LocalPace.resetAdaptiveBackoff(clearResting)
 	if st.State == "resting" && !st.hasPacedWait() {
 		st.State, st.Until = "idle", time.Time{}
 	}
 	st.BackoffResetVersion++
+}
+
+func (st *sourceStatus) hasPausedPace() bool {
+	for _, ps := range []*historyPaceState{st.Pace, st.LocalPace} {
+		if ps != nil && ps.Waiting == "paused" {
+			return true
+		}
+	}
+	return false
 }
 
 func (st *sourceStatus) hasPacedWait() bool {
@@ -238,7 +248,7 @@ func (d *historyDriver) observeBackoffReset(st *sourceStatus) {
 		}
 		pc.mult = 1
 		pc.nextCall = time.Time{}
-		if st.State == "paused" {
+		if st.State == "paused" && !st.hasPausedPace() {
 			continue
 		}
 		switch pc.waiting {

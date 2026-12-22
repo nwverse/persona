@@ -255,7 +255,7 @@ func TestObserveBackoffResetBeforeSnapshot(t *testing.T) {
 	remote.mult, local.mult = 10, 8
 	remote.notBefore, remote.waiting = now.Add(time.Hour), "resting"
 	local.notBefore, local.waiting = now.Add(2*time.Hour), "paused"
-	d := &historyDriver{remotePacer: remote, localPacer: local}
+	d := &historyDriver{remotePacer: remote, localPacer: local, localPaceUsed: true}
 	st := sourceStatus{BackoffResetVersion: 1}
 
 	d.savePaceStates(&st)
