@@ -103,27 +103,27 @@ func mirrorTurnItems(items []proto.Item) (turn, answeredInput []proto.Item, aske
 	return nil, nil, ""
 }
 
-// mirrorAnsweredTurn bounds the latest attempt and finds the exchange's opening
-// prompt. Only a recognized continuation can reach across a prior turn end for
-// that prompt. The answer and its identity still come from the latest attempt.
+// mirrorAnsweredTurn keeps the answer and identity in the latest attempt and
+// traces the opening prompt through explicit or hidden continuations.
 func mirrorAnsweredTurn(items []proto.Item, classes []int) (turn, answeredInput []proto.Item, asked string) {
 	answerStart := -1
-	crossEnd := false
+	hasInput, hasContinuation := false, false
 scan:
 	for i := len(items) - 1; i >= 0; i-- {
 		switch classes[i] {
 		case mirrorWake, mirrorTurnEnd:
-			if classes[i] == mirrorTurnEnd && crossEnd {
-				crossEnd = false
-				continue
-			}
 			if answerStart < 0 {
 				answerStart = i + 1
 			}
+			if classes[i] == mirrorTurnEnd && (!hasInput || hasContinuation) {
+				hasInput, hasContinuation = false, false
+				continue
+			}
 			break scan
 		case mirrorQueuedInput, mirrorNewInput:
+			hasInput = true
 			start := mirrorInputStart(items, classes, i)
-			if answeredInput == nil {
+			if answeredInput == nil && start >= answerStart {
 				answeredInput = items[start : i+1]
 			}
 			prompt, queued, continuation := "", true, false
@@ -145,7 +145,7 @@ scan:
 					asked = prompt // empty for an unqueued image-only opener
 					break scan
 				}
-				crossEnd = true
+				hasContinuation = true
 			}
 			i = start
 		}

@@ -282,7 +282,7 @@ func TestMirrorCheckedDoesNotBorrowAnOlderInput(t *testing.T) {
 		{"routine", proto.Item{Role: "user", Kind: proto.KindText, Text: "Run the scheduled check.",
 			Injected: &proto.Injected{Kind: proto.InjectedFollowup, State: "daily"}}},
 		{"local input", proto.Item{Role: "user", Kind: proto.KindText, Text: "Check again."}},
-		{"prior turn end", proto.Item{Role: "system", Kind: "turn_duration"}},
+		{"hidden resume after a turn end", proto.Item{Role: "system", Kind: "turn_duration"}},
 	}
 	for _, b := range boundaries {
 		t.Run(b.name, func(t *testing.T) {
@@ -294,6 +294,7 @@ func TestMirrorCheckedDoesNotBorrowAnOlderInput(t *testing.T) {
 			// A turn page may still include the last explicit owner question.
 			p.items = append(p.items, b.item, answerItem("new-answer", "No changes."))
 			_, _, turn, _ := p.LastTurn(t.Context(), "machine", "session")
+			channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
 			channelpace.MirrorChecked(t.Context(), p, "machine", "session", false)
 			if turn != "new-answer" || len(p.deliveries) != 2 {
 				t.Fatalf("want the new answer's own fallback identity, got %q with deliveries %+v", turn, p.deliveries)
@@ -453,6 +454,59 @@ func TestLastTurnKeepsBriefingPromptAcrossRetries(t *testing.T) {
 	}
 }
 
+func TestLastTurnKeepsBriefingPromptAcrossHiddenResumes(t *testing.T) {
+	const opening = "⏰ Prepare the daily briefing."
+	const limit = "You've hit your session limit · resets "
+	end := proto.Item{Role: "system", Kind: "turn_duration"}
+	var runner briefingadapt.Runner
+	runner.SetSessionRun("session", &modapi.BriefRun{Facts: &modapi.BriefSnapshot{At: time.Now()}})
+	p := &mirrorPort{items: []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: opening, Injected: &proto.Injected{Kind: proto.InjectedFollowup, State: "daily"}},
+		{ID: "first-limit", Role: "assistant", Kind: proto.KindText, Text: limit + "4:20pm (UTC)", IsError: true},
+	}}
+	for _, tc := range []struct{ name, id, reset string }{
+		{name: "one hidden resume", id: "second-limit", reset: "5:20pm (UTC)"},
+		{name: "two hidden resumes", id: "third-limit", reset: "6:20pm (UTC)"},
+	} {
+		want := limit + tc.reset
+		p.items = append(p.items, end, proto.Item{ID: tc.id, Role: "assistant", Kind: proto.KindText, Text: want, IsError: true})
+		t.Run(tc.name, func(t *testing.T) {
+			asked, answer, turn, ok := channelpace.LastTurnMatching(t.Context(), p, "machine", "session", nil)
+			if !ok || asked != opening || answer != want || turn != tc.id ||
+				!runner.IsFailure("session", asked, assistantwire.CutOff(answer)) {
+				t.Fatalf("want the briefing prompt and latest limit error, got asked=%q answer=%q turn=%q", asked, answer, turn)
+			}
+		})
+	}
+}
+
+func TestLastTurnDoesNotBorrowPromptAcrossImageOrWake(t *testing.T) {
+	end := proto.Item{Role: "system", Kind: "turn_duration"}
+	for _, tc := range []struct {
+		name  string
+		start []proto.Item
+	}{
+		{name: "hidden resume after image-only input", start: []proto.Item{
+			{Role: "user", Kind: proto.KindImage, ClientMsgID: "image-input"}, answerItem("image-answer", "Earlier image answer."), end,
+		}},
+		{name: "ordinary wake after a closed turn", start: []proto.Item{{Role: "system", Kind: proto.KindNotice, Wake: true}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &mirrorPort{items: []proto.Item{
+				{Role: "user", Kind: proto.KindText, Text: "Private question.", ClientMsgID: "private-input"},
+				answerItem("private", "Private answer."), end,
+			}}
+			reply := proto.Item{Role: "assistant", Kind: proto.KindText, Text: "The latest check finished.", TS: time.Unix(100, 0)}
+			p.items = append(p.items, tc.start...)
+			p.items = append(p.items, reply)
+			asked, answer, turn, ok := p.LastTurn(t.Context(), "machine", "session")
+			if !ok || asked != "" || answer != reply.Text || turn != "1970-01-01T00:01:40Z" {
+				t.Fatalf("want only the latest answer and its timestamp, got asked=%q answer=%q turn=%q", asked, answer, turn)
+			}
+		})
+	}
+}
+
 func TestMirrorCheckedBoundsPromptAcrossContinuations(t *testing.T) {
 	const opening = "Check the latest job."
 	const final = "The latest job passed."
@@ -464,7 +518,7 @@ func TestMirrorCheckedBoundsPromptAcrossContinuations(t *testing.T) {
 		{name: "new question", asked: opening, input: proto.Item{Role: "user", Kind: proto.KindText, Text: opening, ClientMsgID: "ordinary-input"}},
 		{name: "image-only turn", input: proto.Item{Role: "user", Kind: proto.KindImage}},
 		{name: "ordinary wake", input: proto.Item{Role: "system", Kind: proto.KindNotice, Wake: true}},
-		{name: "earlier closed turn", input: end},
+		{name: "queued input after an earlier close", input: proto.Item{Role: "user", Kind: proto.KindText, Text: "Check again.", Queued: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &mirrorPort{channels: []string{"chat"}, items: []proto.Item{
@@ -493,7 +547,7 @@ func TestLastTurnDoesNotGuessAnEarlierOpener(t *testing.T) {
 		want     string
 	}{
 		{name: "unmarked input", want: "Check again."},
-		{name: "closed turn", queued: true, boundary: []proto.Item{{Role: "system", Kind: "turn_duration"}}},
+		{name: "queued input after a close blocks the earlier opener", queued: true, boundary: []proto.Item{{Role: "system", Kind: "turn_duration"}}},
 		{name: "wake", queued: true, boundary: []proto.Item{{Role: "system", Kind: proto.KindNotice, Wake: true}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -694,15 +748,15 @@ func TestLastTurnRowClasses(t *testing.T) {
 		{"unqueued image", proto.Item{Role: "user", Kind: proto.KindImage}, "", final, "", ""},
 		{"wake notice", proto.Item{Role: "system", Kind: proto.KindNotice, Wake: true}, "", final, "", ""},
 		{"wake result", proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool", Wake: true}, "", final, "", ""},
-		{"turn end", end, "", final, opening, complete},
-		{"turn end field", proto.Item{Role: "system", TurnDuration: &proto.TurnDuration{}}, "", final, opening, complete},
+		{"turn end", end, opening, final, opening, complete},
+		{"turn end field", proto.Item{Role: "system", TurnDuration: &proto.TurnDuration{}}, opening, final, opening, complete},
 		{"notice", proto.Item{Role: "system", Kind: proto.KindNotice}, opening, final, opening, complete},
 		{"tool use", proto.Item{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tool"}, opening, continued, "", ""},
 		{"tool result", proto.Item{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool"}, opening, continued, opening, complete},
 		{"tool result image", proto.Item{Role: "user", Kind: proto.KindImage, ToolUseID: "tool"}, opening, continued, opening, complete},
 		{"thinking", proto.Item{Role: "assistant", Kind: proto.KindThinking, Text: "Reviewing the checks."}, opening, continued, "", ""},
-		{"folded reply", proto.Item{Role: "assistant", Kind: proto.KindThinking, Text: placeholder}, opening, continued, "", placeholder},
-		{"assistant text", answerItem("added", added), opening, complete + "\n\n" + added + "\n\n" + final, "", added},
+		{"folded reply", proto.Item{Role: "assistant", Kind: proto.KindThinking, Text: placeholder}, opening, continued, opening, placeholder},
+		{"assistant text", answerItem("added", added), opening, complete + "\n\n" + added + "\n\n" + final, opening, added},
 		{"blank assistant text", answerItem("blank", " \n"), opening, continued, opening, complete},
 		{"away summary", proto.Item{Role: "system", Kind: proto.KindRecap}, opening, continued, opening, complete},
 		{"visualization", proto.Item{Role: "assistant", Kind: proto.KindVisualization}, opening, continued, opening, complete},
