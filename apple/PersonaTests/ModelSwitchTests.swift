@@ -113,6 +113,28 @@ struct ModelSwitchTests {
                 == String(localized: "Couldn't switch to \("Gemini 4 Neon (XHigh)"); still using \("Gemini 4 Neon (High)")"))
     }
 
+    /// The clock marks the model row and the effort that wait, never the ones that run, nor a failed pick.
+    @MainActor @Test func theRowsThatWaitAreMarked() throws {
+        let at = #""at":"2026-12-22T03:00:00Z""#
+        let list = variants + [AgentModel(id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5")]
+        let other = try queuing(#","pending_model":{"model":"claude-sonnet-5-5",\#(at)}"#)
+        #expect(SessionModes.waitingModelID(other, list: list) == "claude-sonnet-5-5")
+        #expect(SessionModes.waitingEffort(other) == nil)
+        let variant = try queuing(#","pending_model":{"model":"gemini-4-neon-xhigh",\#(at)}"#)
+        #expect(SessionModes.waitingModelID(variant, list: variants) == "gemini-4-neon-xhigh")
+        #expect(SessionModes.waitingEffort(variant) == "xhigh")
+        #expect(SessionModes.waitingModelID(try queuing(), list: variants) == nil)
+        let failed = try queuing(#","pending_model":{"model":"gemini-4-neon-xhigh",\#(at),"error":"not offered"}"#)
+        #expect(SessionModes.waitingModelID(failed, list: variants) == nil)
+        #expect(SessionModes.waitingEffort(failed) == nil)
+        // Claude Code: the effort picked with the model, unless it is the one that runs
+        let claude = { (effort: String) in
+            try self.session(#","agent":"claude","model":"claude-opus-5-5","effort":"high","capabilities":{"read":true,"send":true,"modes":true,"model_queue":true},"pending_model":{"model":"sonnet","effort":"\#(effort)",\#(at)}"#, state: "working")
+        }
+        #expect(SessionModes.waitingEffort(try claude("low")) == "low")
+        #expect(SessionModes.waitingEffort(try claude("high")) == nil)
+    }
+
     /// `pending_model` and `capabilities.model_queue` decode; an odd pending pick never drops the session.
     @Test func decodesTheWaitingPick() throws {
         let s = try queuing(#","pending_model":{"model":"gemini-4-neon-xhigh","effort":"xhigh","at":"2026-12-22T03:00:00Z","error":""}"#)

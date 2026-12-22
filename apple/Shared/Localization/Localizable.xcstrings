@@ -281032,6 +281032,30 @@
       },
       "extractionState": "manual"
     },
+    "Waiting to switch": {
+      "comment": "A model or thinking effort picked while an Agent works, waiting for its reply to end (#38346)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting to switch"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切り替え待ち"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待切换"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Waiting to sync": {
       "localizations": {
         "en": {

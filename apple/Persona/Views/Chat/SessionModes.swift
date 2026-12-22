@@ -440,6 +440,24 @@ nonisolated enum SessionModes {
         return String(localized: "After this reply: \(next)")
     }
 
+    /// The model row (by its list ID) that waits for the turn to end, for its clock (#38346): nil when none waits, it
+    /// failed, or it is the model that runs (an Antigravity effort variant of it: `waitingEffort`).
+    @MainActor static func waitingModelID(_ s: Session?, list: [AgentModel]?) -> String? {
+        guard let p = s?.pendingModel, p.error == nil else { return nil }
+        let id = list?.first(where: { $0.id.caseInsensitiveCompare(p.model) == .orderedSame })?.id ?? p.model
+        return id == PromptItems.runningModelID(s?.shownModel, list: list) ? nil : id
+    }
+
+    /// The thinking effort that waits for the turn to end (#38346): the one picked with the model, or the level of an
+    /// Antigravity variant of the model that runs. Nil when none waits or it is the one that runs.
+    static func waitingEffort(_ s: Session?) -> String? {
+        guard let s, let p = s.pendingModel, p.error == nil else { return nil }
+        if let e = p.effort { return e == s.effort ? nil : e }
+        guard s.isAgy, let waiting = ModelNames.splitAgyEffortVariant(p.model), let running = ModelNames.splitAgyEffortVariant(s.shownModel),
+              waiting.base == running.base, waiting.effort != running.effort else { return nil }
+        return waiting.effort
+    }
+
     /// Use a named launcher's own catalog. A manually started Codex may report only its engine and surface.
     static func launcher(_ s: Session?) -> String {
         if let launcher = s?.launcher, !launcher.isEmpty { return launcher }
@@ -626,8 +644,9 @@ struct SessionModeBar: View {
                 // the menu lists its items the other way round, `UltracodeMenuSection.leadsEffort`).
                 if UltracodeMenuSection.leadsEffort { UltracodeMenuSection(key: key, session: session) }
                 Picker("Thinking Effort", selection: Binding(get: { effort ?? "" }, set: { new in change(effort: new) })) {
+                    let waitingEffort = SessionModes.waitingEffort(session)
                     ForEach(SessionModes.effortOptions(session)) { o in
-                        Label { Text(o.title); Text(o.detail) } icon: { ThemedIcon(o.symbol) }.tag(o.id)
+                        Label { Text(o.title); Text(o.id == waitingEffort ? String(localized: "Waiting to switch") : o.detail) } icon: { ThemedIcon(o.symbol) }.tag(o.id)
                     }
                 }
                 .pickerStyle(.inline)
@@ -647,7 +666,11 @@ struct SessionModeBar: View {
                         // A typed model (#1644) is a row of its own, by its ID: no alias is ticked for it.
                         Picker("Model [Assistant View c98e11]", selection: Binding(get: { PromptItems.runningModelID(session?.shownModel, list: list) }, set: { id in change(model: id) })) {
                             ForEach(PromptItems.runningModels(session?.shownModel, list: list), id: \.id) { m in
-                                Text(m.name).tag(m.id)
+                                if m.id == SessionModes.waitingModelID(session, list: list) {
+                                    Label { Text(m.name); Text("Waiting to switch") } icon: { ThemedIcon(Theme.Icon.time) }.tag(m.id)
+                                } else {
+                                    Text(m.name).tag(m.id)
+                                }
                             }
                         }
                         .pickerStyle(.inline)
@@ -921,6 +944,7 @@ struct SessionModesMenu: View, Equatable {
                 // A typed model (#1644) is a row of its own, by its ID: no alias is ticked for it, and Default switches back.
                 // Switches, not an inline picker, so the section's title is drawn over them (#4322, `MenuChoice`).
                 let running = PromptItems.runningModelID(session?.shownModel, list: list)
+                let waiting = SessionModes.waitingModelID(session, list: list)
                 ForEach(PromptItems.runningModels(session?.shownModel, list: list), id: \.id) { m in
                     MenuChoice(id: m.id, selected: running, pick: { id in
                         let keptEffort = SessionModes.keptEffort(current: session?.effort, targetID: id, list: list)
@@ -947,13 +971,18 @@ struct SessionModesMenu: View, Equatable {
                             }
                         }
                     }) {
-                        Text(m.name)
+                        if m.id == waiting {
+                            Label { Text(m.name); Text("Waiting to switch") } icon: { ThemedIcon(Theme.Icon.time) }
+                        } else {
+                            Text(m.name)
+                        }
                     }
                 }
                 // A pick that waits for the turn to end, or failed (#38346): a row of its own, as menus draw no footers.
+                // This menu lists its items from the button up, so Keep Current Model comes first to sit under the note.
                 if let note = SessionModes.queuedNote(session, list: list) {
-                    Text(note)
                     QueuedModelKeep(key: key, session: session)
+                    Text(note)
                 }
             } else if let assistantPick {
                 // The current Assistant conversation (#6542): this row opens its own model sheet (#5033).
@@ -1028,9 +1057,10 @@ struct SessionModesMenu: View, Equatable {
                 if let effort, effortChange != nil || shown.keepsEffort {
                     Button("Keep Current Effort") { Task { await model.keepCurrentEffort(key, effort: effort) } }
                 }
+                let waitingEffort = SessionModes.waitingEffort(session)
                 ForEach(SessionModes.effortOptions(session)) { o in
                     MenuChoice(id: o.id, selected: effort ?? "", pick: { change(effort: $0) }) {
-                        Label { Text(o.title); Text(o.detail) } icon: { ThemedIcon(o.symbol) }
+                        Label { Text(o.title); Text(o.id == waitingEffort ? String(localized: "Waiting to switch") : o.detail) } icon: { ThemedIcon(o.symbol) }
                     }
                 }
             }
