@@ -18,6 +18,7 @@ package topics
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
@@ -130,6 +131,9 @@ type LogicalStore interface {
 type Component struct {
 	host   Host
 	bridge *memorybridge.Service
+	// feedbackWG joins the bounded asynchronous topic-close writes in tests;
+	// production never waits on it from a request path.
+	feedbackWG sync.WaitGroup
 
 	// conversationTopicEvents are the boards' change events, coalesced per conversation (conversation_topics_routes.go).
 	conversationTopicEvents conversationTopicNotifications

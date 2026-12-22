@@ -101,10 +101,14 @@ func (s *Service) recordGroup(ctx context.Context, trigger, conversation string,
 
 	events := make([]wire.MemoryLedgerFeedbackEvent, 0, len(pending))
 	for i, decision := range pending {
+		domain := "general"
+		if lifeSpace(decision.grant.space) {
+			domain = "life"
+		}
 		event := wire.MemoryLedgerFeedbackEvent{
 			IdempotencyKey: keys[i],
 			EventType:      wire.MemoryFeedbackEventTypeConfirmedDecision,
-			Domain:         "general",
+			Domain:         domain,
 			OriginSpace:    decision.grant.space,
 			RecordedAt:     decision.recordedAt.Format(time.RFC3339),
 			SourceRef:      decision.sourceRef(),
@@ -152,7 +156,9 @@ func (s *Service) recordGroup(ctx context.Context, trigger, conversation string,
 			return 0, replayed, nil
 		default:
 			s.logf("memory feedback delivery failed (trigger=%s): %v", trigger, callErr)
-			book[keys[0]] = receiptValue(s.now(), "failed", 0, 0)
+			for _, key := range keys {
+				book[key] = receiptValue(s.now(), "failed", 0, 0)
+			}
 			if auditErr := s.saveReceipts(ctx, conversation, book); auditErr != nil {
 				err = errors.Join(callErr, auditErr)
 			} else {

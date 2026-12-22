@@ -77,10 +77,14 @@ func (c *Component) forwardResolvedTopic(ctx context.Context, resolved Conversat
 		return
 	}
 	flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), feedbackFlushTimeout)
-	defer cancel()
-	if _, _, err := c.bridge.Record(flushCtx, memorybridge.TriggerTopicClose, []memorybridge.Decision{decision}); err != nil {
-		c.host.Logf("assistant: memory feedback topic close failed: %v", err)
-	}
+	c.feedbackWG.Add(1)
+	go func() {
+		defer c.feedbackWG.Done()
+		defer cancel()
+		if _, _, err := c.bridge.Record(flushCtx, memorybridge.TriggerTopicClose, []memorybridge.Decision{decision}); err != nil {
+			c.host.Logf("assistant: memory feedback topic close failed: %v", err)
+		}
+	}()
 }
 
 // BeforeCall preserves the device call and performs the delayed pre-compact
