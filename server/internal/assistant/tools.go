@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
@@ -50,6 +51,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -119,7 +121,7 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 	if ownerReplyApprovalOn(cfg) {
 		tools = append(tools, toolsNamed([]string{ownerActionPrepareTool})...)
 	}
-	tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack", "kb_graph", "kb_relations"})...)
+	tools = append(tools, toolsNamed([]string{"todo_split", "todo_merge", "todo_external_run", "todo_evidence_add", "bgjob_register", "bgjob_update", "bgjob_status", "bgjob_ack", "kb_graph", "kb_relations", "direction_get"})...)
 	tools = append(tools, toolsNamed(toolfold.TaskKernelToolNames)...)
 	if s.urgentcall().On(ctx) {
 		tools = append(tools, toolsNamed([]string{"urgent_call"})...)
@@ -187,7 +189,11 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	case externalSourcesReadTool, externalSourcesWriteTool:
 		return s.externalSources().RunSourceTool(ctx, call, args)
 	case watchSourceTool:
-		return s.externalSources().RunWatchTool(ctx, call, args)
+		no, known := s.notOwnerSession(ctx, call.MachineID, call.SessionID)
+		if !known {
+			return proto.TextResult(i18n.Localize(i18n.Err("assistant-aside.source_unverified"), s.lang(ctx)), true)
+		}
+		return s.externalSources().RunWatchTool(requestrole.WithNotOwner(ctx, no), call, args)
 	case "task_plan", "agent_start", "conversation_new":
 		// The optional dispatch policy is checked first: it can refuse a model's call where the task-agent refusal
 		// below still lets a scheduled conversation through. The hub's own starts (an inbox hand-off) come through
@@ -208,7 +214,7 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 	ctx = withToolCaller(ctx, call.MachineID, call.SessionID)
 	outward := s.outwardReader(ctx, call.MachineID, call.SessionID)
 	if outward {
-		ctx = withOutwardReader(ctx)
+		ctx = requestrole.WithVisitor(withOutwardReader(ctx), s.visitor(ctx, call.MachineID, call.SessionID)) // and a visitor's, whose tree
 	}
 	res, err := s.runTool(ctx, call.MachineID, call.SessionID, call.Name, args)
 	if err != nil {
@@ -350,6 +356,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolTodoRepositories(ctx, machine, self, name, args)
 	case "todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "todo_split", "todo_merge", "todo_external_run":
 		return s.toolTodo(ctx, machine, self, name, args) // todo_tools.go
+	case "direction_get":
+		return s.toolDirectionGet(ctx, self, args)
 	case "direction_name":
 		return s.toolDirectionName(ctx, self, args) // direction_progress.go
 	case "leader_progress":
@@ -372,9 +380,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// categories are allowed and returned so kb_update marks the stored entry for use-side gating. On tagging
 		// timeout or failure, mark info unknown so EvaluateKBWrite fails closed rather than storing untagged text.
 		ctx = kbtools.WithWriteInspect(ctx, func(text string) ([]string, error) {
-			cats, known := infoTagOf(s).KBWriteTag(ctx, text, self, space, s.infoTagExitBudget(ctx), !s.noInfoTag)
+			cats, known, tagErr := infoTagOf(s).KBWriteTag(ctx, text, self, space, s.infoTagExitBudget(ctx), !s.noInfoTag)
 			info := infoUse{Categories: cats, Known: known, SourceTrack: space, Rules: s.trackRules(ctx, space)}
-			return sceneuse.EvaluateKBWrite(usageTables, info, outboundscan.CredentialKinds(text))
+			return sceneuse.EvaluateKBWrite(usageTables, info, outboundscan.CredentialKinds(text), tagErr)
 		})
 		return s.toolKB(ctx, name, args)
 	case "interaction_answer":
@@ -597,7 +605,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Turns     int    `json:"turns"`
 			transcriptReadOptions
 		}
-		_ = json.Unmarshal(args, &a)
+		if err := reqbody.DecodeAgentReadArgs(args, &a); err != nil {
+			return "", err
+		}
 		return s.toolAgentReadFor(ctx, machine, self, a.Machine, a.SessionID, a.Turns, a.transcriptReadOptions)
 	case "agent_send":
 		wait, waitErr := agentwait.WaitDuration(args)
@@ -610,6 +620,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			Machine                      string                `json:"machine"`
 			SessionID                    string                `json:"session_id"`
 			Text                         string                `json:"text"`
+			ReplyWake                    json.RawMessage       `json:"reply_wake"`
 			Effort                       string                `json:"effort"`
 			Message                      json.RawMessage       `json:"message"`
 			InboxItem                    string                `json:"inbox_item"`
@@ -633,6 +644,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if err := json.Unmarshal(args, &a); err != nil {
 			return "", fmt.Errorf("arguments: %w", err)
+		}
+		replyWake, err := agentwait.ParseReplyWake(a.ReplyWake)
+		if err != nil {
+			return "", err
 		}
 		if a.Effort, err = agentwait.ValidateEffortValue(a.Effort); err != nil {
 			return "", err
@@ -711,6 +726,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		var handoff *preparedHandoff
 		if a.Handoff != nil {
+			if replyWake.Mode() != agentwait.ReplyWakeImmediate {
+				return "", errors.New("reply_wake deferred or none is not supported with handoff")
+			}
 			if a.Task != nil || a.Resume || c.Status == proto.StatusOffline || stoppedAgent(c) || exitText(a.Text) {
 				return "", fmt.Errorf("a handoff needs an existing running Agent and a work message")
 			}
@@ -1097,9 +1115,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if err != nil {
 				return receipt, err
 			}
-			out, observed := s.waitAgentReplyWithOutcome(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, c.SessionID))
-			if handoff == nil && self != "" && shouldTrackAgentSendWake(a.Text, len(atts), observed) {
-				s.trackAgentSendReplyWait(sendCtx, self, am.ID, c, sentAt, inputID)
+			out, observed := agentwait.Wait(ctx, s, receipt, inputID, wait, agentWaitPoll, agentwait.FixedTarget(am.ID, c.SessionID), questionSummary)
+			if handoff == nil && self != "" && agentwait.ShouldTrackReplyWake(exitText(a.Text), len(atts), observed) {
+				s.trackAgentSendReplyWaitWithPolicy(sendCtx, self, am.ID, c, sentAt, replyWake, inputID)
 			} else if self != "" {
 				s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
 			}
@@ -1615,6 +1633,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if !tracked {
 			return "", fmt.Errorf("the task could not be recorded; no agent was started")
 		}
+		if a.Pool != "" {
+			s.notePoolTodo(ctx, task.ID, a.Pool) // the pool's cap counts this task, and no other pool's does
+		}
 		reusingTodo := targetTodo.ID != "" && task.ID == targetTodo.ID
 		var startRun *db.TodoRun
 		failBeforeStart := func(reason string) {
@@ -1661,7 +1682,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		// The to-do is there before the start, so the Agent's model requests name it from their first one: the headers are
 		// fixed when the Agent starts, and linking it to the to-do afterwards does not reach them.
-		params["model_source"] = planModelSource(PlanTask{TodoID: task.ID})
+		params["model_source"] = models.PlanModelSource(task.ID, "")
 		if startRun != nil {
 			if _, err := s.updateTaskRuntime(sctx, task.ID, func(_ Todo, st *todoStage) (bool, error) {
 				st.CreationRun = startRun
@@ -1704,6 +1725,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		startTaint := s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, s.canonical(machine), []string{self}, task.InboxItem, startOrigin, a.Prompt, params, time.Now())
 		sctx = context.WithValue(sctx, placementBindKey{}, decision)
 		start := func() error {
+			ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 			return s.startWithCodexRouteNotice(sctx, task.ID, fit.Agent, params, func() error { return s.call(sctx, am.ID, DeviceSessionStart, params, &res) })
 		}
 		err = start()
@@ -1777,7 +1799,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			note += " Note: " + said + "." // the engine ran another of the same kind, its default model, a lower effort (#8140)
 		}
 		finish := func(receipt string) string {
-			return s.waitAgentReply(ctx, receipt, inputID, wait, fixedWaitTarget(am.ID, res.Session.SessionID))
+			return s.waitAgentReply(ctx, receipt, inputID, wait, agentwait.FixedTarget(am.ID, res.Session.SessionID))
 		}
 		s.inboxAgentStarted(ctx, self, am.ID, res.Session.SessionID, a.Prompt, task.ID) // an inbox event's conversation: its chain
 		closedDuringStart, linkErr := s.linkStartedAgentTask(ctx, task, am, a.Cwd, res.Session.SessionID, cmp.Or(res.Session.Agent, fit.Snapshot), startRun)
@@ -3075,11 +3097,7 @@ func questionSummary(ix proto.Interaction) string {
 
 // sendParams are an agent_send's session.send parameters.
 func sendParams(session, text string, dismissNotice bool) map[string]any {
-	p := map[string]any{"session_id": session, "text": text}
-	if dismissNotice {
-		p["dismiss_notice"] = true
-	}
-	return p
+	return recovery.AgentSendParams(session, text, dismissNotice)
 }
 
 func silentRow(c proto.Session) bool          { return todoruntime.SilentRow(c) }

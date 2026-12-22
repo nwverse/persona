@@ -159,6 +159,8 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(scriptcli.FileSession(ctx, rest, os.Stdout, os.Stderr))
 	case "quiet-send":
 		os.Exit(scriptcli.QuietSend(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
+	case "daemon-alert":
+		os.Exit(scriptcli.DaemonAlert(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "decision":
 		os.Exit(scriptcli.Decision(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "ops":
@@ -262,7 +264,7 @@ func runNode(ctx context.Context, args []string, b Build) error {
 	// node does above. A relay starts none, so it skips the scan.
 	osproc.ReapInherited()
 	nodeerrors.Report(b.Version) // its error lines become error reports for the manager (internal/errreport/nodeerrors)
-	n, err := node.New(b.Version, bindMachineProbes, bindTelemetryRelay, bindStopLoss)
+	n, err := node.New(b.Version, node.WithCodexUsageCLI(node.SystemCodexUsageCLI), bindMachineProbes, bindTelemetryRelay, bindStopLoss)
 	if err != nil {
 		return err
 	}

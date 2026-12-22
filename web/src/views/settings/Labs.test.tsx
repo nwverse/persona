@@ -87,10 +87,10 @@ describe("Settings › Labs", () => {
       ["assistant-timeline-highlights", "assistant-main-context-menu", "session-insights", "selection-menu", "selection-autofocus"],
       ["kb-topic-tree"],
       ["assistant-collaboration-workspace", "assistant-covered-by-task", "review-report"],
-      ["assistant-agents-highlights", "terminal-local-output"],
+      ["assistant-agents-highlights", "staged-new-agent", "terminal-local-output"],
       ["meeting-auto-join", "online-meetings", "health-main-chat", "health-workspace", "health-dashboard", "assistant-health-strength-atlas"],
     ]);
-    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(28);
+    expect(host.querySelectorAll("[data-configuration]")).toHaveLength(29);
     expect(host.querySelectorAll("[data-configuration] h2")).toHaveLength(0);
     expect([...host.querySelectorAll("[data-configuration] h3")].map((heading) => heading.textContent)).toEqual([
       t("settings-labs.visual_answers_group"),
@@ -104,7 +104,7 @@ describe("Settings › Labs", () => {
     const disclosures = [...host.querySelectorAll<HTMLElement>("[data-configuration-details]")];
     // Phase 3B retired the leader-timeline lab card and the hide-leader-view-bar card (#35466), removing two disclosures;
     // #36568 removed the terminal renderer and to-do detail cards, two more.
-    expect(disclosures).toHaveLength(32);
+    expect(disclosures).toHaveLength(33);
     expect(disclosures.every((item) => item.querySelector('button[aria-expanded="false"]'))).toBe(true);
     expect(host.querySelector("details, [data-configuration] dl")).toBeNull();
     act(() => disclosures.forEach((item) => item.querySelector("button")!.click()));
@@ -827,7 +827,7 @@ describe("Settings › Labs", () => {
       expect(preview().getAttribute("data-preview-value")).toBe("on");
       expect(preview().querySelector('[data-preview-side="current"]')?.getAttribute("data-preview-option")).toBe("after");
       expect(row.textContent).toContain(t("settings-labs.sidebar_derived_nav_saved"));
-      expect(localStorage.getItem("persona.labs.sidebar_derived_nav")).toBeNull();
+      expect(localStorage.getItem("persona.labs.sidebar_derived_nav")).toBe("1");
       await click(toggle);
       expect(toggle.getAttribute("aria-checked")).toBe("false");
       expect(preview().getAttribute("data-preview-value")).toBe("off");
@@ -842,14 +842,18 @@ describe("Settings › Labs", () => {
   });
 
   it("shows the sidebar_derived_nav preview at the pending choice before the save completes", async () => {
+    let enabled = false;
     let resolvePut!: (response: Response) => void;
     const pending = new Promise<Response>((resolve) => { resolvePut = resolve; });
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
-      if (init?.method === "PUT") return pending;
-      return Response.json({ manager: "example", sidebar_derived_nav: false });
+      if (init?.method === "PUT") {
+        enabled = true;
+        return pending;
+      }
+      return Response.json({ manager: "example", sidebar_derived_nav: enabled });
     });
     chooseManager("example");
     try {

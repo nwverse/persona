@@ -85,8 +85,12 @@ nonisolated enum SDKTelemetry {
 
     static func setClient(_ api: APIClient?) { client.withLock { $0 = api } }
 
+    /// Above this many bytes a scrubbed envelope goes gzipped, as the web app's transport sends one (#38013).
+    static let gzipFrom = 16_384
+
     /// Sends one envelope the SDK handed over (gzip-compressed when `encoding` says so) through `api` (the hub-level
-    /// group's client) and says what to answer it. Without a server yet it is kept for later; an envelope that cannot
+    /// group's client) and says what to answer it: scrubbed, then gzipped again past `gzipFrom`, since the server's
+    /// 6 MiB limit is on the bytes as sent (#38013). Without a server yet it is kept for later; an envelope that cannot
     /// be read is dropped.
     static func send(_ body: Data?, encoding: String?) async -> Answer {
         await send(body, encoding: encoding, via: client.withLock { $0 })
@@ -98,8 +102,9 @@ nonisolated enum SDKTelemetry {
         guard let plain, let kept = SDKEnvelope.scrubbed(plain, bundleID: Bundle.main.bundleIdentifier) else {
             return .response(400, [:])
         }
+        let gzipped = kept.count > gzipFrom ? SDKEnvelope.gzipped(kept) : nil
         do {
-            let (status, headers) = try await api.postEnvelope(path, body: kept)
+            let (status, headers) = try await api.postEnvelope(path, body: gzipped ?? kept, gzipped: gzipped != nil)
             return answer(status: status, headers: headers)
         } catch {
             return .retry
@@ -225,7 +230,8 @@ nonisolated extension SDKTelemetry {
         o.urlSession = session
         // What it records (#36371: everything the SDK offers that the rules below allow): crashes (C++ exceptions by
         // the newer handler), app hangs (2 s, the SDK's default, fully blocking or not) and watchdog terminations, every
-        // thread's stack on an event, Swift async stacks, sessions, every screen load and when it is fully displayed,
+        // thread's stack on an event, Swift async stacks, sessions, every screen load (to its first frame: not to its
+        // full display, which no screen reports, so the SDK held every load open to its 30 s deadline, #36930),
         // taps on UIKit controls, every request (`http.client`: its method, route template and status; SDKEnvelope
         // keeps nothing else of it) with a breadcrumb (its sizes) and, for a 5xx, an event, file and Core Data access,
         // profiles of each trace, and MetricKit's hang, CPU, disk-write, memory and slow-launch diagnostics (its hang
@@ -240,7 +246,9 @@ nonisolated extension SDKTelemetry {
         o.enableDataSwizzling = true
         o.enableFileManagerSwizzling = true
         o.enableCoreDataTracing = true
-        o.enableTimeToFullDisplayTracing = true
+        o.enableTimeToFullDisplayTracing = false
+        // UIKit controllers the app keeps as helpers, not screens: their loads are no screen's (#36930)
+        o.swizzleClassNameExcludes = helperControllers
         o.enablePreWarmedAppStartTracing = true
         o.enableReportNonFullyBlockingAppHangs = true
         o.attachAllThreads = true
@@ -283,6 +291,11 @@ nonisolated extension SDKTelemetry {
         return o
     }
 
+    /// The UIKit controllers the app uses as helpers inside its SwiftUI pages, whose loads the SDK would trace as screens
+    /// (matched as a part of the class's name): the one that reaches the tab bar (`TabBarHider.Probe`), the one that owns
+    /// a page's navigation item (`PromptLine.Line`) and a menu island's container (`MenuIslandController`).
+    static let helperControllers: Set<String> = ["TabBarHider", "PromptLine", "MenuIslandController"]
+
     /// The views that draw their own text, which the SDK's text mask does not know: the terminal and the code editor's
     /// line numbers.
     static var maskedViews: [AnyClass] { [TerminalCanvas.self, CodeGutterView.self] }
@@ -322,6 +335,7 @@ nonisolated extension SDKTelemetry {
             "appHangTracking": "\(o.enableAppHangTracking)", "crashHandler": "\(o.enableCrashHandler)",
             "watchdogTerminations": "\(o.enableWatchdogTerminationTracking)", "sessions": "\(o.enableAutoSessionTracking)",
             "coreDataTracing": "\(o.enableCoreDataTracing)", "fullDisplay": "\(o.enableTimeToFullDisplayTracing)",
+            "swizzleExcludes": o.swizzleClassNameExcludes.sorted().joined(separator: ","),
             "profiling": "\(o.configureProfiling != nil)", "memoryIntrospection": "\(o.enableMemoryIntrospection)",
             "logs": "\(o.enableLogs)", "allThreads": "\(o.attachAllThreads)",
         ]

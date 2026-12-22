@@ -250,6 +250,12 @@ the active tone made translucent with `color-mix`, never a fixed tint: a tinted 
 opacity its canvas keeps however far translucency goes, so a colorful backdrop cannot muddy it. Cards, fields and
 bubbles stay on opaque surfaces.
 
+Web's **Reply highlighting** is an independent Appearance preference, not a theme color. Auto follows the active
+light/dark palette and uses Codex-derived heading, bold, inline-code, link, list-marker and quote roles. The
+`--reply-highlight-*` tokens live in `web/src/styles.css` and meet the small-text contrast floor on built-in tones. Its
+before/after sample shows the same Markdown with Off and Auto. File links, code blocks, cards, user bubbles, metadata,
+work details and terminal output keep their own styles; extension content themes take precedence.
+
 Text selection keeps 4.5:1 selected-text contrast on every ground. The global `::selection` uses `--accent-tint` with the inherited ink, which is correct on the page's light surfaces; an always-dark inverted surface (`--tooltip-bg` toasts and tips, or a `.selection-inverted` media label/badge/error text) instead uses `--selection-inverted-bg/fg`, the `--accent-ink`/`--page` pair. Translucent black scrims such as `bg-black/20`/`bg-black/25`/`bg-black/55` wrap light `bg-surface` panels and are **not** inverted — there is no substring wildcard over every `bg-black` class — so a new persistent dark overlay carrying selectable light text must add `.selection-inverted` on its own text-bearing root. `web/src/ui/selection-contrast.test.ts` parses each file's JSX tree and flags a text node whose effective colour is light (`text-white`, `text-white/<alpha>` such as `text-white/70`, `text-tooltip-fg`, near-white arbitrary values, including one inherited from a dark container) on a dark ground, unless covered by `.selection-inverted`/`.bg-tooltip-bg` or inside a standalone `.dark` scope; classes split across `cx()` parameters/arrays are aggregated. It cannot read class names built from string constants/variables/concatenation, dynamic class maps, or cross-component inheritance (a child component rendered inside a dark parent in another file) — those still require the explicit class by convention, and `selection-scrim.test.ts` pins the real Dialog/Palette/Mermaid scrim sources.
 
 ### 2.2 Typography
@@ -494,6 +500,8 @@ For every component: use the design-system one, not a lookalike. Counts are appr
 
 ### 3.1 Composer
 
+People composing a message in Assistant or Agents on the web can check subscription limits beside the model picker. The ring shows the lowest remaining percentage across the selected account’s applicable windows. The ring and individual windows use the Resources colors, including the protection reserve and the user’s alert level. Hover over the ring or click it to see accounts and reset times. Hide the ring when the selection has no unambiguous reading.
+
 The web model panel's current Codex row keeps the session's recorded thinking effort, independently of whether it can
 change the model. When only effort can change, tapping the row opens its existing setup flyout instead of presenting
 a grey, inert choice. Unsupported effort has a visible reason (offline, read-only, parent-controlled, terminal-only,
@@ -608,7 +616,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
 - Permission mode names on every client (#10363) come from `spec/fixtures/permission-modes/names.json`: Default
   permissions, Auto accept edits, Plan mode, Auto-review and Full access in en, zh-Hans and ja. Pickers, settings,
   planned tasks, answered-plan labels and confirmations use those names; approval-action phrases, launcher-default
-  choices and unset/default-behavior labels stay distinct. The fixture README names each client's drift check.
+  choices and unset/default-behavior labels stay distinct. A planned task set to the default mode reads "Ask per
+  request", the permission settings' name (#35900, #36434); only its unset fallback says Default permissions. The
+  fixture README names each client's drift check.
 - Web under the box (#5324): the source and folder line at the left (12 px `ink-3`, a folder mark, truncating, full
   values on hover; an ⓘ menu at phone width), the context meter at the right.
 - Web `/` palette (#5325, `web/src/views/chat/SlashPalette.tsx`; cindy's slash command palette, followed at the owner's
@@ -2262,6 +2272,9 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   (2026-11-17, updated #16792). A group of the user's own rules (Settings › Models › Connections › Model groups,
   `docs/web/web.md` "The user's own groups") is drawn exactly as a series: the same header, its name as typed, its own
   fold; a rule naming a built-in series adds to that series' block rather than drawing a second header.
+- Web context inspector (#38437): the meter opens a compact overview. Selecting a category or expanding the overview
+  opens a searchable tree and reader over the chat pane. Rules, skills, tools and injections start open. Messages and
+  tool outputs start collapsed. Narrow panes show one column at a time. Back or Escape returns to the same chat.
 - Usage placement (#5056): the Agent's context meter is a separate, right-aligned row below the composer card, not part of
   the header or the model-pill container. The composer, Session Insights and enabled sidebar details use the same
   context share and progress bar. When only the current context size is available, the composer and Session Insights

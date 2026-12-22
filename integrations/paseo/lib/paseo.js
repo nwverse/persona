@@ -84,7 +84,10 @@ export class PaseoClient extends EventEmitter {
   stop() {
     this.stopped = true
     this.epoch++
+    this.lastError = ''
     clearTimeout(this.retryTimer)
+    this.clearTimers?.()
+    this.clearTimers = undefined
     const ws = this.ws
     this.ws = undefined
     ws?.close(1000, 'bye')
@@ -94,16 +97,19 @@ export class PaseoClient extends EventEmitter {
   async connect() {
     if (this.stopped) return
     const gen = ++this.epoch
-    const { target, listen, running } = daemonTarget(this.home)
-    if (!target) {
+    this.lastError = ''
+    const { target, owner, listen, running } = daemonTarget(this.home)
+    // The private endpoint first, as Paseo's own CLI: a daemon with a password lets this user in there without it.
+    const to = owner ?? target
+    if (!to) {
       return this.again(running ? `Paseo in ${this.home} is starting (no address in its paseo.pid yet)` : `Paseo is not running (no paseo.pid in ${this.home})`, running)
     }
     let ws
     try {
-      ws = await this.dial({ ...target, path: '/ws', timeoutMs: 10_000 })
+      ws = await this.dial({ ...to, path: '/ws', timeoutMs: 10_000 })
     } catch (err) {
       if (this.stopped || gen !== this.epoch) return
-      return this.again(`Paseo at ${listen}: ${err.message}`, running)
+      return this.again(`Paseo at ${owner?.socketPath ?? listen}: ${err.message}`, running)
     }
     if (this.stopped || gen !== this.epoch) {
       ws.close(1000, 'bye')
@@ -112,8 +118,36 @@ export class PaseoClient extends EventEmitter {
     this.ws = ws
     let heard = Date.now()
     let ticked = heard
+    let pinger
     let helloTimer
-    const pinger = setInterval(() => {
+    const clearTimers = () => {
+      clearInterval(pinger)
+      clearTimeout(helloTimer)
+    }
+    const onClose = (code = 1006, reason = '') => {
+      clearTimers()
+      if (this.ws !== ws) return
+      this.ws = undefined
+      this.clearTimers = undefined
+      const was = this.connected
+      const what = `${code}${reason ? ` ${reason}` : ''}`
+      this.drop(new PaseoError('Paseo 的连接断了', 'disconnected'))
+      if (was) this.emit('disconnected', what)
+      if (code === 4401 || code === 4003) this.lastError ||= `Paseo refused the connection (${code} ${reason})`
+      const refused = code === 4401 || code === 4003 || code === 4002
+      // Who ended it: the bridge (no answer to its pings, no server_info, its setup failed, a frame it refused), Paseo
+      // (its close frame), or nobody said: a socket that ended without a close frame (1006) dropped, as when Paseo is
+      // killed.
+      const ended = ws.local ? `the bridge closed the connection (${what})`
+        : code === 1006 ? 'the connection to Paseo dropped (1006)' : `Paseo closed the connection (${what})`
+      this.again(this.lastError || ended, !refused && daemonTarget(this.home).running)
+    }
+    if (ws.closed) {
+      onClose(ws.code ?? 1006, ws.reason ?? '')
+      return
+    }
+    this.clearTimers = clearTimers
+    pinger = setInterval(() => {
       if (this.ws !== ws) {
         clearInterval(pinger)
         return
@@ -159,34 +193,21 @@ export class PaseoClient extends EventEmitter {
       }
       this.route(inner)
     })
-    ws.on('close', (code, reason) => {
-      clearInterval(pinger)
-      clearTimeout(helloTimer)
-      if (this.ws !== ws) return
-      this.ws = undefined
-      const was = this.connected
-      const what = `${code}${reason ? ` ${reason}` : ''}`
-      this.drop(new PaseoError('Paseo 的连接断了', 'disconnected'))
-      if (was) this.emit('disconnected', what)
-      if (code === 4401 || code === 4003) this.lastError ||= `Paseo refused the connection (${code} ${reason})`
-      const refused = code === 4401 || code === 4003 || code === 4002
-      // Who ended it: the bridge (no answer to its pings, no server_info, its setup failed, a frame it refused), Paseo
-      // (its close frame), or nobody said: a socket that ended without a close frame (1006) dropped, as when Paseo is
-      // killed.
-      const ended = ws.local ? `the bridge closed the connection (${what})`
-        : code === 1006 ? 'the connection to Paseo dropped (1006)' : `Paseo closed the connection (${what})`
-      this.again(this.lastError || ended, !refused && daemonTarget(this.home).running)
-    })
+    ws.on('close', onClose)
     ws.on('error', () => {}) // 'close' follows
     helloTimer = setTimeout(() => { if (this.ws === ws) ws.close(4000, 'no server_info') }, HELLO_WAIT)
     helloTimer.unref?.()
     // No appVersion: Paseo reads one as a version of its own app (session.ts isAppVersionAtLeast) and decides what the
     // client gets by it. The bridge is no Paseo app; the capabilities say what it takes.
     const hello = { type: 'hello', clientId: this.clientId, clientType: 'cli', protocolVersion: 1, capabilities: CAPABILITIES }
-    // Checked only when the daemon has a password; then the local credential is what Paseo's own CLI shows.
-    const token = localCredential(this.home)
+    // Checked only when the daemon has a password, and never on its private endpoint; then the local credential is what
+    // Paseo's own CLI shows. Paseo 0.22 leaves an older version's file behind but no longer takes it.
+    const token = owner ? undefined : localCredential(this.home)
     if (token) hello.auth = { kind: 'localCredential', token }
-    ws.send(JSON.stringify(hello))
+    if (ws.send(JSON.stringify(hello)) === false && this.ws === ws) {
+      ws.close(1006, 'hello send failed')
+      if (this.ws === ws) onClose(ws.code ?? 1006, ws.reason ?? '')
+    }
   }
 
   /**

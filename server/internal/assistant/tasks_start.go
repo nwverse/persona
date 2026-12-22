@@ -14,11 +14,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -27,6 +29,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
+	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -757,6 +761,8 @@ func automaticStartFailureText(lang i18n.Lang, err error) string {
 	var overlap dispatchOverlap
 	var message *i18n.Message
 	switch {
+	case permconfirm.IsUnstartable(err): // task_plan's refusal says what the computer takes
+		return err.Error()
 	case errors.As(err, &overlap):
 		return i18n.T(lang, "assistant-tasks.automatic_start_overlap")
 	case errors.Is(err, context.DeadlineExceeded):
@@ -1132,6 +1138,9 @@ func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation stri
 	}
 	// The new Agent's work is a new round of its supervision: an earlier round's acceptance is history now (#11553).
 	s.startSupervisionRound(ctx, id)
+	if t, ok := s.todoNow(id); ok {
+		s.syncRolePipelineTaskReview(ctx, t, rolepipeline.TaskReviewTakenOver, "", time.Now().UTC())
+	}
 	t, _ := s.todoNow(id)
 	return formatTodo(t), nil
 }
@@ -1653,6 +1662,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		defer s.leaderStarts.Add(-1)
 	}
 	t.Permission = strings.TrimSpace(t.Permission)
+	ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 	mid, sid, err := s.startTaskAgent(ctx, &t, retry)
 	waitForReconnect := func(err error) bool {
 		if errors.Is(err, startfailure.ErrStillPending) && t.reconnectReplay {
@@ -1674,8 +1684,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		return
 	}
 	var holdErr *standingLaunchHoldError
-	if errors.As(err, &holdErr) {
-		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release)
+	if errors.As(err, &holdErr) && s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release, &err) {
 		return
 	}
 	var blocked *todoStartBlocked
@@ -1693,6 +1702,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), t.planStartTimeout())
 		defer rcancel()
 		ctx = rctx
+		ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 		mid, sid, err = s.startTaskAgent(ctx, &t, retry)
 	} else if !t.reconnectReplay && t.startAttempt == nil && !t.startWithoutReplay() && err != nil && ctx.Err() == nil && !models.StartStalled(err) &&
 		!errors.As(err, &quota) && !errors.As(err, &wsWait) && !errors.As(err, &blocked) && !workflowbudget.IsPaused(err) && !stoploss.IsBlocked(err) {
@@ -1719,19 +1729,20 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 				s.waitMachineBack(ctx, t.Machine)
 			}
 			if ctx.Err() == nil {
+				ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 				mid, sid, err = s.startTaskAgent(ctx, &t, retry)
 			}
 		} else if shouldRetry {
 			s.logf("task %s: start: %v; retrying", t.TodoID, err)
 			select {
 			case <-time.After(s.taskStartRetry()):
+				ctx = managerhost.WithAgentStartTime(ctx, time.Now().UTC())
 				mid, sid, err = s.startTaskAgent(ctx, &t, retry)
 			case <-ctx.Done():
 			}
 		}
 	}
-	if errors.As(err, &holdErr) {
-		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release)
+	if errors.As(err, &holdErr) && s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release, &err) {
 		return
 	}
 	if !t.reconnectReplay && err != nil && autoRetryableStart(err) {
@@ -1743,8 +1754,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 		}()
 	}
-	if errors.As(err, &holdErr) {
-		s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release)
+	if errors.As(err, &holdErr) && s.createStandingHoldPlan(ctx, planID, conversation, i, t, holdErr, release, &err) {
 		return
 	}
 	mid, sid, err = s.reconcileUnconfirmedAttempt(ctx, &t, mid, sid, err)
@@ -1871,7 +1881,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			patchSettlementTask(s, ctx, planID, i, t, "record dispatch", func(pt *PlanTask) {
 				pt.Dispatch = t.Dispatch
 				pt.WorkspaceError = nil
-				pt.StartOpID, pt.startAttempt = "", nil
+				pt.StartOpID, pt.startAttempt, pt.dispatchActionKey = "", nil, ""
 				pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 				if t.Queue != nil {
 					pt.Queue = nil
@@ -1908,6 +1918,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		if !linkedDone {
 			rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
+			if err := dc.RecordStart(rctx, s.store(), t.TodoID, mid, sid, t.StartOpID, t.dispatchActionKey, t.run, t.dispatchTarget); err != nil {
+				s.logf("dispatch start evidence unavailable: %T", err)
+			}
 			if recErr := s.RecordSupervisedTaskActive(rctx, t.TodoID, mid, sid, s.runtimeBootEpoch()); recErr != nil {
 				s.logf("task %s: record active recovery checkpoint: %v", t.TodoID, recErr)
 			}
@@ -2004,7 +2017,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		pt.Error = err.Error()
 		if !keepAttempt && t.startAttempt != nil && pt.startAttempt != nil && pt.startAttempt.Key == t.startAttempt.Key {
-			pt.StartOpID, pt.startAttempt = "", nil
+			pt.StartOpID, pt.startAttempt, pt.dispatchActionKey = "", nil, ""
 		}
 		var problem *taskworkspace.Problem
 		if errors.As(err, &problem) {
@@ -2066,21 +2079,15 @@ func (e offlineError) Error() string        { return e.msg.Error() }
 func (e offlineError) Unwrap() error        { return e.msg }
 func (e offlineError) Is(target error) bool { return target == errMachineOffline }
 
-var errTaskPlanHistory = errors.New("task plan execution history is unavailable")
-
-type planExecutionHistoryStore interface {
-	TaskPlansMadeSince(ctx context.Context, since time.Time) ([]db.TaskPlanRow, error)
-}
-
-// planExecutionHistory lists every started or dismissed plan across conversations. Main-chat handoffs move open
-// to-dos without moving their plans, so no single Origin/Supervisor/historical conversation is a complete search scope.
-func (s *Service) planExecutionHistory(ctx context.Context) ([]*TaskPlan, error) {
+// planExecutionHistory lists started or dismissed plans; an optional cutoff bounds a hot sweep, while no argument
+// preserves the complete takeover read. Handoffs span conversations, so no single origin is a complete search scope.
+func (s *Service) planExecutionHistory(ctx context.Context, hot ...time.Time) ([]*TaskPlan, error) {
+	since, limit := time.Time{}, 0
+	if len(hot) > 0 {
+		since, limit = hot[0], planHistoryLimit
+	}
 	if st := s.store(); st != nil {
-		history, ok := st.(planExecutionHistoryStore)
-		if !ok {
-			return nil, errTaskPlanHistory
-		}
-		rows, err := history.TaskPlansMadeSince(ctx, time.Time{})
+		rows, err := traytell.Rows(ctx, st, since, limit)
 		if err != nil {
 			return nil, err
 		}
@@ -2104,10 +2111,18 @@ func (s *Service) planExecutionHistory(ctx context.Context) ([]*TaskPlan, error)
 	return plans, nil
 }
 
-// planHistoryOnce is planExecutionHistory read at most once, when first asked: one sweep over the open tasks
-// (remedyWatch) shares it, as it lists each machine once (machineSessions), instead of reading and decoding every plan
-// ever started for each to-do with no plan id of its own (#8770). Its plans are read only. A failed first read is
-// shared too, so that pass defers every remedy expiry to the next sweep, which builds a fresh closure and tries again.
+const planHistoryLimit = 5000
+
+func (s *Service) planExecutionHistoryHot(ctx context.Context) ([]*TaskPlan, error) {
+	return traytell.History(ctx, &s.tasks.mu, todolist.Cutoff(time.Now()), planHistoryLimit,
+		func(ctx context.Context, since time.Time) ([]*TaskPlan, error) {
+			return s.planExecutionHistory(ctx, since)
+		},
+		func(p *TaskPlan) time.Time { return todolist.ActivityTime(p.CreatedAt, p.UpdatedAt) }, func(p *TaskPlan) string { return p.ID })
+}
+
+// planHistoryOnce shares one 30-day, newest-5000 activity read per sweep and across sweeps until a plan write advances the
+// process generation. Its plans are read only; a failed read is shared by that sweep and retried by the next closure.
 func (s *Service) planHistoryOnce() func(context.Context) ([]*TaskPlan, error) {
 	var (
 		read  bool
@@ -2117,7 +2132,7 @@ func (s *Service) planHistoryOnce() func(context.Context) ([]*TaskPlan, error) {
 	return func(ctx context.Context) ([]*TaskPlan, error) {
 		if !read {
 			read = true
-			plans, err = s.planExecutionHistory(ctx)
+			plans, err = s.planExecutionHistoryHot(ctx)
 		}
 		return plans, err
 	}
@@ -2175,7 +2190,8 @@ func (s *Service) findPlanAssignment(ctx context.Context, todo Todo, history fun
 			}
 		}
 	}
-	if history == nil {
+	shared := history != nil
+	if !shared {
 		history = func(ctx context.Context) ([]*TaskPlan, error) {
 			return s.planAssignmentCandidates(ctx, todo.ID)
 		}
@@ -2199,6 +2215,9 @@ func (s *Service) findPlanAssignment(ctx context.Context, todo Todo, history fun
 			}
 			found, foundAt = candidate, i
 		}
+	}
+	if shared && (len(plans) >= planHistoryLimit || todolist.Cold(todo.CreatedAt)) {
+		return s.findPlanAssignment(ctx, todo, nil) // the bounded history can omit a binding or its duplicate
 	}
 	return found, foundAt, nil
 }
@@ -2401,7 +2420,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 			return view, false, nil
 		}
 		if t.startAttempt != nil {
-			t.StartOpID, t.startAttempt = "", nil
+			t.StartOpID, t.startAttempt, t.dispatchActionKey = "", nil, ""
 		}
 	} else if moved || t.Model != model || with.launcher != "" {
 		return nil, false, retryRefused{i18n.Err("assistant-tasks.start_outcome_unknown")}
@@ -2409,7 +2428,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	if moved || t.Model != model {
 		// Previous StartOpID was already reconciled as not pending/started; switching
 		// launcher or model must obtain a fresh op_id rather than reusing the old one.
-		t.StartOpID = ""
+		t.StartOpID, t.dispatchActionKey = "", ""
 	}
 	reopened, run, ok, err := s.reopenFailedTodo(ctx, todoID, *cur.DoneAt)
 	if err != nil {
@@ -2509,7 +2528,7 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 			if pt.TodoID != cur.ID {
 				return
 			}
-			pt.StartOpID, pt.startAttempt = "", nil
+			pt.StartOpID, pt.startAttempt, pt.dispatchActionKey = "", nil, ""
 			pt.WorkspaceError = nil
 			pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
 			if pt.Placement == nil || pt.Placement.Status == placementStatusChosen {
