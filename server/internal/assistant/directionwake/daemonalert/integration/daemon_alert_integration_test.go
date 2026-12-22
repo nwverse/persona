@@ -466,6 +466,21 @@ func readAlertQueue(t *testing.T, store *integrationStore) relayQueueSnapshot {
 	return state
 }
 
+func waitForCondition(timeout time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if cond() {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		<-ticker.C
+	}
+}
+
 func TestDaemonAlertQueueCapReplacementAndDrainCooldown(t *testing.T) {
 	sessions := []proto.Session{{SessionID: integrationDirection, MachineID: "server", Assistant: true, Status: proto.StatusWorking}}
 	s, devs, store := newIntegrationService(t, sessions, []string{integrationDirection})
@@ -515,16 +530,11 @@ func TestDaemonAlertQueueCapReplacementAndDrainCooldown(t *testing.T) {
 	devs.sessions[0].Status = proto.StatusIdle
 	devs.mu.Unlock()
 	s.NodeEvent("server", "sessions.changed", json.RawMessage(`{"sessions":[]}`))
-	deadline := time.Now().Add(8 * time.Second)
-	for time.Now().Before(deadline) {
+	waitForCondition(8*time.Second, func() bool {
 		devs.mu.Lock()
-		sent := len(devs.sends)
-		devs.mu.Unlock()
-		if sent >= 1 {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+		defer devs.mu.Unlock()
+		return len(devs.sends) >= 1
+	})
 	devs.mu.Lock()
 	sent := len(devs.sends)
 	devs.mu.Unlock()
@@ -533,16 +543,12 @@ func TestDaemonAlertQueueCapReplacementAndDrainCooldown(t *testing.T) {
 	}
 	req := alertRequest(integrationDirection, "key-a")
 	req.Source = "source-a"
-	deadline = time.Now().Add(2 * time.Second)
-	for {
-		reply := postAlert(t, s, req)
-		if reply.Status == assistantwire.DaemonAlertDeduplicated {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("delivered key was not cooled down: %+v", reply)
-		}
-		time.Sleep(25 * time.Millisecond)
+	var reply assistantwire.DaemonAlertReply
+	if !waitForCondition(2*time.Second, func() bool {
+		reply = postAlert(t, s, req)
+		return reply.Status == assistantwire.DaemonAlertDeduplicated
+	}) {
+		t.Fatalf("delivered key was not cooled down: %+v", reply)
 	}
 	critical := req
 	critical.Severity = "critical"
