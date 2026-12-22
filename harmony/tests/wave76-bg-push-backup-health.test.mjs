@@ -205,7 +205,12 @@ const moduleMap = new Map([
         const m = getMap(name);
         return {
           async get(k, def) { return m.has(k) ? m.get(k) : def; },
+          putSync(k, v) { m.set(k, v); },
           async put(k, v) { m.set(k, v); },
+          getAllSync() {
+            if (s.prefGetAllErrStores.has(name)) throw new Error('pref_read_err');
+            return Object.fromEntries(m.entries());
+          },
           async getAll() {
             if (s.prefGetAllErrStores.has(name)) throw new Error('pref_read_err');
             return Object.fromEntries(m.entries());

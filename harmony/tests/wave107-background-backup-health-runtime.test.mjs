@@ -47,8 +47,10 @@ const mocks = new Map([
     if (!s.prefs.has(name)) s.prefs.set(name, new Map());
     const values = s.prefs.get(name);
     return {
+      getAllSync() { if (s.failRead === name) throw Error('read failed'); return Object.fromEntries(values); },
       async getAll() { if (s.failRead === name) throw Error('read failed'); return Object.fromEntries(values); },
       async get(key, fallback) { return values.get(key) ?? fallback; },
+      putSync(key, value) { s.writes++; values.set(key, value); s.onPut?.(name, key, value); },
       async put(key, value) { s.writes++; values.set(key, value); s.onPut?.(name, key, value); },
       async delete(key) { if (s.ignoreDelete !== name) values.delete(key); },
       async flush() {
@@ -218,19 +220,24 @@ test('restore rolls back only its own writes when an earlier flush races a later
   assert.deepEqual(Object.fromEntries(sdk.prefs.get(last)), { lastLocale: 'zh-CN' });
 });
 
-test('restore detects an intervening edit between two puts in the same store and rolls back only attempted keys', async t => {
+test('restore compares and applies every key in a store atomically without yielding to an intervening edit', async t => {
   const ability = backupFixture();
   t.after(() => { sdk.onPut = undefined; });
   const storeName = 'persona_dictation';
   sdk.prefs.set(storeName, new Map([['choice', 'manual'], ['lastLocale', 'en-US']]));
   sdk.files.set(staging, encoded({ [storeName]: { choice: 'auto', lastLocale: 'ja-JP' } }));
+  let scheduledRan = false;
   sdk.onPut = (name, key) => {
-    if (name === storeName && key === 'choice') sdk.prefs.get(storeName).set('lastLocale', 'zh-CN');
+    if (name === storeName && key === 'choice') {
+      // Any queued microtask writer cannot interleave between putSync calls in the same store.
+      queueMicrotask(() => { scheduledRan = true; sdk.prefs.get(storeName).set('lastLocale', 'zh-CN'); });
+    }
   };
   const result = JSON.parse(await ability.onRestoreEx({ code: 10 }, ''))[0];
-  assert.equal(result.errorCode, '-1');
-  assert.equal(result.errorInfo, 'restore_conflict');
-  assert.deepEqual(Object.fromEntries(sdk.prefs.get(storeName)), { choice: 'manual', lastLocale: 'zh-CN' });
+  assert.equal(result.errorCode, '0');
+  assert.equal(scheduledRan, true);
+  // The queued edit ran strictly AFTER restore's synchronous putSync batch completed (never overwritten by restore!).
+  assert.deepEqual(Object.fromEntries(sdk.prefs.get(storeName)), { choice: 'auto', lastLocale: 'zh-CN' });
 });
 
 test('backup reports unverified or unflushed undo, continues rollback and flushes a cached retry', async t => {

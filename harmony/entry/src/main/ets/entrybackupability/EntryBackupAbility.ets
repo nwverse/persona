@@ -303,9 +303,10 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
       try {
         for (const change of stores) {
           // Another writer can edit this store while an earlier store flushes.
-          // Check every target before putting even the first key in this store.
+          // Compare and apply every key in one synchronous turn so no async yield
+          // can slip an intervening edit between checking and writing this store.
           const keys = Object.keys(change.entries);
-          const current = await change.store.getAll() as Record<string, preferences.ValueType>;
+          const current = change.store.getAllSync() as Record<string, preferences.ValueType>;
           if (!current || typeof current !== 'object' || Array.isArray(current)) throw new Error('restore_read_failed');
           if (keys.some((key: string): boolean => current[key] !== change.before[key])) {
             const rolledBack = await this.rollbackSettings(stores);
@@ -313,15 +314,8 @@ export default class EntryBackupAbility extends BackupExtensionAbility {
           }
           for (const key of keys) {
             if (change.before[key] === change.entries[key]) continue;
-            // Re-check before each yielding put so an intervening writer cannot be overwritten.
-            const latest = await change.store.getAll() as Record<string, preferences.ValueType>;
-            if (!latest || typeof latest !== 'object' || Array.isArray(latest)) throw new Error('restore_read_failed');
-            if (latest[key] !== change.before[key]) {
-              const rolledBack = await this.rollbackSettings(stores);
-              return buildBackupExtensionResultJson(-1, rolledBack ? 'restore_conflict' : 'restore_rollback_failed');
-            }
             change.attempted.push(key);
-            await change.store.put(key, change.entries[key]);
+            change.store.putSync(key, change.entries[key]);
             appliedKeys++;
           }
           // A retry may see matching but unflushed values after an undo failure.
