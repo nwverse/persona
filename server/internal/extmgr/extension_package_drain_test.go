@@ -528,6 +528,52 @@ func TestPackageSwapBarrierBlocksApplyDuringConcurrentSettingsWrites(t *testing.
 	writers.Wait()
 }
 
+func TestPackageSwapCompleteRestartsBlockedManifestOnlyBuiltin(t *testing.T) {
+	p := packageWriterExtension("writer", drainConnectorManifest(t, "inbox"))
+	p.Manifest.Name = "Writer"
+	reg := extension.NewRegistry(t.TempDir(), nil, nil, 1)
+	if err := reg.AddBuiltin(p.Full, t.TempDir(), true); err != nil {
+		t.Fatal(err)
+	}
+	var current atomic.Pointer[extension.Extension]
+	current.Store(p)
+	ps := newPackageDrainHarness(t, map[string]*fakePackageWriter{"writer": {}}, nil)
+	ps.reg = reg
+	ps.packageRevisionForDrain = func(string) *extension.Extension { return current.Load() }
+	guard, err := ps.preparePackageSwap(t.Context(), []packageSwapTarget{{id: "writer", installed: p}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRuntime := ps.runtimeAt("writer")
+
+	settingsOnly := *p
+	settingsOnly.Record.Config = json.RawMessage(`{"secret":"changed"}`)
+	settingsOnly.Record.UpdatedAt = time.Unix(200, 0).UTC()
+	current.Store(&settingsOnly)
+	if !ps.packageSwapBlocksOldRuntime("writer") {
+		t.Fatal("a pure settings write lifted the package barrier")
+	}
+
+	approved := *p
+	manifest := *p.Manifest
+	manifest.Name = "Writer approved"
+	approved.Full, approved.Manifest = &manifest, &manifest
+	approved.Record.GrantedDigest = "granted-v2"
+	approved.Record.UpdatedAt = time.Unix(201, 0).UTC()
+	current.Store(&approved)
+	if !ps.packageSwapBlocksOldRuntime("writer") {
+		t.Fatal("a same-version manifest/grant adoption was treated as a package-identity change")
+	}
+
+	guard.Complete()
+	if ps.takePackageSwapBlocked("writer") {
+		t.Fatal("Complete left the blocked apply unreconciled")
+	}
+	if got := ps.runtimeAt("writer"); got == nil || got == oldRuntime {
+		t.Fatalf("Complete did not restart the approved runtime: old=%p got=%p", oldRuntime, got)
+	}
+}
+
 func TestDataDirWriterDetectionIgnoresOnlyRebuildableCache(t *testing.T) {
 	dir := t.TempDir()
 	if extensionDataDirHasState(filepath.Join(dir, "missing")) {

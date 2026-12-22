@@ -122,7 +122,12 @@ func (g *packageSwapDrain) Complete() {
 	ids := slices.Clone(g.barriers)
 	g.releaseBarriers()
 	for _, id := range ids {
-		g.ps.clearPackageSwapBlocked(id)
+		if g.ps.takePackageSwapBlocked(id) && g.ps.reg != nil {
+			// The registry change callback ran while the barrier was held. Package commit is complete now, so replay
+			// that apply instead of leaving a stopped writer until an unrelated settings event. This also covers a
+			// same-version built-in manifest/grant adoption, which changes no package-identity field.
+			g.ps.apply(g.ps.storageRuntimeContext(), id)
+		}
 	}
 	g.done = true
 }
@@ -428,12 +433,6 @@ func sameExtensionPackage(a, b *extension.Extension) bool {
 // unsupported method a defect; inferred requirements also cover old packages from before the method existed.
 func packageDrainExplicit(p *extension.Extension) bool {
 	return p != nil && p.Manifest != nil && (p.Manifest.WriterDrainRequired() || p.Manifest.UpgradePrepare())
-}
-
-func (ps *extensions) clearPackageSwapBlocked(id string) {
-	ps.mu.Lock()
-	delete(ps.packageSwapBlocked, id)
-	ps.mu.Unlock()
 }
 
 func (ps *extensions) takePackageSwapBlocked(id string) bool {
