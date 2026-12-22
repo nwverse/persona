@@ -86,4 +86,12 @@ func TestSupervisionRecallDropsChangedLedgerAndUnrelatedTags(t *testing.T) {
 		SupervisionTagsMatch([]string{"todo:task", "direction:other"}, "task", "lead") {
 		t.Fatal("decision tags widened the task or direction")
 	}
+	rows := SupervisionLedgerRows([]proto.AssistantEntry{
+		{ID: "own", Source: proto.AssistantEntrySource{Card: "card", Session: "origin"}},
+		{ID: "task", Tag: []string{"todo:task"}, Source: proto.AssistantEntrySource{Card: "card", Session: "other"}},
+		{ID: "foreign", Source: proto.AssistantEntrySource{Card: "card", Session: "other"}},
+	}, "task", "lead", "origin", "supervisor", "direction")
+	if len(rows) != 2 || rows[0].ID != "own" || rows[1].ID != "task" {
+		t.Fatalf("card visibility changed: %+v", rows)
+	}
 }

@@ -98,15 +98,7 @@ func (s *Service) memoryExtensionEntries(ctx context.Context, personal bool) mem
 }
 
 func (s *Service) memoryExtensionUses(ctx context.Context, tagged bool) func(proto.AssistantEntry) infoUse {
-	return func(e proto.AssistantEntry) infoUse {
-		cats, ok := normalCategories(e.Category)
-		if !tagged {
-			return infoUse{Categories: cats, SourceTrack: entryTrackUnknown}
-		}
-		floor, floorOK := s.trackFloor(ctx, e.OriginSpace)
-		cats, _ = normalCategories(append(cats, floor...))
-		return infoUse{Categories: cats, Known: ok && floorOK, SourceTrack: e.OriginSpace}
-	}
+	return entrysources.ExtensionUses(tagged, func(space string) ([]string, bool) { return s.trackFloor(ctx, space) }, normalCategories)
 }
 
 func (s *Service) memorySources(ctx context.Context, ledger []proto.AssistantEntry, ext memoryExtensionBatch, f assembleFor) ([]proto.AssistantEntry, func(proto.AssistantEntry) infoUse) {
@@ -159,7 +151,12 @@ func (s *Service) supervisionMemoryScope(ctx context.Context, machine, to, task 
 			return memoryapp.SupervisionScope{}, t, false
 		}
 	}
-	if worker && workerOutcomeBlocked(s.trackPolicy(ctx, space)) ||
+	if _, isolated := taskConversationBinding(t); isolated {
+		if originSpace, known := s.todoSourceSpace(ctx, t); !known || originSpace != space {
+			return memoryapp.SupervisionScope{}, t, false
+		}
+	}
+	if s.spaceProfile(ctx, space).ContextMode == "none" || worker && workerOutcomeBlocked(s.trackPolicy(ctx, space)) ||
 		slices.ContainsFunc(t.Spaces, func(link TodoSpace) bool { return link.Space != space }) {
 		return memoryapp.SupervisionScope{}, t, false
 	}
@@ -199,10 +196,7 @@ func (s *Service) recallSupervision(ctx context.Context, machine, to, task, quer
 		b, err := s.memoryExtension.MemoryExtensionEntries(ctx, true)
 		return recallSources(nil, b), err
 	}, generation, func(ctx context.Context, sources entrysources.RecallSources) []proto.AssistantEntry {
-		rows := slices.DeleteFunc(sources.Ledger(), func(e proto.AssistantEntry) bool {
-			return !entrysources.SupervisionTagsMatch(e.Tag, task, to, supervisorOf(t), t.DirectionID) ||
-				e.Source.Card != "" && e.Source.Session != to && e.Source.Session != t.Origin && entryTodoID(e) != task
-		})
+		rows := entrysources.SupervisionLedgerRows(sources.Ledger(), task, to, t.Origin, supervisorOf(t), t.DirectionID)
 		rules := s.trackRules(ctx, space)
 		return scope.SupervisionEntries(rows, sources.Extension(), assembly, sources.ExtensionTagged(), decisionsOnly, s.memoryEntryUses(ctx, rows), s.memoryExtensionUses(ctx, sources.ExtensionTagged()), func(info infoUse, sc scene) usageRule {
 			info.Rules = rules
@@ -221,22 +215,17 @@ func (s *Service) recallSupervision(ctx context.Context, machine, to, task, quer
 }
 
 func (s *Service) prepareSupervisionRecall(ctx context.Context, machine, to, text string, limit int, signals []superviseSignal, worker, decisionsOnly bool) (string, func(bool)) {
-	if !slices.ContainsFunc(signals, supervisionRecallSignal) || !s.supervisionRecallOn() {
+	index := slices.IndexFunc(signals, supervisionRecallSignal)
+	if index < 0 || !s.supervisionRecallOn() {
 		return text, func(bool) {}
 	}
+	g := signals[index] // A digest shares one optional section and one budget across its signals.
 	return entrysources.PrepareSupervision(ctx, text, limit-len(text), func(ctx context.Context) ([]proto.AssistantEntry, error) {
 		if machine == "" && decisionsOnly {
 			machine = s.directionMachineNow(ctx, to)
 		}
-		for _, g := range signals {
-			if !supervisionRecallSignal(g) {
-				continue
-			}
-			query := strings.Join(append([]string{g.Detail, g.Ask}, g.Evidence...), "\n")
-			// A digest shares one optional section and one budget across its signals.
-			return s.recallSupervision(ctx, machine, to, g.Todo, clip(query, 2400), worker, decisionsOnly)
-		}
-		return nil, nil
+		query := strings.Join(append([]string{g.Detail, g.Ask}, g.Evidence...), "\n")
+		return s.recallSupervision(ctx, machine, to, g.Todo, clip(query, 2400), worker, decisionsOnly)
 	}, s.logf)
 }
 

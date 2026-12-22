@@ -134,3 +134,10 @@ func SupervisionTagsMatch(tags []string, task string, destinations ...string) bo
 	}
 	return true
 }
+
+func SupervisionLedgerRows(rows []proto.AssistantEntry, task, to, origin, supervisor, direction string) []proto.AssistantEntry {
+	return slices.DeleteFunc(rows, func(e proto.AssistantEntry) bool {
+		return !SupervisionTagsMatch(e.Tag, task, to, supervisor, direction) ||
+			e.Source.Card != "" && e.Source.Session != to && e.Source.Session != origin && EntryTagValue(e.Tag, TodoTagPrefix) != task
+	})
+}

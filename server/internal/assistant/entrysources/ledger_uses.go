@@ -14,13 +14,13 @@ func LedgerUses(entries []proto.AssistantEntry, tagging bool, readSpaces func([]
 		ok   bool
 	}
 	floors := map[string]floor{}
-	floorOf := func(space string) floor {
+	floorOf := func(space string) ([]string, bool) {
 		if f, ok := floors[space]; ok {
-			return f
+			return f.cats, f.ok
 		}
 		cats, ok := readFloor(space)
 		floors[space] = floor{cats, ok}
-		return floors[space]
+		return cats, ok
 	}
 	var sessions, untagged []string
 	seen, seenUntagged := map[string]bool{}, map[string]bool{}
@@ -45,34 +45,24 @@ func LedgerUses(entries []proto.AssistantEntry, tagging bool, readSpaces func([]
 	rows, readOK := readCategories(untagged)
 	return func(e proto.AssistantEntry) sceneuse.InfoUse {
 		sid := e.Source.Session
-		track, trackKnown := e.OriginSpace, true
-		if sid != "" {
-			space, known := sourceSpace(sid)
-			switch {
-			case known && space != track:
-				track, trackKnown = space, track == ""
-			case !known && track == "":
-				track, trackKnown = memoryapp.UnknownTrack, false
-			}
+		var space string
+		var known bool
+		if sourceSpace != nil && sid != "" {
+			space, known = sourceSpace(sid)
 		}
+		return memoryapp.ClassifyEntry(e, space, known, tagging, readOK, tagWaiting(sid), rows[sid], floorOf, categories)
+	}
+}
+
+// ExtensionUses classifies extension entries using the declared source track and its category floor.
+func ExtensionUses(tagged bool, readFloor func(string) ([]string, bool), categories func([]string) ([]string, bool)) func(proto.AssistantEntry) sceneuse.InfoUse {
+	return func(e proto.AssistantEntry) sceneuse.InfoUse {
 		cats, ok := categories(e.Category)
-		f := floorOf(track)
-		known := ok && f.ok && trackKnown
-		if len(cats) == 0 {
-			tagged := false
-			for _, r := range rows[sid] {
-				tagged = true
-				if !r.RemovedByUser {
-					cats = append(cats, r.Category)
-				}
-			}
-			if tagging {
-				known = known && readOK && tagged && !tagWaiting(sid)
-			} else {
-				known = known && (sid == "" || readOK)
-			}
+		if !tagged {
+			return sceneuse.InfoUse{Categories: cats, SourceTrack: memoryapp.UnknownTrack}
 		}
-		cats, _ = categories(append(cats, f.cats...))
-		return sceneuse.InfoUse{Categories: cats, Known: known, SourceTrack: track}
+		floor, floorOK := readFloor(e.OriginSpace)
+		cats, _ = categories(append(cats, floor...))
+		return sceneuse.InfoUse{Categories: cats, Known: ok && floorOK, SourceTrack: e.OriginSpace}
 	}
 }

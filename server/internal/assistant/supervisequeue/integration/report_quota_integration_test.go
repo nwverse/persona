@@ -6,7 +6,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	devicestate "github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -49,6 +49,7 @@ func (idleReportQuotaDevices) Session(machine, session string) (proto.Session, b
 type reportQuotaStore struct {
 	*backlogStore
 	agents      []db.TodoAgentRow
+	spaces      map[string]string
 	failReceipt atomic.Bool
 	reports     []db.FeedRow
 	recall      func(context.Context) (proto.AssistantEntriesResult, error)
@@ -65,11 +66,14 @@ func (*reportQuotaStore) NoteConversationSpaces(context.Context, []db.Conversati
 	return nil
 }
 
-func (*reportQuotaStore) ConversationSpaces(_ context.Context, ids []string) (map[string]string, error) {
-	if slices.Contains(ids, "main-conv") {
-		return map[string]string{"main-conv": ""}, nil
+func (s *reportQuotaStore) ConversationSpaces(_ context.Context, ids []string) (map[string]string, error) {
+	spaces := make(map[string]string)
+	for _, id := range ids {
+		if space, ok := s.spaces[id]; ok {
+			spaces[id] = space
+		}
 	}
-	return nil, nil
+	return spaces, nil
 }
 
 func (s *reportQuotaStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {
@@ -122,7 +126,7 @@ func (s *reportQuotaStore) FeedItem(_ context.Context, id string) (*db.FeedRow, 
 func (s *reportQuotaStore) reportCount() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.reports) }
 
 func reportClient(t *testing.T) (*reportQuotaStore, func(string) proto.ToolResult) {
-	st, _, _, report := reportClientWithConfig(t, "", nil)
+	st, _, _, report := reportClientWithConfig(t, "", nil, false)
 	return st, report
 }
 
@@ -174,7 +178,7 @@ func (d recallReportDevices) CallNode(ctx context.Context, id, method string, pa
 	return d.hub.DeviceCall(ctx, assistant.DeviceCall{Device: id, Method: method, Params: params})
 }
 
-func reportClientWithConfig(t *testing.T, config string, sent chan<- recordedSend) (*reportQuotaStore, *assistant.Service, *backlogHub, func(string) proto.ToolResult) {
+func reportClientWithConfig(t *testing.T, config string, sent chan<- recordedSend, legacyPrivate bool) (*reportQuotaStore, *assistant.Service, *backlogHub, func(string) proto.ToolResult) {
 	t.Helper()
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -195,6 +199,7 @@ func reportClientWithConfig(t *testing.T, config string, sent chan<- recordedSen
 	}
 	st := &reportQuotaStore{
 		backlogStore: base,
+		spaces:       map[string]string{"main-conv": ""},
 		agents: []db.TodoAgentRow{
 			{
 				TodoID:    "todo_agy_quota",
@@ -209,6 +214,11 @@ func reportClientWithConfig(t *testing.T, config string, sent chan<- recordedSen
 	}
 	lead := proto.Session{SessionID: "main-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 	worker := proto.Session{SessionID: "agy-worker-1", MachineID: "box", Cwd: "/code/app", Agent: "agy", Status: proto.StatusWorking}
+	if legacyPrivate {
+		st.agents[0].Via = taskapp.ConversationVia
+		st.spaces[worker.SessionID] = assistant.SpaceHealth
+		worker.Space = assistant.SpaceHealth
+	}
 	hub := &backlogHub{sessions: []proto.Session{lead, worker}, transcript: map[string][]proto.Item{}, sent: sent}
 	var devices assistant.Devices = reportQuotaDevices{}
 	var transport assistant.Hub = hub
@@ -247,7 +257,7 @@ func reportClientWithConfig(t *testing.T, config string, sent chan<- recordedSen
 }
 
 func TestSupervisionRecallReportDeliveryAndReplay(t *testing.T) {
-	for _, mode := range []string{"off", "match", "no-match", "timeout", "disconnect", "rollback"} {
+	for _, mode := range []string{"off", "match", "no-match", "timeout", "disconnect", "rollback", "legacy-private"} {
 		t.Run(mode, func(t *testing.T) {
 			config := filepath.Join(t.TempDir(), "manager.json")
 			if mode != "off" {
@@ -257,7 +267,7 @@ func TestSupervisionRecallReportDeliveryAndReplay(t *testing.T) {
 			}
 			synctest.Test(t, func(t *testing.T) {
 				delivered := make(chan recordedSend, 1)
-				st, svc, hub, report := reportClientWithConfig(t, config, delivered)
+				st, svc, hub, report := reportClientWithConfig(t, config, delivered, mode == "legacy-private")
 				var calls atomic.Int32
 				const message = "Blocked on certificate expiry"
 				const lesson = "Earlier certificate expiry recovered after reload."
@@ -268,7 +278,7 @@ func TestSupervisionRecallReportDeliveryAndReplay(t *testing.T) {
 						t.Error("provider ran before the report was recorded")
 					}
 					switch mode {
-					case "match":
+					case "match", "legacy-private":
 						scope := proto.AssistantEntryScope{Executor: "assistant"}
 						return proto.AssistantEntriesResult{Entries: []proto.AssistantEntry{
 							{ID: "rule", Text: rule, Status: proto.AssistantEntryStatusActive, Type: proto.AssistantEntryTypeRule, By: "user", Trust: "user_verbatim", Scope: scope},
@@ -301,6 +311,22 @@ func TestSupervisionRecallReportDeliveryAndReplay(t *testing.T) {
 					}
 				}
 				svc.SessionsChanged(t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: hub.sessions[:1]})
+				if mode == "legacy-private" {
+					select {
+					case <-delivered:
+					case <-time.After(3 * time.Minute):
+					}
+					synctest.Wait()
+					if calls.Load() != 0 {
+						t.Fatalf("legacy task origin opened a memory provider despite the private execution: %d reads", calls.Load())
+					}
+					for _, sent := range hub.snapshotSends() {
+						if sent.SessionID == "main-conv" && (strings.Contains(sent.Text, lesson) || strings.Contains(sent.Text, rule)) {
+							t.Fatal("private task disclosed recalled memory to main")
+						}
+					}
+					return
+				}
 				select {
 				case sent := <-delivered:
 					if sent.SessionID != "main-conv" || !strings.Contains(sent.Text, message) {
