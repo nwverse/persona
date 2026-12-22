@@ -164,6 +164,7 @@ test('Wave 74: summarizeXiaoYiNextMeetings enforces lock-screen redaction, opaqu
   // Locked device hides id, bookingId, title & provider completely
   const locked = summarizeXiaoYiNextMeetings(meetings, now, true, true, 'zh-Hans', 'hub-1', 'mgr-1');
   assert.equal(locked.redacted, true);
+  assert.equal(locked.deepLinkUri, '');
   assert.equal(locked.nextMeeting?.id, '');
   assert.equal(locked.nextMeeting?.bookingId, '');
   assert.equal(locked.nextMeeting?.title, '');
@@ -264,7 +265,7 @@ test('Wave 74: Swarm per-team progress clamp & scoped deep-link round-trips', ()
   assert.equal(sUri?.dest, 'session');
   assert.equal(sUri?.machine, 'mac-1');
   assert.equal(sUri?.session, 's-1');
-  assert.equal(parseXiaoYiUri(summarizeXiaoYiSwarmStatus(one, true, 'en', 'hub-1', 'mgr-1').deepLinkUri)?.dest, 'agents');
+  assert.equal(summarizeXiaoYiSwarmStatus(one, true, 'en', 'hub-1', 'mgr-1').deepLinkUri, '');
   const badScope = parseXiaoYiUri(buildXiaoYiScopedDeepLink('session', 'token=bad123', 'mgr-1', 'mac-1', 's-1'));
   assert.equal(badScope?.dest, 'agents');
   assert.equal(badScope?.profile, '');

@@ -16,7 +16,7 @@ import { PersonaActionResultEntity, okIntentResult, runPersonaIntent } from './P
   parameters: {
     type: 'object',
     properties: {
-      watchId: { type: 'string', description: 'Watch rule identifier or title' },
+      watchId: { type: 'string', description: 'Exact watch rule identifier; use watchName for a title' },
       watchName: { type: 'string', description: 'Optional watch rule title when watchId is omitted' },
       action: { type: 'string', description: 'Action to perform: pause, resume, or toggle' }
     }
@@ -42,7 +42,9 @@ export default class TogglePersonaWatchIntent extends InsightIntentEntryExecutor
       if (typeof this.watchId !== 'string' || typeof this.watchName !== 'string' || (this.watchId && this.watchName)) {
         throw new HeadlessHubFailure('xiaoyi_needs_screen');
       }
-      const result = await hub.toggleWatch(this.watchId || this.watchName, this.action);
+      const result = this.watchId
+        ? await hub.toggleWatch(this.watchId, this.action, undefined, '', undefined, true)
+        : await hub.toggleWatch(this.watchName, this.action);
       const key = result.status === 'paused' ? 'xy2_watch_paused_receipt' : 'xy2_watch_resumed_receipt';
       const localized = tr(key).replace('{name}', result.title);
       const summary = localized === key

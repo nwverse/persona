@@ -29,8 +29,9 @@ import { PersonaActionResultEntity, okIntentResult, runPersonaIntent } from './P
 })
 export default class CheckNextMeetingIntent extends InsightIntentEntryExecutor<PersonaActionResultEntity> {
   async onExecute(): Promise<insightIntent.IntentResult<PersonaActionResultEntity>> {
-    return runPersonaIntent('CheckNextMeeting', 'persona://open?dest=recording', async (hub: HeadlessHubService) => {
-      const result = await hub.checkNextMeeting();
+    return runPersonaIntent('CheckNextMeeting', 'persona://open?dest=recording', async (hub: HeadlessHubService, locked: boolean) => {
+      const result = await hub.checkNextMeeting(locked);
+      if (!result.profileId) return okIntentResult('redacted', result.summary.spokenText, 'redacted');
       const entityId = result.summary.redacted
         ? 'meeting:redacted'
         : (result.summary.nextMeeting?.id ? 'meeting:' + result.summary.nextMeeting.id : 'meeting:none');

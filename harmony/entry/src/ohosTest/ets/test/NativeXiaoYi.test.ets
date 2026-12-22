@@ -190,7 +190,7 @@ function nativeTurn(id: string, text: string): A2ARequestSnapshot {
 
 export default function nativeXiaoYiTests(): void {
   describe('NativeXiaoYi', (): void => {
-    it('all_sixteen_api26_executors_enforce_the_device_lock_before_lookup_or_launch', 0, async (): Promise<void> => {
+    it('all_sixteen_api26_executors_hide_details_on_an_unpaired_locked_device', 0, async (): Promise<void> => {
       const hub = new IntentFixtureHub(nativeTestContext().getApplicationContext(), 'intent-' + util.generateRandomUUID() + '.db');
       const mock = new MockKit();
       try {
@@ -221,7 +221,8 @@ export default function nativeXiaoYiTests(): void {
           const readOnly = reads.includes(descriptor.intentName);
           expect(descriptor.requiresUnlock).assertEqual(!readOnly);
           const response = await executors[i].onExecute();
-          expect(response.result?.status).assertEqual(readOnly ? 'redacted' : 'needs_screen');
+          // This isolated store has no paired Hub from which to obtain safe counts.
+          expect(response.result?.status).assertEqual('needs_screen');
           expect(response.result?.deepLinkUri).assertEqual('');
           expect(response.result?.choices.length).assertEqual(0);
           expect(response.result?.machine).assertEqual('');

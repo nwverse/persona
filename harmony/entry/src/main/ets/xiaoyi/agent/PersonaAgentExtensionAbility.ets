@@ -17,6 +17,7 @@ import {
   A2AHubBridge,
   A2AKnowledgeHit,
   A2AManageMeetingResult,
+  A2AOperation,
   A2APart,
   A2ARequestSnapshot,
   A2ASendTaskResult,
@@ -87,9 +88,15 @@ function toSdkParts(parts: A2APart[]): Part[] {
 
 class HeadlessA2ABridge implements A2AHubBridge {
   private readonly hub: HeadlessHubService;
+  readonly replayStore: HeadlessHubService;
 
   constructor(hub: HeadlessHubService) {
     this.hub = hub;
+    this.replayStore = hub;
+  }
+
+  commandSelection(contextId: string): Promise<string> {
+    return this.hub.commandSelection(contextId);
   }
 
   async askPersona(
@@ -99,10 +106,12 @@ class HeadlessA2ABridge implements A2AHubBridge {
     onProgress: (text: string, done: boolean) => void,
     isCancelled: () => boolean,
     onTarget?: (machineId: string, sessionId: string) => void,
-    contextId?: string
+    contextId?: string,
+    operation?: A2AOperation
   ): Promise<A2AAskResult> {
     const res = await this.hub.askPersona(question, {
       contextId: contextId,
+      operation: operation,
       conversationId: conversationId,
       machineId: machineId,
       onProgress: onProgress,
@@ -123,20 +132,20 @@ class HeadlessA2ABridge implements A2AHubBridge {
     return this.hub.isDeviceLocked();
   }
 
-  checkStatus(): Promise<XiaoYiStatusSummary> {
-    return this.hub.checkStatus();
+  checkStatus(operation?: A2AOperation): Promise<XiaoYiStatusSummary> {
+    return this.hub.checkStatus(false, operation);
   }
 
-  isRecordingAllowed(): Promise<boolean> {
-    return this.hub.isRecordingModuleAllowed();
+  isRecordingAllowed(operation?: A2AOperation): Promise<boolean> {
+    return this.hub.isRecordingModuleAllowed('', operation);
   }
 
-  async prepareRecordingStart(): Promise<string> {
-    return (await this.hub.prepareRecordingStart()).deepLinkUri;
+  async prepareRecordingStart(operation?: A2AOperation): Promise<string> {
+    return (await this.hub.prepareRecordingStart('', operation)).deepLinkUri;
   }
 
-  async checkNextMeeting(): Promise<XiaoYiMeetingSummary> {
-    const res = await this.hub.checkNextMeeting();
+  async checkNextMeeting(operation?: A2AOperation): Promise<XiaoYiMeetingSummary> {
+    const res = await this.hub.checkNextMeeting(undefined, '', undefined, operation);
     return res.summary;
   }
 
@@ -144,11 +153,11 @@ class HeadlessA2ABridge implements A2AHubBridge {
     action: 'join' | 'skip',
     target: string,
     isCancelled?: () => boolean,
-    choiceScope: string = ''
+    choiceScope: string = '', operation?: A2AOperation
   ): Promise<A2AManageMeetingResult> {
-    const selection: XiaoYiMeetingTargetQuery = choiceScope ? { meetingId: target } : { freeQuery: target };
+    const selection: XiaoYiMeetingTargetQuery = choiceScope ? { meetingId: target } : { freeQuery: target, requireUnique: true };
     const res = await this.hub.manageMeetingJoin(action, selection,
-      undefined, '', undefined, isCancelled, choiceScope);
+      undefined, '', undefined, isCancelled, choiceScope, operation);
     return {
       action: res.action,
       title: res.title,
@@ -157,17 +166,18 @@ class HeadlessA2ABridge implements A2AHubBridge {
     };
   }
 
-  async checkSwarmStatus(): Promise<XiaoYiSwarmSummary> {
-    const res = await this.hub.checkSwarmStatus();
+  async checkSwarmStatus(operation?: A2AOperation): Promise<XiaoYiSwarmSummary> {
+    const res = await this.hub.checkSwarmStatus(undefined, '', undefined, operation);
     return res.summary;
   }
 
   async quickVoiceCapture(
     content: string,
     target: 'todo' | 'draft',
-    isCancelled?: () => boolean
+    isCancelled?: () => boolean,
+    operation?: A2AOperation
   ): Promise<A2AVoiceCaptureResult> {
-    const res = await this.hub.quickVoiceCapture(content, target, '', undefined, isCancelled);
+    const res = await this.hub.quickVoiceCapture(content, target, '', undefined, isCancelled, operation);
     return {
       target: res.target,
       id: res.id,
@@ -178,13 +188,13 @@ class HeadlessA2ABridge implements A2AHubBridge {
     };
   }
 
-  async addTodo(title: string, notes: string, isCancelled?: () => boolean): Promise<A2ATodoResult> {
-    const saved = await this.hub.addTodo(title, notes, isCancelled);
+  async addTodo(title: string, notes: string, isCancelled?: () => boolean, operation?: A2AOperation): Promise<A2ATodoResult> {
+    const saved = await this.hub.addTodo(title, notes, isCancelled, undefined, operation);
     return { id: saved.id, title: saved.title, deepLinkUri: saved.deepLinkUri };
   }
 
-  async logWater(amountMl?: number, isCancelled?: () => boolean): Promise<A2AWaterResult> {
-    const logged = await this.hub.logWater(amountMl, isCancelled);
+  async logWater(amountMl?: number, isCancelled?: () => boolean, operation?: A2AOperation): Promise<A2AWaterResult> {
+    const logged = await this.hub.logWater(amountMl, isCancelled, operation);
     return {
       recordedMl: logged.recordedMl,
       todayMl: logged.todayMl,
@@ -193,14 +203,14 @@ class HeadlessA2ABridge implements A2AHubBridge {
     };
   }
 
-  async searchKnowledge(query: string): Promise<A2AKnowledgeHit[]> {
-    const hits = await this.hub.searchKnowledge(query);
+  async searchKnowledge(query: string, operation?: A2AOperation): Promise<A2AKnowledgeHit[]> {
+    const hits = await this.hub.searchKnowledge(query, operation);
     return hits.map((h): A2AKnowledgeHit => ({ path: h.path, line: h.line }));
   }
 
   async sendAgentTask(prompt: string, machineName: string, sessionName: string, isCancelled?: () => boolean,
-    choiceScope: string = ''): Promise<A2ASendTaskResult> {
-    const sent = await this.hub.sendAgentTask(prompt, machineName, sessionName, false, isCancelled, choiceScope);
+    choiceScope: string = '', operation?: A2AOperation): Promise<A2ASendTaskResult> {
+    const sent = await this.hub.sendAgentTask(prompt, machineName, sessionName, false, isCancelled, choiceScope, operation);
     return {
       machineId: sent.machineId,
       machineName: sent.machineName,
@@ -274,6 +284,7 @@ export default class PersonaAgentExtensionAbility extends AgentExtensionAbility 
   private hub: HeadlessHubService | undefined = undefined;
   private engine: XiaoYiA2AEngine | undefined = undefined;
   private server: Server | undefined = undefined;
+  private owner: common.AgentHostProxy | undefined = undefined;
 
   onCreate(_want: Want): void {
     Strings.bind(this.context.resourceManager);
@@ -282,15 +293,19 @@ export default class PersonaAgentExtensionAbility extends AgentExtensionAbility 
     this.engine = new XiaoYiA2AEngine(new HeadlessA2ABridge(this.hub));
   }
 
-  onConnect(want: Want, _proxy: common.AgentHostProxy): void {
+  private retireServer(): void {
+    const server = this.server;
+    this.server = undefined;
+    this.owner = undefined;
+    this.engine?.cancelAll();
+    try { server?.stop(); } catch (_) {}
+  }
+
+  onConnect(want: Want, proxy: common.AgentHostProxy): void {
     if (!this.hub || !this.engine) {
       this.onCreate(want);
     }
-    if (this.server) {
-      this.engine?.cancelAll();
-      try { this.server.stop(); } catch (_) {}
-      this.server = undefined;
-    }
+    if (this.server) this.retireServer();
     try {
       const server: Server = createA2AServer(
         this.context.agentCard,
@@ -301,10 +316,10 @@ export default class PersonaAgentExtensionAbility extends AgentExtensionAbility 
         want
       );
       this.server = server;
+      this.owner = proxy;
       server.start();
     } catch (_) {
-      try { this.server?.stop(); } catch (_) {}
-      this.server = undefined;
+      this.retireServer();
     }
   }
 
@@ -313,7 +328,8 @@ export default class PersonaAgentExtensionAbility extends AgentExtensionAbility 
     const current = reqCtx.getCurrentTask();
     const message = method === 'Execute' ? reqCtx.getMessage() : undefined;
     const supplied = reqCtx.getTaskId() ?? current?.id ?? message?.taskId;
-    if (supplied === undefined && method !== 'Execute' && method !== 'PerceptionSuggest') return;
+    // Never manufacture the only replay identity for a write.
+    if (supplied === undefined && method !== 'PerceptionSuggest' && !message?.messageId) return;
     const taskId = supplied ?? util.generateRandomUUID().toLowerCase();
     const contextId = reqCtx.getContextId() ?? current?.contextId ?? message?.contextId ?? '';
     if (!validA2AId(taskId)) return;
@@ -341,7 +357,7 @@ export default class PersonaAgentExtensionAbility extends AgentExtensionAbility 
   }
 
   onAuth(proxy: common.AgentHostProxy, handshakeData: string): void {
-    if (!this.server) return;
+    if (!this.server || this.owner !== proxy) return;
     try {
       const reply = this.server.onAuth(handshakeData);
       proxy.authorize(reply);
@@ -351,9 +367,11 @@ export default class PersonaAgentExtensionAbility extends AgentExtensionAbility 
   }
 
   onData(proxy: common.AgentHostProxy, data: string): void {
-    if (!this.server || data.length > 262144) return;
+    const server = this.server;
+    if (!server || this.owner !== proxy || data.length > 262144) return;
     try {
-      this.server.onMessage(data, (resp: string): void => {
+      server.onMessage(data, (resp: string): void => {
+        if (this.server !== server || this.owner !== proxy) return;
         try {
           proxy.sendData(resp);
         } catch (_) {
@@ -365,20 +383,12 @@ export default class PersonaAgentExtensionAbility extends AgentExtensionAbility 
     }
   }
 
-  onDisconnect(_want: Want, _proxy: common.AgentHostProxy): void {
-    this.engine?.cancelAll();
-    if (this.server) {
-      try { this.server.stop(); } catch (_) {}
-      this.server = undefined;
-    }
+  onDisconnect(_want: Want, proxy: common.AgentHostProxy): void {
+    if (this.owner === proxy) this.retireServer();
   }
 
   onDestroy(): void {
-    this.engine?.cancelAll();
-    if (this.server) {
-      try { this.server.stop(); } catch (_) {}
-      this.server = undefined;
-    }
+    this.retireServer();
     this.hub?.close().catch(() => {});
     this.hub = undefined;
     this.engine = undefined;

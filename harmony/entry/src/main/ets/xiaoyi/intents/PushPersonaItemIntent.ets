@@ -55,7 +55,7 @@ export default class PushPersonaItemIntent extends InsightIntentEntryExecutor<Pe
         'push:' + pushed.status,
         msg === key ? fallback : msg,
         pushed.status === 'queued' ? 'queued' : 'ok',
-        'persona://open?dest=inbox'
+        pushed.deepLinkUri
       );
     });
   }

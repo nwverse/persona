@@ -219,24 +219,27 @@ export function errorIntentResult(
 export async function runPersonaIntent(
   name: string,
   fallback: string,
-  execute: (hub: HeadlessHubService) => Promise<insightIntent.IntentResult<PersonaActionResultEntity>>
+  execute: (hub: HeadlessHubService, locked: boolean) => Promise<insightIntent.IntentResult<PersonaActionResultEntity>>
 ): Promise<insightIntent.IntentResult<PersonaActionResultEntity>> {
   let hub: HeadlessHubService | undefined;
+  let initiallyLocked = false;
   const unlock = new HeadlessHubFailure('xiaoyi_unlock_required');
   try {
     const descriptor = XIAOYI_INTENT_CATALOG.find((item: XiaoYiIntentDescriptor): boolean => item.intentName === name);
     if (!descriptor) throw new HeadlessHubFailure('xiaoyi_failed');
     hub = XiaoYiRuntimeContext.openHub();
-    if (await hub.isDeviceLocked()) {
-      if (descriptor.requiresUnlock) return errorIntentResult('locked', unlock, '');
-      return okIntentResult('redacted', XiaoYiRuntimeContext.formatError(unlock), 'redacted');
+    initiallyLocked = await hub.isDeviceLocked();
+    if (initiallyLocked && descriptor.requiresUnlock) return errorIntentResult('locked', unlock, '');
+    const result = await execute(hub, initiallyLocked);
+    if (initiallyLocked || await hub.isDeviceLocked()) {
+      // Only an explicitly redacted read summary may survive. Never forward the original entity or choices.
+      const summary = !descriptor.requiresUnlock && result.result?.status === 'redacted'
+        ? result.result.summary : XiaoYiRuntimeContext.formatError(unlock);
+      return okIntentResult('redacted', summary, 'redacted');
     }
-    const result = await execute(hub);
-    // A write may already have succeeded. Hide its receipt without suggesting an unsafe retry.
-    if (await hub.isDeviceLocked()) return okIntentResult('redacted', XiaoYiRuntimeContext.formatError(unlock), 'redacted');
     return result;
   } catch (error) {
-    if (hub && await hub.isDeviceLocked()) return errorIntentResult('locked', unlock, '');
+    if (initiallyLocked || (hub && await hub.isDeviceLocked())) return errorIntentResult('locked', unlock, '');
     const failure = error instanceof Error ? error : new HeadlessHubFailure('xiaoyi_failed');
     return errorIntentResult(name + ':error', failure, failure.message === 'xiaoyi_unlock_required' ? '' : fallback);
   } finally {

@@ -29,8 +29,9 @@ import { PersonaActionResultEntity, okIntentResult, runPersonaIntent } from './P
 })
 export default class CheckSwarmStatusIntent extends InsightIntentEntryExecutor<PersonaActionResultEntity> {
   async onExecute(): Promise<insightIntent.IntentResult<PersonaActionResultEntity>> {
-    return runPersonaIntent('CheckSwarmStatus', 'persona://open?dest=agents', async (hub: HeadlessHubService) => {
-      const result = await hub.checkSwarmStatus();
+    return runPersonaIntent('CheckSwarmStatus', 'persona://open?dest=agents', async (hub: HeadlessHubService, locked: boolean) => {
+      const result = await hub.checkSwarmStatus(locked);
+      if (!result.profileId) return okIntentResult('redacted', result.summary.headline, 'redacted');
       return okIntentResult(
         result.summary.activeCount > 0 ? 'swarm:active' : 'swarm:idle',
         result.summary.spokenText,

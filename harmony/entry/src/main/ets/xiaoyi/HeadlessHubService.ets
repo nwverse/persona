@@ -68,6 +68,8 @@ import {
 } from '../core/XiaoYiActions';
 import { approvalImpact } from '../core/ApprovalExplanation';
 import { evaluateInteractiveApprovalSafety } from '../core/XiaoYiInteractiveCardState';
+import type { A2AOperation } from '../core/XiaoYiA2AEngine';
+import type { A2AReplayStore } from '../core/XiaoYiA2AReplay';
 import { validA2AId } from '../core/XiaoYiIntentCatalog';
 import { XiaoYiRoute, buildXiaoYiRouteUri, createXiaoYiRoute, sanitizeHttpUrl } from '../core/XiaoYiRoutes';
 import { loadAgentSetups, RecentAgentSetup } from '../models/AgentLaunchChoices';
@@ -111,6 +113,7 @@ export class HeadlessHubFailure extends Error {
 }
 
 export interface HeadlessAskOptions {
+  operation?: A2AOperation;
   contextId?: string;
   conversationId?: string;
   machineId?: string;
@@ -162,7 +165,13 @@ export interface HeadlessWaterResult {
   deepLinkUri: string;
 }
 
+export interface HeadlessKnowledgeResult {
+  hits: HeadlessKnowledgeHit[];
+  deepLinkUri: string;
+}
+
 export interface HeadlessPushResult {
+  deepLinkUri: string;
   status: 'sent' | 'queued';
   newCount: number;
   hasDestination: boolean;
@@ -201,8 +210,8 @@ export interface HeadlessDiagnosticReport {
 export interface HeadlessWatchesResult {
   watches: XiaoYiWatchRule[];
   summary: XiaoYiWatchesSummary;
-  profileId: string;
-  managerId: string;
+  profileId?: string;
+  managerId?: string;
   deepLinkUri: string;
 }
 
@@ -218,8 +227,8 @@ export interface HeadlessWatchToggleResult {
 
 export interface HeadlessNextMeetingResult {
   summary: XiaoYiMeetingSummary;
-  profileId: string;
-  managerId: string;
+  profileId?: string;
+  managerId?: string;
   deepLinkUri: string;
 }
 
@@ -235,8 +244,8 @@ export interface HeadlessManageMeetingResult {
 
 export interface HeadlessSwarmStatusResult {
   summary: XiaoYiSwarmSummary;
-  profileId: string;
-  managerId: string;
+  profileId?: string;
+  managerId?: string;
   deepLinkUri: string;
 }
 
@@ -254,6 +263,8 @@ type SshRouteMode = 'none' | 'fallback' | 'required';
 interface ActiveHubConnection {
   profile: HubProfile;
   scope: string;
+  // Snapshot the selection before resolving a legacy manager or routing a root request.
+  selectedManager: string;
   host: string;
   sshFallback: boolean;
   transport: HubTransport;
@@ -432,35 +443,50 @@ function requiresForegroundReview(data: Record<string, Object>, id: string, kind
   return impact !== undefined && impact !== 'local_read';
 }
 
+// Never let a nested display row hide a stricter envelope. Conflicting tool
+// arguments and plan modes cannot safely be combined into an inline approval.
+function outerRequiresReview(row: Record<string, Object>, data: Record<string, Object>, id: string, kind: string): boolean {
+  if (row === data) return false;
+  if (Wire.bool(row, 'display_only') || Wire.text(row, 'mirror_of') || Wire.bool(row, 'outward_write') ||
+    Wire.has(row, 'message_preview') || Wire.has(row, 'decision_class') ||
+    !evaluateInteractiveApprovalSafety(row, 'approval', id, kind, true).canApproveInline) return true;
+  for (const key of ['tool_name', 'tool_input', 'plan_then']) {
+    if (Wire.has(row, key) && JSON.stringify(row[key]) !== JSON.stringify(data[key])) return true;
+  }
+  return false;
+}
+
 function decodeInteractions(rows: Record<string, Object>[]): XiaoYiInteraction[] {
   return rows.map((row: Record<string, Object>): XiaoYiInteraction => {
     const nested = Wire.object(row, 'interaction');
     const data = Object.keys(nested).length > 0 ? nested : row;
-    const fields = Wire.rows(data, 'fields');
-    const hasRequiredFields = fields.some((f: Record<string, Object>): boolean => !Wire.bool(f, 'optional'));
-    const hasSenderOptions = Wire.rows(data, 'sender_options').length > 0;
-    const hasEditableText = Wire.has(data, 'editable_text') && typeof data['editable_text'] === 'string';
+    const id = Wire.text(data, 'id', Wire.text(row, 'id'));
+    const kind = Wire.text(data, 'kind', Wire.text(row, 'kind'));
+    const sources = data === row ? [data] : [data, row];
+    const hasRequiredFields = sources.some((source: Record<string, Object>): boolean =>
+      Wire.rows(source, 'fields').some((f: Record<string, Object>): boolean => !Wire.bool(f, 'optional')));
+    const hasSenderOptions = sources.some((source: Record<string, Object>): boolean => Wire.rows(source, 'sender_options').length > 0);
+    const hasEditableText = sources.some((source: Record<string, Object>): boolean => typeof source['editable_text'] === 'string');
     const lintReport = Wire.object(data, 'lint_report');
-    const hasVoiceLintHardBlocks = Wire.rows(lintReport, 'hard_blocks').length > 0;
+    const hasVoiceLintHardBlocks = Wire.rows(lintReport, 'hard_blocks').length > 0 ||
+      Wire.rows(Wire.object(row, 'lint_report'), 'hard_blocks').length > 0;
     return {
-      id: Wire.text(data, 'id', Wire.text(row, 'id')),
+      id: id,
       machineId: Wire.text(data, 'machine_id', Wire.text(row, 'machine_id')),
       sessionId: Wire.text(data, 'session_id', Wire.text(row, 'session_id')),
-      kind: Wire.text(data, 'kind', Wire.text(row, 'kind')),
-      status: Wire.text(row, 'status', Wire.text(data, 'status', 'open')),
+      kind: kind,
+      status: Wire.text(data, 'status', Wire.text(row, 'status', 'open')),
       summary: Wire.text(data, 'summary', Wire.text(data, 'plan', Wire.text(data, 'prompt', Wire.text(data, 'question')))),
       toolName: Wire.text(data, 'tool_name'),
       createdAt: Wire.text(data, 'created_at', Wire.text(row, 'created_at')),
-      delegating: Wire.bool(data, 'delegating'),
+      delegating: Wire.bool(data, 'delegating') || Wire.bool(row, 'delegating'),
       muted: Wire.bool(data, 'muted') || Wire.bool(row, 'muted'),
       quiet: Wire.bool(data, 'quiet') || Wire.bool(row, 'quiet'),
       planThen: Wire.text(data, 'plan_then'),
       hasRequiredFields: hasRequiredFields,
       hasSenderOptions: hasSenderOptions,
       hasEditableText: hasEditableText,
-      requiresAppReview: Wire.bool(row, 'display_only') || !!Wire.text(row, 'mirror_of') ||
-        requiresForegroundReview(data, Wire.text(data, 'id', Wire.text(row, 'id')),
-          Wire.text(data, 'kind', Wire.text(row, 'kind'))),
+      requiresAppReview: outerRequiresReview(row, data, id, kind) || requiresForegroundReview(data, id, kind),
       hasVoiceLintHardBlocks: hasVoiceLintHardBlocks
     };
   });
@@ -490,7 +516,9 @@ function sessionRouteUri(profileId: string, managerId: string, machineId: string
  * UI-independent Hub service usable from EntryAbility, AgentExtensionAbility,
  * AgentUIExtensionAbility, and InsightIntentEntryExecutor.
  */
-export class HeadlessHubService {
+export class HeadlessHubService implements A2AReplayStore {
+  private readonly replayKey: string = 'xiaoyi:a2a-replay:v1';
+  private readonly questionsKey: string = 'xiaoyi:a2a-questions:v1';
   private readonly context: common.Context;
   private readonly local: LocalStore;
   private readonly vault: CredentialVault;
@@ -508,6 +536,26 @@ export class HeadlessHubService {
     if (this.opened) return;
     await this.local.open(this.context);
     this.opened = true;
+  }
+
+  async readReplay(questions: boolean = false): Promise<string> {
+    await this.ensureOpen();
+    return this.local.get(questions ? this.questionsKey : this.replayKey);
+  }
+
+  async replaceReplay(previous: string, next: string, questions: boolean = false): Promise<boolean> {
+    const key = questions ? this.questionsKey : this.replayKey;
+    const values = new Map<string, string>();
+    const expected = new Map<string, string>();
+    values.set(key, next);
+    expected.set(key, previous);
+    try {
+      await this.local.updateRecords(key, this.local.revision(key), values, [], (): boolean => this.opened, expected);
+      return true;
+    } catch (error) {
+      if ((error as Error).message === 'request_updated') return false;
+      throw error as Error;
+    }
   }
 
   async close(): Promise<void> {
@@ -569,8 +617,36 @@ export class HeadlessHubService {
     return selected;
   }
 
-  async scopeDestination(route: XiaoYiRoute, requestedProfileId: string = ''): Promise<void> {
+  async commandSelection(contextId: string): Promise<string> {
+    const profile = await this.loadActiveProfile();
+    if (contextId) {
+      let scope = scopeKey({ groupId: profile.id, managerId: profile.manager });
+      if (!profile.manager) {
+        const conn = await this.openConnection(profile.id, profile.manager);
+        scope = conn.scope;
+        conn.transport.close();
+      }
+      const owner = this.contextOwners.get(contextId);
+      if (owner && owner !== scope) throw new HeadlessHubFailure('xiaoyi_needs_screen');
+      const binding = await this.readContext(contextId, scope);
+      if (owner && !binding) throw new HeadlessHubFailure('xiaoyi_needs_screen');
+    }
+    return JSON.stringify([profile.id, profile.hubId, profile.manager]);
+  }
+
+  private checkOperation(conn: ActiveHubConnection, operation?: A2AOperation): void {
+    this.checkSelection(conn.profile, operation, conn.selectedManager);
+  }
+
+  private checkSelection(profile: HubProfile, operation?: A2AOperation, manager: string = profile.manager): void {
+    if (operation && operation.selection !== JSON.stringify([profile.id, profile.hubId, manager])) {
+      throw new HeadlessHubFailure('xiaoyi_needs_screen');
+    }
+  }
+
+  async scopeDestination(route: XiaoYiRoute, requestedProfileId: string = '', operation?: A2AOperation): Promise<void> {
     const profile = await this.loadActiveProfile(requestedProfileId);
+    this.checkSelection(profile, operation);
     route.profile = profile.id;
     route.manager = profile.manager;
     if (route.dest !== 'session' && profile.manager) return;
@@ -615,8 +691,9 @@ export class HeadlessHubService {
    * prefers live `GET /api/v1/health` `features` when returned by the Hub and falls back to remembered
    * per-Hub WS `hello` modules (`xiaoyi:<scope>:hub-modules`) when offline or over a public URL.
    */
-  async isRecordingModuleAllowed(requestedProfileId: string = ''): Promise<boolean> {
+  async isRecordingModuleAllowed(requestedProfileId: string = '', operation?: A2AOperation): Promise<boolean> {
     const profile = await this.loadActiveProfile(requestedProfileId);
+    this.checkSelection(profile, operation);
     const stored = await this.loadStoredHubModules(profile.id);
     const sshMode = await this.sshRouteMode(profile.id);
     if (sshMode === 'required') {
@@ -650,8 +727,8 @@ export class HeadlessHubService {
   }
 
   /** Throws `xiaoyi_recording_module_off` when the Hub's recording module is off. */
-  async assertRecordingModuleAllowed(requestedProfileId: string = ''): Promise<void> {
-    const allowed = await this.isRecordingModuleAllowed(requestedProfileId);
+  async assertRecordingModuleAllowed(requestedProfileId: string = '', operation?: A2AOperation): Promise<void> {
+    const allowed = await this.isRecordingModuleAllowed(requestedProfileId, operation);
     if (!allowed) {
       let host = '';
       try {
@@ -662,11 +739,11 @@ export class HeadlessHubService {
   }
 
   /** Verify recording allowance and return the foreground auto-start route when allowed. */
-  async prepareRecordingStart(requestedProfileId: string = ''): Promise<HeadlessRecordingStartResult> {
+  async prepareRecordingStart(requestedProfileId: string = '', operation?: A2AOperation): Promise<HeadlessRecordingStartResult> {
     await this.requireUnlocked();
     const route = createXiaoYiRoute('recording');
-    await this.scopeDestination(route, requestedProfileId);
-    await this.assertRecordingModuleAllowed(route.profile);
+    await this.scopeDestination(route, requestedProfileId, operation);
+    await this.assertRecordingModuleAllowed(route.profile, operation);
     route.autoStart = true;
     await this.requireUnlocked();
     return { allowed: true, deepLinkUri: buildXiaoYiRouteUri(route) };
@@ -688,6 +765,7 @@ export class HeadlessHubService {
 
   private async openConnection(requestedProfileId: string = '', managerOverride?: string, root: boolean = false): Promise<ActiveHubConnection> {
     const profile = await this.loadActiveProfile(requestedProfileId);
+    const selectedManager = profile.manager;
     if (managerOverride !== undefined && managerOverride !== profile.manager) {
       if (!root || managerOverride !== '') throw ambiguous([profile.manager, managerOverride]);
       // Only hub health and intake use the root endpoint instead of the selected manager.
@@ -757,6 +835,7 @@ export class HeadlessHubService {
       manager, profile.addresses, undefined, access, viaList, activeUrl, activeIsVia);
     return {
       profile: profile,
+      selectedManager: selectedManager,
       scope: scopeKey({ groupId: profile.id, managerId: manager }),
       host: host,
       sshFallback: sshMode === 'fallback',
@@ -777,7 +856,7 @@ export class HeadlessHubService {
       if (!ownedCancel) {
         const active = await this.loadActiveProfile();
         if (active.id !== conn.profile.id || active.hubId !== conn.profile.hubId ||
-          (active.manager && active.manager !== conn.profile.manager && !path.startsWith(intakeRoute))) {
+          active.manager !== conn.selectedManager) {
           throw new HeadlessHubFailure('xiaoyi_needs_screen');
         }
         await this.requireUnlocked();
@@ -835,10 +914,11 @@ export class HeadlessHubService {
     }
   }
 
-  async checkStatus(): Promise<XiaoYiStatusSummary> {
-    const locked = await this.isDeviceLocked();
+  async checkStatus(forceLocked: boolean = false, operation?: A2AOperation): Promise<XiaoYiStatusSummary> {
+    const initialLocked = forceLocked || await this.isDeviceLocked();
     const conn = await this.openConnection();
     try {
+      if (operation) this.checkOperation(conn, operation);
       const sessionsRes = await this.requestJson(conn, '/api/v1/sessions');
       const sessions = decodeSessions(Wire.rows(sessionsRes, 'sessions'));
       const interactionsRes = await this.requestJson(conn, '/api/v1/interactions');
@@ -857,16 +937,19 @@ export class HeadlessHubService {
       } catch (_) {
         // Optional endpoint on older hubs.
       }
-      const summary = formatStatusSummary(sessions, pending, unreadPersonal, this.effectiveLocale(), locked || await this.isDeviceLocked());
-      summary.profileId = conn.profile.id;
-      summary.managerId = conn.profile.manager;
+      const locked = initialLocked || await this.isDeviceLocked();
+      const summary = formatStatusSummary(sessions, pending, unreadPersonal, this.effectiveLocale(), locked);
+      if (!locked) {
+        summary.profileId = conn.profile.id;
+        summary.managerId = conn.profile.manager;
+      }
       return summary;
     } finally {
       conn.transport.close();
     }
   }
 
-  private async resolveMainConversation(conn: ActiveHubConnection): Promise<string[]> {
+  private async resolveMainConversation(conn: ActiveHubConnection, operation?: A2AOperation): Promise<string[]> {
     const assistantRes = await this.requestJson(conn, '/api/v1/assistant');
     if (Wire.has(assistantRes, 'main') && typeof assistantRes['main'] !== 'string') throw new HeadlessHubFailure('xiaoyi_needs_screen');
     const mainId = Wire.text(assistantRes, 'main');
@@ -883,7 +966,7 @@ export class HeadlessHubService {
       return [mainMachine || owners[0] || '', mainId];
     }
     if (conversations.length > 0) throw ambiguous(conversations.map((row: Record<string, Object>): string => Wire.text(row, 'id')));
-    const opCreate = util.generateRandomUUID().toLowerCase();
+    const opCreate = operation ? operation.id + '-main' : util.generateRandomUUID().toLowerCase();
     const created = await this.requestJson(
       conn,
       '/api/v1/assistant/conversations',
@@ -905,6 +988,7 @@ export class HeadlessHubService {
     const text = question.trim();
     const conn = await this.openConnection();
     try {
+      this.checkOperation(conn, options?.operation);
       conn.isCancelled = options?.isCancelled;
       if (conn.isCancelled?.()) throw new HeadlessHubFailure('xiaoyi_cancelled');
       const previousOwner = this.contextOwners.get(contextId);
@@ -914,11 +998,13 @@ export class HeadlessHubService {
       let machineId = binding?.machineId ?? options?.machineId ?? '';
       let sessionId = binding?.sessionId ?? options?.conversationId ?? '';
       if (!machineId && !sessionId) {
-        const resolved = await this.resolveMainConversation(conn);
+        const resolved = await this.resolveMainConversation(conn, options?.operation);
         machineId = resolved[0];
         sessionId = resolved[1];
       }
       if (!validXiaoYiId(machineId) || !validXiaoYiId(sessionId)) throw new HeadlessHubFailure('xiaoyi_needs_screen');
+
+      if (options?.operation && !await options.operation.allowsTarget(machineId, sessionId)) throw new HeadlessHubFailure('xiaoyi_needs_screen');
 
       // Never retry a stale conversation on main, nor replay old replies after a failed baseline read.
       const sessionPath = '/api/v1/sessions/' + segment(machineId) + '/' + segment(sessionId);
@@ -930,9 +1016,10 @@ export class HeadlessHubService {
         for (let i = 0; i < entries.length; i++) baselineSeq = Math.max(baselineSeq, entries[i].seq);
         if (conn.isCancelled?.()) throw new HeadlessHubFailure('xiaoyi_cancelled');
         if (options?.onTarget) options.onTarget(machineId, sessionId);
-        const opSend = util.generateRandomUUID().toLowerCase();
+        const opSend = options?.operation?.id ?? util.generateRandomUUID().toLowerCase();
         await this.requestJson(conn, sessionPath + '/messages', 'POST',
           Wire.payload(['text', 'client_msg_id'], [text, opSend]), opSend);
+        options?.operation?.onCommitted();
       } catch (error) {
         if (error instanceof HeadlessHubFailure && (error.status === 404 || error.status === 410)) {
           throw new HeadlessHubFailure('xiaoyi_needs_screen');
@@ -1056,7 +1143,8 @@ export class HeadlessHubService {
     sessionName: string = '',
     newSession: boolean = false,
     isCancelled?: () => boolean,
-    choiceScope: string = ''
+    choiceScope: string = '',
+    operation?: A2AOperation
   ): Promise<HeadlessSendTaskResult> {
     await this.requireUnlocked();
     if (!validXiaoYiText(prompt, 8000) || typeof newSession !== 'boolean' ||
@@ -1065,6 +1153,7 @@ export class HeadlessHubService {
     const cleanPrompt = prompt.trim();
     const conn = await this.openConnection();
     try {
+      if (operation) this.checkOperation(conn, operation);
       conn.isCancelled = isCancelled;
       if (choiceScope && choiceScope !== conn.scope) throw new HeadlessHubFailure('xiaoyi_needs_screen');
       const machinesRes = await this.requestJson(conn, '/api/v1/machines');
@@ -1076,7 +1165,7 @@ export class HeadlessHubService {
       }
       const machine = pickedMachine.machine;
       if (choiceScope && machine.id !== machineName) throw new HeadlessHubFailure('xiaoyi_needs_screen');
-      const opId = util.generateRandomUUID().toLowerCase();
+      const opId = operation?.id ?? util.generateRandomUUID().toLowerCase();
 
       if (newSession) {
         const setupsRaw = await this.local.get('view:' + conn.scope + ':recent-agent-setups');
@@ -1113,6 +1202,7 @@ export class HeadlessHubService {
         throw new HeadlessHubFailure(pickedSession.errorCode, conn.host, pickedSession.target || machine.name);
       }
       const session = pickedSession.session;
+      if (operation && !await operation.allowsTarget(machine.id, session.id)) throw new HeadlessHubFailure('xiaoyi_needs_screen');
       if (choiceScope && sessionName && session.id !== sessionName) throw new HeadlessHubFailure('xiaoyi_needs_screen');
       try {
         await this.requestJson(
@@ -1280,19 +1370,21 @@ export class HeadlessHubService {
     }
   }
 
-  async addTodo(title: string, notes: string = '', isCancelled?: () => boolean, profile?: HubProfile): Promise<HeadlessTodoResult> {
+  async addTodo(title: string, notes: string = '', isCancelled?: () => boolean, profile?: HubProfile,
+    operation?: A2AOperation): Promise<HeadlessTodoResult> {
     await this.requireUnlocked();
     if (!validXiaoYiText(title, 512) || !validXiaoYiText(notes, 8000, true)) throw new HeadlessHubFailure('xiaoyi_nothing_to_send');
     const cleanTitle = title.trim();
     if (isCancelled && isCancelled()) throw new HeadlessHubFailure('xiaoyi_cancelled');
     const conn = await this.openConnection(profile?.id, profile?.manager);
     try {
+      if (operation) this.checkOperation(conn, operation);
       conn.isCancelled = isCancelled;
       if (isCancelled && isCancelled()) throw new HeadlessHubFailure('xiaoyi_cancelled');
       const body = Wire.payload(['title'], [cleanTitle]);
       const cleanNotes = notes.trim();
       if (cleanNotes) body['notes'] = cleanNotes;
-      const opId = util.generateRandomUUID().toLowerCase();
+      const opId = operation?.id ?? util.generateRandomUUID().toLowerCase();
       // Wave 1 (#34278): POST /tasks is the canonical Core create twin. It answers {"task":…}
       // instead of the wide {"todo":…}; accept both. On an N-1 Hub whose /tasks route is absent,
       // retry the legacy /todos create once, but never after a handler business refusal.
@@ -1332,7 +1424,7 @@ export class HeadlessHubService {
     }
   }
 
-  async logWater(amountMl?: number, isCancelled?: () => boolean): Promise<HeadlessWaterResult> {
+  async logWater(amountMl?: number, isCancelled?: () => boolean, operation?: A2AOperation): Promise<HeadlessWaterResult> {
     await this.requireUnlocked();
     if (amountMl !== undefined && (typeof amountMl !== 'number' || intakeAmount('water', String(amountMl)) === undefined)) {
       throw new HeadlessHubFailure('xiaoyi_failed');
@@ -1340,6 +1432,7 @@ export class HeadlessHubService {
     // Health intake always runs on the default manager (`managerOverride: ''`).
     const conn = await this.openConnection('', '', true);
     try {
+      if (operation) this.checkOperation(conn, operation);
       conn.isCancelled = isCancelled;
       const state = await this.requestJson(conn, intakeRoute + HEALTH_QUERY);
       if (Wire.has(state, 'items')) {
@@ -1350,7 +1443,7 @@ export class HeadlessHubService {
       }
       const waterObj = Wire.object(state, 'water');
       const goalMl = Wire.number(waterObj, 'goal');
-      const entryId = util.generateRandomUUID().toLowerCase();
+      const entryId = operation?.id ?? util.generateRandomUUID().toLowerCase();
       const body = Wire.payload(['id', 'kind', 'at'], [entryId, 'water', new Date().toISOString()]);
       if (amountMl !== undefined) body['amount'] = amountMl;
       const posted = await this.requestJson(conn, intakeRoute + HEALTH_QUERY, 'POST', body, entryId);
@@ -1420,6 +1513,7 @@ export class HeadlessHubService {
     if (!item) throw new HeadlessHubFailure('xiaoyi_nothing_to_send');
     const conn = await this.openConnection();
     try {
+      const deepLinkUri = buildXiaoYiScopedDeepLink('inbox', conn.profile.id, conn.profile.manager);
       const existing = await this.loadOutbox(conn.scope);
       const merged = enqueueOutboxItem(existing, item, Date.now());
       const batch = takeOutboxBatch(merged);
@@ -1442,6 +1536,7 @@ export class HeadlessHubService {
         const hasDest = Wire.bool(sub, 'to_inbox') || Wire.bool(sub, 'to_kb');
         return {
           status: 'sent',
+          deepLinkUri: deepLinkUri,
           newCount: Wire.number(res, 'new', batch.length),
           hasDestination: hasDest,
           queuedCount: remaining.length
@@ -1452,6 +1547,7 @@ export class HeadlessHubService {
           await this.saveOutbox(conn.scope, merged);
           return {
             status: 'queued',
+            deepLinkUri: deepLinkUri,
             newCount: 0,
             hasDestination: true,
             queuedCount: merged.length
@@ -1464,20 +1560,26 @@ export class HeadlessHubService {
     }
   }
 
-  async searchKnowledge(query: string): Promise<HeadlessKnowledgeHit[]> {
+  async searchKnowledge(query: string, operation?: A2AOperation): Promise<HeadlessKnowledgeHit[]> {
+    return (await this.searchKnowledgeWithOwner(query, operation)).hits;
+  }
+
+  async searchKnowledgeWithOwner(query: string, operation?: A2AOperation): Promise<HeadlessKnowledgeResult> {
     await this.requireUnlocked();
     if (!validXiaoYiText(query, 1024)) throw new HeadlessHubFailure('xiaoyi_nothing_to_send');
     const clean = query.trim();
     const conn = await this.openConnection();
     try {
+      if (operation) this.checkOperation(conn, operation);
       const res = await this.requestJson(conn, '/api/v1/kb-search?q=' + segment(clean) + '&messages=0');
       await this.requireUnlocked();
-      return Wire.rows(res, 'hits').slice(0, 10).map((row: Record<string, Object>): HeadlessKnowledgeHit => {
+      const hits = Wire.rows(res, 'hits').slice(0, 10).map((row: Record<string, Object>): HeadlessKnowledgeHit => {
         return {
           path: Wire.text(row, 'path'),
           line: Wire.text(row, 'line')
         };
       });
+      return { hits: hits, deepLinkUri: buildXiaoYiScopedDeepLink('knowledge', conn.profile.id, conn.profile.manager) };
     } finally {
       conn.transport.close();
     }
@@ -1591,12 +1693,13 @@ export class HeadlessHubService {
   async queryWatches(
     statusFilter: string = '',
     requestedProfileId: string = '',
-    managerOverride?: string
+    managerOverride?: string,
+    forceLocked: boolean = false
   ): Promise<HeadlessWatchesResult> {
     if (typeof statusFilter !== 'string' || !['', 'active', 'paused'].includes(statusFilter.toLowerCase())) {
       throw new HeadlessHubFailure('xiaoyi_failed');
     }
-    const initialLocked = await this.isDeviceLocked();
+    const initialLocked = forceLocked || await this.isDeviceLocked();
     const conn = await this.openConnection(requestedProfileId, managerOverride);
     try {
       const cleanFilter = statusFilter.trim().toLowerCase();
@@ -1614,11 +1717,12 @@ export class HeadlessHubService {
       });
       const locked = initialLocked || await this.isDeviceLocked();
       const summary = formatWatchesSummary(rules, this.effectiveLocale(), locked);
+      if (locked) return { watches: [], summary: summary, deepLinkUri: '' };
       const route = createXiaoYiRoute('watches');
       route.profile = conn.profile.id;
       route.manager = conn.profile.manager;
       return {
-        watches: locked ? [] : rules,
+        watches: rules,
         summary: summary,
         profileId: conn.profile.id,
         managerId: conn.profile.manager,
@@ -1635,7 +1739,8 @@ export class HeadlessHubService {
     action: string = 'toggle',
     overrideLocked?: boolean,
     requestedProfileId: string = '',
-    managerOverride?: string
+    managerOverride?: string,
+    exactId: boolean = false
   ): Promise<HeadlessWatchToggleResult> {
     const locked = overrideLocked === true || await this.isDeviceLocked();
     if (locked) {
@@ -1666,7 +1771,7 @@ export class HeadlessHubService {
           sourceLabel: w.source_label || w.source
         };
       });
-      const picked = selectWatchRule(rules, cleanTarget, cleanAction);
+      const picked = selectWatchRule(rules, cleanTarget, cleanAction, exactId);
       if (!picked.ok || !picked.watch || !picked.targetAction) {
         if (picked.choices) throw ambiguous(picked.choices);
         throw new HeadlessHubFailure(picked.errorCode || 'xy2_watch_not_found', conn.host, picked.target);
@@ -1739,13 +1844,15 @@ export class HeadlessHubService {
   async checkNextMeeting(
     overrideLocked?: boolean,
     requestedProfileId: string = '',
-    managerOverride?: string
+    managerOverride?: string,
+    operation?: A2AOperation
   ): Promise<HeadlessNextMeetingResult> {
     const initialLocked = overrideLocked === true || await this.isDeviceLocked();
     const profile = await this.loadActiveProfile(requestedProfileId);
-    const recordingAllowed = await this.isRecordingModuleAllowed(profile.id);
+    const recordingAllowed = await this.isRecordingModuleAllowed(profile.id, operation);
     const conn = await this.openConnection(profile.id, managerOverride ?? profile.manager);
     try {
+      if (operation) this.checkOperation(conn, operation);
       const raw = await this.requestJson(conn, meetingsUpcomingPath(2));
       const parsed = parseMeetingsUpcoming(raw);
       const occurrences = this.mapMeetingOccurrences(parsed.events);
@@ -1760,6 +1867,7 @@ export class HeadlessHubService {
         conn.profile.id,
         conn.profile.manager
       );
+      if (effectiveLocked) return { summary: summary, deepLinkUri: '' };
       return {
         summary: summary,
         profileId: conn.profile.id,
@@ -1779,7 +1887,8 @@ export class HeadlessHubService {
     requestedProfileId: string = '',
     managerOverride?: string,
     isCancelled?: () => boolean,
-    choiceScope: string = ''
+    choiceScope: string = '',
+    operation?: A2AOperation
   ): Promise<HeadlessManageMeetingResult> {
     const initialLocked = overrideLocked === true || await this.isDeviceLocked();
     if (initialLocked) {
@@ -1789,14 +1898,15 @@ export class HeadlessHubService {
       throw new HeadlessHubFailure('xiaoyi_cancelled');
     }
     const profile = await this.loadActiveProfile(requestedProfileId);
-    await this.assertRecordingModuleAllowed(profile.id);
+    await this.assertRecordingModuleAllowed(profile.id, operation);
     const conn = await this.openConnection(profile.id, managerOverride ?? profile.manager);
     conn.isCancelled = isCancelled;
     try {
+      if (operation) this.checkOperation(conn, operation);
+      if (choiceScope && choiceScope !== conn.scope) throw new HeadlessHubFailure('xiaoyi_needs_screen');
       const raw = await this.requestJson(conn, meetingsUpcomingPath(2));
       const parsed = parseMeetingsUpcoming(raw);
       const occurrences = this.mapMeetingOccurrences(parsed.events);
-      if (choiceScope && choiceScope !== conn.scope) throw new HeadlessHubFailure('xiaoyi_needs_screen');
       const picked = selectXiaoYiMeetingTarget(occurrences, action, target, Date.now(), false);
       if (!picked.ok || !picked.meeting || !picked.action) {
         const failure = new HeadlessHubFailure(picked.errorCode || 'xy2_meeting_not_found', conn.host, picked.target, 0, '', picked.choices);
@@ -1814,7 +1924,7 @@ export class HeadlessHubService {
         throw new HeadlessHubFailure('xiaoyi_cancelled');
       }
       const meeting = picked.meeting;
-      const opId = util.generateRandomUUID().toLowerCase();
+      const opId = operation?.id ?? util.generateRandomUUID().toLowerCase();
       if (picked.action === 'skip') {
         const skipPath = meetingsBookingSkipPath(meeting.bookingId);
         const skipBody = buildMeetingBookingSkipRequest(meeting.id);
@@ -1851,11 +1961,13 @@ export class HeadlessHubService {
   async checkSwarmStatus(
     overrideLocked?: boolean,
     requestedProfileId: string = '',
-    managerOverride?: string
+    managerOverride?: string,
+    operation?: A2AOperation
   ): Promise<HeadlessSwarmStatusResult> {
     const initialLocked = overrideLocked === true || await this.isDeviceLocked();
     const conn = await this.openConnection(requestedProfileId, managerOverride);
     try {
+      if (operation) this.checkOperation(conn, operation);
       const res = await this.requestJson(conn, '/api/v1/sessions');
       const rows = Wire.rows(res, 'sessions');
       const swarms: XiaoYiSwarmItem[] = [];
@@ -1922,6 +2034,7 @@ export class HeadlessHubService {
         conn.profile.id,
         conn.profile.manager
       );
+      if (effectiveLocked) return { summary: summary, deepLinkUri: '' };
       return {
         summary: summary,
         profileId: conn.profile.id,
@@ -1939,7 +2052,8 @@ export class HeadlessHubService {
     target: string = 'todo',
     notes: string = '',
     overrideLocked?: boolean,
-    isCancelled?: () => boolean
+    isCancelled?: () => boolean,
+    operation?: A2AOperation
   ): Promise<HeadlessVoiceCaptureResult> {
     const initialLocked = overrideLocked === true || await this.isDeviceLocked();
     if (initialLocked) {
@@ -1949,6 +2063,7 @@ export class HeadlessHubService {
       throw new HeadlessHubFailure('xiaoyi_cancelled');
     }
     const profile = await this.loadActiveProfile();
+    if (operation) this.checkSelection(profile, operation);
     const plan = planXiaoYiVoiceCapture(content, target, notes, false, profile.id, profile.manager);
     if (!plan.ok) {
       throw new HeadlessHubFailure(plan.errorCode || 'xy2_capture_empty');
@@ -1973,7 +2088,7 @@ export class HeadlessHubService {
         deepLinkUri: plan.deepLinkUri
       };
     }
-    const saved = await this.addTodo(plan.title, plan.notes, isCancelled, profile);
+    const saved = await this.addTodo(plan.title, plan.notes, isCancelled, profile, operation);
     const postLocked = await this.isDeviceLocked();
     const finalRedacted = plan.redacted || postLocked || hasSensitiveXiaoYiText(saved.title);
     return {

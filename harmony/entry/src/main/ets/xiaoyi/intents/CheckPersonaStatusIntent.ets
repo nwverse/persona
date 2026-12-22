@@ -30,8 +30,9 @@ import { PersonaActionResultEntity, okIntentResult, runPersonaIntent } from './P
 })
 export default class CheckPersonaStatusIntent extends InsightIntentEntryExecutor<PersonaActionResultEntity> {
   async onExecute(): Promise<insightIntent.IntentResult<PersonaActionResultEntity>> {
-    return runPersonaIntent('CheckPersonaStatus', 'persona://open?dest=agents', async (hub: HeadlessHubService) => {
-      const status = await hub.checkStatus();
+    return runPersonaIntent('CheckPersonaStatus', 'persona://open?dest=agents', async (hub: HeadlessHubService, locked: boolean) => {
+      const status = await hub.checkStatus(locked);
+      if (!status.profileId) return okIntentResult('redacted', status.headline, 'redacted');
       const top = status.topPending;
       const uri = buildXiaoYiScopedDeepLink(top ? 'session' : 'agents', status.profileId, status.managerId,
         top?.machineId, top?.sessionId);

@@ -36,14 +36,15 @@ export default class SearchPersonaKnowledgeIntent extends InsightIntentEntryExec
 
   async onExecute(): Promise<insightIntent.IntentResult<PersonaActionResultEntity>> {
     return runPersonaIntent('SearchPersonaKnowledge', 'persona://open?dest=knowledge', async (hub: HeadlessHubService) => {
-      const hits: HeadlessKnowledgeHit[] = await hub.searchKnowledge(this.query);
+      const result = await hub.searchKnowledgeWithOwner(this.query);
+      const hits = result.hits;
       if (hits.length === 0) {
         const emptyMsg = tr('xiaoyi_kb_no_hits').replace('{query}', this.query);
         return okIntentResult(
           'kb:empty',
           emptyMsg === 'xiaoyi_kb_no_hits' ? `No knowledge matches found for "${this.query}".` : emptyMsg,
           'ok',
-          'persona://open?dest=knowledge'
+          result.deepLinkUri
         );
       }
       const lines = hits.slice(0, 3).map((hit: HeadlessKnowledgeHit): string =>
@@ -53,7 +54,7 @@ export default class SearchPersonaKnowledgeIntent extends InsightIntentEntryExec
         'kb:' + String(hits.length),
         lines.join('\n'),
         'ok',
-        'persona://open?dest=knowledge'
+        result.deepLinkUri
       );
     });
   }

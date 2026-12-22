@@ -33,8 +33,9 @@ export default class QueryPersonaWatchesIntent extends InsightIntentEntryExecuto
   status: string = '';
 
   async onExecute(): Promise<insightIntent.IntentResult<PersonaActionResultEntity>> {
-    return runPersonaIntent('QueryPersonaWatches', 'persona://open?dest=watches', async (hub: HeadlessHubService) => {
-      const result = await hub.queryWatches(this.status);
+    return runPersonaIntent('QueryPersonaWatches', 'persona://open?dest=watches', async (hub: HeadlessHubService, locked: boolean) => {
+      const result = await hub.queryWatches(this.status, '', undefined, locked);
+      if (!result.profileId) return okIntentResult('redacted', result.summary.headline, 'redacted');
       return okIntentResult(
         'watches:' + String(result.summary.activeCount) + ':' + String(result.summary.pausedCount),
         result.summary.spokenText,

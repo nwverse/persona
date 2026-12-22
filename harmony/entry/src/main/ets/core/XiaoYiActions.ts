@@ -687,7 +687,8 @@ export function formatXiaoYiError(code: string, host: string = '', target: strin
 export function selectWatchRule(
   watches: readonly XiaoYiWatchRule[],
   query: string,
-  requestedAction: string = 'toggle'
+  requestedAction: string = 'toggle',
+  exactId: boolean = false
 ): XiaoYiWatchSelection {
   const cleanQuery = validXiaoYiId(query) ? query : '';
   const cleanAction = validXiaoYiText(requestedAction, 16) ? requestedAction.trim().toLowerCase() : '';
@@ -697,8 +698,8 @@ export function selectWatchRule(
   if (!cleanQuery) {
     return { ok: false, errorCode: 'xy2_watch_not_found', target: '' };
   }
-  const matches = matchesByName(watches, cleanQuery, (w: XiaoYiWatchRule): string => w.id,
-    (w: XiaoYiWatchRule): string => w.title);
+  const matches = exactId ? watches.filter((w: XiaoYiWatchRule): boolean => w.id === cleanQuery)
+    : matchesByName(watches, cleanQuery, (w: XiaoYiWatchRule): string => w.id, (w: XiaoYiWatchRule): string => w.title);
   if (matches.length > 1) {
     return { ok: false, errorCode: 'xiaoyi_ambiguous', target: '', choices: matches.map((w: XiaoYiWatchRule): string => w.id) };
   }
@@ -836,7 +837,7 @@ function extractSafeXiaoYiProvider(raw: string): string {
 }
 
 export function buildXiaoYiScopedDeepLink(
-  dest: 'recording' | 'agents' | 'session' | 'todos' | 'share',
+  dest: 'recording' | 'agents' | 'session' | 'todos' | 'share' | 'inbox' | 'knowledge',
   profileId: string = '',
   managerId: string = '',
   machine: string = '',
@@ -947,7 +948,7 @@ export function summarizeXiaoYiNextMeetings(
 ): XiaoYiMeetingSummary {
   const lang = normalizeLocale(locale);
   const effectiveNow = Number.isFinite(nowMs) && nowMs > 0 ? Math.floor(nowMs) : Date.now();
-  const deepLinkUri = buildXiaoYiScopedDeepLink('recording', profileId, managerId);
+  const deepLinkUri = locked ? '' : buildXiaoYiScopedDeepLink('recording', profileId, managerId);
 
   // Pre-scan duplicate IDs before filtering invalid/past entries so a private copy always restricts.
   const restrictedIds = collectRestrictedMeetingIds(meetings);
@@ -988,7 +989,7 @@ export function summarizeXiaoYiNextMeetings(
       headline: emptyHeadline,
       detail: detail,
       spokenText: detail ? emptyHeadline + ' ' + detail : emptyHeadline,
-      redacted: false,
+      redacted: locked,
       recordingAllowed: recordingAllowed,
       deepLinkUri: deepLinkUri
     };
@@ -1275,11 +1276,11 @@ export function summarizeXiaoYiSwarmStatus(
     : Math.min(100, Math.round((clampedDone / totalThreads) * 100));
 
   const rawTitle = primary && typeof primary.title === 'string' ? primary.title : '';
-  const redacted = activeCount > 0 && (locked === true || hasSensitiveXiaoYiText(rawTitle));
+  const redacted = locked || (activeCount > 0 && hasSensitiveXiaoYiText(rawTitle));
   const primaryTitle = redacted ? '' : sanitizeXiaoYiLabel(rawTitle, 120);
   const safeMachine = activeCount === 1 && !locked && primary ? sanitizeXiaoYiId(primary.machine) : '';
   const safeSession = activeCount === 1 && !locked && primary ? sanitizeXiaoYiId(primary.session) : '';
-  const deepLinkUri = safeMachine && safeSession
+  const deepLinkUri = locked ? '' : safeMachine && safeSession
     ? buildXiaoYiScopedDeepLink('session', profileId, managerId, safeMachine, safeSession)
     : buildXiaoYiScopedDeepLink('agents', profileId, managerId);
 
