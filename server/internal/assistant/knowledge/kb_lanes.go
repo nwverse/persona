@@ -245,7 +245,7 @@ func (c *Component) kbProjectUpkeep(ctx context.Context, e *kb.Engine, scans *kb
 				c.host.Logf("kb: merged %d duplicate project(s)", n)
 			}
 			if n := e.LinkMoments(ctx, 3); n > 0 {
-				c.host.Logf("kb: linked %d company-feed post(s) to projects", n)
+				c.host.Logf("kb: linked %d Moments post(s) to projects", n)
 			}
 		})
 	}
