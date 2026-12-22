@@ -37,8 +37,7 @@ func (f *fakeMemoryReader) MemorySourceReads(_ context.Context, b extmgr.MemoryR
 	if onRead != nil {
 		onRead(n)
 	}
-	if b.PageLimit != memoryExtensionPageLimit || b.ReadTimeout != memoryExtensionReadTimeout || b.TotalMost != memoryExtensionTotalMost ||
-		b.CallTimeout != memoryExtensionCallTimeout || b.AnswerMost != memoryExtensionAnswerMost {
+	if b != extmgr.DefaultMemoryReadBounds() {
 		return []extmgr.MemorySourceRead{{Err: errors.New("unexpected bounds")}}
 	}
 	return out
@@ -92,8 +91,8 @@ func TestMemoryExtensionMerge(t *testing.T) {
 
 // The cache reads once per minute and generation, again sooner after a read in which a source failed, and its batch is what the sources answered.
 func TestMemoryExtensionCache(t *testing.T) {
-	if memoryExtensionCallTimeout != 10*time.Second {
-		t.Fatalf("memoryExtensionCallTimeout = %s, want 10s", memoryExtensionCallTimeout)
+	if got := extmgr.DefaultMemoryReadBounds().CallTimeout; got != 10*time.Second {
+		t.Fatalf("extension call timeout = %s, want 10s", got)
 	}
 	ctx := context.Background()
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)

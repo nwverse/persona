@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -34,6 +35,16 @@ type ingestItemsResult struct {
 // this with the trusted source id, so deduplication, canonical alignment, Selection gates, ownership checks and
 // atomic writes have one implementation and cannot diverge between push and pull.
 func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+	var result ingestItemsResult
+	err := memorypurge.CommitWork(ctx, func() error {
+		var err error
+		result, err = e.ingestItems(ctx, source, items)
+		return err
+	})
+	return result, err
+}
+
+func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
 	if e.Store.ReadOnly() {
 		return ingestItemsResult{}, ErrReadOnly
 	}
@@ -566,7 +577,13 @@ func (e *Engine) Search(query string, messages bool, limit int, skip ...func(lin
 
 // SearchRankedFiltered is SearchRanked with an optional path predicate; files for which skipPath returns true are
 // skipped before being read and never consume limit.
-func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) []Hit {
+func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) (hits []Hit) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			hits = nil
+		}
+	}()
 	s := e.newSearcher(query, limit, true)
 	if s == nil {
 		return nil

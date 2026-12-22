@@ -204,15 +204,21 @@ func (r RecallResult) Trace() RecallTrace              { return r.trace }
 func (r RecallResult) ProviderError() error            { return r.providerErr }
 
 type RecallSources struct {
-	ledger          []proto.AssistantEntry
-	extension       []memoryapp.Entry
-	extensionTagged bool
-	extensionBytes  int
-	extensionNames  []string
+	ledger              []proto.AssistantEntry
+	extension           []memoryapp.Entry
+	extensionTagged     bool
+	extensionBytes      int
+	extensionNames      []string
+	extensionGeneration *uint64
 }
 
 func NewRecallSources(ledger []proto.AssistantEntry, extension []memoryapp.Entry, tagged bool, standingBytes int, names []string) RecallSources {
 	return RecallSources{ledger: slices.Clone(ledger), extension: slices.Clone(extension), extensionTagged: tagged, extensionBytes: max(standingBytes, 0), extensionNames: slices.Clone(names)}
+}
+
+func (s RecallSources) WithExtensionGeneration(generation uint64) RecallSources {
+	s.extensionGeneration = &generation
+	return s
 }
 
 func (s RecallSources) Ledger() []proto.AssistantEntry { return slices.Clone(s.ledger) }
@@ -264,19 +270,20 @@ type RecallPort interface {
 }
 
 type recallPort struct {
-	ledger       func(context.Context, RecallRequest) ([]proto.AssistantEntry, error)
-	ledgerSource func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error)
-	ext          func(context.Context, RecallRequest) (RecallSources, error)
-	selectFn     RecallSelector
-	logf         func(string, ...any)
+	ledger                     func(context.Context, RecallRequest) ([]proto.AssistantEntry, error)
+	ledgerSource               func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error)
+	ext                        func(context.Context, RecallRequest) (RecallSources, error)
+	currentExtensionGeneration func() uint64
+	selectFn                   RecallSelector
+	logf                       func(string, ...any)
 }
 
 func NewRecallPort(ledger func(context.Context, RecallRequest) ([]proto.AssistantEntry, error), ext func(context.Context, RecallRequest) (RecallSources, error), selectFn RecallSelector, logf func(string, ...any)) RecallPort {
 	return recallPort{ledger: ledger, ext: ext, selectFn: selectFn, logf: logf}
 }
 
-func NewRecallPortFromEntrySource(ledger func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error), ext func(context.Context, RecallRequest) (RecallSources, error), selectFn RecallSelector, logf func(string, ...any)) RecallPort {
-	return recallPort{ledgerSource: ledger, ext: ext, selectFn: selectFn, logf: logf}
+func NewRecallPortFromEntrySource(ledger func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error), ext func(context.Context, RecallRequest) (RecallSources, error), currentGeneration func() uint64, selectFn RecallSelector, logf func(string, ...any)) RecallPort {
+	return recallPort{ledgerSource: ledger, ext: ext, currentExtensionGeneration: currentGeneration, selectFn: selectFn, logf: logf}
 }
 
 func (p recallPort) Recall(ctx context.Context, req RecallRequest) (out outcome.Of[RecallResult, RecallFailure]) {
@@ -300,11 +307,16 @@ func (p recallPort) Recall(ctx context.Context, req RecallRequest) (out outcome.
 				sources.extensionTagged = ext.extensionTagged
 				sources.extensionBytes = ext.extensionBytes
 				sources.extensionNames = ext.extensionNames
+				sources.extensionGeneration = ext.extensionGeneration
 			}
 		}
 	}
 	if p.selectFn == nil {
 		return out.Err(unavailableRecall())
+	}
+	if sources.extensionGeneration != nil && (p.currentExtensionGeneration == nil ||
+		*sources.extensionGeneration != p.currentExtensionGeneration()) {
+		sources = RecallSources{ledger: sources.ledger}
 	}
 	selected, err := p.selectFn(ctx, req, sources)
 	providerErr = errors.Join(providerErr, err, selected.legacy.providerErr, selected.unified.providerErr)

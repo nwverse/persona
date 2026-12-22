@@ -130,6 +130,7 @@ func New(h Host, o Options) *Component {
 	c := &Component{host: h}
 	c.kb.kick = make(chan struct{}, 1)
 	c.kb.wake = make(chan struct{}, 1)
+	c.kb.chatCompression.writer = &chatCompressionWriter{builtin: true}
 	c.kbHistoryInit()
 	c.kb.dir, c.kb.keyDir = o.Dir, o.KeyDir
 	return c

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -93,6 +94,68 @@ func TestRecallPortPreservesLegacyProviderErrorsAndRejectsMissingSelector(t *tes
 	}
 	if _, failure := outcome.Unpack(NewRecallPort(nil, nil, nil, nil).Recall(t.Context(), request)); failure == nil {
 		t.Fatal("missing selector was accepted")
+	}
+}
+
+func TestRecallPortRejectsStaleExtensionBatches(t *testing.T) {
+	extension, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: "cached", Text: "cached rule", Status: "active"})
+	if !ok {
+		t.Fatal("invalid extension fixture")
+	}
+	ledger := []proto.AssistantEntry{{ID: "ledger", Text: "ledger rule"}}
+	assembly := memoryapp.NewAssembly(memoryapp.Scene{}, memoryapp.RoleRecall, "qa")
+	request, failure := outcome.Unpack(NewRecallRequest(RecallSceneMain(), assembly, proto.AssistantEntriesParams{}, true))
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	const generation = 7
+	for _, mode := range []string{"legacy", "shadow", "unified"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(EnvRecallPort, mode)
+			for _, tc := range []struct {
+				name    string
+				current uint64
+				stamped bool
+				keep    bool
+			}{
+				{"current", generation, true, true},
+				{"stale", generation + 1, true, false},
+				{"legacy provider", generation + 1, false, true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					snapshot := NewRecallSources(ledger, []memoryapp.Entry{extension}, true, 128, []string{"memory"})
+					if tc.stamped {
+						snapshot = snapshot.WithExtensionGeneration(generation)
+					}
+					port := NewRecallPortFromEntrySource(
+						func(context.Context, proto.AssistantEntriesParams, bool) ([]proto.AssistantEntry, error) {
+							return ledger, nil
+						},
+						func(context.Context, RecallRequest) (RecallSources, error) { return snapshot, nil },
+						func() uint64 { return tc.current },
+						func(_ context.Context, _ RecallRequest, sources RecallSources) (RecallSelection, error) {
+							if !tc.keep && (sources.ExtensionTagged() || sources.ExtensionBytes() != 0 || len(sources.ExtensionNames()) != 0) {
+								t.Fatalf("stale batch metadata was retained: %+v", sources)
+							}
+							selected := sources.Ledger()
+							for _, entry := range sources.Extension() {
+								selected = append(selected, entry.Assistant("English"))
+							}
+							return NewRecallSelection(selected, nil, memoryapp.EntryBytes(selected), selected, nil, memoryapp.EntryBytes(selected), nil), nil
+						}, nil)
+					want := []string{"ledger"}
+					if tc.keep {
+						want = append(want, memoryapp.ExtensionEntryIDPrefix+"cached")
+					}
+					for _, req := range []RecallRequest{request, request.WithSources(snapshot)} {
+						result, failure := outcome.Unpack(port.Recall(t.Context(), req))
+						if got := memoryapp.EntryIDs(result.Entries()); failure != nil || !slices.Equal(got, want) {
+							t.Fatalf("recall entries = %v, failure = %v, want %v", got, failure, want)
+						}
+					}
+				})
+			}
+		})
 	}
 }
 

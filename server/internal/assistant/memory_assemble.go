@@ -14,7 +14,11 @@ import (
 // The memory assembler (#13532, docs/assistant/health.md "Memory by scene"): scope and usage select ledger and extension entries for standing, recall, hand-off and Inbox; memoryEntryUses/memoryExtensionUses classify sources.
 func recallMode() entrysources.RecallMode { return entrysources.RecallModeFromEnvironment(os.Getenv) }
 func (s *Service) recallPortOrDefault() entrysources.RecallPort {
-	return entrysources.NewRecallPortFromEntrySource(s.memoryEntriesFor, s.recallExtension, s.selectRecall, s.logf)
+	var generation func() uint64
+	if cache, ok := s.memoryExtension.(*memoryExtensionCache); ok {
+		generation = cache.r.MemorySourcesGeneration
+	}
+	return entrysources.NewRecallPortFromEntrySource(s.memoryEntriesFor, s.recallExtension, generation, s.selectRecall, s.logf)
 }
 func (s *Service) recallAssembly(ctx context.Context, f assembleFor, p proto.AssistantEntriesParams, personal bool, sources *entrysources.RecallSources) (assembled, error) {
 	result, err := entrysources.Assemble(ctx, s.recallPortOrDefault(), entrysources.SceneFor(f.Role, f.MemoryRole, f.MemoryPlace[memoryapp.PlaceTask] != ""), memoryAssembly(f), p, personal, sources)
