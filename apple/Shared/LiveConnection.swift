@@ -644,6 +644,8 @@ final class LiveConnection {
     /// The socket went while connected and is not back yet (docs/operations/hub-restart.md): nil once it is, or after
     /// `disconnect`.
     private(set) var drop: LinkDrop?
+    /// The connected socket the app is replacing itself, until the new one says hello (`ws.switch`, #38434).
+    private(set) var switching: LinkSwitch?
     /// Within the drop's grace (8 s, 30 s after the hub said it was restarting): the app keeps looking connected and
     /// writes keep trying instead of waiting in the outbox. Off once connected again, or when the grace runs out.
     private(set) var inGrace = false { didSet { if inGrace != oldValue { onChange?() } } }
@@ -764,6 +766,7 @@ final class LiveConnection {
         local?.close()
         local = nil
         endDrop()
+        switching = nil
         state = .idle
         stalled = false
         nextTry = nil
@@ -792,7 +795,7 @@ final class LiveConnection {
             clearIncompatibility()
         }
         backoff = 1
-        if state != .connected || stalled { open() }
+        if state != .connected || stalled { open(replacing: .stalled) }
     }
 
     /// The group's center answers again while the socket is on a member (AppModel.watchCenter): open a new socket,
@@ -800,7 +803,7 @@ final class LiveConnection {
     func reroute() {
         guard config != nil, route != nil, !suspended, incompatible == .ok else { return }
         backoff = 1
-        open()
+        open(replacing: .route)
     }
 
     /// Records an HTTP 409 `app_too_old` / `hub_too_old` refusal from Hub admission, retaining the update prompt
@@ -894,8 +897,11 @@ final class LiveConnection {
     var waitingForRouteForTests: Int { routeWaiters.count }
     #endif
 
-    private func open() {
+    /// Opens a socket, closing the one there is. Replacing a connected one starts a switch (`reason`: why the app does
+    /// it) that its successor's hello ends.
+    private func open(replacing reason: LinkSwitch.Reason = .config) {
         guard let config, !suspended else { return }
+        if state == .connected, drop == nil, switching == nil { switching = LinkSwitch(at: .now, reason: reason) }
         personaContracts = false
         trust(.untrusted)
         generation += 1
@@ -937,6 +943,9 @@ final class LiveConnection {
     /// drop and the attempts it took. A socket the app closed itself (the app went to the background, signed out) ends
     /// its drop without it.
     static var dropEnded: ((LinkDrop, Int) -> Void)?
+    /// A socket the app replaced while it was connected (a better route, a stalled link, another address) said hello
+    /// on its new connection (the app's telemetry, `SDKLink`, #38434).
+    static var switchEnded: ((LinkSwitch) -> Void)?
 
     /// The hub `route` picked for the next attempt.
     @ObservationIgnored var onRoute: ((ServerConfig) -> Void)?
@@ -1165,6 +1174,8 @@ final class LiveConnection {
         let first = state != .connected
         if first {
             if let ended = drop, config?.isDemo != true { Self.dropEnded?(ended, max(1, tries + fastTries)) }
+            if let replaced = switching, config?.isDemo != true { Self.switchEnded?(replaced) }
+            switching = nil
             endDrop()
         }
         if meta.type != "extension_ui_stream" { note(meta) } // private sessions have no broadcast cursor
@@ -1217,7 +1228,7 @@ final class LiveConnection {
             return // never auto-reconnect an incompatible client/hub
         }
         let planned = restartNotice || (!closedQuiet && closeCode == .goingAway)
-        dropped(restart: planned)
+        dropped(restart: planned, closeCode: closeCode == .invalid ? nil : closeCode.rawValue, errorCode: (err as NSError).code)
         // The handshake's answer: 401 is the hub refusing this credential, not the hub being away.
         let refused = (response as? HTTPURLResponse)?.statusCode == 401
         if refused != rejected { rejected = refused }
@@ -1295,11 +1306,11 @@ final class LiveConnection {
 
     /// The socket failed. One that was connected starts a drop and its grace (a planned restart: the longer one);
     /// a failed attempt during a drop keeps it.
-    private func dropped(restart: Bool) {
+    private func dropped(restart: Bool, closeCode: Int? = nil, errorCode: Int? = nil) {
         restartNotice = false
         closedQuiet = false
         if drop == nil, state == .connected {
-            let d = LinkDrop(at: .now, restart: restart)
+            let d = LinkDrop(at: .now, restart: restart, closeCode: closeCode, errorCode: errorCode)
             drop = d
             fastTries = 0
             tries = 0

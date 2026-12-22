@@ -244,6 +244,7 @@ import Testing
         hub.restart() // hub_restarting, then close 1001
         try await until { live.drop != nil }
         #expect(live.drop?.restart == true)
+        #expect(live.drop?.closeCode == 1001) // how it ended, for ws.drop (#38434)
         #expect(live.inGrace && live.looksConnected && live.takesWrites)
         // the titles: nothing to say within the grace
         let status = ConnectionStatus()
@@ -255,6 +256,25 @@ import Testing
         #expect(live.drop == nil && !live.inGrace)
         try await until { live.cursor.seq == 8 } // the replayed broadcasts move it on
         live.disconnect()
+    }
+
+    /// A connected socket the app replaces itself (another credential here; a better route, a stalled link) is a
+    /// switch from the replacement to the new socket's hello, not a drop (`ws.switch`, #38434).
+    @Test(.timeLimit(.minutes(1))) func aSocketTheAppReplacesIsASwitchNotADrop() async throws {
+        let hub = try LoopbackHub()
+        defer { hub.stop() }
+        try await hub.ready()
+        let live = LiveConnection()
+        defer { live.disconnect() }
+        live.connect(ServerConfig(url: URL(string: "http://127.0.0.1:\(hub.port)")!, token: "t"))
+        try await until { live.state == .connected }
+        #expect(live.switching == nil)
+        #expect(live.renewCredential(from: "t", to: "t2"))
+        #expect(live.switching?.reason == .config && live.drop == nil && live.state != .connected)
+        try await until { live.state == .connected }
+        #expect(live.switching == nil && live.drop == nil)
+        live.disconnect()
+        #expect(live.switching == nil)
     }
 
     @Test(arguments: [true, false])
