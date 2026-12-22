@@ -116,7 +116,7 @@ func TestScheduledDefaultsHTTPAndSettingsGroupRoundTrip(t *testing.T) {
 		StoredLauncher{KeySealed: key, ManagedLauncher: proto.ManagedLauncher{Name: "main-gw", Kind: "launcher", Agent: "claude", BaseURL: "https://main.example.invalid", Model: "main-model"}},
 		StoredLauncher{KeySealed: key, ManagedLauncher: proto.ManagedLauncher{Name: "cheap-gw", Kind: "launcher", Agent: "codex", BaseURL: "https://cheap.example.invalid", Model: "cheap-model"}},
 		StoredLauncher{KeySealed: key, ManagedLauncher: proto.ManagedLauncher{Name: "fit-gw", Kind: "launcher", Agent: "codex", BaseURL: "https://fit.example.invalid", Model: "fit-model"}},
-		StoredLauncher{KeySealed: key, ManagedLauncher: proto.ManagedLauncher{Name: "api-only", Kind: "api", API: "messages", BaseURL: "https://api.example.invalid", Model: "api-model"}},
+		StoredLauncher{KeySealed: key, ManagedLauncher: proto.ManagedLauncher{Name: "api-only", Kind: "api", API: "chat", BaseURL: "https://api.example.invalid", Model: "api-model"}},
 	)
 	if w := modelRequest(s, http.MethodPatch, "assistant", `{"revision":0,"provider":"launcher.main-gw","model":"main-model"}`); w.Code != http.StatusOK {
 		t.Fatalf("patch assistant: %d %s", w.Code, w.Body.String())
@@ -147,9 +147,12 @@ func TestScheduledDefaultsHTTPAndSettingsGroupRoundTrip(t *testing.T) {
 		}
 	}
 
-	// Invalid provider / malformed payload fail closed.
+	// Invalid / unknown providers and malformed payloads fail closed.
 	if _, _, err := s.PrepareGroupSetting(ctx, PurposeScheduleDefault, json.RawMessage(`{"provider":"launcher.api-only"}`)); err == nil {
-		t.Fatal("expected API-only provider to be rejected for schedule.default")
+		t.Fatal("expected chat API-only provider to be rejected for schedule.default")
+	}
+	if _, _, err := s.PrepareGroupSetting(ctx, PurposeScheduleDefault, json.RawMessage(`{"provider":"launcher.nonexistent"}`)); err == nil {
+		t.Fatal("expected unknown provider to be rejected for schedule.default")
 	}
 	if _, _, err := s.PrepareGroupSetting(ctx, PurposeWorkoutReport, json.RawMessage(`{"unknown_field":1}`)); err == nil {
 		t.Fatal("expected unknown field to be rejected for health.workout")

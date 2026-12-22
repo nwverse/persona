@@ -140,8 +140,8 @@ func scheduledDefaultsDispatchFixture(t *testing.T) (*Component, *scheduledDefau
 		"fast": {Launcher: "sched-cli", Model: "tier-model", Effort: "low"},
 	}, nil)
 	h := &scheduledDefaultsRoutingHost{Host: base.host, sessions: map[string]proto.Session{}}
-	c := New(h)
-	return c, h
+	base.host = h
+	return base, h
 }
 
 func TestScheduleDefaultAndWorkoutDefaultRuntimeRouting(t *testing.T) {

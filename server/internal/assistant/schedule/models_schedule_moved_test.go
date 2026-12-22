@@ -125,8 +125,8 @@ func TestATaskCanOverrideMainChatAndOtherTasksFollowIt(t *testing.T) {
 		t.Fatalf("the dormant record came back: %+v %v", b, err)
 	}
 	p := purposeOfSM(t, s, "task.job")
-	if p.CategoryID != "assistant" || p.Parent != "assistant" || p.Revision != 0 || p.Override != (assistantwire.ModelBinding{}) ||
-		p.InheritedFrom != models.PurposeName(i18n.ZhHans, "assistant") || len(p.Fields) == 0 || !slices.Contains(p.ProviderIDs, "launcher.cheap") ||
+	if p.CategoryID != "assistant" || p.Parent != models.PurposeScheduleDefault || p.Revision != 0 || p.Override != (assistantwire.ModelBinding{}) ||
+		p.InheritedFrom != models.PurposeName(i18n.ZhHans, models.PurposeScheduleDefault) || len(p.Fields) == 0 || !slices.Contains(p.ProviderIDs, "launcher.cheap") ||
 		p.Effective != main || p.MachineID != "server" {
 		t.Fatalf("task purpose: %+v", p)
 	}
