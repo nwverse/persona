@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs';
 import { stripTypeScriptTypes } from 'node:module';
 import test from 'node:test';
 import { canSendQueueNow, extractComposerQueue, hasVisibleComposerQueue } from '../entry/src/main/ets/core/ComposerQueue.ts';
-import { composerReadingSize, restingComposerSize } from '../entry/src/main/ets/core/ComposerSize.ts';
+import { insertMentionTrigger } from '../entry/src/main/ets/core/MentionMenu.ts';
+import { mergeDroppedTextIntoDraft } from '../entry/src/main/ets/core/DragDropPayload.ts';
+import { compactDraftRoom, composerTypeSample, composerReadingSize, restingComposerSize } from '../entry/src/main/ets/core/ComposerSize.ts';
 
 const read = path => readFileSync(new URL('../entry/src/main/ets/' + path + '.ets', import.meta.url), 'utf8');
 const host = read('components/Conversation');
@@ -53,6 +55,7 @@ test('one persistent dock model serves two single-root surfaces, with host-bound
 
 test('all Conversation id expressions, including both fallback anchors, stay in the host', () => {
   const ids = [...host.matchAll(/\.id\((.+?)\)(?=\s*(?:\.|$))/gm)].map(m => m[1]);
+  assert.equal(host.match(/\.(?:bindSheet|bindContextMenu|bindMenu|bindPopup|bindSelectionMenu|bindTips|showAlertDialog)\(/g)?.length, 38);
   assert.deepEqual(ids, [
     'this.attachmentNodeId', 'this.messageMenuItemID(action)', "'chat.turn.process.' + entry.item.processReply!.itemId",
     "'chat.sentTime.' + message.id", "'chat.attachmentTime.' + message.id", "'chat.pick.'+(entry.item.message!.itemId || entry.item.message!.id)",
@@ -90,26 +93,267 @@ test('the queue remains inside the measured composer, outside the transcript and
 
 // Exercise the full observed model with replaceable host inputs, not copied formulas.
 const Tokens = new Function('return (' + stripTypeScriptTypes(read('design/Tokens').replace('export class', 'class')) + ')')();
-const deps = { Tokens, composerReadingSize, restingComposerSize, extractComposerQueue, composerQueueRow: owner => owner.selected,
+const paste = read('models/ConversationWave38Support').match(/export (async function executeInlinePasteAction\([\s\S]*?^})/m)[1];
+const executeInlinePasteAction = new Function('Haptics', 'Tokens', 'mergeDroppedTextIntoDraft',
+  'return ' + stripTypeScriptTypes(paste))({ tap() {} }, Tokens, mergeDroppedTextIntoDraft);
+const store = read('models/ChatAttachments');
+const revision = store.match(/export (class AttachmentRevision \{[\s\S]*?^})/m)[1];
+const cleanup = store.slice(store.indexOf('  selectionSnapshot():'), store.indexOf('  private resetDemoState()'));
+const Selection = new Function(stripTypeScriptTypes(`${revision}\nclass Selection { ${cleanup} }`) + '\nreturn Selection;')();
+const deps = { Tokens, compactDraftRoom, composerTypeSample, insertMentionTrigger, executeInlinePasteAction,
+  previewAttachment: host => host.preview(), composerReadingSize, restingComposerSize, extractComposerQueue, composerQueueRow: owner => owner.selected,
   MentionMenuModel: class {}, clipboardOfferWatcher: {}, ConversationFrame: class { constructor(action) { this.run = action; } } };
 const Dock = new Function(...Object.keys(deps), stripTypeScriptTypes(model.replace(/^import .*$/gm, '')
   .replace(/@(?:Trace|ObservedV2|Computed)\s+|^export /gm, '')) + '\nreturn ConversationDecisionDockModel;')(...Object.values(deps));
 
 function fixture() {
-  const heights = [], frames = [], focus = [];
+  const heights = [], frames = [], focus = [], selections = [], sends = [], removed = [];
   const owner = { selected: { id: 'one', kind: 'session', machine: 'local' }, connected: true, offlineQueueOptIn: false, pendingDecisions: [],
-    draft: '', scope: () => 'scope', connectionGeneration: () => 1, target: () => owner.selected.id,
+    draft: '', sourceContext: '', scope: () => 'scope', connectionGeneration: () => 1, target: () => owner.selected.id,
+    owns: (generation, scope) => generation === owner.connectionGeneration() && scope === owner.scope(),
+    updateDraft: text => { owner.draft = text; }, isChat: () => true, restoreLocalDelivery: async () => {},
+    prepareMessageText: text => text, send: async (_current, text) => { sends.push(text ?? owner.draft); return true; },
+    sendPrepared: async prepared => { sends.push(prepared); return true; },
     canCompose: () => true, canSend: () => true, decisionBlocksMessage: () => false, canStop: () => false,
     stopPending: () => false, hasSendableContext: () => false };
   const environment = { keyboardHeightPx: 0, fontScale: 1 };
   const messages = { model: owner, active: true, mounted: true, viewingHistory: false, environment,
     reading: { dockHeightChanged: () => heights.push(dock.controlsHeight) } };
-  const attachments = { attachments: [], busy: false };
-  const ui = { postFrameCallback: frame => frames.push(frame), getFocusController: () => ({ requestFocus: id => focus.push(id) }) };
+  const attachments = Object.assign(new Selection(), { attachments: [], busy: false, opened: [], prepared: [],
+    close() { this.busy = false; this.attachments = []; this.errorKey = ''; this.demoMode = false; },
+    async open(_model, _ui, row) { this.opened.push(row.id); this.busy = false; },
+    openDemo() { this.demoMode = true; }, removeDemoCopy: path => removed.push(path),
+    async prepareSend() { this.prepared.push(...this.attachments); return this.attachments.slice(); } });
+  const ui = { getHostContext: () => ({}), postFrameCallback: frame => frames.push(frame),
+    getFocusController: () => ({ requestFocus: id => focus.push(id) }) };
+  const inline = { stopEditing() {}, setTextSelection: (...range) => selections.push(range) };
+  const page = { setTextSelection() {}, stops: 0, stopEditing() { this.stops++; } };
   const dock = new Dock({ messages: () => messages, attachments: () => attachments, admission: () => true,
-    inlineField: () => ({ stopEditing() {} }), pageField: () => ({ setTextSelection() {} }), getUIContext: () => ui });
-  return { dock, owner, messages, attachments, heights, environment, frames, focus };
+    chooser: () => ({}), actionsVisible: () => false, attachmentSheet: () => false, tryHandleSlashSubmit: () => false,
+    shouldAutoRestoreFocus: () => true, closeAttachmentSheet() {}, retireAnnotation() {},
+    inlineField: () => inline, pageField: () => page, getUIContext: () => ui });
+  const select = id => { owner.selected = { ...owner.selected, id }; };
+  return { dock, owner, messages, attachments, heights, environment, frames, focus, ui, selections, sends, removed, page, inline, select };
 }
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const file = (id, revision = 1) => ({ id, revision, name: id, kind: 'file', localPath: `${id}-${revision}` });
+
+test('switching before the monitor or without an ability cannot prepare the previous file', async () => {
+  const { dock, owner, attachments, select, ui, sends } = fixture();
+  dock.syncAttachments();
+  await settle();
+  attachments.attachments = [file('one')];
+  owner.draft = 'second chat';
+  select('two');
+  await dock.sendDraft();
+  assert.deepEqual(sends, []);
+  let atLookup;
+  ui.getHostContext = () => { atLookup = attachments.attachments.slice(); return undefined; };
+  dock.syncAttachments();
+  assert.deepEqual(atLookup, []);
+  assert.equal(dock.attachmentKey, '');
+  assert.deepEqual(attachments.attachments, []);
+  await dock.sendDraft();
+  assert.deepEqual(attachments.prepared, []);
+  assert.deepEqual(sends, ['second chat']);
+});
+
+test('the attachment owner is not ready during open; a same-chat retry fences a late rejection', async () => {
+  const { dock, owner, attachments, sends } = fixture();
+  const gate = Promise.withResolvers();
+  attachments.open = () => { attachments.busy = false; attachments.attachments = [file('restoring')]; return gate.promise; };
+  dock.syncAttachments(); await settle();
+  await dock.sendDraft();
+  assert.deepEqual(attachments.prepared, []);
+  assert.equal(dock.primaryEnabled(), false);
+  attachments.open = async () => { attachments.busy = false; attachments.attachments = [file('restored')]; };
+  dock.syncAttachments(true); await settle();
+  gate.reject(new Error('late open')); await settle();
+  assert.equal(dock.attachmentKey, owner.target());
+  assert.equal(attachments.errorKey, '');
+  assert.equal(attachments.busy, false);
+  await dock.sendDraft();
+  assert.deepEqual(sends, [[file('restored')]]);
+});
+
+test('a paused picker can resume in a new connection only for the same local draft', async () => {
+  const { dock, owner, attachments, messages, select } = fixture();
+  dock.syncAttachments(); await settle();
+  attachments.picking = true;
+  attachments.attachments = [file('picked')];
+  messages.active = false; dock.syncAttachments();
+  owner.connectionGeneration = () => 2;
+  messages.active = true; dock.syncAttachments();
+  attachments.picking = false;
+  await dock.sendDraft();
+  assert.deepEqual(attachments.prepared, [file('picked')]);
+  attachments.picking = true;
+  messages.active = false; select('two'); dock.syncAttachments();
+  assert.deepEqual(attachments.attachments, []);
+});
+
+test('a retained draft sheet cannot stop editing or send the newly selected draft', async () => {
+  const { dock, owner, select, sends, page } = fixture();
+  dock.fieldFocused = true;
+  dock.expandDraftEditor();
+  select('two');
+  owner.draft = 'not submitted';
+  assert.equal(dock.triggerShortcutSend(), false);
+  assert.equal(page.stops, 0);
+  assert.equal(dock.draftEditorOpen, true);
+  assert.deepEqual(sends, []);
+  dock.draftEditorContextChanged();
+  dock.expandDraftEditor();
+  assert.equal(dock.triggerShortcutSend(), true);
+  await settle();
+  assert.deepEqual(sends, ['not submitted']);
+});
+
+test('A → B → A: obsolete restores and previews cannot poison a newer ready collection', async () => {
+  for (const outcome of ['resolve', 'reject']) {
+    const { dock, owner, select, attachments, ui, sends } = fixture();
+    const first = Promise.withResolvers(), second = Promise.withResolvers(), preview = Promise.withResolvers();
+    const restores = [first, second];
+    owner.restoreLocalDelivery = () => owner.target() === 'one' ? restores.shift().promise : Promise.resolve();
+    dock.syncAttachments();
+    select('two'); dock.syncAttachments();
+    select('one'); dock.syncAttachments();
+    second.resolve(); await settle();
+    attachments.attachments = [file('new')];
+    if (outcome === 'reject') first.reject(new Error('obsolete')); else first.resolve();
+    await settle();
+    assert.deepEqual(attachments.opened, ['one']);
+    assert.equal(attachments.busy, false);
+    assert.equal(attachments.errorKey, '');
+    assert.equal(dock.primaryEnabled(), true);
+    await dock.sendDraft();
+    assert.deepEqual(sends, [[file('new')]]);
+    ui.getHostContext = () => ({ preview: () => preview.promise });
+    const showing = dock.preview(attachments.attachments[0]);
+    owner.restoreLocalDelivery = async () => {};
+    select('two'); dock.syncAttachments();
+    select('one'); dock.syncAttachments(); await settle();
+    preview.reject(new Error('obsolete')); await showing;
+    assert.equal(attachments.errorKey, '');
+  }
+});
+
+test('demo completion retires only submitted file revisions and the unchanged draft/context pair', async () => {
+  for (const edit of ['text', 'context', 'neither']) {
+    const { dock, owner, attachments, removed } = fixture();
+    owner.demo = true;
+    dock.syncAttachments();
+    owner.draft = 'first'; owner.sourceContext = 'quote';
+    attachments.attachments = [file('sent'), file('edited')];
+    const gate = Promise.withResolvers();
+    owner.send = (_admit, text) => { assert.equal(text, 'first'); return gate.promise; };
+    const sending = dock.sendDraft();
+    if (edit === 'text') owner.updateDraft('second');
+    if (edit === 'context') owner.sourceContext = 'new quote';
+    attachments.attachments = [file('sent'), file('edited', 2), file('next')];
+    gate.resolve(true); await sending;
+    assert.deepEqual(removed, ['sent-1']);
+    assert.deepEqual(attachments.attachments, [file('edited', 2), file('next')]);
+    assert.equal(owner.draft, edit === 'text' ? 'second' : edit === 'context' ? 'first' : '');
+    assert.equal(owner.sourceContext, edit === 'context' ? 'new quote' : edit === 'text' ? 'quote' : '');
+  }
+});
+
+const invalidate = {
+  generation: f => { f.owner.connectionGeneration = () => 2; }, scope: f => { f.owner.scope = () => 'other'; },
+  target: f => f.select('two'), mounted: f => { f.messages.mounted = false; }, active: f => { f.messages.active = false; },
+  owner: f => { f.messages.model = { ...f.owner }; }
+};
+
+for (const [reason, retire] of Object.entries(invalidate)) {
+  test(`attachment admission, late restore and preview reject changes to ${reason}`, async () => {
+    for (const stage of ['restore', 'ready', 'preview']) {
+      const f = fixture(), gate = Promise.withResolvers();
+      if (stage === 'restore') f.owner.restoreLocalDelivery = () => gate.promise;
+      f.dock.syncAttachments(); await settle();
+      f.attachments.attachments = [file('one')];
+      f.ui.getHostContext = () => ({ preview: () => gate.promise });
+      const showing = stage === 'preview' ? f.dock.preview(f.attachments.attachments[0]) : undefined;
+      retire(f);
+      if (stage === 'ready') await f.dock.sendDraft();
+      else gate.reject(new Error('stale'));
+      await showing; await settle();
+      assert.equal(f.attachments.errorKey, '');
+      assert.deepEqual(f.attachments.prepared, []);
+      assert.deepEqual(f.sends, []);
+    }
+  });
+
+  test(`mention frames, pending picks and inline paste reject changes to ${reason}`, async () => {
+    for (const action of ['trigger', 'pick', 'pending pick', 'paste']) {
+      const f = fixture(), gate = Promise.withResolvers();
+      f.dock.mentionMenu = { onDraftChange() {}, pickRow: () => gate.promise };
+      f.dock.clipboardOffer = { readInlinePasteOnTap: () => gate.promise };
+      let pending;
+      if (action === 'trigger') f.dock.triggerMentionInput();
+      else if (action === 'paste') pending = f.dock.executeInlinePaste({ kind: 'text' });
+      else {
+        pending = f.dock.pickMentionRow({});
+        if (action === 'pick') { gate.resolve({ nextDraft: 'chosen' }); await pending; }
+      }
+      const draft = f.owner.draft;
+      assert.equal(f.frames.length, ['trigger', 'pick'].includes(action) ? 1 : 0);
+      retire(f);
+      gate.resolve({ nextDraft: 'late', text: 'late' }); await pending;
+      for (const frame of f.frames) frame.run();
+      assert.equal(f.owner.draft, draft);
+      assert.deepEqual(f.focus, []);
+      assert.deepEqual(f.selections, []);
+    }
+  });
+}
+
+test('mention focus follows the submitted text only, and current paste still edits the draft', async () => {
+  const { dock, owner, frames, focus, selections } = fixture();
+  dock.mentionMenu = { onDraftChange() {} };
+  dock.triggerMentionInput();
+  owner.updateDraft('new'); frames.shift().run();
+  assert.deepEqual(focus, []); assert.deepEqual(selections, []);
+  dock.triggerMentionInput(); frames.shift().run();
+  assert.deepEqual(focus, ['chat.input']);
+  assert.deepEqual(selections, [[owner.draft.length, owner.draft.length]]);
+  dock.clipboardOffer = { readInlinePasteOnTap: async () => ({ text: 'pasted' }) };
+  await dock.executeInlinePaste({ kind: 'text' });
+  assert.match(owner.draft, /pasted$/);
+});
+
+test('the attach signal invalidates both native measurement fallbacks before reading the draft header', () => {
+  assert.match(model, /@Trace private uiRevision: number/);
+  assert.match(host, /aboutToAppear\(\).+\{\s*this\.mounted = true;\s*this\.dock\.attach\(\);\s*this\.onLongDraftHeader/);
+  const { dock, ui, environment } = fixture();
+  Object.assign(environment, { isFullScreen: true, windowWidthPx: 360, windowHeightPx: 800, safeTopPx: 60, safeBottomPx: 770 });
+  assert.equal(dock.compactDraftSpace, undefined);
+  assert.equal(dock.draftTracking, 0);
+  ui.px2vp = px => px;
+  ui.getMeasureUtils = () => ({ measureText: () => 1000 });
+  dock.attach();
+  assert.equal(dock.compactDraftSpace.bottomLift, 4);
+  assert.ok(dock.draftTracking < 0);
+  const attached = dock.uiRevision;
+  dock.attach();
+  assert.ok(dock.uiRevision > attached);
+});
+
+test('failed layout subscription can retry, and detached controllers do not break editor transitions', () => {
+  const method = host.slice(host.indexOf('  private focusInlineEditor()'), host.indexOf('  private releaseInlineLayout()'));
+  const Editor = new Function('return ' + stripTypeScriptTypes(`class Editor { ${method} }`))();
+  const { dock, page, inline } = fixture();
+  let attempts = 0;
+  const observer = { on(event) { assert.equal(event, 'didLayout'); if (++attempts === 1) throw new Error('detached'); } };
+  const editor = Object.assign(new Editor(), { dock, readInlineLayout() {}, getUIContext: () => ({ getUIObserver: () => observer }) });
+  editor.focusInlineEditor(); assert.equal(editor.inlineLayoutObserver, undefined);
+  editor.focusInlineEditor(); editor.focusInlineEditor();
+  assert.equal(editor.inlineLayoutObserver, observer); assert.equal(attempts, 2);
+  page.stopEditing = inline.stopEditing = () => { throw new Error('detached'); };
+  dock.expandDraftEditor(); dock.finishPageInput();
+  assert.equal(dock.draftEditorOpen, true);
+});
 
 test('decision measurement switches fold ratios once and ordinary queue changes notify the reader once per resize', () => {
   const { dock, owner, heights, environment } = fixture();

@@ -709,7 +709,10 @@ const dockSplit = {
       @BuilderParam editor: () => void;
       @BuilderParam tasks: () => void;
       @BuilderParam fallback: () => void;
-      build() { Column() { AgentPendingCards() this.history() this.editor() this.tasks() this.fallback() } }
+      build() { Column() {
+        if (this.pendingHost === 'agent') { AgentPendingCards() this.history() this.editor() }
+        else { this.tasks() } this.fallback()
+      } }
     }
     @ComponentV2 export struct ConversationInteractionDock {
       @BuilderParam controls: () => void;
@@ -740,7 +743,13 @@ test('the decision dock inherits only the pending card; both action containers s
     [host, 'decisionDock() {', `decisionDock() { Button('More').onClick(() => this.more())`, /decisionDock wires the fragment/],
     [host, 'editor: this.composer', 'editor: this.taskDock', /bind ConversationDecisionDock.editor directly/],
     [host, 'controls: this.interactionContent', 'controls: this.blockingContent', /bind ConversationInteractionDock.controls directly/],
+    [host, 'dock: this.dock, history:', 'dock: this.other, history:', /bind ConversationDecisionDock.dock directly/],
+    [host, 'dock: this.dock, controls:', 'controls:', /bind ConversationInteractionDock.dock directly/],
     [dock, dockInput, '', /expected one direct dock model input/],
+    [dock, dockInput, dockInput.replace('Model }', 'Model as Other }'), /do not alias imported UI/],
+    [dock, 'this.tasks() } this.fallback()', 'this.fallback() } this.tasks()', /tasks only in the non-agent branch/],
+    [dock, 'this.tasks() } this.fallback()', 'this.tasks() this.fallback() }', /fallback after the branch/],
+    [dock, "=== 'agent'", "=== 'assistant'", /tasks only in the non-agent branch/],
     [dock, 'this.editor()', 'this.editor(this.dock)', /dock slot editor must be parameterless/],
     [dock, 'this.editor()', 'this.editor() this.editor()', /expected 1 calls to slot editor in build, found 2/],
     [dock, 'this.controls()', '', /expected 1 calls to slot controls in ConversationInteractionDock.build/],
@@ -754,7 +763,9 @@ test('the decision dock inherits only the pending card; both action containers s
     const after = { ...dockSplit, [file]: dockSplit[file].replace(from, to) };
     cases.push([after, priorDock, error, to || from]);
   }
-  cases.push([{ ...dockSplit, 'components/Other.ets': dockWire }, dockSplit, /only Conversation/, 'foreign owner']);
+  for (const code of [dockWire, dockInput, dockInput.replace('import', 'export')]) {
+    cases.push([{ ...dockSplit, 'components/Other.ets': code }, dockSplit, /only Conversation/, code]);
+  }
   assertRejected(cases);
 });
 
@@ -762,7 +773,13 @@ test('a landed dock and model reject UI aliases, new inputs, controls and presen
   const cases = [];
   for (const file of [dock, dockModel]) {
     for (const [code, error] of [
-      ...['bindSheet', 'bindContextMenu', 'bindMenu', 'bindPopup', 'bindSelectionMenu', 'showAlertDialog']
+      ['this.ui.bindContentCover(true, this.body)', /keep bindContentCover in Conversation/],
+      ['AlertDialog.show({})', /keep AlertDialog\.show in Conversation/],
+      ['new CustomDialogController({})', /keep CustomDialogController in Conversation/],
+      ...['AlertDialog', 'ActionSheet', 'TextPickerDialog', 'DatePickerDialog', 'TimePickerDialog', 'CalendarPickerDialog']
+        .map(name => [`${name}?.show?.({})`, new RegExp(`keep ${name}\\.show in Conversation`)]),
+      ...['bindSheet', 'bindContextMenu', 'bindMenu', 'bindPopup', 'bindSelectionMenu', 'showAlertDialog', 'bindTips',
+        'openCustomDialog', 'openCustomDialogWithOptions', 'updateCustomDialog', 'closeCustomDialog', 'showDialog', 'showActionMenu']
         .map(name => [`this.ui?.${name}?.()`, new RegExp(`keep ${name} in Conversation`)]),
       ["import { Button as B } from '@kit.ArkUI'; B()", /no runtime ArkUI/],
       ["import { ComposeListItem } from '@ohos.arkui.advanced.ComposeListItem';", /no runtime ArkUI/],

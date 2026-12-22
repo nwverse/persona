@@ -972,6 +972,7 @@ test('Track 7b: Conversation.ets Ctrl/Cmd+Enter sends unconditionally in inline 
       inlineField: { addText() {} },
       model: { draftLoading: false, connected: true, operationBlocked: () => false },
       sendCurrent: () => true,
+      draftEditorCurrent: () => draftEditorOpen,
       composerAvailable: () => true,
       primaryStop: () => false,
       primaryEnabled: () => true,

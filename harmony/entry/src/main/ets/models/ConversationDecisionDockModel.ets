@@ -44,6 +44,13 @@ export interface DockWindowRect {
   fullScreen: boolean;
 }
 
+interface DockOwner {
+  owner: ClientModel;
+  generation: number;
+  scope: string;
+  target: string;
+}
+
 interface DockHost {
   messages: () => ConversationMessages;
   attachments: () => ChatAttachments;
@@ -98,11 +105,28 @@ export class ConversationDecisionDockModel {
   }
   sendCurrent(): boolean { return this.mounted && this.active && this.host.admission(); }
 
+  private captureOwner(): DockOwner {
+    const owner = this.model;
+    return { owner: owner, generation: owner.connectionGeneration(), scope: owner.scope(), target: owner.target() };
+  }
+  private ownerCurrent(snapshot: DockOwner): boolean {
+    return this.mounted && this.active && this.model === snapshot.owner && snapshot.owner.owns(snapshot.generation, snapshot.scope) &&
+      snapshot.owner.target() === snapshot.target;
+  }
+
+  @Trace private uiRevision: number = 0;
+  attach(): void { this.uiRevision++; }
   @Trace sending: boolean = false;
   private inlineTextInputActive: boolean = false;
   private pageTextInputActive: boolean = false;
   @Trace mentionMenu: MentionMenuModel = new MentionMenuModel();
-  attachmentKey: string = '';
+  private attachmentOwner?: DockOwner;
+  private attachmentRevision: number = 0;
+  @Trace private attachmentReady: boolean = false;
+  get attachmentKey(): string {
+    const binding = this.attachmentOwner;
+    return this.attachmentReady && binding && this.ownerCurrent(binding) ? binding.target : '';
+  }
   private focusTimer: number = -1;
   @Trace clipboardOffer: NativeClipboardOfferWatcher = clipboardOfferWatcher;
   @Trace availableHeight: number = 800;
@@ -197,6 +221,7 @@ export class ConversationDecisionDockModel {
     } catch (_) { return { left: Tokens.fine, right: Tokens.fine, top: 0, bottom: Tokens.gap }; }
   }
   @Computed get compactDraftSpace(): CompactDraftRoom | undefined {
+    if (!this.uiRevision) return undefined;
     try {
       const env = this.environment;
       if (!env.isFullScreen || !env.windowWidthPx || !env.windowHeightPx || !env.safeBottomPx) return undefined;
@@ -350,6 +375,7 @@ export class ConversationDecisionDockModel {
   }
   @Computed get readingSize(): ComposerReadingSize { return composerReadingSize(this.environment.fontScale); }
   @Computed get draftTracking(): number {
+    if (!this.uiRevision) return 0;
     try {
       const ui = this.getUIContext(), size = this.readingSize;
       if (!ui) return 0;
@@ -412,8 +438,8 @@ export class ConversationDecisionDockModel {
     this.fieldFocused = false;
   }
   draftEditorCurrent(): boolean {
-    return !!this.draftEditorOwner && this.sendCurrent() && this.composerAvailable() &&
-      this.draftEditorOwner === this.composerOwnerKey();
+    return !!this.draftEditorOwner && this.draftEditorOwner === this.composerOwnerKey() &&
+      this.sendCurrent() && this.composerAvailable();
   }
   rememberSelection(start: number, end: number): void {
     if (start >= 0 && end >= start) { this.selectionStart = start; this.selectionEnd = end; }
@@ -423,13 +449,16 @@ export class ConversationDecisionDockModel {
     const length = this.model.draft.length;
     try { field.setTextSelection(Math.min(this.parkedStart, length), Math.min(this.parkedEnd, length)); } catch (_) { /* Detached. */ }
   }
-  finishPageInput(): void { this.parkSelection(); this.pageField.stopEditing(); }
+  finishPageInput(): void {
+    this.parkSelection();
+    try { this.pageField.stopEditing(); } catch (_) { /* Detached. */ }
+  }
   expandDraftEditor(): void {
     if (!this.sendCurrent() || !this.composerAvailable() || this.sending || this.model.draftLoading) return;
     this.draftEditorOwner = this.composerOwnerKey();
     this.refocusInline = this.fieldFocused;
     this.parkSelection();
-    this.inlineField.stopEditing();
+    try { this.inlineField.stopEditing(); } catch (_) { /* Detached. */ }
     this.draftEditorOpen = true;
   }
   clearFocusTimer(): void {
@@ -483,7 +512,7 @@ export class ConversationDecisionDockModel {
       !this.modeMenuOpen && !this.actionsVisible && !this.chooser.session && !this.attachmentSheet && this.composerAvailable();
   }
   private shortcutSendAllowed(): boolean {
-    return (this.fieldFocused || this.draftEditorOpen) && this.sendCurrent() &&
+    return (this.draftEditorOpen ? this.draftEditorCurrent() : this.fieldFocused && this.sendCurrent()) &&
       !this.modeMenuOpen && !this.actionsVisible && !this.chooser.session && !this.attachmentSheet && this.composerAvailable();
   }
   private triggerShortcutSend(): boolean {
@@ -491,7 +520,8 @@ export class ConversationDecisionDockModel {
       this.primaryStop() || !this.primaryEnabled()) return false;
     if (this.draftEditorOpen) {
       this.refocusInline = false;
-      this.pageField?.stopEditing?.();
+      try { this.pageField.stopEditing(); } catch (_) { /* Detached. */ }
+      if (!this.draftEditorCurrent()) return false;
       this.draftEditorOpen = false;
     }
     this.returnDispatching = true;
@@ -583,14 +613,16 @@ export class ConversationDecisionDockModel {
     return next.length;
   }
   triggerMentionInput(groups?: readonly MentionGroupKind[]): void {
-    const caret = this.fieldFocused ? this.selectionEnd : this.model.draft.length;
-    const triggered = insertMentionTrigger(this.model.draft, caret);
-    this.model.updateDraft(triggered.text);
+    const snapshot = this.captureOwner(), owner = snapshot.owner;
+    if (!this.ownerCurrent(snapshot)) return;
+    const caret = this.fieldFocused ? this.selectionEnd : owner.draft.length;
+    const triggered = insertMentionTrigger(owner.draft, caret);
+    owner.updateDraft(triggered.text);
     this.rememberSelection(triggered.caret, triggered.caret);
-    this.mentionMenu.onDraftChange(this.model, triggered.text, triggered.caret, groups);
+    this.mentionMenu.onDraftChange(owner, triggered.text, triggered.caret, groups);
     try {
       this.getUIContext()?.postFrameCallback(new ConversationFrame((): void => {
-        if (this.active && this.host.admission()) {
+        if (this.ownerCurrent(snapshot) && owner.draft === triggered.text && this.host.admission()) {
           this.requestFocusSafely('chat.input');
           try { this.inlineField.setTextSelection(triggered.caret, triggered.caret); } catch (_) {}
         }
@@ -598,17 +630,17 @@ export class ConversationDecisionDockModel {
     } catch (_) { /* The editor has detached. */ }
   }
   async pickMentionRow(row: MentionRowItem): Promise<void> {
-    const owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), target = owner.target();
-    const draft = owner.draft;
+    const snapshot = this.captureOwner(), owner = snapshot.owner, draft = owner.draft;
+    if (!this.ownerCurrent(snapshot)) return;
     const outcome = await this.mentionMenu.pickRow(owner, row, draft);
-    if (!this.active || this.model !== owner || !owner.owns(generation, scope) || owner.target() !== target || owner.draft !== draft) return;
+    if (!this.ownerCurrent(snapshot) || owner.draft !== draft) return;
     if (outcome.nextDraft !== undefined) {
       owner.updateDraft(outcome.nextDraft);
       const caret = outcome.nextCaret ?? outcome.nextDraft.length;
       this.rememberSelection(caret, caret);
       try {
         this.getUIContext()?.postFrameCallback(new ConversationFrame((): void => {
-          if (this.active && this.model === owner && owner.target() === target && this.host.shouldAutoRestoreFocus()) {
+          if (this.ownerCurrent(snapshot) && owner.draft === outcome.nextDraft && this.host.shouldAutoRestoreFocus()) {
             this.requestFocusSafely('chat.input');
             try { this.inlineField.setTextSelection(caret, caret); } catch (_) {}
           }
@@ -664,14 +696,10 @@ export class ConversationDecisionDockModel {
   }
 
   async executeInlinePaste(offer: InlinePasteOffer): Promise<void> {
-    const owner = this.model, target = owner.target();
-    await executeInlinePasteAction(
-      owner,
-      this.attachments,
-      this.clipboardOffer,
-      offer,
-      (): boolean => this.mounted && this.model === owner && owner.target() === target
-    );
+    const snapshot = this.captureOwner();
+    if (!this.ownerCurrent(snapshot)) return;
+    await executeInlinePasteAction(snapshot.owner, this.attachments, this.clipboardOffer, offer,
+      (): boolean => this.ownerCurrent(snapshot));
   }
 
   // Admission is checked again after asynchronous attachment preparation or staging.
@@ -694,6 +722,7 @@ export class ConversationDecisionDockModel {
     const preparing = typeof this.attachments.hasPreparing === 'function' && this.attachments.hasPreparing();
     const onlineReady = this.model.canSend() && !this.model.stopPending() && !this.sending &&
       !this.attachments.busy && !preparing && !this.model.draftLoading &&
+      (!this.attachments.attachments.length || !!this.attachmentKey) &&
       (this.model.draft.trim().length > 0 || this.attachments.attachments.length > 0 || this.model.hasSendableContext()) &&
       this.model.operationState !== 'pending' && this.model.operationState !== 'unknown';
     const offlineOptInReady = this.model.offlineQueueOptIn && !this.sending && this.canOfflineStageTextDraft();
@@ -724,21 +753,30 @@ export class ConversationDecisionDockModel {
       return;
     }
     const anchor = this.sendAnchor();
-    const owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), target = owner.target(), draft = owner.draft, context = owner.sourceContext;
-    const current = (): boolean => this.sendCurrent() && this.model === owner && owner.owns(generation, scope) && owner.target() === target;
-    if (!this.attachments.attachments.length) {
+    const files = this.attachments.attachments.length > 0;
+    // A file selection must retain its original owner even before the chat monitor runs.
+    const snapshot = files ? this.attachmentOwner : this.captureOwner();
+    if (!snapshot) return;
+    const current = (): boolean => this.sendCurrent() && this.ownerCurrent(snapshot) &&
+      (!files || (this.attachmentReady && this.attachmentOwner === snapshot));
+    if (!current()) return;
+    const owner = snapshot.owner, draft = owner.draft, context = owner.sourceContext;
+    if (!files) {
       const sent = await owner.send(current, undefined, anchor);
       if (sent && owner.demo && current() && typeof owner.refresh === 'function') void owner.refresh();
       return;
     }
     if (owner.demo) {
+      const submitted = this.attachments.selectionSnapshot();
       const names = this.attachments.attachments.map((item: ChatAttachment): string => item.name).join(', ');
       const messageText = draft.trim() ? owner.prepareMessageText(draft, 'chat_context_image_note') : '[' + tr('annotate') + ': ' + names + ']';
       const sent = await owner.send(current, messageText, anchor);
       if (sent && current()) {
-        this.attachments.clearDemo();
-        owner.sourceContext = '';
-        owner.updateDraft('');
+        this.attachments.clearDemo(submitted);
+        if (owner.draft === draft && owner.sourceContext === context) {
+          owner.sourceContext = '';
+          owner.updateDraft('');
+        }
         if (typeof owner.refresh === 'function') void owner.refresh();
       }
       return;
@@ -748,6 +786,7 @@ export class ConversationDecisionDockModel {
       const hasImage=this.attachments.attachments.some((item: ChatAttachment): boolean => item.kind==='image');
       const attachmentNote=hasImage ? 'chat_context_image_note' : 'chat_context_files_note';
       const prepared = await this.attachments.prepareSend(owner.prepareMessageText(draft,attachmentNote), current);
+      if (!current()) return;
       const sent = await owner.sendPrepared(prepared, draft, context, current, anchor);
       if (sent && current() && prepared.overflowNoticeKey) {
         this.host.notifyOverflow(prepared.overflowNoticeKey);
@@ -804,38 +843,68 @@ export class ConversationDecisionDockModel {
       this.messages.syncTimeline();
     }).catch((): void => {}).finally((): void => { if (current()) this.nextStepStateReady = true; });
   }
-  syncAttachments(): void {
+  closeAttachments(): void {
+    this.attachmentRevision++;
+    this.attachmentOwner = undefined;
+    this.attachmentReady = false;
+    // ChatAttachments detaches and empties the collection before its first await.
+    void this.attachments.close();
+  }
+  syncAttachments(retry: boolean = false): void {
     if (!this.active) this.host.closeAttachmentSheet();
-    if (!this.active && this.attachments.picking && !this.model.demo && this.model.isChat() && this.attachmentKey === this.model.target()) return;
-    if (!this.active || !this.model.isChat()) {
-      this.host.retireAnnotation();
-      this.attachmentKey = '';
-      this.attachments.close();
-      return;
+    const snapshot = this.captureOwner(), owner = snapshot.owner, previous = this.attachmentOwner;
+    const eligible = this.ownerCurrent(snapshot) && owner.isChat();
+    if (!retry && previous && previous.owner === owner && previous.scope === snapshot.scope && previous.target === snapshot.target) {
+      if (eligible && previous.generation === snapshot.generation) return;
+      // A system picker can pause the ability and reconnect the same local draft.
+      if (this.mounted && this.attachmentReady && this.attachments.picking && !owner.demo && owner.isChat()) {
+        if (eligible) {
+          this.attachmentRevision++;
+          this.attachmentOwner = snapshot;
+        }
+        return;
+      }
     }
-    // System pickers may pause the ability and reconnect its transport; the local draft keeps its owner.
-    const key = this.model.target(); if (key === this.attachmentKey) return;
+    this.closeAttachments();
     this.host.retireAnnotation();
-    const host = this.abilityContext(); if (!host) return;
-    this.attachmentKey = key;
-    if (this.model.demo) {
-      this.attachments.openDemo(this.model, host, this.model.selected);
+    if (!eligible) return;
+    const host = this.abilityContext();
+    if (!host) return;
+    const revision = this.attachmentRevision, row = owner.selected;
+    this.attachmentOwner = snapshot;
+    const current = (): boolean => this.attachmentRevision === revision && this.attachmentOwner === snapshot && this.ownerCurrent(snapshot);
+    if (owner.demo) {
+      this.attachments.openDemo(owner, host, row);
+      this.attachmentReady = true;
       return;
     }
-    const row = this.model.selected; this.attachments.busy = true;
-    this.model.restoreLocalDelivery().then(async (): Promise<void> => {
-      if (!this.active || this.attachmentKey !== key || this.model.target() !== key) return;
-      await this.attachments.open(this.model, host, row);
-    }).catch((): void => { if (this.attachmentKey === key) { this.attachments.errorKey = 'chat_attachment_storage_unavailable'; this.attachments.busy = true; } });
+    this.attachments.busy = true;
+    owner.restoreLocalDelivery().then(async (): Promise<void> => {
+      if (!current()) return;
+      await this.attachments.open(owner, host, row, current);
+      if (!current()) return;
+      this.attachmentReady = !this.attachments.errorKey;
+      if (this.attachments.errorKey === 'chat_attachment_storage_unavailable') this.attachments.busy = true;
+    }).catch((): void => {
+      if (!current()) return;
+      this.attachments.errorKey = 'chat_attachment_storage_unavailable';
+      this.attachments.busy = true;
+    });
   }
   async preview(item: ChatAttachment): Promise<void> {
-    if (this.model.demo && item.kind === 'image') {
+    const snapshot = this.attachmentOwner, revision = this.attachmentRevision;
+    if (!snapshot || !this.attachmentReady || !this.ownerCurrent(snapshot) || !this.attachments.attachments.includes(item)) return;
+    if (snapshot.owner.demo && item.kind === 'image') {
       this.host.editAttachmentImage(item.id);
       return;
     }
-    const host = this.abilityContext(), key = this.attachmentKey; if (!host) return;
+    const host = this.abilityContext(); if (!host) return;
     try { await previewAttachment(host, item.localPath, item.name, item.mime); }
-    catch (_) { if (key === this.attachmentKey) this.attachments.errorKey = 'preview_unavailable'; }
+    catch (_) {
+      if (revision === this.attachmentRevision && this.attachmentOwner === snapshot && this.ownerCurrent(snapshot)) {
+        this.attachments.errorKey = 'preview_unavailable';
+      }
+    }
   }
 
   // Visible draft context and queued follow-ups always come from the current owner.

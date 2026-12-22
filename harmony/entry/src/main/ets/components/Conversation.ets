@@ -68,7 +68,6 @@ import type { DelegatedAnswer } from '../core/DelegateDecisions';
 import { AssistantFeedModel } from '../models/AssistantFeed';
 import { ChatAttachments, ChatAttachment } from '../models/ChatAttachments';
 import { AttachmentStrip } from './AttachmentStrip';
-import { common } from '@kit.AbilityKit';
 import { TimelinePositionIndex } from '../core/ConversationTimeline';
 import { ClientModel } from '../models/ClientModel';
 import { ChatMessage, Decision, ResourceRow, Wire } from '../models/Wire';
@@ -337,7 +336,7 @@ export struct Conversation {
         return { width: rect.width, height: rect.height, top: rect.top, fullScreen: owner.getWindowStatus() === window.WindowStatusType.FULL_SCREEN };
       } catch (_) { return undefined; }
     },
-    stopEditor: (): void => this.editorController.stopEditing(),
+    stopEditor: (): void => this.stopField(this.editorController),
     closeAttachmentSheet: (): void => { this.attachmentSheet = false; },
     retireAnnotation: (): void => this.retireAnnotation(),
     editAttachmentImage: (id: string): void => this.editAttachmentImage(id),
@@ -470,7 +469,7 @@ export struct Conversation {
     syncTimeline: (): void => this.syncTimeline(),
     takeReturnAnchor: (): RelatedReadingPosition | undefined => this.takeReturnAnchor(),
     resetReadingUI: (position: RelatedReadingPosition | undefined, epoch: number, key: string): void => this.resetReadingUI(position, epoch, key),
-    stopEditing: (): void => this.inlineField.stopEditing()
+    stopEditing: (): void => this.stopField(this.inlineField)
   });
   @Computed get atEnd(): boolean { return this.reading.atEnd; }
   @Computed get unseenLatest(): boolean { return this.reading.unseenLatest; }
@@ -499,10 +498,14 @@ export struct Conversation {
   private useNativeHover: boolean = nativeEnvironment.nativeHoverAvailable;
   private controlsScroller: Scroller = new Scroller();
   private inlineField: TextAreaController = new TextAreaController();
+  private stopField(field: TextAreaController): void {
+    try { field.stopEditing(); } catch (_) { /* Detached. */ }
+  }
   private inlineLayoutObserver?: UIObserver;
   private readonly readInlineLayout = (): void => {
     if (!this.dock.fieldFocused || this.dock.draftEditorOpen || !this.active) return;
-    const count = this.inlineField.getTextContentLineCount();
+    let count: number;
+    try { count = this.inlineField.getTextContentLineCount(); } catch (_) { return; }
     if (Number.isFinite(count) && count >= 0) {
       const lines = Math.max(1, Math.min(7, count));
       if (lines !== this.dock.inlineDraftLines) this.dock.inlineDraftLines = lines;
@@ -514,14 +517,15 @@ export struct Conversation {
       // Nested conversation pages share the accessibility id. Read only this focused
       // controller after the window's layout; never select a text field by that shared id.
       try {
-        this.inlineLayoutObserver = this.getUIContext().getUIObserver();
-        this.inlineLayoutObserver.on('didLayout', this.readInlineLayout);
+        const observer = this.getUIContext().getUIObserver();
+        observer.on('didLayout', this.readInlineLayout);
+        this.inlineLayoutObserver = observer;
       } catch (_) { /* Detached before layout. */ }
     }
     this.readInlineLayout();
   }
   private releaseInlineLayout(): void {
-    this.inlineLayoutObserver?.off('didLayout', this.readInlineLayout);
+    try { this.inlineLayoutObserver?.off('didLayout', this.readInlineLayout); } catch (_) { /* Detached. */ }
     this.inlineLayoutObserver = undefined;
   }
   private pageField: TextAreaController = new TextAreaController();
@@ -902,7 +906,7 @@ export struct Conversation {
     }, draftText);
   }
   @Monitor('feed.items', 'feed.plans', 'feed.hasLoaded', 'feed.feedUnavailable', 'feed.views', 'feed.viewBlocks', 'feed.todos') feedChanged(): void { this.syncTimeline(); this.reading.timelinePositionChanged(); }
-  @Monitor('active', 'model.selected', 'model.connected') feedContextChanged(): void {
+  @Monitor('active', 'model', 'model.profile', 'model.selected', 'model.connected') feedContextChanged(): void {
     this.turnReviewOpen = false;
     this.turnReviewChanges = undefined;
     this.turnReviewTargetPath = '';
@@ -1283,8 +1287,9 @@ export struct Conversation {
   }
   @Monitor('model.memoryTrimGeneration') onMemoryTrim(): void { this.model.trimDocumentCache(this.messages.documents, this.environment.activePaneCount, this.active); }
   aboutToAppear(): void {
-    this.onLongDraftHeader(this.floatsDraftHeader);
     this.mounted = true;
+    this.dock.attach();
+    this.onLongDraftHeader(this.floatsDraftHeader);
     this.questions.sync(this.model, this.active); this.chooser.sync(this.model, this.active);
     this.reading.syncReading(); this.syncFeed(); this.dock.syncAttachments(); this.syncRevision(); this.syncTimeline(); this.primaryStopChanged();
     this.syncHarmonyShare();
@@ -1316,7 +1321,7 @@ export struct Conversation {
     this.onPrimaryStop(false); this.reading.saveReading(); this.reading.readingKey = ''; this.reading.readingEpoch++;
     this.model.pauseTranscriptAutoRetry();
     if (this.feedTimer !== -1) clearTimeout(this.feedTimer); this.feedTimer = -1; this.feed.close(); this.feedKey = '';
-    this.dock.attachmentKey = ''; this.attachments.close(); this.messages.retireRevision();
+    this.dock.closeAttachments(); this.messages.retireRevision();
   }
   @Monitor('model', 'model.selected', 'model.profile', 'model.connected') workContextChanged(): void {
     if (this.mounted) {
@@ -1646,13 +1651,8 @@ export struct Conversation {
   }
   private openDemoAnnotateEditor(): void {
     if (!this.active || this.dock.sending || !this.model.isChat()) return;
-    if (!this.dock.attachmentKey) {
-      const host = this.getUIContext().getHostContext();
-      if (host && this.model.demo) {
-        this.dock.attachmentKey = this.model.target();
-        this.attachments.openDemo(this.model, host as common.UIAbilityContext, this.model.selected);
-      }
-    }
+    this.dock.syncAttachments();
+    if (!this.model.demo || !this.dock.attachmentKey) return;
     const sample = buildDemoAnnotationSamplePng();
     const buf = new ArrayBuffer(sample.byteLength);
     new Uint8Array(buf).set(sample);
@@ -2441,8 +2441,8 @@ export struct Conversation {
       .responseRegion(ButtonStyles.touchRegion(page ? this.pageToolbarSize() : this.dock.composerActionSize())).backgroundColor(Color.Transparent).accessibilityText(tr('phone_chat_hide_keyboard'))
       .bindTips(tr('phone_chat_hide_keyboard')).id(page ? 'chat.editor.keyboard' : 'chat.keyboard')
       .onClick(() => {
-        if (page) { this.pageField.stopEditing(); this.dock.draftEditorFocused=false; }
-        else this.inlineField.stopEditing();
+        if (page) { this.stopField(this.pageField); this.dock.draftEditorFocused=false; }
+        else this.stopField(this.inlineField);
       })
   }
   @Builder replyGlow() {
@@ -2494,7 +2494,7 @@ export struct Conversation {
               if (!this.dock.draftEditorCurrent() || !this.dock.primaryEnabled()) return;
               if (this.dock.primaryStop()) { Haptics.warning(); this.model.stop((): boolean => this.dock.draftEditorCurrent()); return; }
               Haptics.impactMedium();
-              this.dock.refocusInline=false; this.pageField.stopEditing(); this.dock.draftEditorOpen=false; this.dock.sendDraft();
+              this.dock.refocusInline=false; this.stopField(this.pageField); this.dock.draftEditorOpen=false; this.dock.sendDraft();
             })
         }.width('100%').height(this.pageSendSize()+2*Tokens.gap)
           .padding({left:Tokens.page,right:Tokens.page,top:Tokens.gap,bottom:Tokens.gap})
@@ -2644,7 +2644,7 @@ export struct Conversation {
   private handleCollapsedFieldTouch(event: TouchEvent): void {
     this.fieldHoldCtrl.handleTouch(event, (): boolean => this.mounted && this.collapsedFieldHoldEnabled(),
       (pressed: boolean): void => { this.fieldPressPressed = pressed; },
-      (): void => { this.dock.clearFocusTimer(); this.inlineField.stopEditing(); },
+      (): void => { this.dock.clearFocusTimer(); this.stopField(this.inlineField); },
       (): void => { this.dock.requestFocusSafely('chat.input'); },
       this.voiceHost.fieldHoldCatcher, (): ComposerFieldHoldCallbacks => this.fieldHoldCallbacks());
   }
@@ -2912,7 +2912,7 @@ export struct Conversation {
                 controlsActive: this.active && !this.dock.draftEditorOpen && !this.dock.sending && !this.model.draftLoading,
                 onStopEditing: () => {
                   this.dock.clearFocusTimer();
-                  this.inlineField.stopEditing();
+                  this.stopField(this.inlineField);
                 },
                 onRequestInputFocus: (): void => this.dock.requestFocusSafely('chat.input', 60)
               })
@@ -3002,7 +3002,7 @@ export struct Conversation {
                 controlsActive: this.active && !this.dock.draftEditorOpen && !this.dock.sending,
                 onStopEditing: () => {
                   this.dock.clearFocusTimer();
-                  this.inlineField.stopEditing();
+                  this.stopField(this.inlineField);
                 }
               })
             }
@@ -3128,7 +3128,7 @@ export struct Conversation {
           viewingHistory: this.viewingHistory,
           active: this.active && this.mounted
         })
-        if (this.attachments.busy && !this.dock.sending && (this.attachments.errorKey === 'chat_attachment_storage_unavailable' || this.model.error === 'cache_unavailable')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick((): void => { this.dock.attachmentKey = ''; this.dock.syncAttachments(); })
+        if (this.attachments.busy && !this.dock.sending && (this.attachments.errorKey === 'chat_attachment_storage_unavailable' || this.model.error === 'cache_unavailable')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('retry')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('retry', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('retry')).bindTips(tr('retry')).onClick((): void => this.dock.syncAttachments(true))
         this.suggestionChipMenu()
         ConversationOfflineQueueHost({
           model: this.model,

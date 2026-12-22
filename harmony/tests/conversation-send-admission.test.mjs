@@ -13,7 +13,7 @@ function method(name){
  }
  assert.equal(depth,0,name);return source.slice(start,end);
 }
-const Composer=new Function('return '+stripTypeScriptTypes('class Composer { get host() { return this; }'+['sendCurrent','sendAnchor','sendDraft'].map(method).join('\n')+'}'))();
+const Composer=new Function('return '+stripTypeScriptTypes('class Composer { get host() { return this; }'+['captureOwner','ownerCurrent','sendCurrent','sendAnchor','sendDraft'].map(method).join('\n')+'}'))();
 function deferred(){let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve};}
 function fixture(){
  const composer=new Composer();let writes=0,jumps=0,generation=1,target='original',admitted=true;
@@ -23,6 +23,7 @@ function fixture(){
   async sendPrepared(_prepared,_draft,_context,admit,staged){return this.send(admit,undefined,staged);}};
  Object.assign(composer,{model,reading:{jumpToLatest(){jumps++;}},active:true,mounted:true,sending:false,admission:()=>admitted,
   attachments:{attachments:[],busy:false,async prepareSend(){return {};}}});
+ composer.attachmentOwner=composer.captureOwner();composer.attachmentReady=true;
  return {composer,model,get jumps(){return jumps;},get writes(){return writes;},retire:()=>admitted=false,bump:()=>generation++,move:()=>target='new-target'};
 }
 for(const reason of ['inactive','unmounted','route'])test('a '+reason+' composer rejects a queued send callback',async()=>{

@@ -65,7 +65,12 @@ MODELS[DOCK_MODEL] = CONVERSATION_MODELS[DOCK_MODEL]
 INPUTS[DOCK] = {(DOCK_MODEL, MODELS[DOCK_MODEL])}
 TYPE_INPUTS[DOCK_MODEL] = {(ARKUI, 'UIContext')}
 UI_PATHS = ('components/', 'pages/', 'modules/', 'features/')
-PRESENTATIONS = {'bindSheet', 'bindContextMenu', 'bindMenu', 'bindPopup', 'bindSelectionMenu', 'showAlertDialog'}
+PRESENTATIONS = {
+    'bindSheet', 'bindContextMenu', 'bindMenu', 'bindPopup', 'bindSelectionMenu', 'showAlertDialog',
+    'bindContentCover', 'bindTips', 'openCustomDialog', 'openCustomDialogWithOptions', 'updateCustomDialog',
+    'closeCustomDialog', 'showDialog', 'showActionMenu', 'CustomDialogController', 'AlertDialog.show',
+    'ActionSheet.show', 'TextPickerDialog.show', 'DatePickerDialog.show', 'TimePickerDialog.show', 'CalendarPickerDialog.show',
+}
 
 # Slots render host-owned controls without importing them. Count calls per builder,
 # including both compactPlaces branches and the two distinct agentsList owners.
@@ -199,6 +204,11 @@ def violations(path, source, new_component):
                 allowed = {name for provider, name in INPUTS.get(owner, set()) if provider == target}
             if not named_import(declaration, bindings) or not names <= allowed:
                 yield f'{path}: {target} is a private Index fragment; use only its named inputs'
+        elif target == DOCK_MODEL:
+            if path not in (CONVERSATION, DOCK + '.ets') or declaration[:2] != ['import', '{']:
+                yield f'{path}: only Conversation and its dock may import {target} directly'
+            elif path == CONVERSATION and any(local != binding.name for local, binding in bindings.items()):
+                yield f'{path}: do not alias imported UI from {target}'
         elif target in CONVERSATION_FRAGMENTS:
             module = target.split('/')[-1]
             specifiers = [token for name in CONVERSATION_FRAGMENTS[target] for token in (name, ',')][:-1]
@@ -513,12 +523,21 @@ def fragment_controls(path, source):
             yield f'{path}: keep shell display rule {kind} {name} in Conversation'
         else:
             yield f'{path}: fragment cannot publish display edge {kind} {name}'
+    w = source.words
+    for i, word in enumerate(w):
+        name = word
+        if word == 'show' and i >= 2 and w[i - 1] == '.':
+            receiver = i - 3 if w[i - 2] == '?' else i - 2
+            name = w[receiver] + '.show'
+        if name in PRESENTATIONS and (w[i + 1:i + 2] == ['('] or w[i + 1:i + 4] == ['?', '.', '(']
+                                      or word == 'CustomDialogController' and i and w[i - 1] == 'new'):
+            if conversation:
+                yield f'{path}: keep {name} in Conversation'
+            elif (path, name) not in {(SHEETS + '.ets', 'bindSheet'), (BANNER + '.ets', 'showAlertDialog')}:
+                yield f'{path}: keep {name} in Index'
     if not conversation:
         return
-    w = source.words
     for i, word in enumerate(w[:-1]):
-        if word in PRESENTATIONS and (w[i + 1] == '(' or w[i + 1:i + 4] == ['?', '.', '(']):
-            yield f'{path}: keep {word} in Conversation'
         if (w[i + 1] in ('(', '{') and (word in native.CONTROLS or native.extra_control(word))
                 and not native.in_type_position(w, i) and native.control(source, i, strict=True)[1] is None):
             yield f'{path}: keep {word} in Conversation'
@@ -749,12 +768,14 @@ def dock_dependencies(path, source, before):
         if target == ARKUI or target.startswith('package:@ohos.arkui'):
             if form != 'type' or any((target, name) not in TYPE_INPUTS.get(owner, set()) for name in bindings.values()):
                 yield f'{path}: no runtime ArkUI or unapproved ArkUI types from {target}'
-        if target.startswith(('components/', 'design/')) and any(k != v for k, v in bindings.items()):
+        if (target == DOCK_MODEL or target.startswith(('components/', 'design/'))) and any(k != v for k, v in bindings.items()):
             yield f'{path}: do not alias imported UI from {target}'
     for target, name in (imported_names(path, source) - allowed) | (imported_names(path, source, runtime_only=True) - runtime):
         yield f'{path}: new import {target}.{name} outside the original owner'
     yield from indirect_mounts(path, source)
     if owner == DOCK:
+        if not any(dock_slot_order(source, start) for start, _, scope in builder_regions(path, source) if scope == 'build'):
+            yield f'{path}: call tasks only in the non-agent branch and fallback after the branch'
         if imported_names(path, source, runtime_only=True)[DOCK_MODEL, MODELS[DOCK_MODEL]] != 1:
             yield f'{path}: expected one direct dock model input'
         exported = Counter(source.words[i + 2] for i in range(len(source.words) - 2)
@@ -766,12 +787,40 @@ def dock_dependencies(path, source, before):
                 yield f'{path}: only Conversation can mount {name}'
 
 
+def dock_slot_order(source, start):
+    """Check direct siblings, not just lexical order inside nested callbacks or branches."""
+    w = source.words
+    if w[start:start + 2] != ['Column', '(']:
+        return False
+    root = source.ends[start + 1] + 1
+    if w[root:root + 3] != ['{', 'if', '(']:
+        return False
+    condition_end = source.ends[root + 2]
+    condition = w[root + 3:condition_end]
+    first = condition_end + 1
+    if w[first:first + 1] != ['{']:
+        return False
+    second = source.ends[first] + 2
+    if w[second - 1:second + 1] != ['else', '{']:
+        return False
+    if condition == ['!', 'this', '.', 'agent']:
+        ordinary = first
+    elif condition == ['this', '.', 'agent'] or (condition[:-1] == ['this', '.', 'pendingHost', '==', '=']
+                                                 and native.literal(condition[-1:]) == 'agent'):
+        ordinary = second
+    else:
+        return False
+    tasks = w[ordinary + 1:source.ends[ordinary]]
+    fallback = w[source.ends[second] + 1:source.ends[root]]
+    return tasks == ['this', '.', 'tasks', '(', ')'] and fallback == ['this', '.', 'fallback', '(', ')']
+
+
 def dock_wiring(source):
     """Slots cannot be dropped or swapped while the fragment still calls each one once."""
     for name, slots in {
-        'ConversationDecisionDock': {'history': 'branchReadOnlyComposer', 'editor': 'composer',
+        'ConversationDecisionDock': {'dock': 'dock', 'history': 'branchReadOnlyComposer', 'editor': 'composer',
                                      'tasks': 'taskDock', 'fallback': 'blockingContent'},
-        'ConversationInteractionDock': {'controls': 'interactionContent'},
+        'ConversationInteractionDock': {'dock': 'dock', 'controls': 'interactionContent'},
     }.items():
         for call in direct_calls(source, name):
             fields = source.fields(call + 2) if source.words[call + 2] == '{' else {}

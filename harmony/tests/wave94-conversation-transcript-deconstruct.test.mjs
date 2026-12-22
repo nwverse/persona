@@ -72,7 +72,7 @@ const Reader = new Function('FrameCallback', 'Scroller', 'ScrollSource', 'Edge',
   class {}, class {}, ScrollSource, { Bottom: 'bottom' }, { CENTER: 'center' }, Tokens,
   AutoEarlierFillBudget, DirectionReadingCoordinator, DirectionReadingMemory);
 const queueSend = read('components/ConversationControllers.ets').match(/async function runConversationQueueSendNow\([\s\S]*?^\}/m)[0];
-const sendMethods = ['sendCurrent', 'sendAnchor', 'sendDraft', 'sendQueuedNow'].map(name =>
+const sendMethods = ['captureOwner', 'ownerCurrent', 'sendCurrent', 'sendAnchor', 'sendDraft', 'sendQueuedNow'].map(name =>
   (name === 'sendQueuedNow' ? host : dock).match(new RegExp(`^  (?:private )?(?:async )?${name}\\(.*?(?=\\n  [a-zA-Z@])`, 'ms'))[0]);
 const Composer = new Function(stripTypeScriptTypes(`${queueSend}\nclass Composer { get dock() { return this; } get host() { return this; }\n${sendMethods.join('\n')}\n}`) + '\nreturn Composer;')();
 const latestVisible = new Function('return ' + host.match(/if \((this\.reading\.jumpAvailable \|\| this\.reading\.unseenLatest .*?)\) \{/)[1]);
@@ -221,6 +221,8 @@ test('local staging never overrides motion or navigation during attachment prepa
     const f = fixture();
     const gate = Promise.withResolvers();
     f.reading.atEnd = false;
+    f.composer.attachmentOwner = f.composer.captureOwner();
+    f.composer.attachmentReady = true;
     f.composer.attachments = { attachments: [{ kind: 'image' }], prepareSend: () => gate.promise };
     f.model.prepareMessageText = text => text;
     f.model.sendPrepared = async (_prepared, _draft, _context, _current, staged) => { staged(); return true; };
