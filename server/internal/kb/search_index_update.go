@@ -383,7 +383,11 @@ func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 				return err
 			}
 		}
-		ent := newDirEnt(rel, d.Name(), false)
+		parentRel := filepath.ToSlash(filepath.Dir(rel))
+		if parentRel == "." {
+			parentRel = ""
+		}
+		ent := newDirEnt(parentRel, d.Name(), false)
 		switch {
 		case ent.file && indexedFile(&ent):
 			files = append(files, &ent)

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,14 +29,23 @@ func TestIndexFilesWalkDoesNotTakeSearchWalkLock(t *testing.T) {
 	defer e.find.walkMu.Unlock()
 	done := make(chan struct {
 		n   int
+		bad string
 		err error
 	}, 1)
 	go func() {
 		ents, err := u.indexFiles(context.Background())
+		bad := ""
+		for _, ent := range ents {
+			if !strings.HasPrefix(ent.rel, "docs/") || strings.Contains(ent.rel, ".md/") {
+				bad = ent.rel
+				break
+			}
+		}
 		done <- struct {
 			n   int
+			bad string
 			err error
-		}{len(ents), err}
+		}{len(ents), bad, err}
 	}()
 	select {
 	case got := <-done:
@@ -44,6 +54,9 @@ func TestIndexFilesWalkDoesNotTakeSearchWalkLock(t *testing.T) {
 		}
 		if got.n != 40 {
 			t.Fatalf("indexFiles returned %d files, want 40", got.n)
+		}
+		if got.bad != "" {
+			t.Fatalf("indexFiles built a malformed relative path %q", got.bad)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("indexFiles blocked behind the foreground directory-walk lock")
