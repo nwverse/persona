@@ -96,7 +96,7 @@ import {
   AGENTS_LAUNCH_PROJECT_DOCUMENT,
   AGENTS_LAUNCH_WORKSPACE,
   AGENTS_LAUNCH_WORKTREE,
-  DEFAULT_LAUNCH_BAR_LAYOUT,
+  projectAgentsLaunchBar,
   type AgentsLaunchBarControlID,
 } from "./launch-bar-layout";
 import { MachineRecommendationStrip, MachineSelector, type MachineChipOption } from "./MachinePopover";
@@ -398,7 +398,7 @@ export function StagedNewAgentPage({
   const placements = usePublicUIPlacements();
   const compact = useMedia(PHONE);
   const formFactor: UIPlacementFormFactor = compact ? "compact" : "regular";
-  const launchBar = DEFAULT_LAUNCH_BAR_LAYOUT;
+  const launchBar = useMemo(() => projectAgentsLaunchBar(placements, formFactor), [placements, formFactor]);
   const composerPlan = useMemo(() => resolveComposerLayout(placements, formFactor, "standalone"), [placements, formFactor]);
 
   // Auto-grow composer textarea smoothly up to 220px.

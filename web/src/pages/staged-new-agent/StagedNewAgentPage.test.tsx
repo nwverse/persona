@@ -60,9 +60,17 @@ vi.mock("../../lib/new-agent", async (original) => ({
 
 import { StagedNewAgentPage } from "./StagedNewAgentPage";
 import {
+  AGENTS_LAUNCH_BAR_REGION,
+  AGENTS_LAUNCH_COMPARE_RUNS,
   AGENTS_LAUNCH_EMPTY_START,
+  AGENTS_LAUNCH_ENGINE_HOST,
   AGENTS_LAUNCH_MACHINE,
+  AGENTS_LAUNCH_PROJECT_DOCUMENT,
+  AGENTS_LAUNCH_RECENT_SETUPS,
   AGENTS_LAUNCH_WORKSPACE,
+  AGENTS_LAUNCH_WORKTREE,
+  DEFAULT_LAUNCH_BAR_LAYOUT,
+  projectAgentsLaunchBar,
 } from "./launch-bar-layout";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -302,5 +310,118 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     // Host-protected input and send button remain mounted and usable.
     expect(q("[data-composer-input]")).not.toBeNull();
     expect(q('[data-testid="new-agent-start"]')).not.toBeNull();
+  });
+
+  it("projects core/agents.launch-bar live visibility, custom ordering, and graceful fallback", async () => {
+    // 1. No snapshot falls back to DEFAULT_LAUNCH_BAR_LAYOUT.
+    expect(projectAgentsLaunchBar(undefined, "regular")).toEqual(DEFAULT_LAUNCH_BAR_LAYOUT);
+
+    // 2. Bucket limit demotes excess pinned controls to secondaryControls cleanly.
+    const limited = projectAgentsLaunchBar(
+      makeSnapshot([{
+        ...makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+          [AGENTS_LAUNCH_MACHINE, "pinned"],
+          [AGENTS_LAUNCH_WORKSPACE, "pinned"],
+          [AGENTS_LAUNCH_EMPTY_START, "pinned"],
+          [AGENTS_LAUNCH_RECENT_SETUPS, "pinned"],
+        ]),
+        limit: 2,
+      }]),
+      "regular",
+    );
+    expect(limited.pinnedBar).toEqual([AGENTS_LAUNCH_MACHINE, AGENTS_LAUNCH_WORKSPACE]);
+    expect(limited.secondaryControls).toContain(AGENTS_LAUNCH_EMPTY_START);
+
+    // 3. Live projection in StagedNewAgentPage: hide recent setups & empty start,
+    // move machine to More, promote engine-host & worktree ahead of workspace.
+    const recent: RecentSetup = {
+      machine: "server", cwd: "/srv/code/app", launcher: "claude",
+      model: "", agent_type: "claude", mode: "", effort: "", at: "2026-12-20T00:00:00Z",
+    };
+    localStorage.setItem(recentSetupsKey(), JSON.stringify([recent]));
+    state.placements = makeSnapshot([
+      makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+        [AGENTS_LAUNCH_ENGINE_HOST, "pinned"],
+        [AGENTS_LAUNCH_WORKTREE, "pinned"],
+        [AGENTS_LAUNCH_WORKSPACE, "pinned"],
+        [AGENTS_LAUNCH_MACHINE, "more"],
+        [AGENTS_LAUNCH_EMPTY_START, "hidden"],
+        [AGENTS_LAUNCH_RECENT_SETUPS, "hidden"],
+        [AGENTS_LAUNCH_COMPARE_RUNS, "hidden"],
+        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "hidden"],
+      ]),
+    ]);
+
+    vi.useFakeTimers();
+    try {
+      act(() => root.render(<StagedNewAgentPage open onClose={() => {}} />));
+      await flush();
+      await act(async () => {
+        vi.advanceTimersByTime(450);
+      });
+      await flush();
+
+      // Recent setups and Quick Empty Start are hidden.
+      expect(q('[data-testid="recent-setups"]')).toBeNull();
+      expect(q('[data-testid="new-agent-quick-start"]')).toBeNull();
+
+      // Strip shows promoted engine-host and worktree before workspace in projected order.
+      const strip = q('[data-testid="new-agent-config-strip"]')!;
+      const pinnedIds = [...strip.querySelectorAll<HTMLElement>("[data-ui-placement]")].map((el) => el.dataset.uiPlacement);
+      expect(pinnedIds).toEqual([
+        AGENTS_LAUNCH_ENGINE_HOST,
+        AGENTS_LAUNCH_WORKTREE,
+        AGENTS_LAUNCH_WORKSPACE,
+      ]);
+
+      // Machine was moved to More Options popover and clicking it opens the machine selector popover.
+      act(() => q<HTMLButtonElement>('[data-testid="new-agent-more-trigger"]')!.click());
+      const moreMachineBtn = q<HTMLButtonElement>(`[data-testid="new-agent-more-popover"] [data-ui-placement="${AGENTS_LAUNCH_MACHINE}"]`);
+      expect(moreMachineBtn).not.toBeNull();
+      act(() => moreMachineBtn!.click());
+      expect(q('[data-testid="new-agent-machine-popover"]')).not.toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps blocked machine and workspace controls reachable even when hidden in UI placements", async () => {
+    state.machines = [
+      { id: "mac", name: "MacBook", online: false, home: "/Users/me", engine_hosts: ["herdr"], engine_default: "herdr" },
+      { id: "server", name: "Build Server", online: true, home: "/srv/home", engine_hosts: ["herdr"], engine_default: "herdr" },
+    ];
+    localStorage.setItem("new.machine", "mac");
+    localStorage.setItem("new.cwd.mac", "relative/not-absolute");
+    state.placements = makeSnapshot([
+      makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+        [AGENTS_LAUNCH_MACHINE, "hidden"],
+        [AGENTS_LAUNCH_WORKSPACE, "hidden"],
+        [AGENTS_LAUNCH_EMPTY_START, "hidden"],
+        [AGENTS_LAUNCH_RECENT_SETUPS, "hidden"],
+        [AGENTS_LAUNCH_WORKTREE, "hidden"],
+        [AGENTS_LAUNCH_COMPARE_RUNS, "hidden"],
+        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "hidden"],
+        [AGENTS_LAUNCH_ENGINE_HOST, "hidden"],
+      ]),
+    ]);
+
+    // Preset targeting a workspace + offline machine: both controls stay fail-closed reachable.
+    const preset: NewAgentPreset = {
+      machineId: "mac",
+      workspace: {
+        machineId: "mac",
+        workspaceId: "ws-offline",
+        host: "paseo",
+        cwd: "/Users/me/ws",
+        label: "Offline Workspace",
+        owner: credentialOwner(),
+        manager: defaultManager(),
+      },
+    };
+    act(() => root.render(<StagedNewAgentPage open preset={preset} presetRev={1} onClose={() => {}} />));
+    await flush();
+
+    expect(q('[data-testid="new-agent-machine-trigger"]')).not.toBeNull();
+    expect(q('[data-testid="new-agent-folder-trigger"]')).not.toBeNull();
   });
 });
