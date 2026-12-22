@@ -125,7 +125,6 @@ type memoryExtensionBatch struct {
 	StandingBytes    int
 	Drops            map[string]int
 	sourceGeneration *uint64
-	// The cache's provider and policy generation is set only for manager-backed batches.
 }
 
 // standingBudget applies the pure memoryapp budget rule with this manager's choices (#15312).
