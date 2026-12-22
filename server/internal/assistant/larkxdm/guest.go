@@ -20,6 +20,18 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+// fullSessionThreadBinder is the optional root-side route binding. The core Host surface stays narrow; the
+// assistant root adapter implements it to attach the full-session conversation to the owner channel thread.
+type fullSessionThreadBinder interface {
+	BindFullSessionThread(ctx context.Context, chatID, rootID, machine, session string) bool
+}
+
+func bindFullSessionThread(ctx context.Context, h Host, chatID, rootID, machine, session string) {
+	if b, ok := h.(fullSessionThreadBinder); ok {
+		b.BindFullSessionThread(ctx, chatID, rootID, machine, session)
+	}
+}
+
 const (
 	sessionsKey     = "assistant.larkx_dm_sessions"
 	stateAsked      = "asked"
@@ -126,6 +138,12 @@ func hash(text string) string {
 func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn) error {
 	h := s.host
 	requestID, chatID, senderID := string(turn.RequestID), string(turn.ChatID), string(turn.SenderID)
+	// A request inside an existing topic is answered under that topic's root; otherwise the request itself roots
+	// the new topic the answer starts.
+	threadRoot := strings.TrimSpace(turn.TopicRoot)
+	if threadRoot == "" {
+		threadRoot = requestID
+	}
 	k := key(senderID, chatID)
 	b := s.larkxDMBook()
 	b.mu.Lock()
@@ -135,7 +153,13 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 	}
 	rec := b.records[k]
 	if rec != nil && rec.RequestID == requestID && rec.Started && (rec.State == stateAsked || rec.State == stateSent) {
+		full, machineID, sessionID := rec.FullSession, rec.MachineID, rec.SessionID
 		b.mu.Unlock()
+		// A repeated hand-over after an earlier binding write failed retries the topic binding; the turn itself is
+		// already running and must not start twice.
+		if full && sessionID != "" {
+			bindFullSessionThread(ctx, h, chatID, threadRoot, machineID, sessionID)
+		}
 		return nil
 	}
 	machine := h.MachineID(ctx)
@@ -297,6 +321,13 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 		_ = b.save(ctx, h)
 	}
 	b.mu.Unlock()
+	if fullSession {
+		// Expose the conversation on the Lark topic the answer is delivered under: the supplied existing-topic root
+		// when the visitor asked inside one, otherwise the request id that roots the answer topic. The host re-checks
+		// that the session is a real full Persona session before writing the owner channel route; a failure here
+		// never blocks the visitor turn, and the next request retries the binding.
+		bindFullSessionThread(ctx, h, chatID, threadRoot, machine, session)
+	}
 	h.Audit(ctx, "triggered", "", turn, session)
 	return nil
 }

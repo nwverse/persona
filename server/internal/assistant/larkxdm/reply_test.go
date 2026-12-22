@@ -71,6 +71,8 @@ type testHost struct {
 	sendErr         error
 	raiseHook       func(context.Context, assistantwire.OutsideDecisionRequest) (string, error)
 	sessionReusable func(context.Context, string, string) bool
+	bindThread      func(chatID, requestID, machine, session string) bool
+	threadBindings  []threadBindingCall
 	reusableChecks  []string
 	lang            i18n.Lang
 	locale          string
@@ -137,6 +139,21 @@ func (h *testHost) Audit(_ context.Context, action, reason string, _ assistantwi
 func (h *testHost) SendAnswer(_ context.Context, chatID, requestID, text, class string) error {
 	h.sends = append(h.sends, map[string]any{"chat_id": chatID, "reply_to": requestID, "text": text, "class": class})
 	return nil
+}
+
+type threadBindingCall struct {
+	chatID    string
+	requestID string
+	machine   string
+	session   string
+}
+
+func (h *testHost) BindFullSessionThread(_ context.Context, chatID, requestID, machine, session string) bool {
+	h.threadBindings = append(h.threadBindings, threadBindingCall{chatID, requestID, machine, session})
+	if h.bindThread != nil {
+		return h.bindThread(chatID, requestID, machine, session)
+	}
+	return true
 }
 
 // answerSends returns only reviewed draft deliveries, excluding the one-time hold placeholder.

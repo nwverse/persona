@@ -114,3 +114,10 @@ func GroupKey(chatID string) string { return "v2:group:" + chatID }
 
 // DirectKey is the route key of the direct chat chatID.
 func DirectKey(chatID string) string { return "v2:direct:" + chatID }
+
+// GuestThreadMessage is the owner-style message a full-session visitor answer roots in: the answer topic root is
+// rootID (the visitor request id, or an extension-verified older topic root), so the owner's in-topic reply resolves
+// to the same keys whether the channel uses the legacy thread key or structured topic routing.
+func GuestThreadMessage(chatID, rootID string) channel.Message {
+	return channel.Message{ChatID: chatID, ChatKind: channel.ChatKindDirect, TopicID: rootID, Thread: chatID + ":" + rootID}
+}

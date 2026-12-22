@@ -71,19 +71,22 @@ type descriptor struct {
 }
 
 type message struct {
-	ID       string            `json:"id"`
-	Text     string            `json:"text"`
-	ChatID   string            `json:"chat_id"`
-	ChatKind string            `json:"chat_kind"`
-	Owner    *bool             `json:"owner"`
-	Guest    *descriptor       `json:"guest"`
-	Context  string            `json:"context"`
-	Quote    string            `json:"quote"`
-	Forward  string            `json:"forward"`
-	Thread   string            `json:"thread"`
-	Topic    string            `json:"topic"`
-	Images   []json.RawMessage `json:"images"`
-	Files    []json.RawMessage `json:"files"`
+	ID       string      `json:"id"`
+	Text     string      `json:"text"`
+	ChatID   string      `json:"chat_id"`
+	ChatKind string      `json:"chat_kind"`
+	Owner    *bool       `json:"owner"`
+	Guest    *descriptor `json:"guest"`
+	Context  string      `json:"context"`
+	Quote    string      `json:"quote"`
+	Forward  string      `json:"forward"`
+	Thread   string      `json:"thread"`
+	Topic    string      `json:"topic"`
+	// TopicRoot is the existing topic root a verified in-topic visitor request was written under. It is routing
+	// metadata only; admission still rejects thread/context/quote bundles that could carry owner context.
+	TopicRoot string            `json:"topic_root"`
+	Images    []json.RawMessage `json:"images"`
+	Files     []json.RawMessage `json:"files"`
 }
 
 // Host is the manager surface needed by admission and hand-over. It is the

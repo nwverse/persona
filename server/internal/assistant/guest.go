@@ -8,10 +8,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/meetingsessionwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -113,16 +115,6 @@ func (s *Service) guestSetHandoff(ctx context.Context, machine, id, handoff stri
 func (s *Service) guestSetGroup(ctx context.Context, machine, id, group string, tools []string) error {
 	rec := guestRecord(machine, tools, meetingsessionwire.GuestKindBotGroup)
 	rec.Group = group
-	return s.meetingSession().PutGuest(ctx, id, rec)
-}
-
-// guestSetLarkxDM registers a private-DM visitor before the node discovers its tools (reply + granted reads).
-func guestSetLarkxDM(s *Service, ctx context.Context, machine, id, key string, tools []string) error {
-	if len(tools) == 0 {
-		tools = []string{larkxdm.ReplyTool}
-	}
-	rec := guestRecord(machine, tools, meetingsessionwire.GuestKindLarkXDM)
-	rec.LarkxDM = key
 	return s.meetingSession().PutGuest(ctx, id, rec)
 }
 
@@ -231,11 +223,6 @@ func (s *Service) handoffOf(ctx context.Context, machine, session string) (strin
 	return s.meetingSession().GuestTargetOf(ctx, machine, session, meetingsessionwire.GuestKindBotHandoff)
 }
 
-// larkxDMGuestOf returns the visitor key for this session.
-func larkxDMGuestOf(s *Service, ctx context.Context, machine, session string) (string, bool, error) {
-	return s.meetingSession().GuestTargetOf(ctx, machine, session, meetingsessionwire.GuestKindLarkXDM)
-}
-
 func larkxComponent(s *Service) *larkxdm.Service {
 	s.guests.dm.Bind(larkxDMHost{s: s})
 	return &s.guests.dm
@@ -288,10 +275,8 @@ func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt st
 		sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: true, Purpose: purpose, DMVisitor: id})
 		return sess.SessionID, err
 	}
-	if len(tools) == 0 {
-		tools = []string{larkxdm.ReplyTool}
-	}
-	if err := guestSetLarkxDM(s, ctx, machine, id, key, tools); err != nil {
+	tools, err := larkxdm.RegisterGuest(ctx, s.meetingSession(), machine, id, key, tools)
+	if err != nil {
 		return "", err
 	}
 	sess, err := s.Start(ctx, StartParams{Text: prompt, MachineID: machine, GuestTools: tools,
@@ -307,14 +292,7 @@ func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt st
 }
 
 func (h larkxDMHost) KnowsSession(ctx context.Context, key, requestSession, session string) bool {
-	if session == requestSession {
-		return true
-	}
-	rec, ok, err := h.s.meetingSession().GuestRecord(ctx, requestSession)
-	if err != nil || !ok {
-		return false
-	}
-	return larkxdm.SessionMatches(key, requestSession, session, string(rec.Kind), rec.LarkxDM, rec.RuntimeSession)
+	return larkxdm.KnowsSession(ctx, h.s.meetingSession(), key, requestSession, session)
 }
 
 func (h larkxDMHost) Audit(ctx context.Context, a, reason string, turn assistantwire.LarkxDMGuestTurn, session string) {
@@ -323,6 +301,28 @@ func (h larkxDMHost) Audit(ctx context.Context, a, reason string, turn assistant
 func (h larkxDMHost) SendAnswer(ctx context.Context, chatID, requestID, text, class string) error {
 	return h.s.appCall(ctx, AppChannels, ChannelsSend, larkxdm.SendPayload(chatID, requestID, text, class), nil)
 }
+
+func (h larkxDMHost) BindFullSessionThread(ctx context.Context, chat, root, machine, session string) bool {
+	s := h.s
+	if !larkxComponent(s).HasFullSession(ctx, session) {
+		return false
+	}
+	v, ok := s.pluginChannel(ctx, guestdm.Channel)
+	if !ok {
+		return false
+	}
+	s.chans.mu.Lock()
+	b, err := s.resolveThreadBindingLocked(ctx, guestdm.Channel, channelroute.GuestThreadMessage(chat, root), v, s.saveChannelsLocked)
+	s.chans.mu.Unlock()
+	if err != nil || !b.isThread() {
+		return false
+	}
+	if cur := s.lookupThreadBinding(b); cur != nil && string(cur.SessionID) != session && h.SessionReusable(ctx, string(cur.MachineID), string(cur.SessionID)) {
+		return false // a live other conversation owns the topic; a dead/archived route may be taken over
+	}
+	return s.refreshThreadBinding(b, machine, session)
+}
+
 func (h larkxDMHost) caller() *outsideCaller {
 	key, kind := larkxdm.DecisionCaller()
 	return &outsideCaller{key: key, kind: kind}

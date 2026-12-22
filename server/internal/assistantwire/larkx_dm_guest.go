@@ -84,7 +84,11 @@ type LarkxDMGuestTurn struct {
 	// ReadOnlyTools opens the curated standard read-only hub tool tier (KB/task/todo/agent reads).
 	ReadOnlyTools bool `json:"readonly_tools,omitempty"`
 	// FullSession opens or reuses an ordinary Persona conversation instead of an isolated guest process.
-	FullSession   bool   `json:"full_session,omitempty"`
+	FullSession bool `json:"full_session,omitempty"`
+	// TopicRoot is the root message id of the existing direct-chat topic the visitor wrote in. Empty means the request
+	// itself is the topic root, so the owner-channel binding uses RequestID. The extension supplies it only for a
+	// verified in-topic request; it names the route key, never authority.
+	TopicRoot     string `json:"topic_root,omitempty"`
 	Review        string `json:"review,omitempty"`
 	OnReviewError string `json:"on_review_error,omitempty"`
 	// ReviewPrompt is the owner's optional supplementary guidance for the review model. Empty keeps the built-in
