@@ -114,9 +114,10 @@ export function nextGrouping(current: AgentGrouping, offered: readonly AgentGrou
 }
 
 // "Open parent worktree" is navigation, not a choice of grouping (#39064): the tree it opens is kept in this page's
-// memory only, over the hub's grouping and this browser's, which both stay as they are. A grouping chosen, a reload or
-// another sign-in (agents-grouping.ts) ends it. Apart from `onGrouping`, on which the sidebar leaves Code projects: that view draws the same
-// tree, so a workspace opened there is shown where it is.
+// memory only, over the hub's grouping and this browser's, which both stay as they are. The user choosing a grouping
+// ends it, as do a reload and another sign-in or assistant (agents-grouping.ts); a late 404 from Highlights does not.
+// Apart from `onGrouping`, on which the sidebar leaves Code projects: that view draws the same tree, so a workspace
+// opened there is shown where it is.
 let workspaceTree = false;
 const workspaceTreeListeners = new Set<() => void>();
 export const workspaceTreeShown = (): boolean => workspaceTree;
@@ -133,16 +134,16 @@ export function setWorkspaceTree(shown: boolean): void {
 
 /** Sets this browser's grouping alone, keeping its mounted lists in sync. */
 export function setAgentGrouping(grouping: AgentGrouping): void {
-  setWorkspaceTree(false);
   if (grouping !== "highlights") storeValue(PREVIOUS_GROUPING_KEY, grouping);
   storeValue(GROUPING_KEY, grouping);
   groupingListeners.forEach((listener) => listener(grouping));
 }
 
 /** The user's own choice, from a list's menu or the shortcut: this browser's, and every device's through the hub unless
- *  it is Highlights, which the hub has no word for. */
+ *  it is Highlights, which the hub has no word for. It ends a workspace opened in its tree. */
 export function chooseAgentGrouping(grouping: AgentGrouping): void {
   setAgentGrouping(grouping);
+  setWorkspaceTree(false);
   if (grouping !== "highlights") shareGrouping(grouping);
 }
 

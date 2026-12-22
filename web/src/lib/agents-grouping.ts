@@ -5,6 +5,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { useHubGrouping } from "./agents-display";
 import { onCredentialChange } from "./api";
 import { storedValue } from "./compatibility";
+import { onManagerChoice } from "./manager-choice";
 import { GROUPING_KEY, onGrouping, onWorkspaceTree, PREVIOUS_GROUPING_KEY, setWorkspaceTree, shownGrouping, workspaceTreeShown, type ShownGrouping } from "./sidebar-api";
 import { getState, useStore } from "./store";
 
@@ -23,6 +24,8 @@ function setUnsupported(next: boolean) {
 /** The hub answered 404 for Highlights: not offered again until the page reloads or signs in elsewhere. */
 export const markHighlightsUnsupported = () => setUnsupported(true);
 onCredentialChange(() => { setUnsupported(false); setWorkspaceTree(false); });
+// the workspace opened is the assistant's that was shown (lib/workspace-selection.ts lets it go too)
+onManagerChoice(() => setWorkspaceTree(false));
 /** Tests: forget a 404. */
 export const resetHighlightsUnsupportedForTest = () => setUnsupported(false);
 

@@ -29,7 +29,8 @@ import { refreshAgentsDisplay, resetAgentsDisplay } from "./lib/agents-display";
 import { setToken } from "./lib/api";
 import { readCodeProjectsView, setCodeProjectsView, writeCodeProjectsEnabled } from "./lib/code-projects-preferences";
 import { writeSidebarDerivedNav } from "./lib/labs";
-import { cycleGrouping, GROUPING_KEY, PREVIOUS_GROUPING_KEY } from "./lib/sidebar-api";
+import { cycleGrouping, GROUPING_KEY, leaveHighlights, PREVIOUS_GROUPING_KEY } from "./lib/sidebar-api";
+import { chooseManager, resetManagerChoice } from "./lib/manager-choice";
 import { refresh, reset } from "./lib/store";
 import { workspaceCatalogOwner, type HostWorkspace } from "./lib/workspace-catalog";
 import { workspaceKey, workspaceTarget } from "./lib/workspace-catalog-more";
@@ -95,6 +96,7 @@ afterEach(() => {
   el.remove();
   reset();
   resetAgentsDisplay();
+  resetManagerChoice();
   setToken("");
   localStorage.clear();
   vi.unstubAllGlobals();
@@ -233,6 +235,27 @@ describe("Open parent worktree", () => {
     await settle();
     expect(parentRows()).toEqual(NONE);
     expect(await marked()).toBe(t("lib-agent-groups.by_machine"));
+  });
+
+  it("ends when another assistant is chosen, back to the shared grouping", async () => {
+    await start();
+    await openParent();
+    expect(await marked()).toBe(t("lib-agent-groups.by_repo"));
+    await act(async () => { chooseManager("m-2"); });
+    await settle();
+    expect(await marked()).toBe(t("lib-agent-groups.by_machine"));
+    expect(parentRows()).toEqual(NONE);
+    expect(saves).toEqual([]);
+  });
+
+  it("stays when Highlights is left without a choice, as its late 404 does", async () => {
+    localStorage.setItem(GROUPING_KEY, "highlights");
+    await start();
+    await openParent();
+    await act(async () => { leaveHighlights(); });
+    await settle();
+    expect(parentRows()).toEqual(OPENED);
+    expect(saves).toEqual([]);
   });
 
   // Code projects draws the same tree with the chats in it, and is where the menu can be opened under another grouping
