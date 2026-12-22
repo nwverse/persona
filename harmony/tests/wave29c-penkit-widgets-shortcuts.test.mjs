@@ -901,8 +901,7 @@ test('B5+B6+P5+P6+P7+P8 guards, 4-locale parity, and PackingCheck schema validat
   const agentsCardSrc = readFileSync(new URL('../entry/src/main/ets/widget/pages/AgentsPulseWidget.ets', import.meta.url), 'utf8');
   assert.match(agentsCardSrc, /\.padding\(12\)/);
   assert.match(agentsCardSrc, /Column\(\{ space: 6 \}\)/);
-  assert.match(agentsCardSrc, /params\['profile'\] = this\.topAgentProfile/);
-  assert.match(agentsCardSrc, /params\['manager'\] = this\.topAgentManager/);
+  assert.match(agentsCardSrc, /widgetRouteParams\('AgentsPulseWidget', 'session', this\.topAgentProfile, this\.topAgentManager/);
   const usageCardSrc = readFileSync(new URL('../entry/src/main/ets/widget/pages/UsageComputersWidget.ets', import.meta.url), 'utf8');
   assert.match(usageCardSrc, /\.padding\(12\)/);
   assert.match(usageCardSrc, /Column\(\{ space: 6 \}\)/);

@@ -1,8 +1,31 @@
 import { common } from '@kit.AbilityKit';
 import { preferences, relationalStore } from '@kit.ArkData';
-import { WIDGET_STORE_NAME } from '../core/WidgetCards';
+import { WIDGET_STORE_NAME, WIDGET_STORE_CARDS_KEY, WIDGET_STORE_SNAPSHOT_KEY } from '../core/WidgetCards';
 
 export const WIDGET_SHARED_DB_NAME: string = 'persona_widget_shared.db';
+
+// Bound the widget namespace, not other clients of this WAL (such as share handoffs).
+export const WIDGET_VALUE_LIMIT: number = 64 * 1024;
+
+function boundedValue(value: string, name: string): string {
+  if (typeof value !== 'string' || (name === WIDGET_STORE_NAME && value.length > WIDGET_VALUE_LIMIT)) return '';
+  return value;
+}
+
+function checkWrites(entries: Record<string, string>, name: string): void {
+  if (name !== WIDGET_STORE_NAME) return;
+  const keys = Object.keys(entries);
+  if (keys.length > 32) throw new Error('widget_batch_too_large');
+  for (const key of keys) {
+    if (key.length > 128 || boundedValue(entries[key], name) !== entries[key]) throw new Error('widget_value_too_large');
+  }
+}
+
+const CLEAR_PENDING: string = 'widget_clear_pending';
+
+function isSnapshotKey(key: string): boolean {
+  return key === WIDGET_STORE_CARDS_KEY || key === WIDGET_STORE_SNAPSHOT_KEY;
+}
 
 /**
  * Multi-process-safe key-value store backed by SQLite WAL (`@kit.ArkData` `relationalStore`)
@@ -91,7 +114,8 @@ class WidgetSharedStoreController {
   private async mirrorToPreferences(
     context: common.Context,
     prefsName: string,
-    entries: Record<string, string>
+    entries: Record<string, string>,
+    current: () => boolean
   ): Promise<void> {
     const keys = Object.keys(entries);
     if (keys.length === 0) return;
@@ -99,10 +123,38 @@ class WidgetSharedStoreController {
       await this.invalidatePrefsCache(context, prefsName);
       const pref = await preferences.getPreferences(context, prefsName);
       for (let i = 0; i < keys.length; i++) {
+        if (!current()) return;
         await pref.put(keys[i], entries[keys[i]]);
       }
-      await pref.flush();
+      if (prefsName === WIDGET_STORE_NAME && entries[CLEAR_PENDING] === undefined &&
+        entries[WIDGET_STORE_SNAPSHOT_KEY] !== undefined && entries[WIDGET_STORE_CARDS_KEY] !== undefined && current()) {
+        await pref.put(CLEAR_PENDING, '0');
+      }
+      if (current()) await pref.flush();
     } catch (_) {}
+  }
+
+  // A failed WAL clear must not let a cold form redisplay the previous owner's snapshot.
+  async suppressSnapshots(context: common.Context, isCurrent: () => boolean): Promise<void> {
+    await this.queue(WIDGET_SHARED_DB_NAME, async (): Promise<void> => {
+      const empty: Record<string, string> = {};
+      empty[CLEAR_PENDING] = '1';
+      empty[WIDGET_STORE_SNAPSHOT_KEY] = '';
+      empty[WIDGET_STORE_CARDS_KEY] = '';
+      await this.mirrorToPreferences(context, WIDGET_STORE_NAME, empty, isCurrent);
+    });
+  }
+
+  private async suppressed(context: common.Context, name: string, keys: readonly string[]): Promise<boolean> {
+    if (name !== WIDGET_STORE_NAME || !keys.some(isSnapshotKey)) return false;
+    try {
+      await this.invalidatePrefsCache(context, name);
+      const pref = await preferences.getPreferences(context, name);
+      return pref.getSync(CLEAR_PENDING, '0') === '1';
+    } catch (_) {
+      // The WAL is still authoritative on devices without a preferences mirror.
+      return false;
+    }
   }
 
   /**
@@ -116,12 +168,13 @@ class WidgetSharedStoreController {
     dbName: string = WIDGET_SHARED_DB_NAME
   ): Promise<string> {
     const db = await this.openDb(context, dbName);
+    if (isSnapshotKey(key) && await this.suppressed(context, prefsMirrorName, [key])) return '';
     if (db) {
       try {
         const rs = await db.querySql('SELECT v FROM widget_kv WHERE k = ?', [key]);
         try {
           if (rs.goToFirstRow()) {
-            return rs.getString(0);
+            return boundedValue(rs.getString(0), prefsMirrorName);
           }
           return '';
         } finally {
@@ -132,7 +185,7 @@ class WidgetSharedStoreController {
     try {
       await this.invalidatePrefsCache(context, prefsMirrorName);
       const pref = await preferences.getPreferences(context, prefsMirrorName);
-      return pref.getSync(key, '') as string;
+      return boundedValue(pref.getSync(key, '') as string, prefsMirrorName);
     } catch (_) {
       return '';
     }
@@ -153,14 +206,16 @@ class WidgetSharedStoreController {
     }
     if (keys.length === 0) return out;
     const db = await this.openDb(context, dbName);
+    const suppressed = await this.suppressed(context, prefsMirrorName, keys);
     if (db) {
       try {
         for (let i = 0; i < keys.length; i++) {
           const k = keys[i];
+          if (suppressed && isSnapshotKey(k)) continue;
           const rs = await db.querySql('SELECT v FROM widget_kv WHERE k = ?', [k]);
           try {
             if (rs.goToFirstRow()) {
-              out[k] = rs.getString(0);
+              out[k] = boundedValue(rs.getString(0), prefsMirrorName);
             }
           } finally {
             rs.close();
@@ -173,7 +228,8 @@ class WidgetSharedStoreController {
       await this.invalidatePrefsCache(context, prefsMirrorName);
       const pref = await preferences.getPreferences(context, prefsMirrorName);
       for (let i = 0; i < keys.length; i++) {
-        out[keys[i]] = pref.getSync(keys[i], '') as string;
+        if (suppressed && isSnapshotKey(keys[i])) continue;
+        out[keys[i]] = boundedValue(pref.getSync(keys[i], '') as string, prefsMirrorName);
       }
     } catch (_) {}
     return out;
@@ -188,26 +244,33 @@ class WidgetSharedStoreController {
     prefsMirrorName: string = WIDGET_STORE_NAME,
     dbName: string = WIDGET_SHARED_DB_NAME
   ): Promise<void> {
+    checkWrites(entries, prefsMirrorName);
     const keys = Object.keys(entries);
     if (keys.length === 0) return;
+    const epoch = this.resetEpoch;
+    const current = (): boolean => epoch === this.resetEpoch;
+    const batch: Record<string, string> = {};
+    for (const key of keys) batch[key] = entries[key];
     await this.queue(dbName, async (): Promise<void> => {
       const db = await this.openDb(context, dbName);
+      if (!current() || (!db && prefsMirrorName === WIDGET_STORE_NAME && this.hasRelationalStore())) throw new Error('widget_store_unavailable');
       if (db) {
         db.beginTransaction();
         try {
           for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
-            await db.executeSql('INSERT OR REPLACE INTO widget_kv(k, v) VALUES (?, ?)', [k, entries[k]]);
+            await db.executeSql('INSERT OR REPLACE INTO widget_kv(k, v) VALUES (?, ?)', [k, batch[k]]);
           }
+          if (!current()) throw new Error('widget_write_superseded');
           db.commit();
         } catch (err) {
           try { db.rollBack(); } catch (_) {}
           throw err as Error;
         }
-        await this.mirrorToPreferences(context, prefsMirrorName, entries);
+        await this.mirrorToPreferences(context, prefsMirrorName, batch, current);
         return;
       }
-      await this.mirrorToPreferences(context, prefsMirrorName, entries);
+      await this.mirrorToPreferences(context, prefsMirrorName, batch, current);
     });
   }
 
@@ -222,13 +285,18 @@ class WidgetSharedStoreController {
     mutator: (current: Record<string, string>) => WidgetStoreMutation<T>,
     prefsMirrorName: string = WIDGET_STORE_NAME,
     dbName: string = WIDGET_SHARED_DB_NAME,
-    requireTransaction: boolean = false
+    requireTransaction: boolean = false,
+    isCurrent: () => boolean = (): boolean => true
   ): Promise<T> {
+    const epoch = this.resetEpoch;
+    const currentWrite = (): boolean => epoch === this.resetEpoch && isCurrent();
     return this.queue(dbName, async (): Promise<T> => {
       if (requireTransaction && !canIUse('SystemCapability.DistributedDataManager.RelationalStore.Core')) {
         throw new Error('transaction_unavailable');
       }
       const db = await this.openDb(context, dbName);
+      if (!currentWrite() || (!db && prefsMirrorName === WIDGET_STORE_NAME && this.hasRelationalStore())) throw new Error('widget_store_unavailable');
+      const suppressed = await this.suppressed(context, prefsMirrorName, readKeys);
       if (db) {
         let mutation: WidgetStoreMutation<T>;
         let writeKeys: string[] = [];
@@ -238,28 +306,31 @@ class WidgetSharedStoreController {
           for (let i = 0; i < readKeys.length; i++) {
             const k = readKeys[i];
             current[k] = '';
+            if (suppressed && isSnapshotKey(k)) continue;
             const rs = await db.querySql('SELECT v FROM widget_kv WHERE k = ?', [k]);
             try {
               if (rs.goToFirstRow()) {
-                current[k] = rs.getString(0);
+                current[k] = boundedValue(rs.getString(0), prefsMirrorName);
               }
             } finally {
               rs.close();
             }
           }
           mutation = mutator(current);
+          checkWrites(mutation.writes, prefsMirrorName);
           writeKeys = Object.keys(mutation.writes);
           for (let i = 0; i < writeKeys.length; i++) {
             const wk = writeKeys[i];
             await db.executeSql('INSERT OR REPLACE INTO widget_kv(k, v) VALUES (?, ?)', [wk, mutation.writes[wk]]);
           }
+          if (!currentWrite()) throw new Error('widget_write_superseded');
           db.commit();
         } catch (err) {
           try { db.rollBack(); } catch (_) {}
           throw err as Error;
         }
         if (!requireTransaction && writeKeys.length > 0) {
-          await this.mirrorToPreferences(context, prefsMirrorName, mutation.writes);
+          await this.mirrorToPreferences(context, prefsMirrorName, mutation.writes, currentWrite);
         }
         return mutation.result;
       }
@@ -275,11 +346,14 @@ class WidgetSharedStoreController {
         await this.invalidatePrefsCache(context, prefsMirrorName);
         const pref = await preferences.getPreferences(context, prefsMirrorName);
         for (let i = 0; i < readKeys.length; i++) {
-          current[readKeys[i]] = pref.getSync(readKeys[i], '') as string;
+          if (suppressed && isSnapshotKey(readKeys[i])) continue;
+          current[readKeys[i]] = boundedValue(pref.getSync(readKeys[i], '') as string, prefsMirrorName);
         }
       } catch (_) {}
+      if (!currentWrite()) throw new Error('widget_write_superseded');
       const mutation = mutator(current);
-      await this.mirrorToPreferences(context, prefsMirrorName, mutation.writes);
+      checkWrites(mutation.writes, prefsMirrorName);
+      await this.mirrorToPreferences(context, prefsMirrorName, mutation.writes, currentWrite);
       return mutation.result;
     });
   }
@@ -296,7 +370,8 @@ class WidgetSharedStoreController {
     try {
       this.invalidatePrefsCacheSync(context, prefsMirrorName);
       const pref = preferences.getPreferencesSync(context, { name: prefsMirrorName });
-      return pref.getSync(key, '') as string;
+      if (isSnapshotKey(key) && pref.getSync(CLEAR_PENDING, '0') === '1') return '';
+      return boundedValue(pref.getSync(key, '') as string, prefsMirrorName);
     } catch (_) {
       return '';
     }

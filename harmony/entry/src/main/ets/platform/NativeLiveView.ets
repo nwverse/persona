@@ -6,11 +6,14 @@ import { ResourceRow, Wire } from '../models/Wire';
 import { tr } from '../design/Strings';
 import { shouldEndLiveViewOnBackground } from '../core/HubModules';
 import {
+  MeetingEventFence,
+  allowLiveDetails,
   FLEET_END_DELAY_MS,
   FLEET_LIVE_VIEW_ID,
   MEETING_LIVE_VIEW_ID,
   RECORDING_LIVE_VIEW_ID,
   SWARM_LIVE_VIEW_ID,
+  buildCardUri,
   buildFleetLiveViewSpec,
   buildMeetingLiveViewSpec,
   buildRecordingLiveViewSpec,
@@ -246,6 +249,12 @@ export class NativeLiveView {
   private shownState: FleetLiveState | undefined;
   private lastUpdatedMs: number = 0;
   private sequence: number = 1;
+  private fleetPublishSeq: number = 0;
+  private readonly redactedFleetOwners: Set<string> = new Set();
+
+  private readonly meetingEvents: MeetingEventFence = new MeetingEventFence();
+  private meetingSourceRevision: number = 0;
+
   private endTimer: number = -1;
   private backgroundGraceTimer: number = -1;
   private backgroundGraceMs: number = 0;
@@ -320,6 +329,20 @@ export class NativeLiveView {
   private swarmIntentAtMs: number = 0;
   private swarmIntentSeq: number = 0;
   private rawHubFleet: Record<string, Object> | undefined;
+
+  // Capture before the calendar request, not when an out-of-order response arrives.
+  reserveMeetingRevision(): number {
+    return ++this.meetingSourceRevision;
+  }
+
+  private meetingScope(profile: string, manager: string): string {
+    const owner = profile || this.ownerProfile;
+    return JSON.stringify([owner, manager || (owner === this.ownerProfile ? this.ownerManager : '')]);
+  }
+
+  private fleetSourceAllowsDetails(): boolean {
+    return !this.redactedFleetOwners.has(JSON.stringify([this.ownerProfile, this.ownerManager]));
+  }
 
   private enqueueMeetingBool(task: () => Promise<boolean>): Promise<boolean> {
     const next = this.meetingChain.then(task, task);
@@ -673,6 +696,13 @@ export class NativeLiveView {
         );
       }).catch(() => {});
     }, delayMs);
+  }
+
+  private commitMeetingRollover(owner: string, manager: string, state: MeetingLiveState): void {
+    const scope = this.meetingScope(owner, manager);
+    // Keep the accepted schedule: a longer active meeting may resume after a shorter one ends.
+    // Only a timer from this schedule may resume it, never a stale callback.
+    this.meetingEvents.rollover(scope, state.meetingId, state.startsAtMs);
   }
 
   private clearMeetingRollover(hubId: string = ''): void {
@@ -1032,6 +1062,7 @@ export class NativeLiveView {
         return;
       }
       this.meetingState = finalEffectiveState;
+      if (rollingToOtherMeeting) this.commitMeetingRollover(expectedOwner, capturedManager, finalEffectiveState);
       this.publishedMeetingRawLockDetails = this.isMeetingRawDisclosureAllowed(
         expectedOwner,
         targetId,
@@ -1267,7 +1298,7 @@ export class NativeLiveView {
           items: this.currentState.items,
           workingSince: this.currentState.workingSince,
           assistant: this.currentState.assistant,
-          details: this.lockDetails,
+          details: this.lockDetails && this.fleetSourceAllowsDetails(),
           stats: this.currentState.stats
         };
       this.currentState = rebuilt;
@@ -1767,16 +1798,20 @@ export class NativeLiveView {
       await this.stopRecording();
       return state.phase === 'none';
     }
-    const capturedEpoch = this.recordingEpoch;
+    const capturedEpoch = ++this.recordingEpoch;
+    const sampledAt = Date.now();
     try {
       const systemOn = await this.refreshSystemState();
       if (!systemOn) {
         this.statusCode = 'live_view_system_disabled';
         return false;
       }
-      const spec = buildRecordingLiveViewSpec(state, recordingStrings(), nowMs);
-      const payload = await this.buildNativePayload(spec, true);
       if (capturedEpoch !== this.recordingEpoch) return false;
+      const spec = buildRecordingLiveViewSpec(state, recordingStrings(), nowMs);
+      const click = await this.buildClickAction(spec);
+      if (capturedEpoch !== this.recordingEpoch) return false;
+      const finalNow = nowMs + Math.max(0, Date.now() - sampledAt);
+      const payload = this.buildNativePayloadSync(buildRecordingLiveViewSpec(state, recordingStrings(), finalNow), true, click);
       if (!this.recordingActive) {
         try {
           await liveViewManager.startLiveView(payload);
@@ -1884,14 +1919,18 @@ export class NativeLiveView {
     entries: readonly MeetingLiveScheduleEntry[],
     nowMs: number = Date.now(),
     ownerProfile: string = '',
-    ownerManager: string = ''
+    ownerManager: string = '',
+    revision?: number
   ): Promise<boolean> {
     const resolvedOwner = ownerProfile || this.ownerProfile;
     const resolvedManager = ownerManager || (resolvedOwner === this.ownerProfile ? this.ownerManager : '');
+    const scope = this.meetingScope(resolvedOwner, resolvedManager);
+    if (!this.meetingEvents.isFresh(nowMs, revision)) return false;
+    let revoked = false;
     // Reconcile source-level revocations for published/in-flight/queued meetings of this owner before winner selection.
     for (let i = 0; i < entries.length; i++) {
       const entry = entries[i];
-      if (entry.isPrivate !== false) {
+      if (entry.isPrivate !== false || !allowLiveDetails(entry)) {
         const matchesPublished = this.meetingActive &&
           this.publishedMeetingOwner === resolvedOwner &&
           this.meetingState.meetingId === entry.id;
@@ -1904,11 +1943,18 @@ export class NativeLiveView {
           this.meetingRolloverSchedule.some((item: MeetingLiveScheduleEntry): boolean => item.id === entry.id);
         if (matchesPublished || matchesPending || matchesInFlight || matchesRollover) {
           this.recordMeetingRevocation(resolvedOwner, entry.id);
+          revoked = true;
         }
       }
     }
-    // Derive source-level disclosure eligibility independently of global lockDetails so false->true restores public views.
     const derived = deriveMeetingLiveStateFromSchedule(entries, true, nowMs);
+    const empty = derived.phase === 'none' || derived.phase === 'ended';
+    const retiredOnly = entries.length > 0 && entries.every((entry: MeetingLiveScheduleEntry): boolean =>
+      this.meetingEvents.isRetired(scope, entry.id, entry.startMs || 0));
+    if (retiredOnly || !this.meetingEvents.accept(scope, derived.meetingId, derived.startsAtMs, empty, nowMs, revision)) {
+      if (revoked) await this.enqueueMeetingVoid((): Promise<void> => this.reconcilePublishedMeetingRedaction());
+      return false;
+    }
     if (!this.enabled) {
       this.clearMeetingRollover('');
       await this.stopMeeting('');
@@ -1958,8 +2004,21 @@ export class NativeLiveView {
     state: MeetingLiveState,
     nowMs: number = Date.now(),
     ownerProfile: string = '',
-    ownerManager: string = ''
+    ownerManager: string = '',
+    revision?: number
   ): Promise<boolean> {
+    const scope = this.meetingScope(ownerProfile, ownerManager);
+    const ended = state.phase === 'none' || state.phase === 'ended';
+    const sourceRevision = revision ?? state.revision;
+    if (!this.meetingEvents.isFresh(nowMs, sourceRevision)) return false;
+    if (!this.meetingEvents.accept(scope, state.meetingId, state.startsAtMs, ended, nowMs, sourceRevision)) {
+      if (!ended && (!state.lockDetails || !allowLiveDetails(state)) && this.meetingActive &&
+        this.publishedMeetingOwner === (ownerProfile || this.ownerProfile) && sameMeetingOccurrence(this.meetingState, state)) {
+        this.recordMeetingRevocation(this.publishedMeetingOwner, state.meetingId);
+        await this.enqueueMeetingVoid((): Promise<void> => this.reconcilePublishedMeetingRedaction());
+      }
+      return false;
+    }
     this.clearMeetingRollover('');
     return this.startOrUpdateMeetingInternal(state, nowMs, ownerProfile, ownerManager, false);
   }
@@ -2001,7 +2060,7 @@ export class NativeLiveView {
     }
     // Synchronously record a monotonic identity-scoped revocation on a source-level downgrade.
     const privacySeq = explicitPrivacySeq !== undefined ? explicitPrivacySeq : ++this.meetingPrivacySeq;
-    if (!state.lockDetails) {
+    if (!state.lockDetails || !allowLiveDetails(state)) {
       this.recordMeetingRevocation(resolvedOwner, state.meetingId);
     }
     this.meetingIntentKind = 'publish';
@@ -2016,9 +2075,9 @@ export class NativeLiveView {
       elapsedMs: state.elapsedMs,
       autoJoinEnabled: state.autoJoinEnabled,
       participantCount: state.participantCount,
-      lockDetails: state.lockDetails
+      lockDetails: state.lockDetails && allowLiveDetails(state)
     };
-    this.meetingIntentRawLockDetails = state.lockDetails;
+    this.meetingIntentRawLockDetails = state.lockDetails && allowLiveDetails(state);
     this.meetingIntentPrivacySeq = privacySeq;
     this.meetingIntentOwner = resolvedOwner;
     this.meetingIntentManager = resolvedManager;
@@ -2209,6 +2268,7 @@ export class NativeLiveView {
       }
       this.scheduleMeetingBoundaryTimer();
       if (seq !== this.meetingIntentSeq) return false;
+      this.commitMeetingRollover(targetOwner, targetManager, submission.state);
       this.meetingIntentKind = 'none';
       this.meetingStatusCode = '';
       return true;
@@ -2354,7 +2414,7 @@ export class NativeLiveView {
     }
     // Synchronously record a monotonic identity-scoped revocation on a source-level downgrade.
     const privacySeq = ++this.swarmPrivacySeq;
-    if (!state.lockDetails) {
+    if (!state.lockDetails || !allowLiveDetails(state)) {
       this.recordSwarmRevocation(resolvedOwner, state.swarmId);
     }
     this.swarmIntentKind = 'publish';
@@ -2370,9 +2430,9 @@ export class NativeLiveView {
       totalCount: state.totalCount,
       doneThreads: state.doneThreads,
       totalThreads: state.totalThreads,
-      lockDetails: state.lockDetails
+      lockDetails: state.lockDetails && allowLiveDetails(state)
     };
-    this.swarmIntentRawLockDetails = state.lockDetails;
+    this.swarmIntentRawLockDetails = state.lockDetails && allowLiveDetails(state);
     this.swarmIntentPrivacySeq = privacySeq;
     this.swarmIntentOwner = resolvedOwner;
     this.swarmIntentManager = resolvedManager;
@@ -2617,6 +2677,9 @@ export class NativeLiveView {
     this.ownerManager = model.profile.manager;
     this.rawHubFleet = data;
     const state = decodeFleetState(data, this.lockDetails);
+    const owner = JSON.stringify([this.ownerProfile, this.ownerManager]);
+    if (state.locked) this.redactedFleetOwners.add(owner);
+    else this.redactedFleetOwners.delete(owner);
     this.currentState = state;
     await this.applyState(state, nowMs);
   }
@@ -2632,7 +2695,7 @@ export class NativeLiveView {
     const liveRows = rows.filter((row: ResourceRow) =>
       row.kind === 'session' && !Wire.bool(row.data(), 'archived') && !Wire.bool(row.data(), 'assistant'));
     const summaries: FleetSessionSummary[] = liveRows.map((row: ResourceRow) => summarizeSession(model, row));
-    const state = deriveFleetFromSessions(summaries, this.lockDetails, model.assistantReplyWorking());
+    const state = deriveFleetFromSessions(summaries, this.lockDetails && this.fleetSourceAllowsDetails(), model.assistantReplyWorking());
     this.currentState = state;
     // Register Swarm intent synchronously before awaiting Fleet so concurrent teardown cancels it deterministically.
     const swarmInputs: SwarmSessionLiveInput[] = [];
@@ -2640,7 +2703,7 @@ export class NativeLiveView {
       const parsed = extractSwarmInputFromRow(liveRows[i]);
       if (parsed) swarmInputs.push(parsed);
     }
-    const swarmDerived = deriveSwarmLiveStateFromSessions(swarmInputs, true);
+    const swarmDerived = deriveSwarmLiveStateFromSessions(swarmInputs, this.fleetSourceAllowsDetails());
     const swarmTask: Promise<void> = swarmDerived.phase !== 'none'
       ? this.startOrUpdateSwarm(swarmDerived, nowMs, profileId, profileManager).then((): void => {})
       : (this.swarmActive || this.discoveredSwarmView || this.swarmCleanupPending || this.swarmIntentKind === 'publish')
@@ -2723,6 +2786,7 @@ export class NativeLiveView {
 
   private async pushSpec(spec: FleetLiveViewSpec, state: FleetLiveState, isStart: boolean, nowMs: number): Promise<boolean> {
     const capturedEpoch = this.epoch;
+    const publishSeq = ++this.fleetPublishSeq;
     try {
       const systemOn = await this.refreshSystemState();
       if (!systemOn) {
@@ -2730,7 +2794,7 @@ export class NativeLiveView {
         return false;
       }
       const payload = await this.buildNativePayload(spec, true);
-      if (capturedEpoch !== this.epoch) return false;
+      if (capturedEpoch !== this.epoch || publishSeq !== this.fleetPublishSeq) return false;
       if (isStart) {
         try {
           await liveViewManager.startLiveView(payload);
@@ -2753,7 +2817,7 @@ export class NativeLiveView {
           }
         }
       }
-      if (capturedEpoch !== this.epoch) return false;
+      if (capturedEpoch !== this.epoch || publishSeq !== this.fleetPublishSeq) return false;
       this.active = true;
       this.shownState = state;
       this.lastUpdatedMs = nowMs;
@@ -2791,15 +2855,16 @@ export class NativeLiveView {
       const meetingId = spec.customAbilityParams ? (spec.customAbilityParams['meetingId'] || '') : '';
       const keys: string[] = ['profile', 'manager', 'machine', 'session'];
       const vals: string[] = [profile, manager, spec.targetMachine, spec.targetSession];
-      if (spec.targetDest) {
-        keys.push('dest');
-        vals.push(spec.targetDest);
-      }
+      keys.push('dest');
+      vals.push(spec.targetDest || (spec.targetMachine && spec.targetSession ? 'session' : 'agents'));
       if (meetingId) {
         keys.push('meetingId');
         vals.push(meetingId);
       }
       const params = Wire.payload(keys, vals);
+      const uri = buildCardUri('liveview', params);
+      if (!uri) return undefined;
+      params['personaCardUri'] = uri;
       return await wantAgent.getWantAgent({
         wants: [{ bundleName: info.name, abilityName: 'EntryAbility', action: LIVE_VIEW_ACTION, parameters: params }],
         actionType: wantAgent.OperationType.START_ABILITY,

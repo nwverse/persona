@@ -223,6 +223,12 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (!dest) { model.pendingXiaoYiRoute = ''; return; }
   if (dest !== 'settings_xiaoyi' && (!model.profile.id || host.navigationRestoredScope !== model.scope())) return;
   model.pendingXiaoYiRoute = '';
+  // Never resolve an old widget's to-do or action in a different owner. Sessions and meetings
+  // have their own verified handoff; other card destinations require the restored owner.
+  if (dest !== 'session' && dest !== 'meetings' && Wire.bool(parsed, 'cardRoute')) {
+    const profile = Wire.text(parsed, 'profile'), manager = Wire.text(parsed, 'manager');
+    if ((profile && model.profile.id !== profile) || (manager && model.profile.manager !== manager)) return;
+  }
   host.closeOverlays();
   if (dest === 'usage') { host.openTokenUsage(); return; }
   if (dest === 'search') { host.openFullSearch(); return; }
@@ -233,7 +239,7 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (dest === 'session') {
     const machine = Wire.text(parsed, 'machine'), session = Wire.text(parsed, 'session');
     const profile = Wire.text(parsed, 'profile') || model.profile.id;
-    const manager = Wire.text(parsed, 'manager') || model.profile.manager;
+    const manager = Wire.text(parsed, 'manager') || (profile === model.profile.id ? model.profile.manager : '');
     if (profile && machine && session) {
       model.openNotification(Wire.payload(['profile', 'manager', 'machine', 'session'], [profile, manager, machine, session])).catch(() => {});
     }

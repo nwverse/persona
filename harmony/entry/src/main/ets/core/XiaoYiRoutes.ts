@@ -1,7 +1,12 @@
 /** Pure deep-link route parsing and building for XiaoYi, Intents Kit, A2A cards, and Share handoff. */
 
+import { parseCardUri } from './CardRoutes.ts';
+
 export type XiaoYiDestination =
   | 'assistant'
+  | 'meetings'
+  | 'machines'
+  | 'usage'
   | 'agents'
   | 'session'
   | 'todos'
@@ -18,6 +23,9 @@ export type XiaoYiDestination =
 
 export interface XiaoYiRoute {
   dest: XiaoYiDestination;
+  cardRoute?: boolean;
+  meetingId?: string;
+  todoId?: string;
   profile: string;
   manager: string;
   machine: string;
@@ -210,6 +218,21 @@ export function parseXiaoYiUri(uri: string): XiaoYiRoute | undefined {
   const host = match[1].toLowerCase();
   if (host !== 'open') return undefined;
 
+  // Card paths share the registered `open` host, but never fall back to XiaoYi's more permissive query grammar.
+  if (/^\/+(widget|liveview)/i.test(match[2] || '')) {
+    const parsed = parseCardUri(uri, 'widget') || parseCardUri(uri, 'liveview');
+    if (!parsed) return undefined;
+    const route = createXiaoYiRoute(parsed.dest);
+    route.cardRoute = true;
+    route.profile = parsed.profile;
+    route.manager = parsed.manager;
+    route.machine = parsed.machine;
+    route.session = parsed.session;
+    route.meetingId = parsed.meetingId;
+    route.todoId = parsed.todoId;
+    route.autoStart = parsed.autoStart;
+    return route;
+  }
   const params = parseQueryParams(match[3] || '');
   if (!params) return undefined;
 
@@ -276,7 +299,10 @@ function readParamBool(parameters: Record<string, Object> | undefined, key: stri
 
 /** Parse a XiaoYi route from Want URI or explicit Want parameters. */
 export function parseXiaoYiWant(uri: string, parameters?: Record<string, Object>): XiaoYiRoute | undefined {
+  // Already handled or rejected by the dedicated FormKit/LiveViewKit Want decoders.
+  if (parameters?.['personaCardUri'] !== undefined || parameters?.['personaWidgetDest'] !== undefined) return undefined;
   if (uri) {
+    if (/^persona:\/\/open\/+(widget|liveview)/i.test(uri)) return parseXiaoYiUri(uri);
     const parsed = parseXiaoYiUri(uri);
     if (parsed) return parsed;
   }

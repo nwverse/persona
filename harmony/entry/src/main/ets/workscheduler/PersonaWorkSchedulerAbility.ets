@@ -2,6 +2,7 @@ import { WorkSchedulerExtensionAbility, workScheduler } from '@kit.BackgroundTas
 import { formBindingData, formProvider } from '@kit.FormKit';
 import {
   WIDGET_STORE_CARDS_KEY,
+  parseFormIds,
   WIDGET_STORE_FORM_DIMS_KEY,
   WIDGET_STORE_FORM_IDS_KEY,
   WIDGET_STORE_FORM_NAMES_KEY,
@@ -39,25 +40,6 @@ import { parseWidgetSnapshot } from '../core/WidgetSnapshot';
 import { LocalStore } from '../platform/LocalStore';
 import { widgetSharedStore } from '../platform/WidgetSharedStore';
 import type { WidgetStoreMutation } from '../platform/WidgetSharedStore';
-
-function parseStringArray(raw: string): string[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as Object;
-    if (!Array.isArray(parsed)) return [];
-    const items = parsed as Object[];
-    const out: string[] = [];
-    for (let i = 0; i < items.length; i++) {
-      const item = items[i];
-      if (typeof item === 'string' && item.trim().length > 0 && !out.includes(item.trim())) {
-        out.push(item.trim());
-      }
-    }
-    return out;
-  } catch (_) {
-    return [];
-  }
-}
 
 function parseStringRecord(raw: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -392,7 +374,7 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
               health: prevHealth,
               legacyRaw: current[WIDGET_STORE_SNAPSHOT_KEY] || '',
               updatedCards: updatedCards,
-              formIds: parseStringArray(current[WIDGET_STORE_FORM_IDS_KEY] || ''),
+              formIds: parseFormIds(current[WIDGET_STORE_FORM_IDS_KEY] || ''),
               dims: parseStringRecord(current[WIDGET_STORE_FORM_DIMS_KEY] || ''),
               names: parseStringRecord(current[WIDGET_STORE_FORM_NAMES_KEY] || ''),
               needsDelivery: needsDelivery
@@ -461,7 +443,7 @@ export default class PersonaWorkSchedulerAbility extends WorkSchedulerExtensionA
             const writes: Record<string, string> = {};
             writes[WIDGET_STORE_BG_HEALTH_KEY] = serializeWorkSchedulerHealth(nextHealth);
             if (staleIds.length > 0) {
-              const curIds = parseStringArray(current[WIDGET_STORE_FORM_IDS_KEY] || '');
+              const curIds = parseFormIds(current[WIDGET_STORE_FORM_IDS_KEY] || '');
               const curDims = parseStringRecord(current[WIDGET_STORE_FORM_DIMS_KEY] || '');
               const curNames = parseStringRecord(current[WIDGET_STORE_FORM_NAMES_KEY] || '');
               const remaining = curIds.filter((id: string) => !staleIds.includes(id));

@@ -764,19 +764,25 @@ test('Wave 73: runtime async meeting race, dispatchXiaoYiRoute owner-scoping & A
   assert.ok(aStart > 0 && aEnd > aStart);
   const posted = [];
   const postCardAction = (_self, action) => posted.push(action);
+  const { widgetRouteParams } = await import('../entry/src/main/ets/core/CardRoutes.ts');
   const makeAp = (props) => new Function(
+    'widgetRouteParams',
     'postCardAction',
     stripTypeScriptTypes(
       `class Ap {\n${apSrc.slice(aStart, aEnd)}\n}`,
       { mode: 'strip' }
     ) + '\nreturn Ap;'
-  )(postCardAction);
+  )(widgetRouteParams, postCardAction);
   const runAp = (props) => {
     posted.length = 0;
     const Ap = makeAp(props);
     const inst = Object.assign(new Ap(), props);
     inst.openTopAgent();
-    return posted[0]?.params;
+    const route = parseHomeLaunchWant('', posted[0]?.params);
+    assert.equal(route?.profile, props.topAgentProfile);
+    assert.equal(route?.manager, props.topAgentManager);
+    return route.dest === 'session' ? { personaWidgetDest: route.dest, machine: route.machine,
+      session: route.session, profile: route.profile, manager: route.manager } : { personaWidgetDest: route.dest };
   };
   assert.deepEqual(runAp({ swarmActiveCount: 0, swarmMachine: '', swarmSession: '', topAgentMachine: 'mac-t', topAgentSession: 'ses-t', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'session', machine: 'mac-t', session: 'ses-t', profile: 'hub-a', manager: 'mgr-1' });
   assert.deepEqual(runAp({ swarmActiveCount: 1, swarmMachine: 'mac-s', swarmSession: 'ses-s', topAgentMachine: 'mac-t', topAgentSession: 'ses-t', topAgentProfile: 'hub-a', topAgentManager: 'mgr-1' }), { personaWidgetDest: 'session', machine: 'mac-s', session: 'ses-s', profile: 'hub-a', manager: 'mgr-1' });

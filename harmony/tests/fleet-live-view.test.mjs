@@ -263,7 +263,10 @@ test('NativeLiveView starts, deduplicates, recovers 1003500006/1003500009, persi
   assert.equal(liveState.started.length, 1);
   assert.equal(liveState.started[0].lifeCycleMode, 1);
   assert.equal(liveState.wants[0].wants[0].action, LIVE_VIEW_ACTION);
-  assert.deepEqual(liveState.wants[0].wants[0].parameters, { profile: 'hub-1', manager: 'work', machine: 'studio', session: 's1' });
+  assert.deepEqual(liveState.wants[0].wants[0].parameters, {
+    profile: 'hub-1', manager: 'work', machine: 'studio', session: 's1', dest: 'session',
+    personaCardUri: 'persona://open/liveview?dest=session&profile=hub-1&manager=work&machine=studio&session=s1'
+  });
 
   // Duplicate event within renew window does not re-call updateLiveView.
   await controller.receiveFleetEvent(fakeModel, frame, 9000);

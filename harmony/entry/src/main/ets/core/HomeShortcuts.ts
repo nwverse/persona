@@ -5,6 +5,7 @@
  * Want routing for `EntryAbility.receiveWant()`.
  */
 
+import { parseCardUri, validCardId } from './CardRoutes.ts';
 import { parseShortcutWant, resolveShortcutRoute } from './NativeShortcuts.ts';
 
 export const SHORTCUT_ACTION_OPEN_CHAT: string = 'persona.shortcut.OPEN_CHAT';
@@ -292,6 +293,21 @@ export function parseHomeLaunchWant(
 ): HomeShortcutRoute | undefined {
   const params = parameters || {};
 
+  const cardUri = params['personaCardUri'] ?? params['uri'] ?? params['deep_link'];
+  if (params['personaCardUri'] !== undefined || (typeof cardUri === 'string' && cardUri.startsWith('persona://open/widget'))) {
+    if (typeof cardUri !== 'string' || params['personaWidgetDest'] !== undefined || params['personaShortcutAction'] !== undefined ||
+      params['personaShortcut'] !== undefined || params['personaDest'] !== undefined ||
+      (params['uri'] !== undefined && params['uri'] !== cardUri) || (params['deep_link'] !== undefined && params['deep_link'] !== cardUri)) return undefined;
+    const parsed = parseCardUri(cardUri, 'widget');
+    if (!parsed) return undefined;
+    for (const key of ['profile', 'manager', 'meetingId', 'todoId', 'machine', 'session', 'autoStart', 'dest', 'personaTodoId']) {
+      if (params[key] !== undefined) return undefined;
+    }
+    return { dest: parsed.dest, profile: parsed.profile, manager: parsed.manager, machine: parsed.machine,
+      session: parsed.session, todoId: parsed.todoId, meetingId: parsed.meetingId, autoStart: parsed.autoStart, source: 'widget' };
+  }
+  if (params['personaWidgetDest'] !== undefined && cardUri !== undefined) return undefined;
+
   // 1. Legacy Wave 17 `personaShortcut` parameter
   const legacyId = parseShortcutWant(params);
   if (legacyId) {
@@ -359,6 +375,10 @@ export function parseHomeLaunchWant(
   // 3. Multi-card FormKit widget `router` Want (`personaWidgetDest`)
   const widgetDest = sanitizeId(params['personaWidgetDest']);
   if (widgetDest) {
+    if (widgetDest !== params['personaWidgetDest'] || (params['manager'] && !params['profile'])) return undefined;
+    for (const key of ['profile', 'manager', 'machine', 'session', 'meetingId', 'todoId', 'personaTodoId']) {
+      if (!validCardId(params[key], key)) return widgetDest === 'meetings' ? makeRoute('meetings', 'widget') : undefined;
+    }
     if (
       widgetDest === 'assistant' ||
       widgetDest === 'new_chat' ||
@@ -372,20 +392,15 @@ export function parseHomeLaunchWant(
       widgetDest === 'meetings'
     ) {
       const route = makeRoute(widgetDest, 'widget');
-      route.todoId = sanitizeId(params['personaTodoId'] || params['todoId']);
-      const rawProfile = typeof params['profile'] === 'string' ? params['profile'].trim() : '';
-      const rawManager = typeof params['manager'] === 'string' ? params['manager'].trim() : '';
-      const safeProfile = sanitizeId(params['profile']);
-      const safeManager = sanitizeId(params['manager']);
-      const invalidScope = (rawProfile.length > 0 && !safeProfile) || (rawManager.length > 0 && !safeManager);
-      route.profile = invalidScope ? '' : safeProfile;
-      route.manager = invalidScope ? '' : safeManager;
-      route.meetingId = invalidScope ? '' : sanitizeId(params['meetingId']);
+      if (widgetDest === 'todos') route.todoId = sanitizeId(params['personaTodoId'] || params['todoId']);
+      route.profile = sanitizeId(params['profile']);
+      route.manager = sanitizeId(params['manager']);
+      route.meetingId = widgetDest === 'meetings' ? sanitizeId(params['meetingId']) : '';
       if (widgetDest === 'meetings' && !route.meetingId) {
         route.profile = '';
         route.manager = '';
       }
-      route.autoStart = readBoolParam(params['autoStart']);
+      route.autoStart = widgetDest === 'recording' && readBoolParam(params['autoStart']);
       return route;
     }
     if (widgetDest === 'session') {
@@ -413,6 +428,7 @@ export function parseHomeLaunchWant(
 export function encodeHomeShortcutRoute(route: HomeShortcutRoute): string {
   const payload: Record<string, Object> = {};
   payload['dest'] = route.dest;
+  if (route.source === 'widget' && route.profile) payload['cardRoute'] = true;
   if (route.profile) payload['profile'] = route.profile;
   if (route.manager) payload['manager'] = route.manager;
   if (route.machine) payload['machine'] = route.machine;

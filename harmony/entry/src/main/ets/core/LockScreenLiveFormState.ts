@@ -3,10 +3,63 @@
  * and LiveFormExtensionAbility. Zero platform or ArkUI imports.
  */
 
-import { containsRootEscalationText, containsSecretOrCredentialText } from './XiaoYiInteractiveCardState';
+import { containsRootEscalationText, containsSecretOrCredentialText } from './XiaoYiInteractiveCardState.ts';
 
 export type LockScreenPhase = 'needsYou' | 'working' | 'done' | 'none';
 export type LockScreenMeetingPhase = 'upcoming' | 'live' | 'none';
+
+/** Admission precedes intent mutation. A timer rollover also retires the previous occurrence,
+ * so a delayed source callback cannot win simply because it arrived last. */
+export class MeetingEventFence {
+  private revision: number = 0;
+  private sampledAt: number = 0;
+  private current: string = '';
+  private currentStart: number = 0;
+  private retired: Map<string, number> = new Map();
+  private evictedThrough: number = -1;
+
+  isRetired(owner: string, id: string, start: number): boolean {
+    const key = JSON.stringify([owner, id, start]);
+    return key !== this.current && (this.retired.has(key) || start <= this.evictedThrough);
+  }
+
+  isFresh(sampledAt: number, revision?: number): boolean {
+    if (!Number.isFinite(sampledAt)) return false;
+    return revision === undefined ? sampledAt >= this.sampledAt : Number.isSafeInteger(revision) && revision > this.revision;
+  }
+
+  accept(owner: string, id: string, start: number, ended: boolean, sampledAt: number, revision?: number): boolean {
+    if (!this.isFresh(sampledAt, revision) || !Number.isFinite(start)) return false;
+    const key = JSON.stringify([owner, id, start]);
+    if (ended && id && key !== this.current) return false;
+    if (!ended && this.isRetired(owner, id, start)) return false;
+    if (revision !== undefined) this.revision = revision;
+    this.sampledAt = sampledAt;
+    this.switchTo(ended ? '' : key, start);
+    return true;
+  }
+
+  rollover(owner: string, id: string, start: number): void {
+    this.switchTo(JSON.stringify([owner, id, start]), start);
+  }
+
+  private switchTo(key: string, start: number): void {
+    if (this.current === key) return;
+    if (this.current) {
+      this.retired.set(this.current, this.currentStart);
+      if (this.retired.size > 128) {
+        const oldest = this.retired.keys().next();
+        if (!oldest.done) {
+          this.evictedThrough = Math.max(this.evictedThrough, this.retired.get(oldest.value) || 0);
+          this.retired.delete(oldest.value);
+        }
+      }
+    }
+    this.retired.delete(key);
+    this.current = key;
+    this.currentStart = start;
+  }
+}
 
 export interface LockScreenSummaryState {
   workingCount: number;
@@ -16,6 +69,9 @@ export interface LockScreenSummaryState {
   statusLabel: string;
   meetingPhase: LockScreenMeetingPhase;
   meetingLabel: string;
+  targetEpochMs: number;
+  startedAtEpochMs: number;
+  autoJoin: boolean;
   swarmWorkingCount: number;
   swarmTotalCount: number;
   canApproveOnLockScreen: false;
@@ -62,6 +118,35 @@ const LOCKSCREEN_SENSITIVE_PATTERNS: readonly RegExp[] = [
   /[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i,
   /[?&][A-Za-z0-9_-]*(?:token|key|secret|sig|signature|auth|passwd|password|passcode|pwd)=[^&\s]+/i
 ];
+
+function flag(value: Object | undefined): boolean {
+  return value === true || value === 1 || value === '1' || value === 'true';
+}
+
+export function requiresLockRedaction(map: Record<string, Object>): boolean {
+  return flag(map['locked']) || flag(map['lockScreenRedacted']) || flag(map['redacted']);
+}
+
+function readEpoch(value: Object | undefined): number {
+  const ms = typeof value === 'string' && /^\d{1,16}$/.test(value) ? Number(value) : value;
+  return typeof ms === 'number' && Number.isSafeInteger(ms) && ms > 0 ? ms : 0;
+}
+
+/** Custom cards can be rendered independently of the lock-screen extension. Never copy arbitrary strings when locked. */
+export function projectLiveCardParams(params: Record<string, string>): Record<string, string> {
+  if (!requiresLockRedaction(params)) return params;
+  const safe: Record<string, string> = {};
+  if (['meeting', 'recording', 'swarm', 'fleet'].includes(params['mode'])) safe['mode'] = params['mode'];
+  if (['needsYou', 'working', 'done', 'none', 'upcoming', 'starting_soon', 'live', 'recording', 'paused',
+    'uploading', 'active', 'waiting'].includes(params['phase'])) safe['phase'] = params['phase'];
+  for (const key of ['needsYou', 'working', 'unread', 'total', 'progress']) {
+    safe[key] = String(readNum(params, key));
+  }
+  safe['autoJoin'] = flag(params['autoJoin']) ? '1' : '0';
+  safe['targetEpochMs'] = String(readEpoch(params['targetEpochMs']));
+  safe['startedAtEpochMs'] = String(readEpoch(params['startedAtEpochMs']));
+  return safe;
+}
 
 function readStr(map: Record<string, Object>, key: string): string {
   const val = map[key];
@@ -122,7 +207,7 @@ export function sanitizeLockScreenText(raw: string): LockScreenSanitizeResult {
  * Parse untrusted lock-screen parameters into a strict privacy-safe LockScreenSummaryState.
  * Lock screen NEVER permits inline approval of secrets, bypassPermissions, or privileged actions.
  */
-export function parseLockScreenState(params?: Record<string, Object>): LockScreenSummaryState {
+export function parseLockScreenState(params?: Record<string, Object>, locked: boolean = false): LockScreenSummaryState {
   const map: Record<string, Object> = params || {};
   const workingCount = readNum(map, 'workingCount') || readNum(map, 'working');
   const pendingCount = readNum(map, 'pendingCount') || readNum(map, 'needsYou');
@@ -142,7 +227,7 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
 
   const candidateLabel = readStr(map, 'statusLabel') || readStr(map, 'subtitle') || readStr(map, 'status');
   const sanitized = sanitizeLockScreenText(candidateLabel);
-  const rawMeetingPhase = readStr(map, 'meetingPhase').trim();
+  const rawMeetingPhase = readStr(map, 'meetingPhase').trim() || (map['mode'] === 'meeting' ? rawPhase : '');
   const meetingPhase: LockScreenMeetingPhase =
     rawMeetingPhase === 'live'
       ? 'live'
@@ -175,7 +260,7 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
     sanitizedMeeting.redacted ||
     readStr(map, 'mode') === 'bypassPermissions' ||
     readStr(map, 'planThen') === 'bypassPermissions';
-  const anyRedacted = sanitized.redacted || hasSensitiveHint;
+  const anyRedacted = locked || requiresLockRedaction(map) || sanitized.redacted || hasSensitiveHint;
 
   return {
     workingCount: workingCount,
@@ -184,6 +269,9 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
     phase: phase,
     statusLabel: anyRedacted || statusDetailsDenied ? '' : sanitized.text,
     meetingPhase: meetingPhase,
+    targetEpochMs: readEpoch(map['targetEpochMs']),
+    startedAtEpochMs: readEpoch(map['startedAtEpochMs']),
+    autoJoin: flag(map['autoJoin']),
     meetingLabel: anyRedacted || !meetingDetailsAllowed ? '' : sanitizedMeeting.text,
     swarmWorkingCount: swarmWorkingCount,
     swarmTotalCount: swarmTotalCount,
