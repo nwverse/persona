@@ -385,7 +385,7 @@ type Service struct {
 
 	standingJudgeModel jsonModel            // nil: the configured agent.delegate model; tests can supply a deterministic model.
 	standingMu         sync.Mutex           // standing_authorizations.go: revocation and automatic answers serialize
-	oneShot            compositeOneShotBook // approval_one_shot.go: composite one-shot bot group send approvals
+	oneShot            compositeOneShotBook // composite one-shot bot group send approvals (approvaldurable)
 
 	// rules: the answers to suggested rules, and the last count of what earns one (rule_suggest.go).
 	rules ruleSuggestState
@@ -782,7 +782,6 @@ func New(o Options) *Service {
 	}
 	s.schedule().ScheduleRoutes()
 	s.schedule().ScheduleGrantRoutes()
-	s.overviewDigestRoutes()        // PR-D2: server-owned overview digest (overviewdigest component)
 	reg := s.newRegistry()          // the typed seam the modules register through (seam_ports.go)
 	defer reg.Seal()                // New returns it sealed: registering later is a defect
 	assembly.Register(reg, s.store) // the core components, before optional modules load (kernel/assembly)
@@ -791,6 +790,7 @@ func New(o Options) *Service {
 	reg.Register(s.externalSources().SourceRoutes())
 	reg.Register(s.externalSources().WatchRoutes())
 	reg.Register(integrationsV1Compat{s: s})
+	reg.Register(s.overviewDigestRoutes().WithIDs(promisecheckadapt.IDs)) // the Overview's digest and outline; its extraction (#38708)
 	s.capabilityCatalogRoutes()
 	reg.Register(source.NewModule(ownerWordsHost{s, s}))   // owner_messages (ownerwords/source; its host: owner_agent_words.go)
 	reg.Register(hometerm.NewModule(ownerWordsHost{s, s})) // home_terminal_read (#24424; listed: homeTerminalTools)
@@ -1771,7 +1771,7 @@ func (s *Service) TurnStarted(ctx context.Context, r SessionRef) {
 	if s.meetingTurnStarted(r.MachineID, r.SessionID, true) {
 		return // a meeting's batch started it: a side exchange (meeting_turns.go)
 	}
-	s.approvalAnswerTurnStarted(r)
+	clarifyFlow.TurnStarted(clarifyPortFor(s), r.MachineID, r.SessionID)
 	s.turnStartedObserved(ctx, r, true, startRow{})
 }
 
@@ -1792,7 +1792,7 @@ func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 	s.clearDeliveryFollowupTurn(r.SessionID)
 	s.a2aRecipientIdle(ctx, a2aRef{r.MachineID, r.SessionID})
 	if ctx.Value(approvalEndHandledKey{}) == nil { // turnEndSeen did both already (fleet_sessions.go)
-		s.approvalAnswerTurnEnded(r)
+		clarifyFlow.TurnEnded(clarifyPortFor(s), r.MachineID, r.SessionID)
 		s.autonomyEngine().ClearExternalDataTurnOnTurnEnded(s.canonical(r.MachineID), r.SessionID)
 	}
 	meeting := s.meetingTurnEnded(r.MachineID, r.SessionID)
