@@ -36,6 +36,9 @@ type reviewStore struct {
 	putErr       error
 	feed         map[string]db.FeedRow
 	feedFailOnce bool
+	reads        map[string]int
+	readAt       map[string]int
+	readHook     map[string]func(*assistantwire.RolePipeline)
 }
 
 func newReviewStore(mem *platformtest.MemStore) *reviewStore {
@@ -43,6 +46,7 @@ func newReviewStore(mem *platformtest.MemStore) *reviewStore {
 		MemStore: mem, pipeRows: map[string][]byte{}, pipeRevs: map[string]int64{}, pipeTimes: map[string]time.Time{},
 		conflictOnce: map[string]bool{}, conflictFunc: map[string]func(*assistantwire.RolePipeline){},
 		putCalls: map[string]int{}, feed: map[string]db.FeedRow{},
+		reads: map[string]int{}, readAt: map[string]int{}, readHook: map[string]func(*assistantwire.RolePipeline){},
 	}
 }
 
@@ -127,6 +131,12 @@ func (s *reviewStore) conflictNextPutWith(id string, mutate func(*assistantwire.
 	s.mu.Unlock()
 }
 
+func (s *reviewStore) mutatePipelineReadFrom(id string, at int, mutate func(*assistantwire.RolePipeline)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.reads[id], s.readAt[id], s.readHook[id] = 0, at, mutate
+}
+
 func (s *reviewStore) failPut(err error) {
 	s.mu.Lock()
 	s.putErr = err
@@ -174,6 +184,16 @@ func (s *reviewStore) TodoRolePipeline(_ context.Context, id string) (*db.TodoRo
 	raw, ok := s.pipeRows[id]
 	if !ok {
 		return nil, db.ErrTodoRolePipelineNotFound
+	}
+	s.reads[id]++
+	if s.readAt[id] > 0 && s.reads[id] >= s.readAt[id] && s.readHook[id] != nil {
+		var doc assistantwire.RolePipeline
+		if json.Unmarshal(raw, &doc) == nil {
+			s.readHook[id](&doc)
+			if changed, err := json.Marshal(doc); err == nil {
+				raw = changed
+			}
+		}
 	}
 	return &db.TodoRolePipelineRow{TodoID: id, Pipeline: append(json.RawMessage(nil), raw...), Revision: s.pipeRevs[id], UpdatedAt: s.pipeTimes[id]}, nil
 }

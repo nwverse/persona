@@ -113,6 +113,8 @@ func (*roleTestHub) Hello(context.Context) (assistant.Hello, error) {
 
 func (h *roleTestHub) DeviceCall(_ context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
 	switch p.Method {
+	case assistantwire.DeviceDevicesList:
+		return json.Marshal(map[string]any{"devices": []assistantwire.Device{{ID: "server", Name: "Server", Kind: "local", Online: true, Reachable: true}}})
 	case assistantwire.DeviceSessionsList:
 		h.mu.Lock()
 		sessions := append([]proto.Session(nil), h.sessions...)
