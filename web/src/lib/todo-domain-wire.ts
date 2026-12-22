@@ -119,13 +119,13 @@ export function personalItemToTodo(item: PersonalItemLike, manager?: string): To
 /** Merge domain rows into one de-duplicated Todo list. Core tasks win on an id collision; personal rows append. */
 export function mergeDomainTodoRows(taskRows: readonly Todo[], personalRows: readonly Todo[]): Todo[] {
   const seen = new Set<string>();
-  const out: Todo[] = [];
+  const merged: Todo[] = [];
   for (const row of [...taskRows, ...personalRows]) {
     if (!row?.id || seen.has(row.id)) continue;
     seen.add(row.id);
-    out.push(row);
+    merged.push(row);
   }
-  return out;
+  return merged;
 }
 
 /**
