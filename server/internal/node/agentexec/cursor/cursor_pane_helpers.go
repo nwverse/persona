@@ -253,23 +253,24 @@ func WithAssistantCap(ls []proto.Launcher, capable bool) []proto.Launcher {
 func ValidateAssistantSend(
 	ctx context.Context,
 	enabled, connected, isInbox, strict, hasConfigDir, hasOrchestrator bool,
-	refusal func(code, msg string, data map[string]any) error,
+	refusal func(code, msg string, retryable bool, reason string) error,
 ) error {
 	if !enabled {
-		return refusal(proto.CodeLauncherIncompatible, ErrAssistantDisabled.Error(), map[string]any{"retryable": false, "reason": "cursor_assistant_disabled"})
+		return refusal(proto.CodeLauncherIncompatible, ErrAssistantDisabled.Error(), false, "cursor_assistant_disabled")
 	}
 	if !connected {
-		return refusal(codeCursorACPUnavailable, "Cursor ACP runtime is not connected.", map[string]any{"retryable": true})
+		return refusal(codeCursorACPUnavailable, "Cursor ACP runtime is not connected.", true, "")
 	}
 	if isInbox {
 		return refusal(
 			proto.CodeLauncherIncompatible,
 			i18n.T(i18n.From(ctx), "rpc-errors.inbox_launcher_unsupported"),
-			map[string]any{"retryable": false, "reason": "inbox_launcher_unsupported"},
+			false,
+			"inbox_launcher_unsupported",
 		)
 	}
 	if strict {
-		return refusal(proto.CodeLauncherIncompatible, "Cursor ACP assistant supports Main Chat only.", map[string]any{"retryable": false, "reason": "cursor_assistant_main_only"})
+		return refusal(proto.CodeLauncherIncompatible, "Cursor ACP assistant supports Main Chat only.", false, "cursor_assistant_main_only")
 	}
 	if hasConfigDir {
 		return errors.New(assistantwire.ConfigDirClaudeOnly)
@@ -295,45 +296,57 @@ func NormalizeAssistantMode(mode string, isNew bool, defaultMode func() string) 
 	return ""
 }
 
-// BuildAssistantStartParams builds the session.start RPC parameter map for a new Cursor ACP assistant session.
-func BuildAssistantStartParams(cwd, mode, resolvedModel, effort string) map[string]any {
-	params := map[string]any{
-		"cwd":                 cwd,
-		"assistant_bind_self": true,
-	}
-	if mode != "" {
-		params["permission_mode"] = mode
-	}
-	if resolvedModel != "" {
-		params["model"] = resolvedModel
-	}
-	if effort != "" {
-		params["effort"] = effort
-	}
-	return params
+// AssistantSendParams is the typed session.send RPC payload for a Cursor ACP assistant turn.
+type AssistantSendParams struct {
+	sessionID          string
+	text               string
+	assistantSessionID string
+	liveContext        string
+	images             []proto.Image
+	permissionMode     string
+	model              string
+	effort             string
 }
 
-// BuildAssistantSendParams builds the session.send RPC parameter map for a Cursor ACP assistant turn.
-func BuildAssistantSendParams(id, text, liveContext string, images []proto.Image, callerModeExplicit bool, mode, resolvedModel, effort string) map[string]any {
-	params := map[string]any{
-		"session_id":           id,
-		"text":                 text,
-		"assistant_session_id": id,
+// MarshalJSON encodes the Cursor ACP assistant session.send RPC payload.
+func (p AssistantSendParams) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		SessionID          string        `json:"session_id"`
+		Text               string        `json:"text"`
+		AssistantSessionID string        `json:"assistant_session_id"`
+		Context            string        `json:"context,omitempty"`
+		Images             []proto.Image `json:"images,omitempty"`
+		PermissionMode     string        `json:"permission_mode,omitempty"`
+		Model              string        `json:"model,omitempty"`
+		Effort             string        `json:"effort,omitempty"`
 	}
-	if liveContext != "" {
-		params["context"] = liveContext
+	return json.Marshal(wire{
+		SessionID:          p.sessionID,
+		Text:               p.text,
+		AssistantSessionID: p.assistantSessionID,
+		Context:            p.liveContext,
+		Images:             p.images,
+		PermissionMode:     p.permissionMode,
+		Model:              p.model,
+		Effort:             p.effort,
+	})
+}
+
+// BuildAssistantSendParams builds the typed session.send RPC payload for a Cursor ACP assistant turn.
+func BuildAssistantSendParams(id, text, liveContext string, images []proto.Image, callerModeExplicit bool, mode, resolvedModel, effort string) AssistantSendParams {
+	p := AssistantSendParams{
+		sessionID:          id,
+		text:               text,
+		assistantSessionID: id,
+		liveContext:        liveContext,
+		model:              resolvedModel,
+		effort:             effort,
 	}
 	if len(images) > 0 {
-		params["images"] = images
+		p.images = images
 	}
 	if callerModeExplicit && mode != "" {
-		params["permission_mode"] = mode
+		p.permissionMode = mode
 	}
-	if resolvedModel != "" {
-		params["model"] = resolvedModel
-	}
-	if effort != "" {
-		params["effort"] = effort
-	}
-	return params
+	return p
 }

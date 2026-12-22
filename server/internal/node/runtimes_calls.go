@@ -1066,7 +1066,19 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		}
 		info := runtimeextras.BuildRuntimeSessionInfo(p.SessionID, h.agent(), stopCause, row, mode, h.agent() == agyAgent, workers, hasWorkers, summary)
 		if h.agent() == cursorAgent {
-			cursor.ApplyPreCompactSessionInfo(info, row, n.cursorPreCompactPath(), &n.cursor.preCompact)
+			pc := cursor.LookupPreCompactSessionInfo(row, n.cursorPreCompactPath(), &n.cursor.preCompact)
+			if pc.ContextTokens() > 0 {
+				info["context_tokens"] = pc.ContextTokens()
+			}
+			if pc.Compactions() > 0 {
+				info["compactions"] = pc.Compactions()
+			}
+			if pc.ClearUsageUnknown() {
+				delete(info, "usage_unknown")
+			}
+			if last := pc.LastCompaction(); last != nil {
+				info["last_compaction"] = last
+			}
 		}
 		return info, nil, true
 	case "session.keys", "session.screen.before", "terminal.watch":

@@ -337,7 +337,13 @@ func (h nodeCursorBridgeHost) IsAuthoritativeCursorAssistantSession(sessionID st
 }
 
 func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, cwd, launcher, text string, images []proto.Image, mode, effort string, execution modelExecution, isMain, callerModeExplicit bool, origin string, originKnown bool, selected []assistantskills.Entry) (string, error) {
-	if err := cursor.ValidateAssistantSend(ctx, n.cursorACPEnabled(), h != nil, origin == originInbox, execution.Strict, execution.ConfigDir != "", !execution.Orchestrator.Empty(), refusal); err != nil {
+	if err := cursor.ValidateAssistantSend(ctx, n.cursorACPEnabled(), h != nil, origin == originInbox, execution.Strict, execution.ConfigDir != "", !execution.Orchestrator.Empty(), func(code, msg string, retryable bool, reason string) error {
+		data := map[string]any{"retryable": retryable}
+		if reason != "" {
+			data["reason"] = reason
+		}
+		return refusal(code, msg, data)
+	}); err != nil {
 		return "", err
 	}
 	var st sessionState
@@ -376,7 +382,17 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	}
 	startedNew := false
 	if id == "" {
-		s, err := n.runtimeStartWith(ctx, h, cursor.BuildAssistantStartParams(cwd, mode, resolvedModel, eff))
+		startParams := map[string]any{"cwd": cwd, "assistant_bind_self": true}
+		if mode != "" {
+			startParams["permission_mode"] = mode
+		}
+		if resolvedModel != "" {
+			startParams["model"] = resolvedModel
+		}
+		if eff != "" {
+			startParams["effort"] = eff
+		}
+		s, err := n.runtimeStartWith(ctx, h, startParams)
 		if err != nil {
 			return "", err
 		}

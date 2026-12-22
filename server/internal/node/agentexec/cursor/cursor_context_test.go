@@ -55,17 +55,29 @@ func TestPreCompactStoreParsePersistReloadAndCompactionCount(t *testing.T) {
 		t.Fatalf("second snapshot = %+v", snap2)
 	}
 
-	// ApplyPreCompactSessionInfo populates context_tokens, compactions, and last_compaction.
-	info := map[string]any{"usage_unknown": true}
-	ApplyPreCompactSessionInfo(info, &proto.Session{SessionID: IDPrefix + conv, ContextTokens: 150000}, path, &store2)
-	if info["context_tokens"] != 150000 || info["compactions"] != 2 {
-		t.Fatalf("ApplyPreCompactSessionInfo = %+v", info)
+	// LookupPreCompactSessionInfo populates context_tokens, compactions, and last_compaction.
+	info := LookupPreCompactSessionInfo(&proto.Session{SessionID: IDPrefix + conv, ContextTokens: 150000}, path, &store2)
+	if info.ContextTokens() != 150000 || info.Compactions() != 2 || !info.ClearUsageUnknown() {
+		t.Fatalf("LookupPreCompactSessionInfo = %+v", info)
 	}
-	if _, stillUnknown := info["usage_unknown"]; stillUnknown {
-		t.Fatalf("usage_unknown should be cleared: %+v", info)
-	}
-	if _, hasLast := info["last_compaction"]; !hasLast {
+	if info.LastCompaction() == nil {
 		t.Fatalf("missing last_compaction in info: %+v", info)
+	}
+	rawLast, err := json.Marshal(info.LastCompaction())
+	if err != nil {
+		t.Fatalf("marshal LastCompaction: %v", err)
+	}
+	var lastWire struct {
+		Trigger           string `json:"trigger"`
+		ContextTokens     int    `json:"context_tokens"`
+		ContextWindowSize int    `json:"context_window_size"`
+		IsFirstCompaction bool   `json:"is_first_compaction"`
+	}
+	if err := json.Unmarshal(rawLast, &lastWire); err != nil {
+		t.Fatalf("unmarshal LastCompaction: %v", err)
+	}
+	if lastWire.Trigger != "manual" || lastWire.ContextTokens != 175000 || lastWire.ContextWindowSize != 200000 || lastWire.IsFirstCompaction {
+		t.Fatalf("LastCompaction JSON = %s", string(rawLast))
 	}
 }
 

@@ -315,37 +315,89 @@ func (s *PreCompactStore) persist(path string, snaps []preCompactDiskRecord) {
 	}
 }
 
-// ApplyPreCompactSessionInfo augments a Cursor runtime session.info map with estimated
-// context tokens and the latest observed PreCompact ground truth when available.
-func ApplyPreCompactSessionInfo(info map[string]any, row *proto.Session, path string, store *PreCompactStore) {
-	if row == nil || info == nil {
-		return
+// LastCompactionInfo is the typed session.info payload for the latest observed PreCompact event.
+type LastCompactionInfo struct {
+	trigger             string
+	contextUsagePercent float64
+	contextTokens       int
+	contextWindowSize   int
+	isFirstCompaction   bool
+	observedAt          time.Time
+}
+
+// MarshalJSON encodes the last_compaction wire payload for session.info responses.
+func (c LastCompactionInfo) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Trigger             string    `json:"trigger"`
+		ContextUsagePercent float64   `json:"context_usage_percent"`
+		ContextTokens       int       `json:"context_tokens"`
+		ContextWindowSize   int       `json:"context_window_size"`
+		IsFirstCompaction   bool      `json:"is_first_compaction"`
+		ObservedAt          time.Time `json:"observed_at"`
+	}
+	return json.Marshal(wire{
+		Trigger:             c.trigger,
+		ContextUsagePercent: c.contextUsagePercent,
+		ContextTokens:       c.contextTokens,
+		ContextWindowSize:   c.contextWindowSize,
+		IsFirstCompaction:   c.isFirstCompaction,
+		ObservedAt:          c.observedAt,
+	})
+}
+
+// PreCompactSessionInfo holds typed Cursor context and compaction data for a runtime session.info response.
+type PreCompactSessionInfo struct {
+	contextTokens     int
+	compactions       int
+	clearUsageUnknown bool
+	lastCompaction    *LastCompactionInfo
+}
+
+// ContextTokens reports the estimated context token count when available.
+func (i PreCompactSessionInfo) ContextTokens() int { return i.contextTokens }
+
+// Compactions reports the recorded compaction count when available.
+func (i PreCompactSessionInfo) Compactions() int { return i.compactions }
+
+// ClearUsageUnknown reports whether usage_unknown should be removed from session.info.
+func (i PreCompactSessionInfo) ClearUsageUnknown() bool { return i.clearUsageUnknown }
+
+// LastCompaction reports the latest observed PreCompact snapshot, or nil when none exists.
+func (i PreCompactSessionInfo) LastCompaction() *LastCompactionInfo { return i.lastCompaction }
+
+// LookupPreCompactSessionInfo returns typed estimated context tokens and the latest observed
+// PreCompact ground truth for a Cursor runtime session when available.
+func LookupPreCompactSessionInfo(row *proto.Session, path string, store *PreCompactStore) PreCompactSessionInfo {
+	var out PreCompactSessionInfo
+	if row == nil {
+		return out
 	}
 	if row.ContextTokens > 0 {
-		info["context_tokens"] = int(row.ContextTokens)
-		delete(info, "usage_unknown")
+		out.contextTokens = int(row.ContextTokens)
+		out.clearUsageUnknown = true
 	}
 	if store == nil {
-		return
+		return out
 	}
 	native, ok := cursorNativeID(row.SessionID)
 	if !ok {
-		return
+		return out
 	}
 	snap, has := store.Get(path, native)
 	if !has {
-		return
+		return out
 	}
 	if snap.compactions > 0 {
-		info["compactions"] = snap.compactions
-		delete(info, "usage_unknown")
+		out.compactions = snap.compactions
+		out.clearUsageUnknown = true
 	}
-	info["last_compaction"] = map[string]any{
-		"trigger":               snap.trigger,
-		"context_usage_percent": snap.contextUsagePercent,
-		"context_tokens":        snap.contextTokens,
-		"context_window_size":   snap.contextWindowSize,
-		"is_first_compaction":   snap.isFirstCompaction,
-		"observed_at":           snap.observedAt,
+	out.lastCompaction = &LastCompactionInfo{
+		trigger:             snap.trigger,
+		contextUsagePercent: snap.contextUsagePercent,
+		contextTokens:       snap.contextTokens,
+		contextWindowSize:   snap.contextWindowSize,
+		isFirstCompaction:   snap.isFirstCompaction,
+		observedAt:          snap.observedAt,
 	}
+	return out
 }

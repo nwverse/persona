@@ -1,8 +1,9 @@
 package prompts
 
 import (
-	"regexp"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // CursorACPInterruptedTurn is one cancelled Cursor ACP turn whose transcript was not checkpointed.
@@ -16,8 +17,8 @@ type CursorACPInterruptedTurn struct {
 }
 
 var (
-	acpInterruptedTagRe        = regexp.MustCompile(`(?i)<(\s*/?\s*(?:persona-acp-interrupted|interrupted-turn|interrupted-tools|user|assistant)\b)`)
-	escapedACPInterruptedTagRe = regexp.MustCompile(`(?i)&lt;(\s*/?\s*(?:persona-acp-interrupted|interrupted-turn|interrupted-tools|user|assistant)\b)`)
+	acpInterruptedTagRe        = lazyre.New(`(?i)<(\s*/?\s*(?:persona-acp-interrupted|interrupted-turn|interrupted-tools|user|assistant)\b)`)
+	escapedACPInterruptedTagRe = lazyre.New(`(?i)&lt;(\s*/?\s*(?:persona-acp-interrupted|interrupted-turn|interrupted-tools|user|assistant)\b)`)
 )
 
 // EscapeCursorACPInterruptedBody escapes any internal interrupted-turn XML tags inside quoted user or

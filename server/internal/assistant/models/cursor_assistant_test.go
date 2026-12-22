@@ -250,3 +250,96 @@ func TestCursorAssistantCapabilityGatedCompatibility(t *testing.T) {
 		t.Fatalf("AssistantLaunchersOf(plain) = %+v, want cursor excluded", allowedPlain)
 	}
 }
+
+func TestAssistantLauncherCursorCapabilityGated(t *testing.T) {
+	newComponent := func(cursorAssistant bool) (*Component, *cursorAssistantTestHost) {
+		t.Helper()
+		launchers := []proto.Launcher{
+			{Name: "claude", Source: "zshrc"},
+			{Name: "cursor", Source: "zshrc", Agent: "cursor", Assistant: cursorAssistant},
+		}
+		h := &cursorAssistantTestHost{
+			cursorPermModeHost: &cursorPermModeHost{
+				launcherDefaultsHost: &launcherDefaultsHost{launcherInventoryHost: newLauncherInventoryHost()},
+			},
+			launchers: launchers,
+		}
+		h.device.ExternalInventory = false
+		if err := h.Store().PutSetting(t.Context(), discoveredOptInKey, defaultDiscoveredOptInStore()); err != nil {
+			t.Fatal(err)
+		}
+		c := New(h)
+		c.models.Zshrc = map[string][]proto.Launcher{"server": launchers}
+		c.LauncherRoutes()
+		c.MachineLauncherRoutes()
+		return c, h
+	}
+	purposeOf := func(c *Component, id string) ModelPurpose {
+		t.Helper()
+		p, err := c.ModelPurpose(t.Context(), id, c.ModelProviders(t.Context()))
+		if err != nil {
+			t.Fatalf("ModelPurpose(%q): %v", id, err)
+		}
+		return p
+	}
+	pickerHasCursor := func(h *cursorAssistantTestHost) bool {
+		t.Helper()
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/v1/machines/server/launchers?purpose=assistant", nil)
+		w := httptest.NewRecorder()
+		h.mux.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET assistant picker: %d %s", w.Code, w.Body.String())
+		}
+		var out struct {
+			Launchers []assistantwire.ConfiguredLauncher `json:"launchers"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode assistant picker: %v", err)
+		}
+		return slices.ContainsFunc(out.Launchers, func(l assistantwire.ConfiguredLauncher) bool { return l.Name == "cursor" })
+	}
+
+	// 1. Node does NOT advertise Assistant=true on cursor -> rejected by purpose=assistant, assistant.main, picker, and setLauncher patch.
+	cOff, hOff := newComponent(false)
+	if p := purposeOf(cOff, "assistant"); slices.Contains(p.ProviderIDs, "launcher.cursor") {
+		t.Fatalf("assistant purpose accepted unadvertised cursor: %v", p.ProviderIDs)
+	}
+	if p := purposeOf(cOff, dispatchcap.PurposeMain); slices.Contains(p.ProviderIDs, "launcher.cursor") {
+		t.Fatalf("assistant.main purpose accepted unadvertised cursor: %v", p.ProviderIDs)
+	}
+	if pickerHasCursor(hOff) {
+		t.Fatal("assistant picker included unadvertised cursor")
+	}
+	if prep, err := cOff.PrepareModelGroupPatch(t.Context(), "assistant", ModelPatch{Provider: json.RawMessage(`"launcher.cursor"`)}, false, false); err == nil {
+		t.Fatalf("PrepareModelGroupPatch(assistant, launcher.cursor) accepted unadvertised cursor: %+v", prep)
+	}
+
+	// 2. Node advertises Assistant=true on cursor -> accepted by purpose=assistant, assistant.main, picker, and setLauncher patch,
+	// while inbox.agent and lark.agent still reject cursor.
+	cOn, hOn := newComponent(true)
+	if p := purposeOf(cOn, "assistant"); !slices.Contains(p.ProviderIDs, "launcher.cursor") {
+		t.Fatalf("assistant purpose omitted capability-advertising cursor: %v", p.ProviderIDs)
+	}
+	if p := purposeOf(cOn, dispatchcap.PurposeMain); !slices.Contains(p.ProviderIDs, "launcher.cursor") {
+		t.Fatalf("assistant.main purpose omitted capability-advertising cursor: %v", p.ProviderIDs)
+	}
+	if p := purposeOf(cOn, PurposeAgent); slices.Contains(p.ProviderIDs, "launcher.cursor") {
+		t.Fatalf("inbox.agent purpose accepted cursor: %v", p.ProviderIDs)
+	}
+	if p := purposeOf(cOn, PurposeLarkAgent); slices.Contains(p.ProviderIDs, "launcher.cursor") {
+		t.Fatalf("lark.agent purpose accepted cursor: %v", p.ProviderIDs)
+	}
+	if !pickerHasCursor(hOn) {
+		t.Fatal("assistant picker omitted capability-advertising cursor")
+	}
+	prep, err := cOn.PrepareModelGroupPatch(t.Context(), "assistant", ModelPatch{Provider: json.RawMessage(`"launcher.cursor"`)}, false, false)
+	if err != nil {
+		t.Fatalf("PrepareModelGroupPatch(assistant, launcher.cursor) failed on capable node: %v", err)
+	}
+	if err := cOn.CommitModelGroupPatch(t.Context(), prep); err != nil {
+		t.Fatalf("CommitModelGroupPatch(assistant, launcher.cursor): %v", err)
+	}
+	if got := purposeOf(cOn, "assistant").Effective.Provider; got != "launcher.cursor" {
+		t.Fatalf("effective assistant provider after apply = %q, want launcher.cursor", got)
+	}
+}
