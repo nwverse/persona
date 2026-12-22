@@ -162,7 +162,8 @@ func countRunning(k *kbLanes) int {
 func TestKBIndexLaneDefersWithoutFailureBackoff(t *testing.T) {
 	s := newKBService(t, newFakeHub())
 	e := kbEng(t, s)
-	r := &kbIndexRuns{failed: 3, wait: kbIndexRetry, last: time.Now()}
+	// Past the failure retry wait, so the run reaches the foreground-yield gate rather than returning at r.wait.
+	r := &kbIndexRuns{failed: 3, wait: kbIndexRetry, last: time.Now().Add(-kbIndexRetry - time.Minute)}
 	last := r.last
 	e.Store.SearchIndexPurge() // wanted: without the gate this would start at once
 	s.kbPressure.noteInteraction(time.Now())

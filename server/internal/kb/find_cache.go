@@ -2,6 +2,7 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"os"
 	"path/filepath"
@@ -335,6 +336,12 @@ func (c *findCache) prune(gen uint64) {
 // entries returns the lists' entries, built again by list unless metas (the JSON files' stats now) are those they
 // were built from. The map is shared: callers only read it.
 func (c *findCache) entries(metas []fileStat, list func() map[string]Entry) map[string]Entry {
+	return c.entriesContext(context.Background(), metas, list)
+}
+
+// entriesContext is entries with a cancellation check before the rebuilt map is published. A Find canceled while
+// recording metadata is being gathered must not leave a partial known map for later searches.
+func (c *findCache) entriesContext(ctx context.Context, metas []fileStat, list func() map[string]Entry) map[string]Entry {
 	c.mu.Lock()
 	if c.known != nil && slices.Equal(c.metas, metas) {
 		known := c.known
@@ -343,13 +350,21 @@ func (c *findCache) entries(metas []fileStat, list func() map[string]Entry) map[
 	}
 	c.mu.Unlock()
 	known := list()
+	if ctx.Err() != nil {
+		return known
+	}
 	for _, m := range metas {
 		if settling(m) {
 			return known // a file just written: build again next time
 		}
 	}
+	if ctx.Err() != nil {
+		return known
+	}
 	c.mu.Lock()
-	c.metas, c.known = metas, known
+	if ctx.Err() == nil {
+		c.metas, c.known = metas, known
+	}
 	c.mu.Unlock()
 	return known
 }

@@ -252,7 +252,7 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 	if match == nil || limit <= 0 {
 		return nil
 	}
-	recording := e.Store.recordingSearchSourceContext(context.Background())
+	recording := e.Store.recordingSearchSourceContext(ctx)
 	ws := words(query)
 	// A file whose text folds to itself (nearly every one) has lines that do too, so they are matched as written
 	// instead of folded one by one: lowercasing works rune by rune, and NFC neither composes nor reorders across a
@@ -337,7 +337,7 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 			metas = append(metas, stats[i])
 		}
 	}
-	known := e.find.entries(metas, func() map[string]Entry {
+	known := e.find.entriesContext(ctx, metas, func() map[string]Entry {
 		known := map[string]Entry{}
 		for _, k := range []string{KindProject, KindChat, KindPerson, KindDoc, KindMeeting, KindEvent, KindTopic} {
 			for _, en := range e.List(k, "") {
@@ -349,6 +349,9 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 		}
 		return known
 	})
+	if ctx.Err() != nil {
+		return nil // do not prune or publish a partial read/entry view after cancellation
+	}
 	// The files to read, by entry and in file order, so the lines kept for an entry are its profile's first, then
 	// the newest days'. Files of an entry the lists do not show (a doc without a title yet) are not read: there
 	// would be nothing to open.
@@ -405,6 +408,9 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 	var tasks []task
 	var hits []fileHits
 	for len(order) > 0 {
+		if ctx.Err() != nil {
+			return nil
+		}
 		tasks = tasks[:0]
 		for _, g := range order {
 			for _, i := range g.files[g.next:min(len(g.files), g.next+g.batch)] {
@@ -413,6 +419,9 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 		}
 		hits = append(hits[:0], make([]fileHits, len(tasks))...)
 		each(len(tasks), workers, func(n int) {
+			if ctx.Err() != nil {
+				return
+			}
 			i := tasks[n].i
 			if state[i] == findDone {
 				if fh, ok := early.Load(i); ok {
@@ -424,6 +433,9 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 				hits[n].found, hits[n].count = read(c, all[i].rel)
 			}
 		})
+		if ctx.Err() != nil {
+			return nil // before seen/prune: partial rounds leave the cache's prior generation intact
+		}
 		n := 0
 		left := order[:0]
 		for _, g := range order {

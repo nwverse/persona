@@ -362,10 +362,13 @@ func (e *Engine) indexFiles() []*dirEnt {
 // gate. The returned order is the legacy walk's: profile files followed by message days.
 func (u *indexUpdate) indexFiles(ctx context.Context) ([]*dirEnt, error) {
 	var files, days []*dirEnt
-	root := u.e.Store.Dir
+	root, err := filepath.EvalSymlinks(u.e.Store.Dir)
+	if err != nil {
+		return nil, err
+	}
 	rootPrefix := root + string(filepath.Separator)
 	seen := 0
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(root, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return nil // an unreadable directory is skipped as the cached walk skipped it
 		}
