@@ -2952,6 +2952,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		visitor := (p.ResumeSessionID == "" && p.Visitor) || n.isVisitorSession(p.ResumeSessionID) || n.isVisitorSession(p.SessionID)
+		before := n.sessionsBefore(visitor)
 		if visitor {
 			if p.SecretTicket != "" {
 				return nil, nodekit.ErrVisitorSecret
@@ -2986,7 +2987,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if method == "session.start" {
 			if s, err, ok := n.startInDesktopApp(ctx, rp); ok { // a new session in Claude's desktop app (claudedesktop_new.go)
-				if err = n.noteUnisolatedVisitorStart(visitor, s, err, "claude-desktop"); err != nil {
+				if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, "claude-desktop"); err != nil {
 					s = nil
 				}
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
@@ -2994,7 +2995,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if method == "session.start" && p.ResumeSessionID == "" {
 			if s, err, ok := n.startInCodexApp(ctx, rp, p.NameHint); ok { // a new chat in the Codex App (codexapp_new.go)
-				if err = n.noteUnisolatedVisitorStart(visitor, s, err, "codex-app"); err != nil {
+				if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, "codex-app"); err != nil {
 					s = nil
 				}
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
@@ -3007,7 +3008,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if method == "session.start" {
 			if s, err, ok := n.tryStartCursorACP(ctx, p.Host, p.InPane, p.ResumeSessionID, p.Launcher, p.AgentType, rp); ok {
-				if err = n.noteUnisolatedVisitorStart(visitor, s, err, "cursor"); err != nil {
+				if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, "cursor"); err != nil {
 					s = nil
 				}
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
@@ -3719,11 +3720,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "panes.split":
 		return n.splitPane(ctx, p.Pane, p.Direction)
 	case "panes.agent": // "Run agent here…": a launcher's agent in a plain shell pane (panes_actions.go)
+		before := n.sessionsBefore(p.Visitor)
 		s, err := n.runAgentInPane(ctx, p.Pane, p.Launcher)
 		if err != nil {
 			return nil, err
 		}
-		if err := n.noteUnisolatedVisitorStart(p.Visitor, s, nil, cmp.Or(p.Launcher, "panes.agent")); err != nil {
+		if err := n.noteUnisolatedVisitorStart(before, p.Visitor, s, nil, cmp.Or(p.Launcher, "panes.agent")); err != nil {
 			return nil, err
 		}
 		return map[string]any{"session_id": s.SessionID}, nil

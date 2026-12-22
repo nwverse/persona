@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -294,20 +295,17 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 	w.restart(w.db)
 	full = w.on("full session", w.full, true)
 	owner = w.on("owner", "owner-main", true)
-	var convStarts int
-	w.hub.vmu.Lock()
-	if w.hub.nodes == nil {
-		w.hub.nodes = map[string]func(map[string]any) (any, error){}
-	}
-	w.hub.nodes[assistant.DeviceAssistantSend] = func(p map[string]any) (any, error) {
-		convStarts++
-		return map[string]any{"session_id": "unexpected"}, nil
-	}
-	w.hub.vmu.Unlock()
+	var convStarts atomic.Int32
+	w.hub.on(nil, func(method, _ string) error {
+		if method == assistant.DeviceAssistantSend {
+			convStarts.Add(1)
+		}
+		return nil
+	})
 	outConv, refusedConv := full.Call("conversation_new", `{"text":"open child"}`)
-	if !refusedConv || convStarts != 0 {
+	if !refusedConv || convStarts.Load() != 0 {
 		t.Fatalf("visitor conversation_new on node without %s must be refused: refused=%v starts=%d out=%s",
-			nodeproto.VisitorIsolation, refusedConv, convStarts, outConv)
+			nodeproto.VisitorIsolation, refusedConv, convStarts.Load(), outConv)
 	}
 	// A fresh Feishu DM visitor full-session turn targeting the old node must be refused fail-closed with
 	// node_outdated and 0 node calls (without calling channels.send directly before handover succeeds).
@@ -323,9 +321,10 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 	if turnErr == nil || !strings.Contains(turnErr.Error(), "needs an update to run visitor sessions") {
 		t.Fatalf("old-node visitor DM turn err = %v, want update guidance", turnErr)
 	}
-	if convStarts != 0 {
-		t.Fatalf("old-node visitor DM turn sent %d assistant.send calls, want 0", convStarts)
+	if convStarts.Load() != 0 {
+		t.Fatalf("old-node visitor DM turn sent %d assistant.send calls, want 0", convStarts.Load())
 	}
+	w.hub.on(nil, nil)
 	// Restore box as the older node and server as the capable node for the remaining checks.
 	w.devices = func() assistant.Devices {
 		return noVisitorIsolationNode{fleetTestDevices: &fleetTestDevices{hub: w.hub.fleetTestHub}, old: "box"}

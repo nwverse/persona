@@ -544,6 +544,9 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 			if _, exists := n.state.get(sid); exists {
 				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id already exists in session state"}
 			}
+			if rec.KnownBefore(sid) {
+				return nil, &rpc.Error{Code: "session_conflict", Message: "session_id already existed before start"}
+			}
 		}
 	}
 	if err := reg.bindAttestedAssistantWorkerChecked(h, sid, workerPID, requireFresh, true, rec.Epoch(), rec.AbortFlag()); err != nil {

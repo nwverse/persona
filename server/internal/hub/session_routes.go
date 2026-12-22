@@ -170,6 +170,9 @@ func (h *Hub) forks(w http.ResponseWriter, r *http.Request, m *Machine, start as
 	return ok
 }
 
+// endorseVisitorSend is superseded by forksCheck called directly in sendMessageOnce.
+// forksCheck asks the connected manager whether m's session sid may be carried (forks) or belongs to a private-DM
+// visitor's tree (visitor: !Forks && !Unsure). On error or Unsure, visitor is false so an owner session is never marked.
 func (h *Hub) forksCheck(w http.ResponseWriter, r *http.Request, m *Machine, start assistantwire.StartKey, first bool) (forks, visitor bool) {
 	ref := assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: r.PathValue("sid")}
 	if conn, asks := h.startConnection(h.sessionOwner(ref.MachineID, ref.SessionID), assistantwire.CapabilityAgentForks); conn != nil && !asks {
@@ -181,21 +184,6 @@ func (h *Hub) forksCheck(w http.ResponseWriter, r *http.Request, m *Machine, sta
 		writeErrCode(w, http.StatusConflict, "visitor_session", i18n.Err("hub-session_side.visitor_session"))
 	}
 	return err == nil && res.Forks, err == nil && !res.Forks && !res.Unsure
-}
-
-// endorseVisitorSend vouches "visitor": true on a non-assistant Agent send only when the connected manager confirms
-// the session belongs to a private-DM visitor's tree (!Forks && !Unsure). On a manager error or Unsure reply, it
-// omits the mark and lets the send proceed (matching the manager's existing-session send path): an owner session is
-// never marked as a visitor, while an existing visitor session stays protected by the node's saved Visitor mark.
-func (h *Hub) endorseVisitorSend(w http.ResponseWriter, r *http.Request, m *Machine, sid string, p map[string]any) bool {
-	owner := h.sessionOwner(m.cfg.ID, sid)
-	if conn, asks := h.startConnection(owner, assistantwire.CapabilityAgentForks); conn == nil || !asks {
-		return true
-	}
-	if _, visitor := h.forksCheck(nil, r, m, "", false); visitor {
-		p["visitor"] = true
-	}
-	return true
 }
 
 // takesSides: the machine's node opens side chats (capability session_side), as its manager reported it; not before

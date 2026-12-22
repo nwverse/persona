@@ -530,8 +530,8 @@ func (h *Hub) sendMessageOnce(w http.ResponseWriter, r *http.Request, m *Machine
 			return status, body, outcome
 		}
 	} else if !assistantConv {
-		if !h.endorseVisitorSend(w, r, m, sid, p) {
-			return
+		if _, visitor := h.forksCheck(nil, r, m, "", false); visitor {
+			p["visitor"] = true
 		}
 	}
 	if id == "" {

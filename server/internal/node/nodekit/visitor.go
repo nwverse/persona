@@ -213,6 +213,19 @@ func ParseGuestPrepare(params json.RawMessage, guestMeeting string, validRoomDir
 	return a.Dir, a.ClaudeMD, a.Kind, nil
 }
 
+// WriteGuestInstructions creates dir (0700) and writes CLAUDE.md and AGENTS.md (0600) with claudeMD.
+func WriteGuestInstructions(dir, claudeMD string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(claudeMD), 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // GuestPrepareReply builds the assistant.guest_prepare response map.
 func GuestPrepareReply(dir, kind, guestMeeting string, maxMeetingTools int) map[string]any {
 	if kind == guestMeeting {
@@ -361,6 +374,33 @@ func CheckGuestDeleteRoom(dir, guestMeeting, transcript, claudeProj string, isRu
 	default:
 		return false, "", false, nil
 	}
+}
+
+// CheckAttestedGuestStart validates a runtime guest/visitor start answer against its attestation and permission mode,
+// revoking/closing only sessions that did not already belong to the owner before the start began.
+func CheckAttestedGuestStart(attestedID string, attested bool, sessionID, permMode string, abort func() (string, bool), isOwner func(string) bool, revoke, closeSession func(string)) error {
+	clean := func(sid string) {
+		if sid == "" || isOwner(sid) {
+			return
+		}
+		revoke(sid)
+		closeSession(sid)
+	}
+	if !attested || attestedID == "" || sessionID == "" || sessionID != attestedID {
+		if id2, ok2 := abort(); ok2 && attestedID == "" {
+			attestedID = id2
+		}
+		clean(sessionID)
+		if attestedID != sessionID {
+			clean(attestedID)
+		}
+		return errors.New("guest session failed isolation attestation")
+	}
+	if permMode != "" && permMode != "default" {
+		clean(sessionID)
+		return errors.New("guest session escalated permission mode")
+	}
+	return nil
 }
 
 // MarshalIsolatedSettings merges allowlisted launcher/profile settings, optional Persona hooks, and guest or visitor

@@ -524,6 +524,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		p := n.inboxRuntimePolicy(cwd)
 		inboxPolicy = &p
 	}
+	before := n.sessionsBefore(visitor)
 	if startedNew {
 		startParams := map[string]any{"cwd": cwd, "assistant": true}
 		runtimeextras.CopyStartMemory(startParams, turn)
@@ -632,11 +633,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 				return "", err
 			}
 		}
-		if visitor && s.SessionID != "" && n.state != nil {
-			if existing, ok := n.state.get(s.SessionID); ok && !existing.Visitor {
-				releaseEnv()
-				return "", nodekit.ErrVisitorMismatch
-			}
+		if visitor && s.SessionID != "" && before[s.SessionID] && !n.isVisitorSession(s.SessionID) {
+			releaseEnv()
+			return "", nodekit.ErrVisitorMismatch
 		}
 		if visitor && !visitorIsolated && s.SessionID != "" {
 			n.logVisitorWithoutIsolation(s.SessionID, cmp.Or(h.agent(), launcher, "runtime"))
@@ -738,7 +737,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			}
 		}
 		if visitor {
-			if existing, ok := n.state.get(id); ok && !existing.Visitor {
+			if before[id] && !n.isVisitorSession(id) {
 				releaseEnv()
 				return "", nodekit.ErrVisitorMismatch
 			}

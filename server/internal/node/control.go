@@ -123,6 +123,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		return nil, nodekit.ErrVisitorMismatch
 	}
 	visitor := (resume == "" && execution.Visitor) || n.isVisitorSession(resume) || n.isVisitorSession(newID)
+	before := n.sessionsBefore(visitor)
 	if visitor {
 		if execution.SecretTicket != "" {
 			return nil, nodekit.ErrVisitorSecret
@@ -149,7 +150,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	if resume != "" && validID(resume) && n.codexPath(resume) != "" && !n.isAssistantSession(resume) {
 		if _, live := n.agent(resume); !live { // a Codex thread nothing runs (codex_resume.go)
 			s, err := n.resumeCodexSession(ctx, resume, launcher, prompt, mode)
-			if err = n.noteUnisolatedVisitorStart(visitor, s, err, "codex"); err != nil {
+			if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, "codex"); err != nil {
 				return nil, err
 			}
 			return s, nil
@@ -387,7 +388,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		if err == nil && strings.TrimSpace(prompt) != "" {
 			n.codexGoalAfterStart(s.SessionID, s.PaneID, execution.Goal) // its first message is in (codex_start_goal.go)
 		}
-		if err = n.noteUnisolatedVisitorStart(visitor, s, err, "codex"); err != nil {
+		if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, "codex"); err != nil {
 			return nil, err
 		}
 		return s, nil
@@ -398,7 +399,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, refusal("work_agent_resume", i18n.T(i18n.From(ctx), "rpc-errors.work_agent_resume"), nil)
 		}
 		s, err := n.startWorkAgentWithConfig(withAgyModelSource(ctx, execution.Source), launch, cwd, launcher, work, execution.Model, effort, mode, prompt, ws, tabName, "", execution.Orchestrator)
-		if err = n.noteUnisolatedVisitorStart(visitor, s, err, work); err != nil {
+		if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, work); err != nil {
 			return nil, err
 		}
 		return s, nil
@@ -408,7 +409,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			return nil, fmt.Errorf("permission mode and effort are only supported for Claude starts")
 		}
 		s, err := n.startOtherAgent(ctx, launch, cwd, launcher, kind, prompt, resume, ws, tabName, execution)
-		if err = n.noteUnisolatedVisitorStart(visitor, s, err, kind); err != nil {
+		if err = n.noteUnisolatedVisitorStart(before, visitor, s, err, kind); err != nil {
 			return nil, err
 		}
 		return s, nil

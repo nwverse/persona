@@ -71,10 +71,9 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h, method, ended := newTestHub(t), cmp.Or(c.method, "session.fork"), make(chan json.RawMessage, 1)
-			// s1 is a Codex opened with no first message; first: the message is its first, whose thread is the start
 			waiting, first := strings.Contains(c.name, "waiting Codex"), strings.HasPrefix(c.name, "first message")
 			var mu sync.Mutex
-			var got, asked []map[string]any // the node's params, what the manager was asked (agents.forks); ended: told (start_ended)
+			var got, asked []map[string]any
 			record := func(to *[]map[string]any, raw json.RawMessage, keep bool) (p map[string]any) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -85,8 +84,7 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			}
 			pipeNodeRPC(t, h, "box", func(_ context.Context, m string, raw json.RawMessage) (any, error) {
 				p := record(&got, raw, m == method)
-				busy := p["at_item_id"] == "busy" || p["text"] == "busy"
-				return map[string]any{"session_id": "side-1", "session": map[string]any{"session_id": "side-1"}}, map[bool]error{true: &rpc.Error{Code: "conversation_busy"}}[busy]
+				return map[string]any{"session_id": "side-1", "session": map[string]any{"session_id": "side-1"}}, map[bool]error{true: &rpc.Error{Code: "conversation_busy"}}[p["at_item_id"] == "busy" || p["text"] == "busy"]
 			})
 			if forks := (assistantwire.AgentForksResult{Forks: c.manager == "yes", Unsure: c.manager == "unsure"}); c.manager != "" {
 				peer, _ := testRPCPair(t, nil, func(_ context.Context, m string, raw json.RawMessage) (any, error) {
@@ -96,7 +94,7 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 					}
 					return forks, nil
 				}, func(event string, raw json.RawMessage) {
-					if event == assistantwire.EventStartEnded { // not what the owner said (user_spoke, a message to a listed session)
+					if event == assistantwire.EventStartEnded {
 						ended <- raw
 					}
 				})
@@ -108,8 +106,7 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			m.info, m.sessions = c.info, map[bool][]proto.Session{true: {{SessionID: "s1", Agent: "codex", AwaitingFirstMessage: true}}}[waiting]
 			m.mu.Unlock()
 			code, body := call(t, h.routes(), "POST", "/api/v1/"+cmp.Or(c.route, "sessions/box/s1/fork"), h.cfg.Token, c.body)
-			want := cmp.Or(map[string]int{"": 200}[c.code], 409)
-			if code != want || c.code != "" && body["code"] != c.code {
+			if want := cmp.Or(map[string]int{"": 200}[c.code], 409); code != want || c.code != "" && body["code"] != c.code {
 				t.Fatalf("code %d %v, want %d %s: %s", code, body["code"], want, c.code, body)
 			}
 			mu.Lock()
@@ -117,8 +114,7 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			if len(got) != c.calls {
 				t.Fatalf("node asked %d times, want %d", len(got), c.calls)
 			}
-			sid := map[bool]any{true: "s1", false: ""}[method != "panes.agent"] // the session carried (none: a pane's agent)
-			plainSend := method == "session.send" && !strings.Contains(c.body, "apply_switch")
+			sid, plainSend := map[bool]any{true: "s1", false: ""}[method != "panes.agent"], method == "session.send" && !strings.Contains(c.body, "apply_switch")
 			if c.calls == 1 && (got[0]["session_id"] != map[bool]any{true: sid}[sid != ""] || c.code == "" && body["session_id"] != "side-1" ||
 				strings.Contains(c.body, "why?") && got[0]["text"] != "why?" || plainSend && (got[0]["visitor"] == true) != (c.manager == "no")) {
 				t.Fatalf("node params %v: %v", got[0], body)
@@ -132,7 +128,7 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 				return
 			}
 			raw := receiveWithin(t, ended, time.Minute, "start_ended")
-			var e assistantwire.StartEnded // what the node made, under the start's name: a result of no launcher's (no id)
+			var e assistantwire.StartEnded
 			var named map[string]any
 			if json.Unmarshal(raw, &e) != nil || json.Unmarshal(raw, &named) != nil || named["start"] != asked[0]["start"] || e.Result == nil ||
 				e.Result.ID != "" || e.OK != (c.code == "") || string(e.Result.SessionID) != map[bool]string{true: "side-1"}[c.code == ""] {

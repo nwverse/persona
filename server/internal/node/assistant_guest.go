@@ -152,13 +152,8 @@ func (n *Node) assistantGuestPrepare(params json.RawMessage) (any, error) {
 	if n.isOwnerAssistantOrSpacePath(dir) {
 		return nil, errors.New("bad guest dir")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := nodekit.WriteGuestInstructions(dir, claudeMD); err != nil {
 		return nil, err
-	}
-	for _, name := range []string{"CLAUDE.md", "AGENTS.md"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(claudeMD), 0o600); err != nil {
-			return nil, err
-		}
 	}
 	return nodekit.GuestPrepareReply(dir, kind, guestMeeting, maxMeetingGuestTools), nil
 }
@@ -195,11 +190,9 @@ func (n *Node) assistantGuestDeleteCtx(ctx context.Context, params json.RawMessa
 	}
 	var st sessionState
 	var known bool
-	if n.state != nil {
-		st, known = n.state.get(sessionID)
-	}
 	var revokedInfo func() (string, string, bool)
 	if n.state != nil {
+		st, known = n.state.get(sessionID)
 		revokedInfo = func() (string, string, bool) { return n.state.revokedGuestInfo(sessionID) }
 	}
 	var listedInfo func() (string, bool, bool)
@@ -689,7 +682,6 @@ func (n *Node) startProfile(asked, guestKind string, resume bool) string {
 func (n *Node) guestSettingsFile(id, cwd, configDir, settings string, personaHooks bool) (string, error) {
 	return n.isolatedSettingsFile(id, cwd, configDir, settings, personaHooks, false)
 }
-
 func (n *Node) visitorSettingsFile(id, cwd, configDir, settings string, personaHooks bool) (string, error) {
 	return n.isolatedSettingsFile(id, cwd, configDir, settings, personaHooks, true)
 }
@@ -697,22 +689,17 @@ func (n *Node) visitorSettingsFile(id, cwd, configDir, settings string, personaH
 func (n *Node) isolatedSettingsFile(id, cwd, configDir, settings string, personaHooks, visitor bool) (string, error) {
 	hookPath := ""
 	if personaHooks {
-		hookFile := "assistant-settings.json"
-		if visitor && !n.isAssistantSession(id) {
-			hookFile = "claude-settings.json"
-		}
-		hookPath = filepath.Join(n.dir, hookFile)
+		hookPath = filepath.Join(n.dir, map[bool]string{true: "claude-settings.json", false: "assistant-settings.json"}[visitor && !n.isAssistantSession(id)])
 	}
-	excludes := assistant.ClaudeMdExcludeFiles(cwd, n.home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
+	excludeFn := assistant.ClaudeMdExcludeFiles
 	if visitor {
-		excludes = assistant.VisitorClaudeMdExcludeFiles(cwd, n.home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR"))
+		excludeFn = assistant.VisitorClaudeMdExcludeFiles
 	}
-	b, err := nodekit.BuildIsolatedSettings(configDir, settings, hookPath, cwd, n.home, guestSettingsKeys, excludes, visitor, readLauncherSettings)
+	b, err := nodekit.BuildIsolatedSettings(configDir, settings, hookPath, cwd, n.home, guestSettingsKeys, excludeFn(cwd, n.home, configDir, realPath, os.Getenv("CLAUDE_CONFIG_DIR")), visitor, readLauncherSettings)
 	if err != nil {
 		return "", err
 	}
-	dir := cmp.Or(n.dir, filepath.Join(n.home, ".persona"))
-	return writeSettings(dir, nodekit.IsolatedSettingsName(id, visitor, n.guestKindOf(id) == guestMeeting), b)
+	return writeSettings(cmp.Or(n.dir, filepath.Join(n.home, ".persona")), nodekit.IsolatedSettingsName(id, visitor, n.guestKindOf(id) == guestMeeting), b)
 }
 
 // isVisitorSession reports whether session id is marked as a private-DM visitor's session in persisted state or live processes.
@@ -720,9 +707,7 @@ func (n *Node) isVisitorSession(id string) bool {
 	if n == nil || id == "" {
 		return false
 	}
-	if parent, _, ok := strings.Cut(id, subagentSep); ok {
-		id = parent
-	}
+	id, _, _ = strings.Cut(id, subagentSep)
 	if n.state != nil {
 		if st, ok := n.state.get(id); ok && st.Visitor {
 			return true
@@ -733,10 +718,8 @@ func (n *Node) isVisitorSession(id string) bool {
 	if p := n.processes.Session(id); p != nil && p.visitor {
 		return true
 	}
-	if p := n.processes.Provisional(id); p != nil && p.visitor {
-		return true
-	}
-	return false
+	p := n.processes.Provisional(id)
+	return p != nil && p.visitor
 }
 
 // guestOf is conversation id's guest tools (nil: not a guest).
@@ -744,9 +727,7 @@ func (n *Node) guestOf(id string) []string {
 	if id == "" || n.state == nil {
 		return nil
 	}
-	if parent, _, ok := strings.Cut(id, subagentSep); ok {
-		id = parent
-	}
+	id, _, _ = strings.Cut(id, subagentSep)
 	st, _ := n.state.get(id)
 	return st.Guest
 }
@@ -758,14 +739,9 @@ func (n *Node) guestMCPSessionID(id string) string {
 	if id == "" || n.state == nil {
 		return id
 	}
-	lookupID := id
-	if parent, _, ok := strings.Cut(id, subagentSep); ok {
-		lookupID = parent
-	}
+	lookupID, _, _ := strings.Cut(id, subagentSep)
 	if st, ok := n.state.get(lookupID); ok && len(st.Guest) > 0 {
-		if roomID := cmp.Or(st.GuestRoomID, n.state.provisionalGuestRoom(lookupID)); roomID != "" {
-			return roomID
-		}
+		return cmp.Or(st.GuestRoomID, n.state.provisionalGuestRoom(lookupID), id)
 	}
 	return id
 }
@@ -773,13 +749,7 @@ func (n *Node) guestMCPSessionID(id string) string {
 // guestToolAllowed reports whether toolName is permitted for a guest session (defense-in-depth on node).
 func (n *Node) guestToolAllowed(id, toolName string) bool {
 	isGuest, _, kind, tools, _ := n.guestSessionInfo(id, "")
-	if !isGuest {
-		return true
-	}
-	if checkGuestToolsForKind(kind, tools) != nil {
-		return false
-	}
-	return slices.Contains(tools, compat.MCPToolIdentity(toolName))
+	return !isGuest || checkGuestToolsForKind(kind, tools) == nil && slices.Contains(tools, compat.MCPToolIdentity(toolName))
 }
 
 // findGuestRoomSession returns an existing runtime guest room session ID created for deterministic roomID, or "".
@@ -787,10 +757,7 @@ func (n *Node) findGuestRoomSession(roomID string) string {
 	if roomID == "" || n.state == nil {
 		return ""
 	}
-	id, _, ok := n.state.byGuestRoom(roomID)
-	if !ok {
-		return ""
-	}
+	id, _, _ := n.state.byGuestRoom(roomID)
 	return id
 }
 
@@ -801,22 +768,82 @@ func (n *Node) findGuestRoomSession(roomID string) string {
 func (n *Node) guestMCPAndTools(id, kind string, tools []string, webRead bool, legacyMCP bool) []string {
 	return nodekit.GuestMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), kind, meetingGuestDefaultBuiltinTools, meetingGuestWebReadBuiltinTools, tools, webRead, kind == guestMeeting, legacyMCP)
 }
-
 func (n *Node) logVisitorWithoutIsolation(id, runtime string) {
 	n.logf("%s", nodekit.VisitorUnisolatedLog(id, runtime))
 }
+func (n *Node) visitorRuntimeTools(ctx context.Context, id string) []string {
+	return n.visitorRuntimeToolsFor(ctx, id, true)
+}
+func (n *Node) visitorRuntimeToolsFor(ctx context.Context, id string, asAssistant bool) []string {
+	var names []string
+	if res, err := n.discoverMCP(ctx, assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(id), Assistant: asAssistant, WithVisibility: true}); err == nil && res.Error == "" {
+		for _, tool := range res.Tools {
+			names = append(names, tool.Name)
+		}
+	}
+	return nodekit.FilterVisitorRuntimeTools(names, guestToolName.MatchString)
+}
 
-func (n *Node) noteUnisolatedVisitorStart(visitor bool, s *proto.Session, err error, runtime string) error {
+func (n *Node) sessionsBefore(capture bool) map[string]bool {
+	if !capture {
+		return nil
+	}
+	known := map[string]bool{}
+	if n.state != nil {
+		n.state.mu.Lock()
+		for id := range n.state.Sessions {
+			known[id] = true
+		}
+		n.state.mu.Unlock()
+	}
+	n.mu.Lock()
+	for id := range n.agents {
+		known[id] = true
+	}
+	for id := range n.codexWaiting {
+		known[id] = true
+	}
+	n.mu.Unlock()
+	if n.runtimes != nil {
+		n.runtimes.mu.Lock()
+		for _, h := range n.runtimes.conns {
+			h.mu.Lock()
+			for _, s := range h.sessions {
+				known[s.SessionID] = true
+			}
+			h.mu.Unlock()
+		}
+		n.runtimes.mu.Unlock()
+	}
+	return known
+}
+
+func (n *Node) isKnownOwnerSession(pending *pendingGuestStart, sid string) bool {
+	if sid == "" {
+		return false
+	}
+	if n.state != nil {
+		if st, ok := n.state.get(sid); ok {
+			return !st.Visitor && st.Guest == nil && strings.TrimSpace(st.GuestKind) == "" && !n.roomState(st)
+		}
+	}
+	return pending.KnownBefore(sid)
+}
+
+func (n *Node) noteUnisolatedVisitorStart(before map[string]bool, visitor bool, s *proto.Session, err error, runtime string) error {
 	if !visitor || err != nil || s == nil || s.SessionID == "" {
 		return err
 	}
 	if n.state != nil {
+		if before[s.SessionID] && !n.isVisitorSession(s.SessionID) {
+			return nodekit.ErrVisitorMismatch
+		}
 		conflict := false
 		n.state.updateOrCreate(s.SessionID, sessionState{Cwd: s.Cwd, Launcher: s.Launcher, Visitor: true}, func(st *sessionState) bool {
-			if !st.Visitor {
-				conflict = true
+			if conflict = !st.Visitor && before[s.SessionID]; conflict {
 				return false
 			}
+			st.Visitor = true
 			return true
 		})
 		if conflict {
@@ -830,12 +857,14 @@ func (n *Node) noteUnisolatedVisitorStart(visitor bool, s *proto.Session, err er
 func (n *Node) beginRuntimeGuestPolicy(h *runtimeConn, params map[string]any, kind string, tools []string, launcher, cwd, roomID, expectedID string, forceDefaultMode bool) *pendingGuestStart {
 	token := randHex(16)
 	pending := n.runtimes.beginGuestStart(h, token, kind, tools, launcher, cwd, roomID, expectedID)
-	policy := guestRuntimePolicy{Kind: kind, Tools: slices.Clone(tools), Cwd: cwd, StripBuiltinTools: true, IsolateOwnerSetup: true}
+	if expectedID == "" {
+		pending.SetKnownBefore(n.sessionsBefore(true))
+	}
 	var env map[string]string
 	if forceDefaultMode {
 		env = n.guestEnvForRuntime(h)
 	}
-	nodekit.ApplyGuestPolicyParams(params, token, policy, env, forceDefaultMode)
+	nodekit.ApplyGuestPolicyParams(params, token, guestRuntimePolicy{Kind: kind, Tools: slices.Clone(tools), Cwd: cwd, StripBuiltinTools: true, IsolateOwnerSetup: true}, env, forceDefaultMode)
 	return pending
 }
 
@@ -843,59 +872,25 @@ func (n *Node) abortUnattestedGuest(ctx context.Context, h *runtimeConn, pending
 	if pending == nil {
 		return
 	}
-	if attestedID, ok := n.runtimes.abortGuestStartIfUnattested(pending); ok && attestedID != "" {
+	if sid, ok := n.runtimes.abortGuestStartIfUnattested(pending); ok && sid != "" && !n.isKnownOwnerSession(pending, sid) {
 		if revokeKind != "" && n.state != nil {
-			n.state.revokeGuest(attestedID, revokeKind)
+			n.state.revokeGuest(sid, revokeKind)
 		}
-		n.closeUnattestedRuntimeSession(ctx, h, attestedID)
+		n.closeUnattestedRuntimeSession(ctx, h, sid)
 	}
 }
 
 func (n *Node) verifyAttestedGuestStart(ctx context.Context, h *runtimeConn, pending *pendingGuestStart, s proto.Session, revokeKind string) error {
-	revoke := func(sid string) {
-		if revokeKind != "" && n.state != nil && sid != "" {
-			n.state.revokeGuest(sid, revokeKind)
-		}
-	}
 	attestedID, attested := n.runtimes.attestedGuestSessionOf(pending)
-	if !attested || attestedID == "" || s.SessionID == "" || s.SessionID != attestedID {
-		if id2, ok2 := n.runtimes.abortGuestStartIfUnattested(pending); ok2 && attestedID == "" {
-			attestedID = id2
-		}
-		if s.SessionID != "" {
+	return nodekit.CheckAttestedGuestStart(attestedID, attested, s.SessionID, s.PermissionMode,
+		func() (string, bool) { return n.runtimes.abortGuestStartIfUnattested(pending) },
+		func(sid string) bool { return n.isKnownOwnerSession(pending, sid) },
+		func(sid string) {
 			if revokeKind != "" && n.state != nil {
-				if existing, exists := n.state.get(s.SessionID); !exists || existing.Guest != nil || strings.TrimSpace(existing.GuestKind) != "" || n.roomState(existing) {
-					revoke(s.SessionID)
-				}
+				n.state.revokeGuest(sid, revokeKind)
 			}
-			n.closeUnattestedRuntimeSession(ctx, h, s.SessionID)
-		}
-		if attestedID != "" && attestedID != s.SessionID {
-			revoke(attestedID)
-			n.closeUnattestedRuntimeSession(ctx, h, attestedID)
-		}
-		return errors.New("guest session failed isolation attestation")
-	}
-	if s.PermissionMode != "" && s.PermissionMode != proto.ModeDefault {
-		revoke(s.SessionID)
-		n.closeUnattestedRuntimeSession(ctx, h, s.SessionID)
-		return errors.New("guest session escalated permission mode")
-	}
-	return nil
-}
-
-func (n *Node) visitorRuntimeTools(ctx context.Context, id string) []string {
-	return n.visitorRuntimeToolsFor(ctx, id, true)
-}
-
-func (n *Node) visitorRuntimeToolsFor(ctx context.Context, id string, asAssistant bool) []string {
-	var names []string
-	if res, err := n.discoverMCP(ctx, assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(id), Assistant: asAssistant, WithVisibility: true}); err == nil && res.Error == "" {
-		for _, tool := range res.Tools {
-			names = append(names, tool.Name)
-		}
-	}
-	return nodekit.FilterVisitorRuntimeTools(names, guestToolName.MatchString)
+		},
+		func(sid string) { n.closeUnattestedRuntimeSession(ctx, h, sid) })
 }
 
 // assistantDirOf is where a directory the hub names relative to HOME for the assistant (".persona/assistant",

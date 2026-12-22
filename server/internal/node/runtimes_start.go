@@ -107,6 +107,7 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 	}
 	visitor := (p.Resume == "" && p.Visitor) || n.isVisitorSession(p.Resume) || n.isVisitorSession(p.SessionID)
 	visitorIsolated := visitor && n.runtimeSupportsGuest(h)
+	before := n.sessionsBefore(visitor)
 	if visitorIsolated {
 		p.PermissionMode, p.EnforceReadonly, p.Orchestrator = proto.ModeDefault, false, nil
 	}
@@ -283,13 +284,11 @@ func (n *Node) runtimeStartOn(ctx context.Context, h *runtimeConn, p runtimeStar
 			return nil, nil, err
 		}
 	}
-	if visitor && s.SessionID != "" && n.state != nil {
-		if existing, ok := n.state.get(s.SessionID); ok && !existing.Visitor {
-			return nil, nil, nodekit.ErrVisitorMismatch
-		}
+	if visitor && s.SessionID != "" && before[s.SessionID] && !n.isVisitorSession(s.SessionID) {
+		return nil, nil, nodekit.ErrVisitorMismatch
 	}
 	if visitor && !visitorIsolated {
-		if err := n.noteUnisolatedVisitorStart(true, &s, nil, cmp.Or(h.agent(), p.Launcher, "runtime")); err != nil {
+		if err := n.noteUnisolatedVisitorStart(before, true, &s, nil, cmp.Or(h.agent(), p.Launcher, "runtime")); err != nil {
 			return nil, nil, err
 		}
 	}

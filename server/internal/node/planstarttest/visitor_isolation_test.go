@@ -3,10 +3,12 @@
 package planstarttest_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -921,14 +923,26 @@ func runFakeAgyCompanion(args []string) int {
 		appendLog(method, p)
 		switch method {
 		case "session.start":
+			var ctrl struct {
+				Answer   string `json:"answer"`
+				NoAttest bool   `json:"noattest"`
+			}
+			if logPath != "" {
+				if cb, err := os.ReadFile(logPath + ".control"); err == nil {
+					_ = json.Unmarshal(cb, &ctrl)
+				}
+			}
 			sid, _ := p["resume"].(string)
+			if sid == "" {
+				sid = ctrl.Answer
+			}
 			if sid == "" {
 				mu.Lock()
 				seq++
 				sid = "agy-" + strconv.Itoa(os.Getpid()) + "-" + strconv.Itoa(seq)
 				mu.Unlock()
 			}
-			if tok, _ := p["guest_token"].(string); tok != "" {
+			if tok, _ := p["guest_token"].(string); tok != "" && !ctrl.NoAttest {
 				gp, _ := p["guest_policy"].(map[string]any)
 				var tools []string
 				if rawTools, ok := gp["tools"].([]any); ok {
@@ -1018,7 +1032,16 @@ func runFakeAgyCompanion(args []string) int {
 		_, _ = os.Stderr.WriteString("fake-agy hello: " + err.Error() + "\n")
 		return 4
 	}
-	_ = peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}})
+	var rows []any
+	if logPath != "" {
+		if rb, err := os.ReadFile(logPath + ".rows"); err == nil {
+			_ = json.Unmarshal(rb, &rows)
+		}
+	}
+	if rows == nil {
+		rows = []any{}
+	}
+	_ = peer.Notify("runtime.sessions", map[string]any{"sessions": rows})
 	<-done
 	return 0
 }
@@ -1732,5 +1755,268 @@ func TestVisitorTransientSendDoesNotMarkOwnerSession(t *testing.T) {
 	}
 	if cmd := h2.herdr.lastTypedCommand(); strings.Contains(cmd, "--tools ''") {
 		t.Fatalf("owner resume after restart ran without built-in tools:\n%s", cmd)
+	}
+}
+
+// runFakeCodexSpaceServer acts as a minimal Codex app-server exposing a visitor Persona catalog
+// (kb_search, kb_get, larkx_guest_reply — omitting owner-only decisions_query) and logs RPC method names.
+func runFakeCodexSpaceServer(record string) int {
+	logFile, _ := os.OpenFile(record, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if logFile != nil {
+		defer logFile.Close()
+	}
+	thread := "019a0000-0000-7000-8000-00000000c0d3"
+	scan := bufio.NewScanner(os.Stdin)
+	scan.Buffer(make([]byte, 64*1024), 1<<20)
+	write := func(v any) { raw, _ := json.Marshal(v); fmt.Println(string(raw)) }
+	for scan.Scan() {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				ThreadID string `json:"threadId"`
+			} `json:"params"`
+		}
+		if json.Unmarshal(scan.Bytes(), &m) != nil || len(m.ID) == 0 {
+			continue
+		}
+		if logFile != nil {
+			_, _ = logFile.WriteString(m.Method + "\n")
+		}
+		var result any = map[string]any{"data": []any{map[string]any{
+			"name":  "persona",
+			"tools": map[string]any{"kb_search": 1, "kb_get": 1, "larkx_guest_reply": 1},
+		}}}
+		switch m.Method {
+		case "initialize":
+			result = map[string]any{"codexHome": os.Getenv("CODEX_HOME")}
+		case "thread/resume", "thread/start":
+			if m.Params.ThreadID != "" {
+				thread = m.Params.ThreadID
+			}
+			threadObj := map[string]any{"id": thread}
+			if ch := os.Getenv("CODEX_HOME"); ch != "" {
+				dir := filepath.Join(ch, "sessions", "2026", "12", "22")
+				_ = os.MkdirAll(dir, 0o700)
+				rolloutPath := filepath.Join(dir, "rollout-2026-12-22T00-00-00-"+thread+".jsonl")
+				_ = os.WriteFile(rolloutPath,
+					[]byte(`{"timestamp":"2026-12-22T00:00:00Z","type":"session_meta","payload":{"id":"`+thread+`","cwd":"/tmp","originator":"codex_cli_rs"}}`+"\n"), 0o600)
+				threadObj["path"] = rolloutPath
+			}
+			result = map[string]any{"thread": threadObj}
+		case "thread/read":
+			result = map[string]any{"thread": map[string]any{"id": thread, "status": map[string]any{"type": "idle"}, "turns": []any{}}}
+		case "thread/backgroundTerminals/list":
+			result = map[string]any{"data": []any{}}
+		case "turn/start":
+			result = map[string]any{"turn": map[string]any{"id": "test-turn", "status": "inProgress"}}
+		}
+		write(map[string]any{"jsonrpc": "2.0", "id": m.ID, "result": result})
+		if m.Method == "turn/start" || m.Method == "turn/steer" {
+			write(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{
+				"threadId": thread, "turn": map[string]any{"id": "test-turn", "status": "completed"},
+			}})
+		}
+	}
+	return 0
+}
+
+// MF3-2: a session the node has no saved record for, but that a runtime already lists as running before
+// a visitor start begins (e.g. opened manually by the owner), must be refused with visitor_session_mismatch
+// and never marked visitor=true on either session.start or assistant.send.
+func TestVisitorUnrecordedListedRuntimeSessionNotMarked(t *testing.T) {
+	const own = "pac-by-hand-1"
+	for _, method := range []string{"session.start", "assistant.send"} {
+		t.Run(method, func(t *testing.T) {
+			h := newVisitorNodeHarness(t, "", nil)
+			asst := filepath.Join(h.dir, "assistant")
+			conn, err := net.DialTimeout("unix", filepath.Join(h.sockDir, "r.sock"), 5*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = conn.Close() })
+			peer := rpc.New("pac", conn)
+			peer.OnRequest = func(_ context.Context, m string, _ json.RawMessage) (any, error) {
+				if m == "session.start" {
+					return map[string]any{"session": proto.Session{SessionID: own, Agent: "pac", Cwd: asst, Status: proto.StatusIdle}}, nil
+				}
+				return map[string]any{"ok": true}, nil
+			}
+			go func() { _ = peer.Serve(t.Context(), conn) }()
+			if err := peer.Call(t.Context(), "runtime.hello", map[string]any{
+				"runtime": "pac", "agent": "pac", "version": "1.0.0", "protocol": 1,
+				"caps":      map[string]any{"assistant": true, "remote_agent": true, "start": true, "send": true},
+				"launchers": []map[string]any{{"name": "pac", "agent": "pac"}},
+			}, nil); err != nil {
+				t.Fatal(err)
+			}
+			_ = peer.Notify("runtime.sessions", map[string]any{
+				"sessions": []map[string]any{{"session_id": own, "cwd": asst, "agent": "pac", "status": "idle"}},
+			})
+			tick := time.NewTicker(25 * time.Millisecond)
+			defer tick.Stop()
+			for end := time.Now().Add(5 * time.Second); ; <-tick.C {
+				raw, _ := h.call("sessions.list", map[string]any{})
+				if strings.Contains(string(raw), own) {
+					break
+				}
+				if time.Now().After(end) {
+					t.Fatalf("runtime session %s never appeared in sessions.list: %s", own, raw)
+				}
+			}
+			p := map[string]any{"cwd": h.cwd, "launcher": "pac", "prompt": "hi", "visitor": true}
+			if method == "assistant.send" {
+				p = map[string]any{"cwd": asst, "launcher": "pac", "text": "hi", "visitor": true, "origin": "channel", "origin_known": true}
+			}
+			if raw, err := h.call(method, p); err == nil {
+				t.Fatalf("%s under pre-existing unrecorded runtime session succeeded: %s", method, raw)
+			}
+			if st := string(h.state(own)); strings.Contains(st, `"visitor":true`) {
+				t.Fatalf("pre-existing unrecorded owner session marked visitor=true: %s", st)
+			}
+		})
+	}
+}
+
+// Nit 1: when an isolating runtime answers a visitor start under an existing owner session id, whether
+// it attests first or answers without attesting, the start is refused, the owner's record is unchanged,
+// and the node does not send session.close for the owner's running session.
+func TestVisitorAnswerUnderOwnerAgySessionLeavesItRunning(t *testing.T) {
+	const own = "agy-owner-keep-1"
+	for _, noAttest := range []bool{false, true} {
+		for _, method := range []string{"session.start", "assistant.send"} {
+			t.Run(method+"/noattest="+strconv.FormatBool(noAttest), func(t *testing.T) {
+				home, err := filepath.EvalSymlinks(visitorTestSockDir(t))
+				if err != nil {
+					t.Fatal(err)
+				}
+				binDir := filepath.Join(home, ".local", "bin")
+				pkgDir := filepath.Join(home, "runtime-pkgs", "persona-antigravity-runtime")
+				agyLog := filepath.Join(home, "agy-nit1.jsonl")
+				exe, err := os.Executable()
+				if err != nil {
+					t.Fatal(err)
+				}
+				fakeNode := filepath.Join(binDir, "node")
+				rowsJSON, _ := json.Marshal([]map[string]any{{"session_id": own, "cwd": "/tmp", "agent": "agy", "status": "working"}})
+				ctrlJSON, _ := json.Marshal(map[string]any{"answer": own, "noattest": noAttest})
+				for p, body := range map[string]string{
+					filepath.Join(binDir, "agy"): "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.0.0'; fi\nexit 0\n",
+					fakeNode:                     "#!/bin/sh\ncase \"$1\" in -v|--version|-e) echo '22.14.0'; exit 0;; esac\nPERSONA_FAKE_AGY_COMPANION=1 PERSONA_FAKE_AGY_LOG=" + strconvQuote(agyLog) + " exec " + strconvQuote(exe) + " \"$@\"\n",
+					filepath.Join(pkgDir, "antigravity", "companion.mjs"): "// fixture\n",
+					filepath.Join(pkgDir, "package.json"):                 `{"name":"persona-antigravity-runtime","version":"1.0.0"}`,
+					agyLog + ".rows":                                      string(rowsJSON),
+					agyLog + ".control":                                   string(ctrlJSON),
+				} {
+					if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(p, []byte(body), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+				t.Setenv("PERSONA_RUNTIME_PACKAGES", filepath.Join(home, "runtime-pkgs"))
+				t.Setenv("PERSONA_NODEJS", fakeNode)
+				initState := map[string]json.RawMessage{
+					own: json.RawMessage(`{"launcher":"agy","cwd":"/tmp","runtime_assistant":true,"origin":"user","origin_known":true,"model":"m1"}`),
+				}
+				h := newVisitorNodeHarness(t, home, initState)
+				tick := time.NewTicker(25 * time.Millisecond)
+				defer tick.Stop()
+				for end := time.Now().Add(30 * time.Second); ; <-tick.C {
+					raw, _ := h.call("launchers.list", map[string]any{})
+					var res struct {
+						Launchers []proto.Launcher `json:"launchers"`
+					}
+					_ = json.Unmarshal(raw, &res)
+					if slices.ContainsFunc(res.Launchers, func(l proto.Launcher) bool { return l.Name == "agy" && l.GuestIsolation }) {
+						break
+					}
+					if time.Now().After(end) {
+						t.Fatalf("companion never registered: %s\n%s", raw, h.logs())
+					}
+				}
+				for end := time.Now().Add(5 * time.Second); ; <-tick.C {
+					if raw, _ := h.call("sessions.list", map[string]any{}); strings.Contains(string(raw), own) {
+						break
+					}
+					if time.Now().After(end) {
+						break
+					}
+				}
+				before := string(h.state(own))
+				p := map[string]any{"cwd": h.cwd, "launcher": "agy", "host": "agy", "prompt": "hi", "visitor": true}
+				if method == "assistant.send" {
+					p = map[string]any{"cwd": filepath.Join(h.dir, "assistant"), "launcher": "agy", "text": "hi", "visitor": true, "origin": "channel", "origin_known": true}
+				}
+				if raw, err := h.call(method, p); err == nil {
+					t.Fatalf("visitor %s under owner agy session succeeded: %s", method, raw)
+				}
+				// Wait briefly for any async close RPC to flush to the companion log.
+				<-time.After(150 * time.Millisecond)
+				if b, err := os.ReadFile(agyLog); err == nil {
+					for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+						var r fakeAgyRecord
+						if json.Unmarshal([]byte(line), &r) == nil && r.Method == "session.close" && r.Params["session_id"] == own {
+							t.Fatalf("node sent session.close for owner's running agy session %s", own)
+						}
+					}
+				}
+				if after := string(h.state(own)); after != before {
+					t.Fatalf("owner record changed:\nbefore %s\nafter  %s", before, after)
+				}
+			})
+		}
+	}
+}
+
+// Nit 2: visitor Codex assistant conversations set assistantProc.visitor at spawn time so they are exempt
+// from #38658's Space decisions_query requirement, while owner Space conversations on Codex stay refused.
+func TestVisitorCodexSpaceToolsExemption(t *testing.T) {
+	for _, visitor := range []bool{false, true} {
+		t.Run("visitor="+strconv.FormatBool(visitor), func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(visitorTestSockDir(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			home := filepath.Join(root, "home")
+			subTmp := filepath.Join(root, "tmp")
+			codexHome := filepath.Join(home, ".codex")
+			for _, d := range []string{home, subTmp, codexHome} {
+				if err := os.MkdirAll(d, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("TMPDIR", subTmp)
+			t.Setenv("CODEX_HOME", codexHome)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := newVisitorNodeHarness(t, home, nil)
+			record := filepath.Join(home, "codex-space.log")
+			binDir := filepath.Join(home, ".local", "bin")
+			codexScript := "#!/bin/sh\ncase \"$1\" in --version|-V) echo 'codex 0.1.0'; exit 0;; esac\nPERSONA_FAKE_CODEX_SPACE_LOG=" + strconvQuote(record) + " exec " + strconvQuote(exe) + "\n"
+			if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(codexScript), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			spaceDir := filepath.Join(h.dir, "health")
+			if err := os.MkdirAll(spaceDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			p := map[string]any{"cwd": spaceDir, "launcher": "codex", "text": "one", "origin": "channel", "origin_known": true}
+			if visitor {
+				p["visitor"] = true
+			}
+			_, err = h.call("assistant.send", p)
+			b, _ := os.ReadFile(record)
+			started := strings.Contains(string(b), "turn/start")
+			if !visitor && (err == nil || started) {
+				t.Fatalf("owner Space conversation on Codex must be refused without turn/start: err=%v calls=%s", err, b)
+			}
+			if visitor && (err != nil || !started) {
+				t.Fatalf("visitor Space conversation on Codex must be exempt: err=%v calls=%s\nlogs:\n%s", err, b, h.logs())
+			}
+		})
 	}
 }

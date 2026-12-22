@@ -47,6 +47,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("PERSONA_FAKE_AGY_COMPANION") == "1" {
 		os.Exit(runFakeAgyCompanion(os.Args[1:]))
 	}
+	if record := os.Getenv("PERSONA_FAKE_CODEX_SPACE_LOG"); record != "" {
+		os.Exit(runFakeCodexSpaceServer(record))
+	}
 	if sock := os.Getenv(probeSockEnv); sock != "" {
 		if os.Getenv(probeModeEnv) == "mcp_dispatch" {
 			os.Exit(runMCPDispatchProbe(sock, os.Getenv(probeSIDEnv), os.Getenv(probeHomeEnv), os.Getenv(probeCwdEnv)))
