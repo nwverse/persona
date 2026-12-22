@@ -333,7 +333,7 @@ func (s *Service) custodyAuthorize(ctx context.Context, callerMachine, callerSes
 	main, facts := s.custodyFacts(ctx, targetMachine, targetSession)
 	caller := s.custodyCallerRecord(ctx, callerMachine, callerSession)
 	target := custodyadapt.Record{Kind: db.CustodyParentAgent, Machine: targetMachine, Session: targetSession}
-	return facts.Authorize(main, caller, target, targetSpace, action)
+	return supervisionstore.CustodyAuthorize(&facts, main, caller, target, targetSpace, action)
 }
 
 // custodyIsDescendant says whether targetMachine/targetSession is caller's own custody descendant: dispatched or

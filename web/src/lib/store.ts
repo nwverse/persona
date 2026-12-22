@@ -2624,6 +2624,16 @@ let sidebarRevision = 0;
 const sidebarUpdates = new Map<string, { revision: number; sidebar: NonNullable<AssistantInfo["sidebar"]> }>();
 // The pushed total a read was last sent for because the held answer fell short of it (#31841).
 let missingReadFor: number | undefined;
+let missingReadTimer: ReturnType<typeof setTimeout> | undefined;
+let missingReadPendingTotal: number | undefined;
+
+function clearMissingReadTimer() {
+  if (missingReadTimer !== undefined) {
+    clearTimeout(missingReadTimer);
+    missingReadTimer = undefined;
+  }
+  missingReadPendingTotal = undefined;
+}
 
 /** The hub's sidebar total counts a conversation the held answer does not list: one the assistant opened with
  *  conversation_new, whose list rows never brought it in (#31841; their way in, askAboutUnlisted, stops after three
@@ -2635,15 +2645,35 @@ function readMissingConversations(total: number) {
   if (!a) return;
   if (total <= heldChatCount(a)) {
     missingReadFor = undefined;
+    clearMissingReadTimer();
     return;
   }
-  if (missingReadFor === total || readBackoff.remainingMs("/assistant") > 0) return;
+  if (missingReadFor === total) return;
+  const wait = readBackoff.remainingMs("/assistant");
+  if (wait > 0) {
+    missingReadPendingTotal = Math.max(missingReadPendingTotal ?? 0, total);
+    if (missingReadTimer === undefined) {
+      missingReadTimer = setTimeout(() => {
+        missingReadTimer = undefined;
+        const pending = missingReadPendingTotal;
+        missingReadPendingTotal = undefined;
+        if (pending !== undefined) readMissingConversations(pending);
+      }, wait);
+    }
+    return;
+  }
+  clearMissingReadTimer();
   missingReadFor = total;
-  void refreshAssistant({ coalesce: true }).catch(() => {});
+  void refreshAssistant().then((ok) => {
+    if (!ok && missingReadFor === total) missingReadFor = undefined;
+  }).catch(() => {
+    if (missingReadFor === total) missingReadFor = undefined;
+  });
 }
 
 function clearAssistantReads() {
   missingReadFor = undefined;
+  clearMissingReadTimer();
   readBackoff.reset("/assistant");
   keptAssistants.clear();
   sidebarUpdates.clear();
@@ -3326,6 +3356,7 @@ onManagerChoice(() => {
   const same = page === drawnPage.page && (drawnPage.manager === null || manager === null || manager === drawnPage.manager);
   drawnPage = { page, manager };
   if (same) return;
+  clearMissingReadTimer();
   readBackoff.reset("/assistant");
   resetSeenVisit();
   assistantAsked.forget();
@@ -3538,6 +3569,7 @@ function resendSeen() {
 
 export function reset() {
   invalidateInFlightGets();
+  clearMissingReadTimer();
   readBackoff.reset();
   resetAgentsDisplay();
   resetClientCompatRefusal();

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -128,6 +129,19 @@ func TestReadCustodyRowLogsRealErrorsAndSilencesCancel(t *testing.T) {
 	if logs.Load() != 1 {
 		t.Fatalf("expected 1 log on real DB error, got %d", logs.Load())
 	}
+
+	// Store-internal DeadlineExceeded while the caller's request ctx is still live must preserve in-memory fallback.
+	row, ok = supervisionstore.ReadCustodyRow[string](context.Background(), gate, "box-1", "sess-store-timeout", func(context.Context, string, string) (*string, error) {
+		return nil, context.DeadlineExceeded
+	}, func(string, ...any) {
+		logs.Add(1)
+	})
+	if !ok || row != nil {
+		t.Fatalf("store-internal DeadlineExceeded with live request ctx should allow fallback (nil, true), got (%v, %v)", row, ok)
+	}
+	if logs.Load() != 2 {
+		t.Fatalf("expected 2 total logs after store-internal DeadlineExceeded, got %d", logs.Load())
+	}
 }
 
 func TestWalkCustodyChainStopsImmediatelyOnCancel(t *testing.T) {
@@ -201,5 +215,19 @@ func TestCustodyDescendantSpaceAndIncludeAgent(t *testing.T) {
 	}
 	if !supervisionstore.IncludeAgentByCustody(&f, "main", conv("writing"), agent("helper"), true, false, false, true, false, false, "space", "trip", "", spaceOf) {
 		t.Error("space scope should include agent whose custody chain belongs to callerSpace")
+	}
+
+	// Empty main fallback: direct dispatchers and space leads must still authorize and see cross-space descendants.
+	if !supervisionstore.CustodyAuthorize(&f, "", conv("research"), agent("helper"), "", custody.ActionClose()).Allows() {
+		t.Error("dispatcher should authorize closing own agent when main is unset")
+	}
+	if !supervisionstore.CustodyAuthorize(&f, "", conv("lead"), agent("helper"), "trip", custody.ActionClose()).Allows() {
+		t.Error("space lead should authorize closing space member agent when main is unset")
+	}
+	if supervisionstore.CustodyAuthorize(&f, "", conv("stranger"), agent("helper"), "", custody.ActionClose()).Allows() {
+		t.Error("unrelated caller must not be allowed to close agent when main is unset")
+	}
+	if !supervisionstore.IncludeAgentByCustody(&f, "", conv("lead"), agent("helper"), true, true, false, true, false, false, "space", "trip", "other-space", func(string) (string, bool) { return "", false }) {
+		t.Error("space lead should include own cross-space agent when main is unset")
 	}
 }

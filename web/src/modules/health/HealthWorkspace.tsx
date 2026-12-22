@@ -11,7 +11,7 @@ import { noteSent } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
 import { hubHas, onHubEvent, useStore } from "../../lib/store";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
-import { HEALTH_TRACK, listSpaceConversations, listTracks, loadTracks, resetSpaceConversationsBackoff, spaceConversationsBackoffMs, useTrack, type Track } from "../../lib/tracks";
+import { HEALTH_TRACK, listSpaceConversations, listTracks, loadTracks, resetSpaceConversationsBackoff, spaceConversationsBackoffError, spaceConversationsBackoffMs, useTrack, type Track } from "../../lib/tracks";
 import type { Session } from "../../lib/types";
 import { Button, Dialog, IconButton, Loading, Menu, toast, useMenu } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
@@ -45,6 +45,7 @@ function useHealthConversations() {
   const [created, setCreated] = useState<Session | null>(null);
   const [error, setError] = useState("");
   const seq = useRef(0);
+  const loadedRef = useRef(false);
   const lookedUp = useRef(new Set<string>());
   const abortRef = useRef<AbortController | null>(null);
   const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -52,6 +53,10 @@ function useHealthConversations() {
     if (!force) {
       const wait = spaceConversationsBackoffMs(HEALTH_SPACE);
       if (wait > 0) {
+        if (!loadedRef.current) {
+          const msg = spaceConversationsBackoffError(HEALTH_SPACE);
+          if (msg) setError(msg);
+        }
         if (retryTimer.current === undefined) {
           retryTimer.current = setTimeout(() => {
             retryTimer.current = undefined;
@@ -72,6 +77,7 @@ function useHealthConversations() {
     try {
       const a = await listSpaceConversations(HEALTH_SPACE, { signal: ac.signal, force });
       if (n !== seq.current) return;
+      loadedRef.current = true;
       for (const c of a.conversations ?? []) noteConversation(c.session_id, undefined);
       setList(a.conversations ?? []);
       setMid(a.machine_id || undefined);
@@ -83,6 +89,7 @@ function useHealthConversations() {
     }
   }, []);
   useEffect(() => {
+    loadedRef.current = false;
     void load(false);
     // read again on every hello or settled default-manager move: one that failed while the hub was away, or the space moved meanwhile
     const stops = [
@@ -90,6 +97,7 @@ function useHealthConversations() {
       onDefaultManager((was) => {
         if (!was.settled) return;
         resetSpaceConversationsBackoff(HEALTH_SPACE);
+        loadedRef.current = false;
         seq.current++;
         lookedUp.current.clear();
         setCreated(null);

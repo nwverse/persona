@@ -16,7 +16,7 @@ const (
 	custodyKindSession      = "session"
 	custodyKindLead         = "lead"
 	custodyKindMain         = "main"
-	custodyUnsetMain        = "__unset_main__"
+	custodyUnsetMain        = "\x00unset-main"
 )
 
 // DefaultCustodyReadConcurrency caps concurrent custody store reads across active traversals
@@ -108,10 +108,13 @@ func ReadCustodyRow[Row any](
 		return readErr
 	})
 	if err != nil {
-		if IsContextEnded(ctx, err) {
-			if !IsContextCanceled(ctx, err) && (ctx == nil || ctx.Err() == nil) && logf != nil {
+		if ctx != nil && ctx.Err() != nil {
+			if !IsContextCanceled(ctx, err) && logf != nil {
 				logf("custody: read %s/%s: %v", machine, session, err)
 			}
+			return nil, false
+		}
+		if IsContextCanceled(ctx, err) {
 			return nil, false
 		}
 		if logf != nil {
@@ -214,6 +217,15 @@ func CustodySpaceOfAgent(facts *custodyadapt.Facts, main string, child custodyad
 	return ""
 }
 
+// CustodyAuthorize evaluates custody authorization for caller performing action on target under main,
+// substituting a non-matching placeholder when main is unset so direct dispatchers and space leads still authorize.
+func CustodyAuthorize(facts *custodyadapt.Facts, main string, caller, target custodyadapt.Record, targetSpace string, action custody.Action) custody.Access {
+	if main == "" {
+		main = custodyUnsetMain
+	}
+	return facts.Authorize(main, caller, target, targetSpace, action)
+}
+
 // CustodyCovers reports whether chain covers caller.
 func CustodyCovers(chain custody.Chain, caller custodyadapt.Record) bool {
 	party, fail := outcome.Unpack(custodyadapt.Party(caller))
@@ -230,6 +242,9 @@ func IncludeAgentByCustody(
 	scope, callerSpace, targetSpace string,
 	spaceOf func(string) (string, bool),
 ) bool {
+	if main == "" {
+		main = custodyUnsetMain
+	}
 	isMine := hasCaller && CustodyIsDescendant(facts, main, caller, target)
 	hasCustody := isMine
 	if !hasCustody && (isSubagent || isFolded || isCodexSubagent) {
@@ -247,7 +262,7 @@ func IncludeAgentByCustody(
 			if isMine || targetSpace == callerSpace && (hasCustody || !isSubagent && !isFolded) {
 				return true
 			}
-			if callerIsLead && facts.Authorize(main, caller, target, targetSpace, custody.ActionList()).Allows() {
+			if callerIsLead && CustodyAuthorize(facts, main, caller, target, targetSpace, custody.ActionList()).Allows() {
 				return true
 			}
 			return CustodySpaceOfAgent(facts, main, target, spaceOf) == callerSpace

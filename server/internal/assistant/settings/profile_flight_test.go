@@ -150,3 +150,51 @@ func TestProfileFlightCancelsSharedBuildWhenLastWaiterDisconnects(t *testing.T) 
 	}
 	<-done
 }
+
+func TestProfileFlightRecoversPanicAndUnblocksWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var flight settings.ProfileFlight
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+
+		var wg sync.WaitGroup
+		recs := make([]*httptest.ResponseRecorder, 3)
+		for i := range recs {
+			recs[i] = httptest.NewRecorder()
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				req := httptest.NewRequest(http.MethodGet, "/api/v1/assistant?space=health", nil)
+				flight.Serve(recs[idx], req, "health", false, "", "", true, false, "en", func(w http.ResponseWriter, r *http.Request) {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					<-release
+					panic("synthetic profile panic")
+				})
+			}(i)
+		}
+
+		<-started
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+
+		for i, rec := range recs {
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("waiter %d got status %d, want 500 after panic recovery", i, rec.Code)
+			}
+		}
+
+		// Subsequent request must not see stale or poisoned flight state.
+		nextReq := httptest.NewRequest(http.MethodGet, "/api/v1/assistant?space=health", nil)
+		nextRec := httptest.NewRecorder()
+		flight.Serve(nextRec, nextReq, "health", false, "", "", true, false, "en", func(w http.ResponseWriter, r *http.Request) {
+			settings.WriteProfile(w, r, map[string]any{"ok": true}, false)
+		})
+		if nextRec.Code != http.StatusOK {
+			t.Fatalf("post-panic status = %d, want 200", nextRec.Code)
+		}
+	})
+}

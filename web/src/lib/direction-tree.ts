@@ -329,12 +329,13 @@ const treeBackoff = new ListBackoff();
 let backoffTimer: ReturnType<typeof setTimeout> | undefined;
 let backoffPromise: Promise<DirectionTree | null> | null = null;
 let backoffResolve: ((value: DirectionTree | null) => void) | null = null;
+let queuedForce = false;
 
 function currentTreePath(): string {
   return readSidebarConversationTreeEnabled() ? CONVERSATION_TREE_PATH : DIRECTION_TREE_PATH;
 }
 
-function clearBackoffTimer() {
+function takeBackoffResolve(): ((value: DirectionTree | null) => void) | null {
   if (backoffTimer !== undefined) {
     clearTimeout(backoffTimer);
     backoffTimer = undefined;
@@ -342,7 +343,11 @@ function clearBackoffTimer() {
   const resolve = backoffResolve;
   backoffResolve = null;
   backoffPromise = null;
-  resolve?.(null);
+  return resolve;
+}
+
+function clearBackoffTimer() {
+  takeBackoffResolve()?.(null);
 }
 
 function set(next: Snapshot) {
@@ -445,15 +450,35 @@ function scheduleOrRead(): Promise<DirectionTree | null> {
   return backoffPromise;
 }
 
-/** Reads the tree because it changed (a `directions` push): a read already out may have left before the change, so
- *  one more follows it, once however many pushes come meanwhile. */
-export function refreshDirectionTree(): Promise<DirectionTree | null> {
+/** Reads the tree because it changed (a `directions` push or post-write refresh): a read already out may have left
+ *  before the change, so one more follows it, once however many pushes come meanwhile. Pass `{ force: true }` after an
+ *  explicit user write to clear backoff and read immediately. */
+export function refreshDirectionTree(opts?: { force?: boolean }): Promise<DirectionTree | null> {
+  const force = opts?.force === true;
+  if (force) {
+    treeBackoff.reset(currentTreePath());
+    if (!reading) {
+      const pending = takeBackoffResolve();
+      const next = read(true);
+      if (pending) void next.then((res) => pending(res));
+      return next;
+    }
+    queuedForce = true;
+  }
   if (!reading) return scheduleOrRead();
   if (!queued) {
     const n = generation;
     queued = reading.then(() => {
       if (n !== generation) return null;
+      const forceNow = queuedForce;
+      queuedForce = false;
       queued = null;
+      if (forceNow) {
+        const pending = takeBackoffResolve();
+        const next = read(true);
+        if (pending) void next.then((res) => pending(res));
+        return next;
+      }
       return scheduleOrRead();
     });
   }
@@ -462,6 +487,7 @@ export function refreshDirectionTree(): Promise<DirectionTree | null> {
 
 function discardReads() {
   generation++;
+  queuedForce = false;
   clearBackoffTimer();
   treeBackoff.reset();
   for (const abort of activeAborts) abort.abort();

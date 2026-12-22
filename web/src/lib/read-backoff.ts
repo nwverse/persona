@@ -26,6 +26,7 @@ export interface ListBackoffOptions {
 interface BackoffState {
   failures: number;
   until: number;
+  lastError: unknown;
 }
 
 /** Tracks consecutive timeout/transient failures per endpoint key with capped exponential jittered backoff. */
@@ -52,7 +53,7 @@ export class ListBackoff {
     if (error instanceof ApiError && typeof error.retryAfter === "number" && error.retryAfter > 0) {
       delay = Math.max(delay, Math.min(this.maxMs, error.retryAfter * 1_000));
     }
-    this.entries.set(key, { failures, until: this.now() + delay });
+    this.entries.set(key, { failures, until: this.now() + delay, lastError: error });
     return delay;
   }
 
@@ -66,6 +67,11 @@ export class ListBackoff {
     const entry = this.entries.get(key);
     if (!entry) return 0;
     return Math.max(0, entry.until - this.now());
+  }
+
+  /** Most recent backoff-triggering error recorded for key, if still in backoff. */
+  lastError(key: string): unknown {
+    return this.entries.get(key)?.lastError;
   }
 
   /** Current consecutive failure count for key. */

@@ -5,7 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log"
 	"net/http"
+	"runtime/debug"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -94,6 +97,12 @@ func (g *InFlight[K, V]) Do(ctx context.Context, key K, fn func(context.Context)
 
 func (g *InFlight[K, V]) run(key K, call *inFlightCall[V], flightCtx context.Context, fn func(context.Context) (V, error)) {
 	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("assistant: inflight panic: %v\n%s", r, debug.Stack())
+			var zero V
+			call.val = zero
+			call.err = fmt.Errorf("inflight panic: %v", r)
+		}
 		g.mu.Lock()
 		if g.entries[key] == call {
 			delete(g.entries, key)

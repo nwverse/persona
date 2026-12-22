@@ -3,6 +3,7 @@ package todolist_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -203,4 +204,49 @@ func TestCollectMissingArchivedRowsStopsImmediatelyOnCancel(t *testing.T) {
 	if logs.Load() != 0 {
 		t.Fatalf("expected 0 log lines on context.Canceled, got %d", logs.Load())
 	}
+}
+
+func TestInFlightRecoversPanicAndUnblocksWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var group todolist.InFlight[string, string]
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+
+		var wg sync.WaitGroup
+		errs := make([]error, 3)
+		for i := range errs {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, _, err := group.Do(context.Background(), "panic-key", func(context.Context) (string, error) {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					<-release
+					panic("synthetic inflight panic")
+				})
+				errs[idx] = err
+			}(i)
+		}
+
+		<-started
+		synctest.Wait()
+		close(release)
+		wg.Wait()
+
+		for i, err := range errs {
+			if err == nil || !strings.Contains(err.Error(), "inflight panic") {
+				t.Fatalf("waiter %d err = %v, want recovered inflight panic error", i, err)
+			}
+		}
+
+		// Subsequent call must execute fresh without poisoned flight state.
+		got, shared, err := group.Do(context.Background(), "panic-key", func(context.Context) (string, error) {
+			return "recovered-ok", nil
+		})
+		if err != nil || shared || got != "recovered-ok" {
+			t.Fatalf("post-panic call = (%q, %v, %v), want (recovered-ok, false, nil)", got, shared, err)
+		}
+	})
 }

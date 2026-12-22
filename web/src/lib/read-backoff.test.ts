@@ -9,10 +9,11 @@ import {
 import {
   listSpaceConversations,
   resetSpaceConversationsBackoff,
+  spaceConversationsBackoffError,
   spaceConversationsBackoffMs,
   startSpaceConversation,
 } from "./tracks";
-import { connect, getState, refreshTodos, reset } from "./store";
+import { connect, getState, refreshAssistant, refreshTodos, reset } from "./store";
 
 function makeStorage() {
   const map = new Map<string, string>();
@@ -127,15 +128,94 @@ describe("list endpoint dedupe and backoff integration", () => {
     expect(ra.conversations?.[0]?.session_id).toBe("s1");
     expect(rb.conversations?.[0]?.session_id).toBe("s1");
 
-    // Transient 503 records per-space backoff.
+    // Transient 503 records per-space backoff and retains retryable error text for cold page mounts.
     await expect(listSpaceConversations("health")).rejects.toBeInstanceOf(ApiError);
     expect(spaceConversationsBackoffMs("health")).toBeGreaterThan(0);
+    expect(spaceConversationsBackoffError("health")).toBeTruthy();
 
-    // Starting a new conversation in the space clears backoff immediately for post-write refresh.
+    // Starting a new conversation in the space clears backoff and error immediately for post-write refresh.
     await startSpaceConversation("health", { message: "checkup" });
     expect(spaceConversationsBackoffMs("health")).toBe(0);
+    expect(spaceConversationsBackoffError("health")).toBe("");
     const fresh = await listSpaceConversations("health");
     expect(fresh.conversations?.[0]?.session_id).toBe("s-new");
+  });
+
+  it("bypasses direction-tree backoff immediately when force is true after a write", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(1);
+    const tree = { directions: [{ id: "main", name: "", secretary: true, counts: { working: 0, needs_you: 0, stuck: 0, review: 0, planned: 0 }, running: false, tasks: [] }] };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: "busy" }), { status: 503 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify(tree), { status: 200 }));
+    vi.stubGlobal("fetch", fetcher);
+
+    expect(await refreshDirectionTree()).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Passive push is held in backoff.
+    const passive = refreshDirectionTree();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Post-write forced refresh clears backoff and reads immediately without waiting out 2000ms.
+    const forced = await refreshDirectionTree({ force: true });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(forced?.directions).toHaveLength(1);
+    expect((await passive)?.directions).toHaveLength(1);
+  });
+
+  it("defers missing-conversation assistant re-reads during backoff without coalescing into pre-push fetches", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(1);
+    FakeSocket.all = [];
+    vi.stubGlobal("WebSocket", FakeSocket);
+    vi.stubGlobal("location", { protocol: "http:", host: "hub" });
+    let assistantGets = 0;
+    let failAssistant = false;
+    let includeSecond = false;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const path = new URL(url, "http://hub").pathname;
+      if (path.endsWith("/assistant")) {
+        assistantGets++;
+        if (failAssistant) {
+          failAssistant = false;
+          return new Response(JSON.stringify({ error: "busy" }), { status: 503 });
+        }
+        const conversations = includeSecond
+          ? [{ session_id: "c1", title: "Main" }, { session_id: "c2", title: "New chat" }]
+          : [{ session_id: "c1", title: "Main" }];
+        return new Response(JSON.stringify({
+          machine_id: "m1",
+          main_session_id: "c1",
+          conversations,
+          sidebar: { unarchived_chat_count: conversations.length },
+        }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }));
+
+    connect();
+    const sock = FakeSocket.all.at(-1)!;
+    sock.open();
+    sock.push({ type: "hello", server_version: "v1", event_stream: "s1", event_seq: 1, features: [] });
+    await vi.dynamicImportSettled();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(getState().assistant?.conversations).toHaveLength(1);
+
+    // Put /assistant into 2000ms backoff via a transient 503.
+    failAssistant = true;
+    await expect(refreshAssistant()).rejects.toBeInstanceOf(ApiError);
+    const getsAfterFail = assistantGets;
+
+    // A sidebar push reports a new conversation (#31841) while /assistant is in backoff.
+    includeSecond = true;
+    sock.push({ type: "assistant_settings", manager: "assistant", sidebar: { unarchived_chat_count: 2 } });
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(assistantGets).toBe(getsAfterFail);
+
+    // Once backoff expires, the deferred missing-conversation read fires fresh and brings in c2.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(assistantGets).toBe(getsAfterFail + 1);
+    expect(getState().assistant?.conversations?.map((c) => c.session_id)).toEqual(["c1", "c2"]);
   });
 
   it("backs off direction-tree refresh loops after transient 503 failures and recovers cleanly", async () => {

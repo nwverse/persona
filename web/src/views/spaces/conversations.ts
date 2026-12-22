@@ -5,7 +5,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorText, isAbort } from "../../lib/api";
 import { noteConversation } from "../../lib/manager-choice";
 import { onHubEvent, useStore } from "../../lib/store";
-import { listSpaceConversations, spaceConversationsBackoffMs } from "../../lib/tracks";
+import { listSpaceConversations, spaceConversationsBackoffError, spaceConversationsBackoffMs } from "../../lib/tracks";
 import type { Session } from "../../lib/types";
 import { newestFirst } from "../assistant/conversations";
 
@@ -16,6 +16,7 @@ export function useSpaceConversations(slug: string) {
   const [mid, setMid] = useState<string | undefined>(undefined);
   const [error, setError] = useState("");
   const seq = useRef(0);
+  const loadedRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
   const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -23,6 +24,10 @@ export function useSpaceConversations(slug: string) {
     if (!force) {
       const wait = spaceConversationsBackoffMs(slug);
       if (wait > 0) {
+        if (!loadedRef.current) {
+          const msg = spaceConversationsBackoffError(slug);
+          if (msg) setError(msg);
+        }
         if (retryTimer.current === undefined) {
           retryTimer.current = setTimeout(() => {
             retryTimer.current = undefined;
@@ -43,6 +48,7 @@ export function useSpaceConversations(slug: string) {
     try {
       const a = await listSpaceConversations(slug, { signal: ac.signal, force });
       if (n !== seq.current) return;
+      loadedRef.current = true;
       for (const c of a.conversations ?? []) noteConversation(c.session_id, undefined);
       setList(a.conversations ?? []);
       setMid(a.machine_id || undefined);
@@ -54,6 +60,7 @@ export function useSpaceConversations(slug: string) {
   }, [slug]);
 
   useEffect(() => {
+    loadedRef.current = false;
     void load(false);
     const stop = onHubEvent("hello", () => void load(false));
     return () => {

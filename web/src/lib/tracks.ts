@@ -2,7 +2,7 @@
 // "Domain spaces"): a typed client for the track API, SPACE.md, a conversation's information categories and what each
 // extension may read, and the list the sidebar's Spaces section shows. Every route here is the default manager's
 // (`?space=` and the track routes name no manager, docs/assistant/managers.md "Clients"), as the health space's are.
-import { api, ApiError, enc, isAbort, onCredentialChange } from "./api";
+import { api, ApiError, enc, errorText, isAbort, onCredentialChange } from "./api";
 import { ListBackoff } from "./read-backoff";
 import type { Session } from "./types";
 import type { SupervisorProjectionTrackSupervisor } from "./supervisor-projection-wire";
@@ -208,6 +208,12 @@ onCredentialChange(() => spaceConversationsBackoff.reset());
 /** Remaining jittered backoff delay (ms) after recent timeout/transient failures for a space's conversation read. */
 export function spaceConversationsBackoffMs(slug: string): number {
   return spaceConversationsBackoff.remainingMs(slug);
+}
+
+/** Localized text of the failure that placed a space's conversation read into backoff, or "" when not in backoff. */
+export function spaceConversationsBackoffError(slug: string): string {
+  const err = spaceConversationsBackoff.lastError(slug);
+  return err ? errorText(err) : "";
 }
 
 /** Clears space conversation read backoff (used after mutations, manager switches, explicit reloads, and in tests). */

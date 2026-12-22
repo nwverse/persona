@@ -3,7 +3,9 @@ package settings
 import (
 	"bytes"
 	"context"
+	"log"
 	"net/http"
+	"runtime/debug"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -127,6 +129,14 @@ func (f *ProfileFlight) Serve(
 
 func (f *ProfileFlight) run(key profileFlightKey, call *profileFlightCall, req *http.Request, build func(http.ResponseWriter, *http.Request)) {
 	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("assistant: profile flight panic: %v\n%s", r, debug.Stack())
+			call.resp = capturedProfileResponse{
+				status: http.StatusInternalServerError,
+				header: http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}},
+				body:   []byte("internal server error\n"),
+			}
+		}
 		f.mu.Lock()
 		if f.entries[key] == call {
 			delete(f.entries, key)
