@@ -21,6 +21,7 @@ import { cx, IconButton, useExit } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { Chip } from "../../inbox/InboxParts";
 import type { GoFn, RegFn } from "../../SidebarParts";
+import { useConversationRowDisplay } from "./ConversationRowDecorations";
 import { SessionRow } from "./SidebarRows";
 import { useEscapeClose } from "../../../ui/overlay";
 import { SEARCH_FOCUS } from "../../../ui/SearchField";
@@ -55,7 +56,7 @@ export function AllChatsPopover({ open, onClose, anchor, main, chats, background
   /** The sidebar's per-chat counts (what waits on you, what runs under it), for the same hint at a row's end. */
   counts?: ReadonlyMap<string, LeaderCounts>;
   /** The main chat's count and, with the conversation tree on, its tally: what its sidebar row shows (PersonaRow `badge`,
-   *  `background`). The tally's words say the count then, so the number stands down. */
+   *  `background`). The tally's words say the count then, so the number stands down unless hints are hidden on rows. */
   mainWaiting?: number;
   mainBackground?: LeaderCounts;
   /** The sidebar's open row (`j:<session id>` for a chat), drawn lit. */
@@ -82,6 +83,7 @@ export function AllChatsPopover({ open, onClose, anchor, main, chats, background
   const [at, setAt] = useState(0);
   const [place, setPlace] = useState<{ left: number; top: number; maxHeight: number; origin: string } | null>(null);
   const orthogonal = conversationPinsOrthogonal(assistant);
+  const { secondaryHints } = useConversationRowDisplay();
   const leaderIds = useMemo(() => sidebarLeaders(assistant), [assistant]);
   const leaderSet = useMemo(() => new Set(leaderIds), [leaderIds]);
   const hasDirections = useMemo(() => chats.some((s) => leaderSet.has(s.session_id)), [chats, leaderSet]);
@@ -305,7 +307,7 @@ export function AllChatsPopover({ open, onClose, anchor, main, chats, background
                     label={own ? t("sidebar.main_chat") : conversationTitle(s)}
                     showState={false}
                     isDirection={orthogonal && leaderSet.has(id)}
-                    waiting={own ? (mainBackground ? 0 : mainWaiting) : undefined}
+                    waiting={own ? (mainBackground && secondaryHints ? 0 : mainWaiting) : undefined}
                     hint={hint}
                     hintFull
                     keepTrailing={Boolean(hint)}

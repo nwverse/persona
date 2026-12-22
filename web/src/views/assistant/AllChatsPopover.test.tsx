@@ -401,6 +401,9 @@ describe("All Persona chats beside the sidebar", () => {
     draw(true, onClose, [chat("a", "Project notes")], { main, mainWaiting: 3, mainBackground: { running: true, needs_you: 3 } });
     expect(badge()).toBeUndefined();
     expect(options()[0].querySelector("[data-ui-placement='core/navigation.conversation-row-secondary-hints']")?.textContent).toBe(t("sidebar.leader_needs_you", { count: 3 }));
+    // hints hidden on rows: the number says it, as the sidebar's main chat row still does
+    act(() => setSidebarRowDisplayOption("secondaryHints", false));
+    expect(badge()).toBe("3");
   });
 
   it("filters the main chat by origin as the full page does (#36695)", () => {
