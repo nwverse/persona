@@ -285,6 +285,19 @@ func (s *Service) Start(ctx context.Context, turn assistantwire.LarkxDMGuestTurn
 			_ = b.save(ctx, h)
 		}
 		b.mu.Unlock()
+		var re *rpc.Error
+		if errors.As(err, &re) && re.Code == proto.CodeNodeOutdated {
+			h.Audit(ctx, "failed", proto.CodeNodeOutdated, turn, session)
+			if turn.Mode != "shadow" {
+				msg := strings.TrimSpace(re.Message)
+				if msg == "" {
+					msg = ErrNodeNeedsVisitorUpdate.Message
+				}
+				if sendErr := h.SendAnswer(ctx, chatID, requestID, msg, SendClassAnswer); sendErr != nil {
+					h.Logf("larkx dm: send outdated-node notice: %v", sendErr)
+				}
+			}
+		}
 		return err
 	}
 	if actualSession != "" {

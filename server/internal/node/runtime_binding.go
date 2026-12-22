@@ -115,7 +115,8 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeRegistry, h *runtim
 	if isDesktop {
 		filterDesktopMCPTools(&res)
 	}
-	if assistant && !p.LeaderOnly && !isGuest {
+	isVisitor := !isGuest && p.SessionID != "" && n.isVisitorSession(p.SessionID)
+	if assistant && !p.LeaderOnly && !isGuest && !isVisitor {
 		visibility := discoveryVisibility(res)
 		res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
 		if h.remoteAgent() {
@@ -125,6 +126,12 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeRegistry, h *runtim
 				res.Tools = append(res.Tools, visibility.Filter(n.memoryTools(), compat.MCPToolIdentity)...)
 			}
 		}
+	}
+	if isVisitor {
+		res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool {
+			name := compat.MCPToolIdentity(tool.Name)
+			return name == toolMemoryRead || name == toolMemoryWrite || n.gateTool(name) != nil
+		})
 	}
 	if isGuest {
 		res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool {
@@ -200,7 +207,11 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 		}
 		return n.saveMailAttachment(ctx, p.Args, saveSID, assistant, isGuest), nil
 	}
-	if g := n.gateTool(p.Name); assistant && !isGuest && g != nil {
+	isVisitor := !isGuest && p.SessionID != "" && n.isVisitorSession(p.SessionID)
+	if g := n.gateTool(p.Name); assistant && g != nil {
+		if isGuest || isVisitor {
+			return toolVisibilityDenied(), nil
+		}
 		if !n.localToolVisible(ctx, p.SessionID, p.Name) {
 			return toolVisibilityDenied(), nil
 		}
@@ -561,6 +572,30 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 		if !requireFresh {
 			stateValid := false
 			found := n.state.update(p.SessionID, func(st *sessionState) bool {
+				if rec.Kind() == guestVisitor {
+					if !st.Visitor {
+						return false
+					}
+					stateValid = true
+					changed := false
+					if st.Launcher == "" && rec.Launcher() != "" {
+						st.Launcher = rec.Launcher()
+						changed = true
+					}
+					if st.Cwd == "" && rec.Cwd() != "" {
+						st.Cwd = rec.Cwd()
+						changed = true
+					}
+					if st.StartedAt.IsZero() {
+						st.StartedAt = time.Now().UTC()
+						changed = true
+					}
+					if !st.RuntimeAssistant {
+						st.RuntimeAssistant = true
+						changed = true
+					}
+					return changed
+				}
 				if (st.Guest == nil && strings.TrimSpace(st.GuestKind) == "" && !n.roomState(*st)) || (st.Guest != nil && len(st.Guest) == 0) {
 					return false
 				}
@@ -597,27 +632,39 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 				return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked or removed"}
 			}
 		} else {
-			n.state.put(p.SessionID, sessionState{
-				Launcher:         rec.Launcher(),
-				Cwd:              rec.Cwd(),
-				StartedAt:        time.Now().UTC(),
-				RuntimeAssistant: true,
-				Guest:            slices.Clone(rec.Tools()),
-				GuestKind:        rec.Kind(),
-			})
-			if rec.RoomSession() != "" {
-				// Keep the deterministic room mapping provisional in memory until assistantSendRuntime verifies
-				// session.start succeeded, so an aborted start never leaves a resurrectable guest_room_id in Postgres
-				// and any abort/revoke path below preserves the room tombstone.
-				n.state.setProvisionalGuestRoom(p.SessionID, rec.RoomSession())
+			if rec.Kind() == guestVisitor {
+				n.state.put(p.SessionID, sessionState{
+					Launcher:         rec.Launcher(),
+					Cwd:              rec.Cwd(),
+					StartedAt:        time.Now().UTC(),
+					RuntimeAssistant: true,
+					Visitor:          true,
+				})
+			} else {
+				n.state.put(p.SessionID, sessionState{
+					Launcher:         rec.Launcher(),
+					Cwd:              rec.Cwd(),
+					StartedAt:        time.Now().UTC(),
+					RuntimeAssistant: true,
+					Guest:            slices.Clone(rec.Tools()),
+					GuestKind:        rec.Kind(),
+				})
+				if rec.RoomSession() != "" {
+					// Keep the deterministic room mapping provisional in memory until assistantSendRuntime verifies
+					// session.start succeeded, so an aborted start never leaves a resurrectable guest_room_id in Postgres
+					// and any abort/revoke path below preserves the room tombstone.
+					n.state.setProvisionalGuestRoom(p.SessionID, rec.RoomSession())
+				}
 			}
 			_, revoked := n.state.revokedGuestKind(p.SessionID)
 			_, stored := n.state.get(p.SessionID)
 			if revoked || !stored || !reg.originEpochMatches(p.SessionID, rec.Epoch()) {
-				if stored && !revoked {
+				if stored && !revoked && rec.Kind() != guestVisitor {
 					n.state.revokeGuest(p.SessionID, rec.Kind())
 				}
-				n.state.setProvisionalGuestRoom(p.SessionID, "")
+				if rec.Kind() != guestVisitor {
+					n.state.setProvisionalGuestRoom(p.SessionID, "")
+				}
 				reg.clearAttestedWorkerPID(h, p.SessionID, p.WorkerPID)
 				return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest session was revoked"}
 			}

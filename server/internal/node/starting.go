@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -293,9 +292,6 @@ func (n *Node) startAsyncIn(kind, id, cwd, launcher, prompt, workspaceID, mode, 
 		return nil, err
 	}
 	if _, ok := n.codexLauncher(context.Background(), launcher); ok {
-		if execution.Visitor {
-			return nil, nodekit.ErrVisitorAgent
-		}
 		// Codex picks its thread's id when it gets the first message: there is no id to answer with yet. The app
 		// starts a Codex with its first message and waits (codex_start.go).
 		return nil, refusal("codex_needs_prompt", "新建 Codex 会话要连第一条消息一起发（更新 App 后再试）。", nil)

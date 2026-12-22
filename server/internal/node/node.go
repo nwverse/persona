@@ -1314,7 +1314,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		if envelope.Visitor {
-			return nil, nodekit.ErrVisitorAgent
+			n.logVisitorWithoutIsolation("", "backend")
 		}
 		return n.localWorkspace().Execute(ctx, method, envelope.Workspace, params)
 	}
@@ -1777,12 +1777,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	// Runtime sessions accept their current launcher and keep their normal mode dispatch. For a terminal session,
 	// picking its current launcher drops a pending switch. Picking another launcher records a switch before dispatch.
 	if method == "session.modes" && strings.TrimSpace(p.Launcher) != "" {
-		if err := n.awaitStateLoaded(ctx); err != nil {
-			return nil, err
-		}
-		if p.Visitor || n.isVisitorSession(p.SessionID) {
-			return nil, nodekit.ErrVisitorSwitch
-		}
 		var pick struct {
 			From string `json:"from"`
 		}
@@ -1791,20 +1785,28 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		} else if runtime {
 			// The runtime (or its assistant path) applies the mode and effort below.
-		} else if handled, changed, err := n.launcherModes(ctx, p.SessionID, p.Launcher, pick.From, p.Model, p.PermissionMode, p.Effort); err != nil {
-			return nil, err
-		} else if handled {
-			return map[string]any{"ok": true, "changed": changed}, nil
-		} else if changed {
-			defer func() {
-				if resultErr != nil {
-					resultErr = partialModesErr(resultErr)
-					return
-				}
-				if m, ok := result.(map[string]any); ok {
-					m["changed"] = true
-				}
-			}()
+		} else {
+			if err := n.awaitStateLoaded(ctx); err != nil {
+				return nil, err
+			}
+			if p.Visitor || n.isVisitorSession(p.SessionID) {
+				return nil, nodekit.ErrVisitorSwitch
+			}
+			if handled, changed, err := n.launcherModes(ctx, p.SessionID, p.Launcher, pick.From, p.Model, p.PermissionMode, p.Effort); err != nil {
+				return nil, err
+			} else if handled {
+				return map[string]any{"ok": true, "changed": changed}, nil
+			} else if changed {
+				defer func() {
+					if resultErr != nil {
+						resultErr = partialModesErr(resultErr)
+						return
+					}
+					if m, ok := result.(map[string]any); ok {
+						m["changed"] = true
+					}
+				}()
+			}
 		}
 	}
 	const codexNoTerminal = "这个会话没有终端或启动器控制能力，请在原 app-server 中操作" // i18n-ignore
@@ -2942,16 +2944,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		visitor := (p.ResumeSessionID == "" && p.Visitor) || n.isVisitorSession(p.ResumeSessionID) || n.isVisitorSession(p.SessionID)
 		if visitor {
-			_, onEngine := engineRuntimes[cmp.Or(p.Host, n.defaultKind())]
-			h, _ := n.startRuntimeIn(withStartHost(ctx, p.Host), p.Launcher)
-			_, isCodex := n.codexLauncher(ctx, p.Launcher)
-			if err := nodekit.VisitorStartReject(work.runtime != nil, isDesktopLauncher(p.Launcher), isCodexAppLauncher(p.Launcher),
-				proto.IsExternalLauncher(p.Launcher), p.InPane != "", p.SecretTicket != "",
-				n.willRouteCursorACPStart(ctx, p.Host, p.InPane, p.ResumeSessionID, p.Launcher, p.AgentType),
-				onEngine, h != nil, n.startAgentType(p.Launcher, p.AgentType) != "claude", isCodex); err != nil {
-				return nil, err
+			if p.SecretTicket != "" {
+				return nil, nodekit.ErrVisitorSecret
 			}
-			p.PermissionMode, p.PlanThen = proto.ModeDefault, ""
+			p.PlanThen = ""
+			if n.startAgentType(p.Launcher, p.AgentType) == "claude" {
+				p.PermissionMode = proto.ModeDefault
+			}
 		}
 		if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.ResumeSessionID, p.Cwd); isGuest {
 			if isRoom {
@@ -2973,26 +2972,31 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, refusal("orchestrator_unsupported", "Orchestrator settings require an Antigravity launcher", nil)
 			}
 			s, instead, err := n.runtimeStartOn(ctx, work.runtime, rp)
+			n.noteUnisolatedVisitorStart(visitor, s, err, work.runtime.agent())
 			res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			return withInstead(res, err, instead)
 		}
 		if method == "session.start" {
 			if s, err, ok := n.startInDesktopApp(ctx, rp); ok { // a new session in Claude's desktop app (claudedesktop_new.go)
+				n.noteUnisolatedVisitorStart(visitor, s, err, "claude-desktop")
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 		}
 		if method == "session.start" && p.ResumeSessionID == "" {
 			if s, err, ok := n.startInCodexApp(ctx, rp, p.NameHint); ok { // a new chat in the Codex App (codexapp_new.go)
+				n.noteUnisolatedVisitorStart(visitor, s, err, "codex-app")
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 			// A runtime's launcher; on a host whose engine runs only its own launchers, any name it offers (#8140).
 			if s, instead, err, ok := n.runtimeStart(withStartHost(ctx, p.Host), rp); ok {
+				n.noteUnisolatedVisitorStart(visitor, s, err, cmp.Or(p.Launcher, p.AgentType, "runtime"))
 				res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 				return withInstead(res, err, instead)
 			}
 		}
 		if method == "session.start" {
 			if s, err, ok := n.tryStartCursorACP(ctx, p.Host, p.InPane, p.ResumeSessionID, p.Launcher, p.AgentType, rp); ok {
+				n.noteUnisolatedVisitorStart(visitor, s, err, "cursor")
 				return n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			}
 		}
@@ -3002,6 +3006,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		ctx = withStartHost(ctx, p.Host)
 		if _, ok := engineRuntimes[n.startKind(ctx)]; ok { // the start's host is a runtime (Paseo): it is its (runtimecontrol.go)
 			s, instead, err := n.startOnEngineRuntime(ctx, rp)
+			n.noteUnisolatedVisitorStart(visitor, s, err, n.startKind(ctx))
 			res, err := n.creationResultWithTodo(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, p.TodoCreationID, taskSpace)
 			return withInstead(res, err, instead)
 		}
@@ -3390,13 +3395,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					_, err := n.assistantSend(withStoppedBackgroundTasks(withSkillOwner(msgCtx, p.SkillOwner), p.StoppedBackgroundTasks), p.SessionID, assistantCwd, p.Launcher, p.Text, p.Images, "", p.Effort, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Model: p.Model, Effort: p.Effort, Orchestrator: p.Orchestrator, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, Runtime: n.externalRuntime(p.SessionID, p.Launcher, p.Runtime), External: p.External, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, FollowsSetting: p.FollowsSetting, CacheKeepalive: p.CacheKeepalive, ConfigDir: p.ConfigDir, Origin: p.Origin, OriginKnown: p.OriginKnown, Visitor: p.Visitor, InboxPermissionMode: p.InboxPermissionMode, DefaultPermissionMode: p.DefaultPermissionMode, PermissionModeExplicit: p.PermissionModeExplicit, OriginDecisionRequired: true, Public: p.Public, Interject: interject, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions))
 					return err
 				}
-				if p.Visitor || n.isVisitorSession(p.SessionID) {
-					_, _, rt := n.runtimes.belongs(p.SessionID)
-					a, live := n.agent(p.SessionID)
-					if err := nodekit.VisitorStartReject(rt, live && a.Agent != "" && a.Agent != "claude", n.codexPath(p.SessionID) != "", n.externalCodex(p.SessionID)); err != nil {
-						return err
-					}
-				}
 				if isGuest, isRoom, _, _, _ := n.guestSessionInfo(p.SessionID, ""); isGuest {
 					if isRoom {
 						return errRoomRecord
@@ -3705,13 +3703,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "panes.split":
 		return n.splitPane(ctx, p.Pane, p.Direction)
 	case "panes.agent": // "Run agent here…": a launcher's agent in a plain shell pane (panes_actions.go)
-		if p.Visitor {
-			return nil, nodekit.ErrVisitorAgent
-		}
 		s, err := n.runAgentInPane(ctx, p.Pane, p.Launcher)
 		if err != nil {
 			return nil, err
 		}
+		n.noteUnisolatedVisitorStart(p.Visitor, s, nil, cmp.Or(p.Launcher, "panes.agent"))
 		return map[string]any{"session_id": s.SessionID}, nil
 	case "panes.git":
 		dir, err := n.gitDirOf(ctx, p.Pane, p.WorkspaceID, p.Kind)

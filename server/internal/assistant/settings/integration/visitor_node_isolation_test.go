@@ -3,16 +3,87 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+type noVisitorIsolationBusDevices struct {
+	busDevices
+	old string
+}
+
+func (d noVisitorIsolationBusDevices) NodeAnnounced(machine, capName string) bool {
+	if machine == d.old && capName == nodeproto.VisitorIsolation {
+		return false
+	}
+	return capName == nodeproto.StartSessionID || capName == nodeproto.VisitorIsolation
+}
+
+func overBusWithDevices(w *visitorWorld, devices assistant.Devices) *rpc.Peer {
+	w.t.Helper()
+	ready := make(chan *rpc.Peer, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(rw, r, nil)
+		if err != nil {
+			return
+		}
+		conn := bus.NewConn(r.Context(), ws)
+		peer := rpc.New("hub", conn)
+		peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+			switch method {
+			case assistantwire.MethodHello:
+				select {
+				case ready <- peer:
+				default:
+				}
+				return w.hub.Hello(ctx)
+			case assistantwire.MethodApp:
+				var c assistant.AppCall
+				if err := json.Unmarshal(params, &c); err != nil {
+					return nil, err
+				}
+				return w.hub.AppCall(ctx, c)
+			case assistantwire.MethodDevice:
+				var c assistant.DeviceCall
+				if err := json.Unmarshal(params, &c); err != nil {
+					return nil, err
+				}
+				return w.hub.DeviceCall(ctx, c)
+			}
+			return map[string]any{"ok": true}, nil
+		}
+		_ = peer.Serve(r.Context(), conn)
+	}))
+	bh := assistant.NewBusHub(assistant.BusOptions{ID: "assistant", Hub: srv.URL, Token: "test-token", Devices: devices, Logf: safeBatchLogf(w.t)})
+	w.bus, w.devices = bh, func() assistant.Devices { return devices }
+	w.restart(w.db)
+	ctx, cancel := context.WithCancel(w.t.Context())
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		_ = bh.Serve(ctx, w.s)
+	}()
+	w.t.Cleanup(func() {
+		cancel()
+		srv.Close()
+		<-served
+	})
+	return <-ready
+}
 
 // noVisitorIsolationNode announces StartSessionID (so #34993's session-ID gate passes)
 // but omits VisitorIsolation, modeling an older node build that does not understand the visitor mark.
@@ -225,6 +296,17 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 	full = w.on("full session", w.full, true)
 	owner = w.on("owner", "owner-main", true)
 	var convStarts int
+	var visitorReplies []string
+	w.hub.app(assistant.AppChannels, assistant.ChannelsSend, func(raw json.RawMessage) (any, error) {
+		var p struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(raw, &p)
+		w.hub.vmu.Lock()
+		visitorReplies = append(visitorReplies, p.Text)
+		w.hub.vmu.Unlock()
+		return map[string]any{"ok": true}, nil
+	})
 	w.hub.vmu.Lock()
 	if w.hub.nodes == nil {
 		w.hub.nodes = map[string]func(map[string]any) (any, error){}
@@ -238,6 +320,29 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 	if !refusedConv || convStarts != 0 {
 		t.Fatalf("visitor conversation_new on node without %s must be refused: refused=%v starts=%d out=%s",
 			nodeproto.VisitorIsolation, refusedConv, convStarts, outConv)
+	}
+	// A fresh Feishu DM visitor full-session turn targeting the old node must deliver the readable update
+	// notice to the visitor rather than failing silently as an RpcError.
+	oldPeer := overBusWithDevices(w, noVisitorIsolationBusDevices{busDevices: busDevices{stale410Devices{menuDevices{&fleetTestDevices{hub: w.hub.fleetTestHub}}}, w.hub}, old: "server"})
+	var turnOut map[string]any
+	turnErr := oldPeer.Call(t.Context(), assistantwire.MethodLarkxDMGuest, assistantwire.LarkxDMGuestTurn{
+		RequestID: "req-old-node-1", MessageID: "req-old-node-1",
+		ChatID: "oc_old_node_dm", SenderID: "ou_old_node_visitor",
+		Question: "hello on old node", Mode: "auto", Review: "rules",
+		FullSession: true, MaxAnswer: 500, IdleHours: 24,
+		ExpiresAt: time.Now().Add(time.Hour),
+	}, &turnOut)
+	if turnErr == nil || !strings.Contains(turnErr.Error(), "needs an update to run visitor sessions") {
+		t.Fatalf("old-node visitor DM turn err = %v, want update guidance", turnErr)
+	}
+	w.hub.vmu.Lock()
+	gotReplies := append([]string(nil), visitorReplies...)
+	w.hub.vmu.Unlock()
+	if convStarts != 0 {
+		t.Fatalf("old-node visitor DM turn sent %d assistant.send calls, want 0", convStarts)
+	}
+	if !slices.ContainsFunc(gotReplies, func(s string) bool { return strings.Contains(s, "needs an update to run visitor sessions") }) {
+		t.Fatalf("old-node refusal text never reached visitor via channels.send: replies=%q", gotReplies)
 	}
 	// Restore box as the older node and server as the capable node for the remaining checks.
 	w.devices = func() assistant.Devices {

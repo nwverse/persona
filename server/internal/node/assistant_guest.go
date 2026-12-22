@@ -12,12 +12,14 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Guest conversations (the hub's assistant/guest.go, docs/assistant/assistant.md ("Guest conversations")): an assistant conversation that
@@ -70,6 +72,9 @@ type guestRuntimePolicy struct {
 // conversation"): its own directory below the guest-meeting state directory, and, as every guest, nothing of the
 // owner's Claude Code setup in any of its processes (guestSettingArgs).
 const guestMeeting = assistant.GuestMeeting
+
+// guestVisitor is the runtime guest_policy.kind used to isolate a visitor full session on a caps.guest_isolation runtime.
+const guestVisitor = assistant.GuestVisitor
 
 // guestRuntimeKind returns the non-empty kind sent in guest_policy and registered with beginGuestStart.
 // Call validateGuestRuntimePolicy before defaulting so meeting-room kind mismatches still fail closed.
@@ -993,6 +998,36 @@ func (n *Node) findGuestRoomSession(roomID string) string {
 // agent, and skill tools always remain stripped.
 func (n *Node) guestMCPAndTools(id, kind string, tools []string, webRead bool, legacyMCP bool) []string {
 	return nodekit.GuestMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), kind, meetingGuestDefaultBuiltinTools, meetingGuestWebReadBuiltinTools, tools, webRead, kind == guestMeeting, legacyMCP)
+}
+
+func (n *Node) logVisitorWithoutIsolation(id, runtime string) {
+	n.logf("%s", nodekit.VisitorUnisolatedLog(id, runtime))
+}
+
+func (n *Node) noteUnisolatedVisitorStart(visitor bool, s *proto.Session, err error, runtime string) {
+	if !visitor || err != nil || s == nil || s.SessionID == "" {
+		return
+	}
+	if n.state != nil {
+		n.state.updateOrCreate(s.SessionID, sessionState{Cwd: s.Cwd, Launcher: s.Launcher, Visitor: true}, func(st *sessionState) bool {
+			if st.Visitor {
+				return false
+			}
+			st.Visitor = true
+			return true
+		})
+	}
+	n.logVisitorWithoutIsolation(s.SessionID, cmp.Or(runtime, s.Agent, s.Launcher, "unknown"))
+}
+
+func (n *Node) visitorRuntimeTools(ctx context.Context, id string) []string {
+	var names []string
+	if res, err := n.discoverMCP(ctx, assistantwire.MCPToolsQuery{SessionID: wireids.SessionID(id), Assistant: true, WithVisibility: true}); err == nil && res.Error == "" {
+		for _, tool := range res.Tools {
+			names = append(names, tool.Name)
+		}
+	}
+	return nodekit.FilterVisitorRuntimeTools(names, guestToolName.MatchString)
 }
 
 // assistantDirOf is where a directory the hub names relative to HOME for the assistant (".persona/assistant",

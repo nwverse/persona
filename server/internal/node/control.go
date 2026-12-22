@@ -124,13 +124,13 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	visitor := (resume == "" && execution.Visitor) || n.isVisitorSession(resume) || n.isVisitorSession(newID)
 	if visitor {
-		if kind != "claude" || workAgentKind(launcher, kind) != "" || execution.SecretTicket != "" || execution.InPane != "" {
-			return nil, nodekit.ErrVisitorAgent
+		if execution.SecretTicket != "" {
+			return nil, nodekit.ErrVisitorSecret
 		}
-		if resume != "" && (n.codexPath(resume) != "" || n.externalCodex(resume)) {
-			return nil, nodekit.ErrVisitorAgent
+		execution.PlanThen = ""
+		if kind == "claude" {
+			mode = proto.ModeDefault
 		}
-		mode, execution.PlanThen = proto.ModeDefault, ""
 	}
 	if isGuest, isRoom, _, _, _ := n.guestSessionInfo(resume, cwd); isGuest {
 		if isRoom {
@@ -148,7 +148,9 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	if resume != "" && validID(resume) && n.codexPath(resume) != "" && !n.isAssistantSession(resume) {
 		if _, live := n.agent(resume); !live { // a Codex thread nothing runs (codex_resume.go)
-			return n.resumeCodexSession(ctx, resume, launcher, prompt, mode)
+			s, err := n.resumeCodexSession(ctx, resume, launcher, prompt, mode)
+			n.noteUnisolatedVisitorStart(visitor, s, err, "codex")
+			return s, err
 		} else if codexModeIsReadOnly(mode) {
 			return nil, readonlyStartUnsupported() // CLI flags cannot constrain a process that is already running.
 		}
@@ -237,9 +239,6 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 	}
 	if !codex && kind == "codex" && nativeHerdrCoreHost(n.startKind(ctx)) {
 		argv, codex = []string{launcher}, true
-	}
-	if visitor && codex {
-		return nil, nodekit.ErrVisitorAgent
 	}
 	if execution.ModelAliases != nil && (resume != "" || kind != "claude" || codex) {
 		return nil, refusal("model_aliases_unsupported", "model_aliases require a new Claude Code terminal session", nil)
@@ -386,6 +385,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		if err == nil && strings.TrimSpace(prompt) != "" {
 			n.codexGoalAfterStart(s.SessionID, s.PaneID, execution.Goal) // its first message is in (codex_start_goal.go)
 		}
+		n.noteUnisolatedVisitorStart(visitor, s, err, "codex")
 		return s, err
 	}
 	if work := workAgentKind(launcher, kind); work != "" { // workagent.go
@@ -393,13 +393,17 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 			// Every engine alike: pi comes back through its runtime (pi.go), agy through its companion (agystopped.go).
 			return nil, refusal("work_agent_resume", i18n.T(i18n.From(ctx), "rpc-errors.work_agent_resume"), nil)
 		}
-		return n.startWorkAgentWithConfig(withAgyModelSource(ctx, execution.Source), launch, cwd, launcher, work, execution.Model, effort, mode, prompt, ws, tabName, "", execution.Orchestrator)
+		s, err := n.startWorkAgentWithConfig(withAgyModelSource(ctx, execution.Source), launch, cwd, launcher, work, execution.Model, effort, mode, prompt, ws, tabName, "", execution.Orchestrator)
+		n.noteUnisolatedVisitorStart(visitor, s, err, work)
+		return s, err
 	}
 	if kind != "claude" { // start_agent.go
 		if mode != "" || effort != "" {
 			return nil, fmt.Errorf("permission mode and effort are only supported for Claude starts")
 		}
-		return n.startOtherAgent(ctx, launch, cwd, launcher, kind, prompt, resume, ws, tabName, execution)
+		s, err := n.startOtherAgent(ctx, launch, cwd, launcher, kind, prompt, resume, ws, tabName, execution)
+		n.noteUnisolatedVisitorStart(visitor, s, err, kind)
+		return s, err
 	}
 	if err := n.codexFunctionLauncher(ctx, launcher, true); err != nil {
 		return nil, err

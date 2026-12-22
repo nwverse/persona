@@ -1,20 +1,23 @@
 package nodekit
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Visitor isolation refusal errors returned by the node on disallowed runtimes, operations, or hooks.
+// Visitor isolation refusal errors returned by the node on disallowed operations or hooks.
 var (
-	ErrVisitorAgent      = &rpc.Error{Code: "visitor_runtime_unsupported", Message: "Visitor sessions run only on Claude Code with restricted tools; this runtime or launcher is not supported."}
 	ErrVisitorMismatch   = &rpc.Error{Code: "visitor_session_mismatch", Message: "Cannot apply visitor isolation to an existing non-visitor session."}
 	ErrVisitorWarm       = &rpc.Error{Code: "visitor_unsupported", Message: "Visitor sessions cannot use warm spares."}
+	ErrVisitorSecret     = &rpc.Error{Code: "visitor_unsupported", Message: "Visitor sessions cannot use owner secret tickets."}
 	ErrVisitorFork       = &rpc.Error{Code: "fork_unsupported", Message: "Visitor sessions cannot be forked."}
 	ErrVisitorSwitch     = &rpc.Error{Code: "visitor_session", Message: "Visitor sessions cannot switch launchers or escalate permission modes."}
 	ErrVisitorClear      = &rpc.Error{Code: "visitor_session", Message: "Visitor sessions cannot be cleared into a new session."}
@@ -25,6 +28,48 @@ var (
 	ErrVisitorTakeover   = errors.New("visitor sessions cannot be taken over")
 	ErrVisitorBusy       = errors.New("visitor isolation changed while the previous assistant process is busy")
 )
+
+type visitorCtxKey struct{}
+
+// WithVisitor marks ctx as carrying a hub-endorsed visitor session into runtime start/send helpers.
+func WithVisitor(ctx context.Context) context.Context {
+	return context.WithValue(ctx, visitorCtxKey{}, true)
+}
+
+// VisitorFrom reports whether ctx carries a hub-endorsed visitor mark.
+func VisitorFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(visitorCtxKey{}).(bool)
+	return v
+}
+
+// VisitorUnisolatedLog formats the single-line node log emitted when a visitor session starts on a runtime that
+// offers no built-in isolation.
+func VisitorUnisolatedLog(sessionID, runtime string) string {
+	return fmt.Sprintf("visitor session runs without isolation: runtime %s has none (session %s)",
+		cmp.Or(strings.TrimSpace(runtime), "unknown"), cmp.Or(strings.TrimSpace(sessionID), "unknown"))
+}
+
+// FilterVisitorRuntimeTools canonicalizes hub-discovered visitor MCP tool names for guest_policy.tools, dropping
+// memory tools and any invalid name, and falling back to larkx_guest_reply when the hub catalog is unavailable.
+func FilterVisitorRuntimeTools(names []string, valid func(string) bool) []string {
+	out := make([]string, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(compat.MCPToolIdentity(raw))
+		if name == "" || name == "memory_read" || name == "memory_write" {
+			continue
+		}
+		if valid != nil && !valid(name) {
+			continue
+		}
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	if len(out) == 0 {
+		return []string{"larkx_guest_reply"}
+	}
+	return out
+}
 
 // VisitorToolDeniedMessage explains why a built-in or non-Persona tool hook call was denied for a visitor session.
 const VisitorToolDeniedMessage = "Built-in file, shell, and local memory tools are disabled in visitor sessions; use only the Persona tools exposed to this session."
@@ -106,16 +151,6 @@ func AwaitStateChannels(ctx context.Context, ready, missed <-chan struct{}) erro
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-// VisitorStartReject returns ErrVisitorAgent when any unrestrictable runtime or launch option is set on a visitor start.
-func VisitorStartReject(disallowed ...bool) error {
-	for _, bad := range disallowed {
-		if bad {
-			return ErrVisitorAgent
-		}
-	}
-	return nil
 }
 
 // ParseGuestPrepare validates and extracts an assistant.guest_prepare request payload.

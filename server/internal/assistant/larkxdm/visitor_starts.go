@@ -570,15 +570,14 @@ func stringField(m map[string]any, key string) string {
 	return strings.TrimSpace(s)
 }
 
-// EndorseSendParams strips any caller-supplied visitor mark and attaches "visitor": true (dropping agy_mode) only
-// when root is a confirmed visitor tree (non-empty and not Unsure). On Unsure it omits "visitor" (matching
-// managerOriginDecision and TestGuestRecordUnreadable) so owner sessions are never marked as visitor while existing
-// visitor sessions keep the node's persisted sticky isolation mark.
+// EndorseSendParams strips any caller-supplied visitor mark and attaches "visitor": true only when root is a
+// confirmed visitor tree (non-empty and not Unsure). On Unsure it omits "visitor" (matching managerOriginDecision and
+// TestGuestRecordUnreadable) so owner sessions are never marked as visitor while existing visitor sessions keep the
+// node's persisted sticky isolation mark.
 func EndorseSendParams(params map[string]any, root string) error {
 	delete(params, "visitor")
 	if root != "" && root != Unsure {
 		params["visitor"] = true
-		delete(params, "agy_mode")
 	}
 	return nil
 }

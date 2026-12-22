@@ -208,7 +208,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			return errAssistantOriginUnknown
 		}
 		if execution.Visitor && (proto.IsExternalLauncher(launcher) || agentKind != "claude") {
-			return nodekit.ErrVisitorAgent
+			n.logVisitorWithoutIsolation(id, cmp.Or(agentKind, launcher))
 		}
 		if proto.IsExternalLauncher(launcher) {
 			if resolved != launcher || current.External == nil {

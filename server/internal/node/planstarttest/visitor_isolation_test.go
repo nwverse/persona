@@ -3,25 +3,45 @@
 package planstarttest_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/node"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // visitorNodeHarness boots a real node.Node backed by a fake streaming claude CLI and fake herdr,
 // recording every claude invocation (argv, env, settings file) and every state.put persisted to the hub,
@@ -37,10 +57,21 @@ type visitorNodeHarness struct {
 	peer     *rpc.Peer
 	cancel   context.CancelFunc
 	serveErr chan error
+	logBuf   *syncLogBuffer
 
 	mu          sync.Mutex
 	savedStates map[string]json.RawMessage
 	statePuts   []string
+}
+
+func (h *visitorNodeHarness) logs() string {
+	return h.logBuf.String()
+}
+
+func (h *visitorNodeHarness) state(id string) json.RawMessage {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append(json.RawMessage(nil), h.savedStates[id]...)
 }
 
 func visitorTestSockDir(t *testing.T) string {
@@ -157,7 +188,10 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 	t.Setenv("PERSONA_SKILLS_DIR", filepath.Join(home, "skills"))
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", filepath.Join(home, "plugin-skills"))
 
-	n, err := node.New("0.15.0-test")
+	logBuf := &syncLogBuffer{}
+	n, err := node.New("0.15.0-test", func(_ *node.Methods, _, _ string, l *log.Logger) {
+		l.SetOutput(logBuf)
+	})
 	if err != nil {
 		t.Fatalf("node.New: %v", err)
 	}
@@ -171,6 +205,7 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 		sockDir:     sockDir,
 		herdr:       fh,
 		serveErr:    make(chan error, 1),
+		logBuf:      logBuf,
 		savedStates: map[string]json.RawMessage{},
 	}
 	for k, v := range initialStates {
@@ -201,8 +236,14 @@ func newVisitorNodeHarness(t *testing.T, existingHome string, initialStates map[
 			}
 			h.mu.Unlock()
 			return map[string]any{"sessions": out}, nil
-		case "assistant.tools":
-			return map[string]any{"tools": []any{}}, nil
+		case "assistant.tools", "mcp.tools":
+			return map[string]any{"tools": []map[string]any{
+				{"name": "larkx_guest_reply", "description": "Reply to visitor"},
+				{"name": "kb_search", "description": "Search KB"},
+				{"name": "conversations_list", "description": "List conversations"},
+				{"name": "agent_start", "description": "Start agent"},
+				{"name": "memory_read", "description": "Should be stripped for visitors"},
+			}}, nil
 		case "assistant.context":
 			return map[string]any{"text": ""}, nil
 		case "assistant.model":
@@ -596,10 +637,10 @@ func TestVisitorSpawnedAgentIsolationReloadAndOwnerParity(t *testing.T) {
 	}
 }
 
-// Verifies that runtimes whose shell the node cannot restrict (Codex, external adapters, desktop apps,
-// omp, panes.agent, backend workspaces) and unsafe mutations (fork, clear, switch, modes escalation,
-// aside, segment.prepare, rewind, checkpoint) are refused for visitor sessions.
-func TestVisitorRefusesUnrestrictableRuntimesAndOperations(t *testing.T) {
+// Verifies non-kind visitor exclusions (warm spares, segments, secret tickets, fork, clear,
+// launcher switch, permission mode escalation, checkpoint restore/fork) remain refused, while
+// runtimes without built-in isolation are NOT refused by runtime kind.
+func TestVisitorRefusesDisallowedOperationsAndLogsUnisolatedRuntimes(t *testing.T) {
 	const visID = "66666666-6666-4666-8666-666666666666"
 	seed := map[string]json.RawMessage{
 		visID: json.RawMessage(`{"launcher":"claude","cwd":"/tmp","visitor":true,"origin":"channel","origin_known":true}`),
@@ -612,17 +653,7 @@ func TestVisitorRefusesUnrestrictableRuntimesAndOperations(t *testing.T) {
 		method string
 		params map[string]any
 	}{
-		{"assistant codex", "assistant.send", map[string]any{"cwd": assistantCwd, "launcher": "codex", "text": "hi", "visitor": true, "origin_known": true}},
-		{"assistant external", "assistant.send", map[string]any{"cwd": assistantCwd, "launcher": "external:demo:main", "text": "hi", "visitor": true, "origin_known": true}},
-		{"agent codex launcher", "session.start", map[string]any{"cwd": h.cwd, "launcher": "codex", "prompt": "hi", "visitor": true}},
-		{"agent codex type", "session.start", map[string]any{"cwd": h.cwd, "launcher": "claude", "agent_type": "codex", "prompt": "hi", "visitor": true}},
-		{"agent omp", "session.start", map[string]any{"cwd": h.cwd, "launcher": "omp", "agent_type": "omp", "prompt": "hi", "visitor": true}},
-		{"agent desktop", "session.start", map[string]any{"cwd": h.cwd, "launcher": "claude-desktop", "prompt": "hi", "visitor": true}},
-		{"agent codex-app", "session.start", map[string]any{"cwd": h.cwd, "launcher": "codex-app", "prompt": "hi", "visitor": true}},
-		{"agent external", "session.start", map[string]any{"cwd": h.cwd, "launcher": "external:demo:main", "prompt": "hi", "visitor": true}},
-		{"agent in_pane", "session.start", map[string]any{"cwd": h.cwd, "launcher": "claude", "in_pane": "w1:p1", "prompt": "hi", "visitor": true}},
-		{"panes.agent", "panes.agent", map[string]any{"pane": "w1:p1", "launcher": "claude", "visitor": true}},
-		{"backend session", devicewire.MethodStartBackendSession, map[string]any{"visitor": true, "backend_workspace": map[string]any{}}},
+		{"secret_ticket", "session.start", map[string]any{"cwd": h.cwd, "launcher": "claude", "secret_ticket": "sec-1", "prompt": "hi", "visitor": true}},
 		{"assistant.warm", "assistant.warm", map[string]any{"cwd": assistantCwd, "launcher": "claude", "visitor": true}},
 		{"assistant.segment.prepare", "assistant.segment.prepare", map[string]any{"operation_id": "op-1", "launcher": "claude", "visitor": true}},
 		{"session.fork", "session.fork", map[string]any{"session_id": visID}},
@@ -648,10 +679,11 @@ func TestVisitorRefusesUnrestrictableRuntimesAndOperations(t *testing.T) {
 	}
 }
 
-// Verifies companion runtimes (e.g., remote/agy/pi-style runtime connected over runtime.sock) are refused
-// for visitor starts, and memory_read / memory_write MCP tools are hidden & refused for visitor sessions
-// while remaining visible & usable for owner sessions.
-func TestVisitorRefusesCompanionRuntimeAndMemoryTools(t *testing.T) {
+// Verifies that a companion runtime WITHOUT caps.guest_isolation is NOT refused for visitor sessions:
+// it starts the visitor session anyway, persists visitor=true, logs one clear line naming the session
+// and runtime ("visitor session runs without isolation: runtime pac has none"), and still hides & refuses
+// memory_read / memory_write MCP tools for visitor sessions while keeping owner parity.
+func TestVisitorUnisolatedCompanionStartsLogsAndBlocksMemoryTools(t *testing.T) {
 	const (
 		visSess   = "pac-vis-1"
 		ownerSess = "pac-own-1"
@@ -667,16 +699,27 @@ func TestVisitorRefusesCompanionRuntimeAndMemoryTools(t *testing.T) {
 	}
 	h = newVisitorNodeHarness(t, home, seed)
 
-	// Connect a companion runtime ("pac") advertising assistant + remote_agent capabilities.
+	// Connect a companion runtime ("pac") advertising assistant + remote_agent WITHOUT guest_isolation.
 	rtSock := filepath.Join(h.sockDir, "r.sock")
 	conn, err := net.DialTimeout("unix", rtSock, 5*time.Second)
 	if err != nil {
 		t.Fatalf("dial runtime socket: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
+	var rtMu sync.Mutex
+	var startCalls int
 	rtPeer := rpc.New("pac", conn)
-	rtPeer.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
-		return map[string]any{"session_id": "pac-started", "ok": true}, nil
+	rtPeer.OnRequest = func(_ context.Context, method string, raw json.RawMessage) (any, error) {
+		switch method {
+		case "session.start":
+			rtMu.Lock()
+			startCalls++
+			id := "pac-started-" + strconv.Itoa(startCalls)
+			rtMu.Unlock()
+			return map[string]any{"session": proto.Session{SessionID: id, Agent: "pac", Cwd: assistantCwd, Status: proto.StatusIdle}}, nil
+		default:
+			return map[string]any{"ok": true}, nil
+		}
 	}
 	rtCtx, rtCancel := context.WithCancel(context.Background())
 	t.Cleanup(rtCancel)
@@ -705,16 +748,50 @@ func TestVisitorRefusesCompanionRuntimeAndMemoryTools(t *testing.T) {
 		},
 	})
 
-	// 1. Visitor assistant.send and session.start targeting the companion runtime must be refused.
-	if _, err := h.call("assistant.send", map[string]any{
+	// 1. Visitor assistant.send and session.start targeting an unisolated companion runtime SUCCEED
+	// (no runtime-kind refusal), persist visitor=true, and log the unisolated runtime warning line.
+	asstRaw, err := h.call("assistant.send", map[string]any{
 		"cwd": assistantCwd, "launcher": "pac", "text": "hello", "visitor": true, "origin_known": true,
-	}); err == nil {
-		t.Fatal("visitor assistant.send on companion runtime succeeded, want refusal")
+	})
+	if err != nil {
+		t.Fatalf("visitor assistant.send on unisolated companion failed: %v", err)
 	}
-	if _, err := h.call("session.start", map[string]any{
+	var asstRes struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(asstRaw, &asstRes)
+	if asstRes.SessionID == "" {
+		t.Fatalf("visitor assistant.send returned empty session_id: %s", string(asstRaw))
+	}
+	if !strings.Contains(string(h.state(asstRes.SessionID)), `"visitor":true`) {
+		t.Fatalf("unisolated companion visitor session %s missing persisted visitor=true: %s", asstRes.SessionID, string(h.state(asstRes.SessionID)))
+	}
+	if !strings.Contains(h.logs(), "visitor session runs without isolation: runtime pac has none (session "+asstRes.SessionID+")") {
+		t.Fatalf("node logs missing unisolated visitor warning for %s:\n%s", asstRes.SessionID, h.logs())
+	}
+
+	agentRaw, err := h.call("session.start", map[string]any{
 		"cwd": h.cwd, "launcher": "pac", "prompt": "hello", "visitor": true,
-	}); err == nil {
-		t.Fatal("visitor session.start on companion runtime succeeded, want refusal")
+	})
+	if err != nil {
+		t.Fatalf("visitor session.start on unisolated companion failed: %v", err)
+	}
+	var agentRes struct {
+		SessionID string `json:"session_id"`
+		Session   struct {
+			SessionID string `json:"session_id"`
+		} `json:"session"`
+	}
+	_ = json.Unmarshal(agentRaw, &agentRes)
+	agentSID := agentRes.SessionID
+	if agentSID == "" {
+		agentSID = agentRes.Session.SessionID
+	}
+	if agentSID == "" {
+		t.Fatalf("visitor session.start returned empty session_id: %s", string(agentRaw))
+	}
+	if !strings.Contains(h.logs(), "visitor session runs without isolation: runtime pac has none (session "+agentSID+")") {
+		t.Fatalf("node logs missing unisolated visitor warning for agent %s:\n%s", agentSID, h.logs())
 	}
 
 	// 2. Memory tools (memory_read / memory_write) are hidden & refused for visitor sessions,
@@ -780,6 +857,405 @@ func TestVisitorRefusesCompanionRuntimeAndMemoryTools(t *testing.T) {
 		"name": "memory_read", "args": json.RawMessage(readArgs), "session_id": ownerSess, "assistant": true,
 	}, &readRes); err != nil || readRes.IsError || len(readRes.Content) == 0 || readRes.Content[0].Text != "owner note\n" {
 		t.Fatalf("owner parity broken: memory_read failed: err=%v res=%+v", err, readRes)
+	}
+}
+
+type fakeAgyRecord struct {
+	Method string         `json:"method"`
+	Params map[string]any `json:"params"`
+}
+
+// runFakeAgyCompanion acts as a real built-in Antigravity companion child process spawned by RuntimeHost
+// via PERSONA_NODEJS: it spawns a real descendant worker PID, advertises caps.guest_isolation=true, runs
+// session.attest_guest whenever guest_token/guest_policy is present, and logs every RPC to PERSONA_FAKE_AGY_LOG.
+func runFakeAgyCompanion(args []string) int {
+	var sock, instance string
+	for i := 0; i < len(args)-1; i++ {
+		switch args[i] {
+		case "--socket":
+			sock = args[i+1]
+		case "--instance":
+			instance = args[i+1]
+		}
+	}
+	if sock == "" {
+		sock = os.Getenv("PERSONA_RUNTIME_SOCKET")
+	}
+	logPath := os.Getenv("PERSONA_FAKE_AGY_LOG")
+	worker := exec.Command("sleep", "30")
+	if err := worker.Start(); err != nil {
+		_, _ = os.Stderr.WriteString("fake-agy worker start: " + err.Error() + "\n")
+		return 2
+	}
+	defer func() {
+		_ = worker.Process.Kill()
+		_ = worker.Wait()
+	}()
+	conn, err := net.DialTimeout("unix", sock, 5*time.Second)
+	if err != nil {
+		_, _ = os.Stderr.WriteString("fake-agy dial " + sock + ": " + err.Error() + "\n")
+		return 3
+	}
+	defer func() { _ = conn.Close() }()
+
+	var mu sync.Mutex
+	seq := 0
+	appendLog := func(method string, p map[string]any) {
+		if logPath == "" {
+			return
+		}
+		b, _ := json.Marshal(fakeAgyRecord{Method: method, Params: p})
+		mu.Lock()
+		defer mu.Unlock()
+		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = f.Write(append(b, '\n'))
+			_ = f.Close()
+		}
+	}
+	peer := rpc.New("antigravity", conn)
+	peer.OnRequest = func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+		var p map[string]any
+		_ = json.Unmarshal(raw, &p)
+		appendLog(method, p)
+		switch method {
+		case "session.start":
+			mu.Lock()
+			seq++
+			sid := "agy-" + strconv.Itoa(os.Getpid()) + "-" + strconv.Itoa(seq)
+			mu.Unlock()
+			if tok, _ := p["guest_token"].(string); tok != "" {
+				gp, _ := p["guest_policy"].(map[string]any)
+				var tools []string
+				if rawTools, ok := gp["tools"].([]any); ok {
+					for _, x := range rawTools {
+						if s, ok := x.(string); ok {
+							tools = append(tools, s)
+						}
+					}
+				}
+				var attRes map[string]any
+				if err := peer.Call(ctx, "session.attest_guest", map[string]any{
+					"session_id":  sid,
+					"kind":        gp["kind"],
+					"tools":       tools,
+					"guest_token": tok,
+					"worker_pid":  worker.Process.Pid,
+				}, &attRes); err != nil {
+					return nil, err
+				}
+			}
+			cwd, _ := p["cwd"].(string)
+			mode, _ := p["permission_mode"].(string)
+			if mode == "" {
+				mode = proto.ModeDefault
+			}
+			return map[string]any{
+				"session": proto.Session{
+					SessionID:      sid,
+					Agent:          "agy",
+					Cwd:            cwd,
+					Status:         proto.StatusIdle,
+					PermissionMode: mode,
+				},
+			}, nil
+		case "session.send":
+			if tok, _ := p["guest_token"].(string); tok != "" {
+				gp, _ := p["guest_policy"].(map[string]any)
+				sid, _ := p["session_id"].(string)
+				var tools []string
+				if rawTools, ok := gp["tools"].([]any); ok {
+					for _, x := range rawTools {
+						if s, ok := x.(string); ok {
+							tools = append(tools, s)
+						}
+					}
+				}
+				var attRes map[string]any
+				if err := peer.Call(ctx, "session.attest_guest", map[string]any{
+					"session_id":  sid,
+					"kind":        gp["kind"],
+					"tools":       tools,
+					"guest_token": tok,
+					"worker_pid":  worker.Process.Pid,
+				}, &attRes); err != nil {
+					return nil, err
+				}
+			}
+			return map[string]any{"ok": true, "permission_mode": proto.ModeDefault}, nil
+		case "session.modes":
+			return map[string]any{"ok": true, "permission_mode": proto.ModeDefault}, nil
+		default:
+			return map[string]any{"ok": true}, nil
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- peer.Serve(ctx, conn) }()
+	var helloOut map[string]any
+	if err := peer.Call(ctx, "runtime.hello", map[string]any{
+		"runtime":  "agy",
+		"name":     "Antigravity",
+		"agent":    "agy",
+		"launcher": "agy",
+		"instance": instance,
+		"version":  "1.0.0",
+		"protocol": 1,
+		"caps": map[string]any{
+			"assistant":             true,
+			"guest_isolation":       true,
+			"assistant_environment": true,
+			"start":                 true,
+			"send":                  true,
+			"modes":                 true,
+		},
+	}, &helloOut); err != nil {
+		_, _ = os.Stderr.WriteString("fake-agy hello: " + err.Error() + "\n")
+		return 4
+	}
+	_ = peer.Notify("runtime.sessions", map[string]any{"sessions": []any{}})
+	<-done
+	return 0
+}
+
+// Verifies built-in agy visitor full sessions start with guest_isolation applied:
+// - guest_policy (kind="visitor", strip_builtin_tools=true, isolate_owner_setup=true, hub visitor tools only, no memory tools)
+// - one-time guest_token attested via session.attest_guest with real descendant worker PID
+// - persisted Visitor=true (not narrow Guest) sticky across node reload even without wire visitor mark
+// - follow-up send, compact, and modes keep guest_policy and block permission escalation
+// - owner sessions on the same built-in agy companion run without guest_policy or visitor mark.
+func TestVisitorAgyFullSessionGuestIsolation(t *testing.T) {
+	baseDir := visitorTestSockDir(t)
+	home, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Plant fake agy binary so RuntimeHost detects agy and spawns the built-in companion.
+	fakeAgyBin := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'agy 1.0.0'; exit 0; fi\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(binDir, "agy"), []byte(fakeAgyBin), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	agyLog := filepath.Join(home, "agy-rpc.jsonl")
+	fakeNode := "#!/bin/sh\nif [ \"$1\" = \"-v\" ] || [ \"$1\" = \"--version\" ] || [ \"$1\" = \"-e\" ]; then echo '22.14.0'; exit 0; fi\nPERSONA_FAKE_AGY_COMPANION=1 PERSONA_FAKE_AGY_LOG=" + strconvQuote(agyLog) + " exec " + strconvQuote(exe) + " \"$@\"\n"
+	fakeNodePath := filepath.Join(binDir, "node")
+	if err := os.WriteFile(fakeNodePath, []byte(fakeNode), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Plant a minimal runtime package directory under PERSONA_RUNTIME_PACKAGES so RuntimeHost spawns our
+	// fake built-in agy companion via PERSONA_NODEJS with real PID + instance + caps.guest_isolation verification.
+	pkgDir := filepath.Join(home, "runtime-pkgs", "persona-antigravity-runtime", "antigravity")
+	if err := os.MkdirAll(pkgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "companion.mjs"), []byte("// test fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "runtime-pkgs", "persona-antigravity-runtime", "package.json"), []byte(`{"name":"persona-antigravity-runtime","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PERSONA_RUNTIME_PACKAGES", filepath.Join(home, "runtime-pkgs"))
+	t.Setenv("PERSONA_NODEJS", fakeNodePath)
+
+	h := newVisitorNodeHarness(t, home, nil)
+	assistantCwd := filepath.Join(h.dir, "assistant")
+
+	// Wait until the built-in agy companion connects and advertises the agy launcher with guest_isolation.
+	waitAgy := func(h *visitorNodeHarness) {
+		t.Helper()
+		deadline := time.Now().Add(15 * time.Second)
+		tick := time.NewTicker(25 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			raw, err := h.call("launchers.list", map[string]any{})
+			if err == nil {
+				var res struct {
+					Launchers []proto.Launcher `json:"launchers"`
+				}
+				if json.Unmarshal(raw, &res) == nil {
+					for _, l := range res.Launchers {
+						if l.Name == "agy" && l.GuestIsolation {
+							return
+						}
+					}
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("built-in agy companion never registered with guest_isolation; last launchers.list=%s err=%v\nnode logs:\n%s", string(raw), err, h.logs())
+			}
+			<-tick.C
+		}
+	}
+	waitAgy(h)
+
+	readRecords := func() []fakeAgyRecord {
+		b, err := os.ReadFile(agyLog)
+		if err != nil {
+			return nil
+		}
+		var out []fakeAgyRecord
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var r fakeAgyRecord
+			if json.Unmarshal([]byte(line), &r) == nil {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+
+	// 1. Visitor full session start on built-in agy.
+	resRaw, err := h.call("assistant.send", map[string]any{
+		"cwd":            assistantCwd,
+		"launcher":       "agy",
+		"text":           "hello from feishu visitor",
+		"new_session_id": "77777777-7777-4777-8777-777777777777",
+		"visitor":        true,
+		"origin_known":   true,
+	})
+	if err != nil {
+		t.Fatalf("visitor assistant.send on built-in agy failed: %v\nlogs:\n%s", err, h.logs())
+	}
+	var startRes struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(resRaw, &startRes)
+	if startRes.SessionID == "" {
+		t.Fatalf("empty session_id from agy visitor start: %s", string(resRaw))
+	}
+
+	recs := readRecords()
+	var startRec, sendRec *fakeAgyRecord
+	for i := range recs {
+		switch recs[i].Method {
+		case "session.start":
+			startRec = &recs[i]
+		case "session.send":
+			sendRec = &recs[i]
+		}
+	}
+	if startRec == nil || sendRec == nil {
+		t.Fatalf("expected session.start and session.send on agy, got %+v", recs)
+	}
+	assertGuestPolicy := func(label string, p map[string]any) {
+		t.Helper()
+		if tok, _ := p["guest_token"].(string); tok == "" {
+			t.Fatalf("%s missing guest_token: %+v", label, p)
+		}
+		gp, _ := p["guest_policy"].(map[string]any)
+		if gp == nil {
+			t.Fatalf("%s missing guest_policy: %+v", label, p)
+		}
+		if gp["kind"] != "visitor" || gp["strip_builtin_tools"] != true || gp["isolate_owner_setup"] != true {
+			t.Fatalf("%s guest_policy mismatch: %+v", label, gp)
+		}
+		var tools []string
+		for _, x := range gp["tools"].([]any) {
+			tools = append(tools, x.(string))
+		}
+		wantTools := []string{"agent_start", "conversations_list", "kb_search", "larkx_guest_reply"}
+		if !slices.Equal(tools, wantTools) {
+			t.Fatalf("%s guest_policy.tools = %v, want %v (memory_read must be stripped)", label, tools, wantTools)
+		}
+		if _, has := p["supervision_instructions"]; has {
+			t.Fatalf("%s leaked supervision_instructions: %+v", label, p)
+		}
+		if _, has := p["memory_dir"]; has {
+			t.Fatalf("%s leaked memory_dir: %+v", label, p)
+		}
+	}
+	assertGuestPolicy("agy visitor session.start", startRec.Params)
+	if startRec.Params["permission_mode"] != proto.ModeDefault {
+		t.Fatalf("agy visitor session.start permission_mode = %v, want default", startRec.Params["permission_mode"])
+	}
+	assertGuestPolicy("agy visitor session.send", sendRec.Params)
+	if strings.Contains(h.logs(), "runs without isolation") {
+		t.Fatalf("built-in agy visitor should isolate, not log unisolated warning:\n%s", h.logs())
+	}
+
+	// State persisted with visitor=true (and NOT narrow guest tools).
+	visState := string(h.state(startRes.SessionID))
+	if !strings.Contains(visState, `"visitor":true`) || strings.Contains(visState, `"guest":[`) {
+		t.Fatalf("agy visitor persisted state = %s, want visitor=true without narrow guest slice", visState)
+	}
+
+	// 2. Modes escalation on agy visitor session is refused.
+	if _, err := h.call("session.modes", map[string]any{
+		"session_id":      startRes.SessionID,
+		"permission_mode": "bypassPermissions",
+	}); err == nil {
+		t.Fatal("agy visitor session.modes bypassPermissions unexpectedly succeeded")
+	}
+
+	// 3. Reload node with persisted state; follow-up send WITHOUT wire visitor mark still sends guest_policy!
+	saved := map[string]json.RawMessage{}
+	h.mu.Lock()
+	for k, v := range h.savedStates {
+		saved[k] = append(json.RawMessage(nil), v...)
+	}
+	h.mu.Unlock()
+	h.close()
+
+	beforeReload := len(readRecords())
+	h = newVisitorNodeHarness(t, home, saved)
+	waitAgy(h)
+	if _, err := h.call("assistant.send", map[string]any{
+		"session_id":   startRes.SessionID,
+		"cwd":          assistantCwd,
+		"launcher":     "agy",
+		"text":         "follow up after reload",
+		"origin_known": true,
+	}); err != nil {
+		t.Fatalf("post-reload agy visitor send failed: %v", err)
+	}
+	postRecs := readRecords()[beforeReload:]
+	var postSend *fakeAgyRecord
+	for i := range postRecs {
+		if postRecs[i].Method == "session.send" {
+			postSend = &postRecs[i]
+		}
+	}
+	if postSend == nil {
+		t.Fatalf("expected post-reload session.send, got %+v", postRecs)
+	}
+	assertGuestPolicy("post-reload agy visitor session.send", postSend.Params)
+
+	// 4. Owner session on the same built-in agy companion has NO guest_policy and NO visitor mark.
+	beforeOwner := len(readRecords())
+	ownerRaw, err := h.call("assistant.send", map[string]any{
+		"cwd":          assistantCwd,
+		"launcher":     "agy",
+		"text":         "owner turn",
+		"origin":       "user",
+		"origin_known": true,
+	})
+	if err != nil {
+		t.Fatalf("owner assistant.send on built-in agy failed: %v", err)
+	}
+	var ownerRes struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(ownerRaw, &ownerRes)
+	for _, r := range readRecords()[beforeOwner:] {
+		if _, has := r.Params["guest_policy"]; has {
+			t.Fatalf("owner parity broken: %s carried guest_policy: %+v", r.Method, r.Params)
+		}
+		if _, has := r.Params["guest_token"]; has {
+			t.Fatalf("owner parity broken: %s carried guest_token: %+v", r.Method, r.Params)
+		}
+	}
+	if strings.Contains(string(h.state(ownerRes.SessionID)), `"visitor":true`) {
+		t.Fatalf("owner agy session unexpectedly marked visitor: %s", string(h.state(ownerRes.SessionID)))
 	}
 }
 

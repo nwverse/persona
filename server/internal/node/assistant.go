@@ -1016,9 +1016,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	rl := launcherOr(launcher, st.Launcher)
 	if proto.IsExternalLauncher(rl) {
 		if visitor {
-			return "", nodekit.ErrVisitorAgent
+			n.logVisitorWithoutIsolation(cmp.Or(id, newIDFrom(ctx)), rl)
 		}
-		execution.IsMain = isMain && guest == nil
+		execution.IsMain = isMain && guest == nil && !visitor
 		bindingID := id
 		if bindingID == "" {
 			bindingID = newIDFrom(ctx)
@@ -1032,9 +1032,6 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", errors.New("agy-profile: a local Antigravity companion is required")
 	}
 	if onRuntime != nil || runs {
-		if visitor {
-			return "", nodekit.ErrVisitorAgent
-		}
 		infoGuest := false
 		if id != "" {
 			infoGuest, _, _, _, _ = n.guestSessionInfo(id, cwd)
@@ -1053,6 +1050,10 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if !n.runtimeSupportsGuest(targetRuntime) {
 				return "", errGuestAgent
 			}
+			mode = proto.ModeDefault
+		}
+		if visitor && !isGuest {
+			ctx = nodekit.WithVisitor(ctx)
 			mode = proto.ModeDefault
 		}
 		var fileRuntime *runtimeConn
@@ -1262,7 +1263,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		return "", errGuestAgent
 	}
 	if visitor && agent != "claude" {
-		return "", nodekit.ErrVisitorAgent
+		n.logVisitorWithoutIsolation(cmp.Or(id, newIDFrom(ctx)), cmp.Or(agent, launcher))
 	}
 	if resume && agent == "codex" {
 		if runningProc != nil && runningProc.alive() {

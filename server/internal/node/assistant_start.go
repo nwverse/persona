@@ -2,6 +2,7 @@ package node
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -251,7 +252,7 @@ func (n *Node) spawnAssistantWith(id, cwd, launcher string, resume, spare bool, 
 			return nil, errGuestAgent
 		}
 	} else if (executionOption(options).Visitor || n.isVisitorSession(id)) && agent != "claude" {
-		return nil, nodekit.ErrVisitorAgent
+		n.logVisitorWithoutIsolation(id, cmp.Or(agent, launcher))
 	}
 	if agent == traexAgent {
 		// The main-repo TRAE app-server launch is retired; active TRAE runs on the runtime/remote-driver extension.
@@ -285,7 +286,7 @@ func (n *Node) claudeAssistantMCPAndToolsFor(id, cwd string, legacyMCP bool, too
 // visitorMCPAndTools returns the isolated MCP and tool flags for a visitor-tree conversation: Persona's MCP server
 // alone with --strict-mcp-config, no built-in tools (--tools ""), and only Persona MCP tools allowed.
 func (n *Node) visitorMCPAndTools(id string, legacyMCP bool) []string {
-	return nodekit.VisitorMCPFlags(n.bin, assistantMCPEnv(id, n.dir), n.assistantTools(legacyMCP), legacyMCP)
+	return nodekit.VisitorMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), n.assistantTools(legacyMCP), legacyMCP)
 }
 
 // claudeAssistantMCPFlags: direct is a conversation under the direct prompt profile (direct_prompt.go): Claude Code's
@@ -443,8 +444,11 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	}
 	isGuest, isRoom, guestKind, guestTools, _ := n.guestSessionInfo(id, cwd)
 	visitor := !isGuest && (execution.Visitor || n.isVisitorSession(id))
-	if visitor && (spare || round.anchor != "" || proto.IsExternalLauncher(launcher)) {
-		return nil, nodekit.ErrVisitorAgent
+	if visitor && (spare || round.anchor != "") {
+		return nil, nodekit.ErrVisitorWarm
+	}
+	if visitor && proto.IsExternalLauncher(launcher) {
+		n.logVisitorWithoutIsolation(id, launcher)
 	}
 	if isGuest {
 		if checkGuestToolsForKind(guestKind, guestTools) != nil {

@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"path/filepath"
@@ -153,10 +154,17 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	} else {
 		cwd = n.runtimeAssistantCwd(id, "", st)
 	}
-	if !isGuest && n.isVisitorSession(id) {
-		return nil, nodekit.ErrVisitorAgent
+	visitor := !isGuest && n.isVisitorSession(id)
+	visitorIsolated := visitor && host != nil && n.runtimeSupportsGuest(host)
+	useGuestPolicy := isGuest || visitorIsolated
+	noOwnerData := isGuest || visitor
+	if visitorIsolated {
+		guestKind = guestVisitor
+		guestTools = n.visitorRuntimeTools(ctx, id)
+	} else if visitor {
+		n.logVisitorWithoutIsolation(id, cmp.Or(host.agent(), st.Launcher, "runtime"))
 	}
-	isInbox := n.assistantOrigin(id) == originInbox && !isGuest
+	isInbox := n.assistantOrigin(id) == originInbox && !noOwnerData
 	if isInbox && host != nil && !n.runtimeSupportsInbox(host) {
 		return nil, refusal(
 			proto.CodeLauncherIncompatible,
@@ -172,7 +180,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 			return nil, err
 		}
 	}
-	main := isAssistant && st.IsMain && !isGuest && !isInbox
+	main := isAssistant && st.IsMain && !noOwnerData && !isInbox
 	writeProfile, err := n.runtimeWriteBoundary(ctx, host, cwd, main)
 	if err != nil {
 		return nil, err
@@ -185,20 +193,20 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	}
 	var agyCompaction *agyCompactionCursor
 	localAgy := localAgyCompactionRuntime(host)
-	if (isAssistant || isInbox) && !isGuest && localAgy {
+	if (isAssistant || isInbox) && !noOwnerData && localAgy {
 		agyCompaction = n.observeAgyCompactionsLocked(id, false)
 		defer n.observeAgyCompactionsLocked(id, false)
 	}
 	n.publishSessionsSoon()
 	compactText := "/compact"
-	if (isAssistant || isInbox) && !isGuest {
+	if (isAssistant || isInbox) && !noOwnerData {
 		compactText = n.assistantCompactCommand(id)
 	}
 	params := nodekit.CompactParams(id, compactText, cwd, localAgy, silent)
 	if main && host != nil && host.agent() == agyAgent {
 		writeboundary.ApplyRuntimeProfile(params, writeProfile, host.supportsWriteProfiles())
 	}
-	if isGuest {
+	if noOwnerData {
 		params["assistant"] = true
 		params["mode"] = proto.ModeDefault
 		if env := n.guestEnvForRuntime(host); env != nil {
@@ -227,9 +235,13 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 		params["inbox_policy"] = n.inboxRuntimePolicy(cwd)
 	}
 	var compactPendingGuest *pendingGuestStart
-	if isGuest {
+	if useGuestPolicy {
 		compactGuestToken := randHex(16)
-		compactPendingGuest = n.runtimes.beginGuestStart(host, compactGuestToken, guestKind, guestTools, st.Launcher, cwd, st.GuestRoomID, id)
+		compactRoomID := ""
+		if isGuest {
+			compactRoomID = st.GuestRoomID
+		}
+		compactPendingGuest = n.runtimes.beginGuestStart(host, compactGuestToken, guestKind, guestTools, st.Launcher, cwd, compactRoomID, id)
 		defer func() {
 			if compactPendingGuest != nil {
 				n.runtimes.abortGuestStart(compactPendingGuest)
@@ -251,7 +263,7 @@ func (n *Node) startRuntimeCompactionLocked(ctx context.Context, host *runtimeCo
 	sentAt := time.Now()
 	finishAgy := n.runtimes.agyWorkBegin(host, "session.send", id)
 	err = host.peer.Call(callCtx, "session.send", params, &reply)
-	guestEscalated := err == nil && isGuest && reply.PermissionMode != "" && reply.PermissionMode != proto.ModeDefault
+	guestEscalated := err == nil && useGuestPolicy && reply.PermissionMode != "" && reply.PermissionMode != proto.ModeDefault
 	if guestEscalated {
 		err = errors.New("guest runtime compaction escalated permission mode")
 	}
