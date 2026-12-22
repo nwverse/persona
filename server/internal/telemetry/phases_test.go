@@ -8,6 +8,8 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/nwverse/persona/server/internal/causaltrace"
 )
 
 // A request the manager answers for the hub is a server span in the trace the hub's call carried, named by the route
@@ -96,5 +98,42 @@ func TestNoSpanWithoutATracedRequest(t *testing.T) {
 	done(503)
 	if spans := exp.GetSpans(); len(spans) != 1 || spans[0].Name != spanRelayedUnmatched || spans[0].Status.Code.String() != "Error" {
 		t.Errorf("spans %v", spans)
+	}
+}
+
+// The hub's span for a request it traces is what the request's causal slot hands on (hubhealth.TraceRequest: Request,
+// then RequestSlot.Follow), so the manager's span for the request is that span's child. A request the hub does not
+// trace hands on an unsampled trace, and the manager records nothing for it (#38442).
+func TestTheManagersSpanIsTheHubRequestsChild(t *testing.T) {
+	exp := traced(t, sdktrace.ParentBased(sdktrace.TraceIDRatioBased(0)))
+	slotted := func(traceparent string) (*causaltrace.RequestSlot, context.Context) {
+		ctx, slot := causaltrace.BeginRequest(context.Background())
+		slot.AdoptTrusted(traceparent, "", sendRoute)
+		return slot, ctx
+	}
+	slot, ctx := slotted("00-" + pageTrace + "-" + pageSpan + "-01")
+	r, done := Request(pageRequest("00-"+pageTrace+"-"+pageSpan+"-01").WithContext(ctx), "device-1", sendRoute)
+	slot.Follow(SampledSpanID(r.Context()))
+	_, relayedDone := Relayed(context.Background(), causaltrace.TraceparentOf(r.Context()))
+	relayedDone(200)
+	done(200)
+	spans := exp.GetSpans()
+	if len(spans) != 2 || spans[0].Name != spanRelayedUnmatched || spans[1].Name != sendRoute ||
+		spans[0].Parent.SpanID() != spans[1].SpanContext.SpanID() || spans[0].SpanContext.TraceID().String() != pageTrace {
+		t.Fatalf("spans %v", spans)
+	}
+
+	// no own device (Request leaves it untraced), and a page that did not sample: nothing on either side
+	for _, c := range []struct{ device, traceparent string }{{"", "00-" + pageTrace + "-" + pageSpan + "-01"},
+		{"device-1", "00-" + pageTrace + "-" + pageSpan + "-00"}} {
+		slot, ctx := slotted(c.traceparent)
+		r, done := Request(pageRequest(c.traceparent).WithContext(ctx), c.device, sendRoute)
+		slot.Follow(SampledSpanID(r.Context()))
+		_, relayedDone := Relayed(context.Background(), causaltrace.TraceparentOf(r.Context()))
+		relayedDone(200)
+		done(200)
+	}
+	if spans := exp.GetSpans(); len(spans) != 2 {
+		t.Errorf("an untraced request left spans: %v", spans)
 	}
 }

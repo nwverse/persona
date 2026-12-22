@@ -10,9 +10,10 @@ import (
 
 // The work behind a request, as child spans (#38442), so a slow answer says where its time went:
 //
-//   - Relayed: the manager's own span for a request it answers for the hub, in the trace the hub's call carried
-//     (rpc.CallerTrace). The hub hands on its causal span there, which it does not send, so the manager's span is in
-//     the hub request's trace without being its child; joining the two is left for later.
+//   - Relayed: the manager's own span for a request it answers for the hub, the child of the hub's span for it (the
+//     hub's causal trace hands that span on, causaltrace.RequestSlot.Follow). A request the hub left untraced (one
+//     that is not from the user's own full device, over its budget, or its page did not sample) hands on an
+//     unsampled trace, and the manager records none either.
 //   - ListPhase and ListLookup: the main phases of building one of the large lists (todos, inbox, tasks, sessions).
 //   - DBQuery and DBAcquire: each database query, and each wait for a pool connection.
 //
@@ -67,11 +68,22 @@ var (
 	keyDBRows  = listed(key{name: "db.response.returned_rows", kind: kindInt})
 )
 
+// SampledSpanID is the id of ctx's span when it is valid and sampled (the hub's span for a request it traces,
+// Request), in hex; "" otherwise. The hub's causal trace hands it on (causaltrace.RequestSlot.Follow), so a manager's
+// span for the request is that span's child.
+func SampledSpanID(ctx context.Context) string {
+	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() && sc.IsSampled() {
+		return sc.SpanID().String()
+	}
+	return ""
+}
+
 // relayedKey marks the context of a Relayed span, so RelayedRoute names that span and no other.
 type relayedKey struct{}
 
-// Relayed starts the manager's span for a request it answers for the hub: a server span in the trace traceparent names
-// (the hub's call's, rpc.CallerTrace), when traces are sent and it names one. It is relayed.unmatched until
+// Relayed starts the manager's span for a request it answers for the hub: a server span, the child of the span
+// traceparent names (the hub's call's, rpc.CallerTrace), when traces are sent and it names a sampled one. It is
+// relayed.unmatched until
 // RelayedRoute names it "<METHOD> <route>". Otherwise ctx comes back as it was and done does nothing. done ends the
 // span with the response's status.
 func Relayed(ctx context.Context, traceparent string) (context.Context, func(status int)) {
@@ -80,7 +92,7 @@ func Relayed(ctx context.Context, traceparent string) (context.Context, func(sta
 		return ctx, untraced
 	}
 	parent, ok := remoteParent([]string{traceparent})
-	if !ok {
+	if !ok || !parent.IsSampled() { // a request the hub left untraced: none here either
 		return ctx, untraced
 	}
 	ctx, span := run.tracer.Start(trace.ContextWithRemoteSpanContext(ctx, parent), spanRelayedUnmatched,
