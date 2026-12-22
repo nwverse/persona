@@ -713,12 +713,12 @@ to use terminal panes, hooks, and the disk history reader below.
 - **Context observation (`preCompact`) and ~75% early warning.** Cursor ACP exposes no compact RPC and
   reports no per-turn token usage; Cursor auto-summarizes server-side around **90%** of the context
   window within the same `sessionId`. Persona therefore adds `preCompact` to its report-only entries in
-  `~/.cursor/hooks.json` (`server/internal/agentexec/cursor/cursorhooks.go`, `server/internal/nodeclient/cursorhook.go`;
+  `~/.cursor/hooks.json` (`server/internal/node/agentexec/cursor/cursorhooks.go`, `server/internal/nodeclient/cursorhook.go`;
   the same `cursor-hooks.off` opt-out and `personad node cursor-hooks [status|install|uninstall]` CLI
   apply). Unlike pane events, `preCompact` accepts pane-less ACP workers and routes directly by
   `conversation_id`, persisting the latest per-conversation snapshot under
-  `<node-dir>/run/cursor-precompact-snapshots.json` (`server/internal/node/cursor_context.go`). Between
-  compactions, the bridge (`server/internal/agentexec/cursor/cursor_context.go`) estimates context usage
+  `<node-dir>/run/cursor-precompact-snapshots.json` (`server/internal/node/agentexec/cursor/cursor_precompact_store.go`). Between
+  compactions, the bridge (`server/internal/node/agentexec/cursor/cursor_context.go`) estimates context usage
   from session items, calibrates the estimator against `PreCompact` ground truth (`context_tokens`,
   `context_window_size`), publishes `context_tokens` / `context_window` on the session row, and emits a
   one-shot system notice at **75%** (independent of Claude/Codex's 85% `ContextNearlyFullShare`) noting

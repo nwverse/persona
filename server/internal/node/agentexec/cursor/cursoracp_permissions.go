@@ -131,6 +131,9 @@ func cursorACPAutoApproveWithPolicy(mode, toolName string, toolInput json.RawMes
 // pure internal completion/handoff reporting MCP tools (report_to_supervisor, a2a_report).
 // Folded meta-tools (persona_tool_call), state-mutating todo tools, orchestration tools,
 // outbound messaging, external MCP servers, and bare tool names all return false.
+// Note: assistantwire.ReadonlyReportToolNames is intentionally wider (8 tools) because
+// Codex's sandbox-external MCP helper uses it for catalog advertisement; Cursor ACP
+// auto-approval stays deliberately narrowed to these two report signals only.
 func cursorACPIsReadonlyInternalReportTool(toolName string) bool {
 	inner, ok := compat.PersonaMCPTool(strings.TrimSpace(toolName))
 	if !ok {
