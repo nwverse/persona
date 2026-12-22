@@ -475,6 +475,12 @@ approval. Older nodes keep their ordinary per-command confirmations. No approval
     resource stays V1. Both views share one revision and the owner's invalidations; adoption uses the selected
     view's recommendation digest. The private route does not take the view: the Manager rejects it as an invalid
     operation, and the Hub answers 503 `ui_placements_unavailable` to a `view` request the owner cannot serve.
+  - `ui_placements_timeline_v1` only beside `ui_placements_v1`, while the same live connection of the public layout
+    owner names it in its `manager.hello` capabilities; the default Manager's list and extension reports cannot add
+    it. Clients send `?timeline=1` on public GET and PATCH of `/api/v1/navigation/placements`; older requests omit
+    timeline from layout and recommendation, and the Hub answers 503 `ui_placements_unavailable` when the owner
+    cannot serve it. It shares the revision and invalidations with `ui_placements_v1`, and adoption uses the
+    selected view's recommendation digest.
   - `health_intake` only while the default manager is connected and names it in its `manager.hello` capabilities (an extension's report cannot add it): built-in water and protein records, daily totals, undo markers and the changes feed (see "Health intake"). Clients check this feature before offering intake controls; an older hub may refuse a watch request with 403 rather than 404.
   - `health_strength` only while the default manager names it in its `manager.hello`: strength exercises, sets, drafts, managed cards and pages under the reserved `-health-intake` id (see "Strength training"). Extension reports cannot enable it. It follows the Health module, independently of whether the owner added strength training.
   - `starred_messages` means the hub relays the starred-message routes. Clients load the index only after seeing the feature. A selected assistant from before those routes answers 404.
@@ -923,7 +929,8 @@ A runtime that advertises `caps.models` also handles `launchers.models` for live
 `capabilities.close` says whether the session can be closed independently of terminal access. Runtime rows report their declared `caps.close`. Web, iOS and Android use this value for the existing close action and confirmation (#6294). When it is absent, clients retain terminal-only closing for older nodes. An explicit false refuses closing even when terminal access is available.
 `capabilities.rename` (#6294) says whether the session's title can be changed (`POST …/rename` with `title`) independently of terminal access. Runtime rows report their declared `caps.rename`, excluding sub-Agent rows (`is_subagent`, or a `<session>@<id>` id); a pointer in `proto.SessionCapabilities` like `close`, so the hub forwards it as the node sent it and an older node's row stays without it. Web, iOS and Android show Rename from it when it is a boolean, renaming the title alone (such a session has no tab); when it is absent they keep their earlier rule (the web: a row that can send and is the user's own Agent or a Persona conversation; iOS and Android: a terminal). An explicit false hides Rename even on a terminal session.
 
-`capabilities.model_queue: true` opts a Claude Code terminal session into picking a model during a turn. Clients keep
+`capabilities.model_queue: true` opts a session into picking a model during a turn: a Claude Code terminal session, or a
+runtime row that says so itself where it can switch models (`capabilities.model`; Antigravity, #38181). Clients keep
 the busy picker disabled when the capability is absent or false. See "Queuing a model change".
 
 `capabilities.queue_edit` and `capabilities.queue_send_now` advertise queue controls on runtime sessions. Runtime subagents do not support them. If a field is absent, clients keep their previous queue-control rules. A Claude Code session outside Persona's terminals reports both, false unless it runs in a tmux pane: its queue is on its own screen (`docs/integrations/claude-integration.md`, "Queue controls (#12789)").
@@ -1112,6 +1119,15 @@ does not carry over to a resumed Claude Code process. Picks for sessions with a 
 reconnect. Other picks live in node memory. Queuing a launcher switch clears the model pick, and queuing a model
 clears `pending_switch`. The hub forwards both requests to `session.modes` and returns `409 node_outdated` if the
 node has not announced `model_queue`.
+
+A runtime session queues its own (Antigravity, #38181): the node passes `queue` and `cancel_queued_model` on to the
+runtime's `session.modes` instead of the Claude terminal queue. While the conversation replies, the runtime keeps a
+model change (on Antigravity also a thinking effort, each being a model variant) as `pending_model`, also when the
+request has no `queue`, and applies it once the conversation rests or before its next turn; a message that names its
+own model supersedes it. Picking the model the conversation runs, or cancelling, drops it. A stopped or failed reply
+keeps it; it survives a runtime restart, expires after 24 hours, and a change the agent refuses sets
+`pending_model.error` while the conversation goes on with its model. A change while the conversation rests applies at
+once; an effort alone still applies to the running turn.
 
 ## Switching a running Agent to another provider (`launcher_switch`, #5035)
 
@@ -2939,6 +2955,18 @@ with its `shelved` rows), To verify, Parked, Persona reviewing and Finished.
 | POST | `/api/v1/assistant/rule-suggestions/{id}/not-now` | **Not now**: the line is not shown for this kind and scope for 30 days → 200 `{"ok":true}` (again within the 30 days: the same); never earned 404; device without the full-access role 403; storage unavailable 503 |
 | POST | `/api/v1/assistant/conversations/{id}/route` | Talk to a task directly `{"todo_id","text"}`: the hub sends it to the task's most pressing Agent that has not stopped (waiting for you > working > unread > most recent) and appends a `routed` entry → 200 `{"item":FeedItem}` (with `asked_at`, an answer to a decision recorded before delivery, #24952: `{"item","delivered":"pending","delivery_ref"}` when its send is in doubt, which the hub keeps `unknown` until the manager settles it, #25289); the entry names the run it reached in `machine_id` and `session_id` (#10465; absent from entries written before). When every Agent of the task has stopped (read-only, #4754), it starts a new Agent for the task instead, on the computer, in the directory and with the launcher of the latest one, linked to the to-do, the text as its first message after who worked on it before; the `routed` entry carries `new_agent` (its session id) and `new_agent_machine`, and names that Agent in `machine_id` / `session_id` too when its start named a session; not this chat's task, or no running Agent 409; a body without `todo_id` or `text` 400; read-only device 403. Every refusal says `delivered` (#10465), and all but the 400 and the 403 are 409: `"none"` when nothing was typed (code `conflict` as before; a node's refusal and a send that never left are among these; a node's refusal of an answer recorded first keeps the node's code and says `recorded: true`, #25289), and `send_in_doubt` with `"unknown"` when the text may be with the Agent (the send's or the new Agent's start's answer never came, or the node isn't sure) or `"yes"` when it reached the Agent and what followed failed (its `routed` entry could not be written, or the Agent's conversation was deleted meanwhile; with `asked_at`, the decision could not be recorded, worded as an answer's), cases in `spec/fixtures/todo-writes`; an older manager says no `delivered` on its 409s. Optional `X-Persona-Op-Id` (`todo_route`, see "Operation receipts (client_ops)", #10465): the same id gets the first answer back instead of the text going to the Agent again, the hub relays it as a send (cut off while the manager had it: 502 `assistant_in_doubt`, `delivered: "unknown"`), and says Processing on the socket as soon as it has the message (`todo_send_state`, "Message feedback (#5258)"); without it the route answers as it always did |
 | POST | `/api/v1/todos/{id}/pipeline/hot-swap` | Switch the current role-pipeline stage to another role in place: request `RolePipelineHotSwapRequest`; see [collaboration-roles.md](../assistant/collaboration-roles.md). |
+| GET | `/api/v1/tasks` | Core Task list by domain: `{tasks, counts, next_cursor?}`, the summaries and filters in [todos.md](../assistant/todos.md) "Core Task read API"; an older Hub without `tasks_contracts_v1` uses `/api/v1/todos`. |
+| GET | `/api/v1/tasks/revision` | Lightweight `{"revision": tag}` validator for the Core Task list. |
+| GET | `/api/v1/tasks/{id}` | One Core Task with its detail; see [todos.md](../assistant/todos.md) "Core Task read API". |
+| POST | `/api/v1/tasks` | Create a Core Task (`{task, still_running?}`); requires `tasks_write_routes_v1`, with the legacy `/api/v1/todos` twin kept for older Hubs. |
+| PATCH | `/api/v1/tasks/{id}` | Edit a Core Task, including `{"done": true}`; returns `{task, still_running?}` and never replays a failed handler under `/api/v1/todos`. |
+| DELETE | `/api/v1/tasks/{id}` | Delete a Core Task; returns `{"ok": true}`. |
+| POST | `/api/v1/tasks/{id}/pipeline/hot-swap` | Switch the current role-pipeline stage to another role in place on a Core Task: request `RolePipelineHotSwapRequest`; see [collaboration-roles.md](../assistant/collaboration-roles.md). |
+| GET | `/api/v1/modules/personal-todos/items` | Personal To-dos module checklist items in newest-first order as `{"items": [...], "due"?: {...}}`; an explicitly switched-off module answers 404 to direct calls and is shown as an empty list by clients. |
+| POST | `/api/v1/modules/personal-todos/items` | Create a personal item with a title and optional notes, plan fields, section and checklist; returns 201 `{"item": ...}`. |
+| GET | `/api/v1/modules/personal-todos/items/{id}` | One personal item by its original to-do ID, or 404 when it is not a personal item. |
+| PATCH | `/api/v1/modules/personal-todos/items/{id}` | Edit supported personal-item fields (including `done`); omitted fields keep their values and `null` clears a due time or reminder. |
+| DELETE | `/api/v1/modules/personal-todos/items/{id}` | Delete a personal item and return 204. |
 | GET | `/api/v1/assistant/collaboration-roles` | Collaboration role catalog for the selected Assistant: `{"roles":[CollaborationRole],"personal_agents"?:[RolePersonalAgent]}`; `?personal_agents=1` includes personal agents. Read-only projection of `GET /api/v1/model-roles` ([collaboration-roles.md](../assistant/collaboration-roles.md)). |
 | PUT | `/api/v1/assistant/collaboration-roles` | Retired collaboration role configuration route kept for compatibility: request `{"roles":[CollaborationRoleConfig]}` ([collaboration-roles.md](../assistant/collaboration-roles.md)). |
 | DELETE | `/api/v1/todos/{id}/agents/{mid}/{sid}` | Remove an Agent (soft removal: sets `released_at` and `dismissed_at`; the row is no longer returned and isn't re-attached automatically) → 200 `{"ok":true}`; missing 404; read-only device 403 |

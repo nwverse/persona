@@ -82,12 +82,13 @@ func (n *Node) sessionListIncomplete(pass *codexListPass, recordLog bool) bool {
 	if unlistedRuntime && unlistedName == "" {
 		unlistedName = "unknown"
 	}
-	incomplete := unavailableHomes > 0 || unlistedRuntime
+	writersIncomplete := n.writersIncomplete(pass)
+	incomplete := unavailableHomes > 0 || unlistedRuntime || writersIncomplete
 	if recordLog {
 		if prev := n.listIncomplete.Swap(incomplete); prev != incomplete {
 			if incomplete {
-				n.logf("session list incomplete (unavailable_codex_homes=%d unlisted_runtime=%q): keeping hub state marks and sending whole lists until complete",
-					unavailableHomes, unlistedName)
+				n.logf("session list incomplete (unavailable_codex_homes=%d unlisted_runtime=%q writer_scan_incomplete=%t): keeping hub state marks and sending whole lists until complete",
+					unavailableHomes, unlistedName, writersIncomplete)
 			} else {
 				n.logf("session list complete again: resuming incremental session patches and hub state-mark pruning")
 			}
@@ -993,6 +994,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	n.setTerminalQuotaScope(s)
 	n.normalizeSessionRowModel(s) // keep the echoed model for display, clearing stand-in markers ("<synthetic>")
 	n.applyLauncherContextWindow(s, pass)
+	n.addContextInventory(s, pass)
 	if s.Title == "" && s.HerdrTabName() == "" {
 		s.Title = filepath.Base(s.Cwd)
 	}
