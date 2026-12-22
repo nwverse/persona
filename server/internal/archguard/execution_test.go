@@ -16,15 +16,8 @@ func executionDomain(pkg string) bool {
 	return slices.ContainsFunc(executionDomains, func(root string) bool { return under(pkg, root) })
 }
 
-// executionDomainRoot returns the recognized domain root containing pkg. Node homes live below internal/node, so
-// their own subtree must not be mistaken for the forbidden node root.
-func executionDomainRoot(pkg string) string {
-	for _, root := range executionDomains {
-		if under(pkg, root) {
-			return root
-		}
-	}
-	return ""
+func localExecutor(pkg string) bool {
+	return slices.ContainsFunc(localExecutors, func(root string) bool { return under(pkg, root) })
 }
 
 // Inspect the local import graph across build tags and platforms. Domain tests
@@ -32,9 +25,14 @@ func executionDomainRoot(pkg string) string {
 func executionImportProblems(files []goFile) []string {
 	imports := make(map[string][]string)
 	var roots []string
+	rootSeen := make(map[string]bool)
 	for _, f := range files {
-		if executionDomain(f.pkg) || slices.ContainsFunc(localExecutors, func(root string) bool { return under(f.pkg, root) }) {
-			roots = append(roots, f.pkg)
+		if executionDomain(f.pkg) || localExecutor(f.pkg) {
+			// A package has one goFile per source file, but it is one traversal root.
+			if !rootSeen[f.pkg] {
+				rootSeen[f.pkg] = true
+				roots = append(roots, f.pkg)
+			}
 		} else if f.test {
 			continue
 		}
@@ -47,26 +45,36 @@ func executionImportProblems(files []goFile) []string {
 
 	forbidden := slices.Concat([]string{"internal/node", "internal/nodecmd"}, hubPart, managerPart)
 	var problems []string
-	seen := make(map[string]bool)
-	var visit func(string, string, string)
-	visit = func(pkg, path, ownDomain string) {
-		if seen[pkg] {
-			return
-		}
-		seen[pkg] = true
-		for _, dep := range imports[pkg] {
-			next := path + " -> " + dep
-			if slices.ContainsFunc(forbidden, func(root string) bool {
-				return under(dep, root) && (ownDomain == "" || !under(dep, ownDomain))
-			}) {
-				problems = append(problems, next)
-				continue
-			}
-			visit(dep, next, ownDomain)
-		}
-	}
 	for _, root := range roots {
-		visit(root, root, executionDomainRoot(root))
+		// Each root gets its own visited set. A shared dependency must be checked from
+		// every root: skipping a subtree because another root reached it first makes
+		// the reported paths depend on file order.
+		seen := make(map[string]bool)
+		var visit func(string, string)
+		visit = func(pkg, path string) {
+			if seen[pkg] {
+				return
+			}
+			seen[pkg] = true
+			for _, dep := range imports[pkg] {
+				next := path + " -> " + dep
+				if slices.ContainsFunc(forbidden, func(part string) bool {
+					if !under(dep, part) {
+						return false
+					}
+					// Registered execution domains and local executors are device-plane
+					// homes below internal/node, not the node composition root. In
+					// particular, agentexec and sessionexec may depend on hooks. Every
+					// other node subtree and all nodecmd/hub/manager packages stay forbidden.
+					return part != "internal/node" || (!executionDomain(dep) && !localExecutor(dep))
+				}) {
+					problems = append(problems, next)
+					continue
+				}
+				visit(dep, next)
+			}
+		}
+		visit(root, root)
 	}
 	return problems
 }
@@ -77,22 +85,68 @@ func TestExecutionDomainsDoNotImportNode(t *testing.T) {
 	}
 }
 
-// A node-home domain may import itself from an external test and its own subpackages, but the exemption stops at that
-// domain: the node root, node kits and sibling execution domains stay forbidden.
-func TestExecutionNodeHomeAllowsOnlyItsOwnSubtree(t *testing.T) {
-	own := "internal/node/execpolicy"
-	files := []goFile{
-		{pkg: own, test: true, imports: []string{modulePath + own}},
-		{pkg: own, imports: []string{modulePath + own + "/records"}},
+// Registered execution-domain homes and local executors may depend on one another
+// inside internal/node, including from the legacy execution roots. The exemption is
+// path-aware and does not cover ordinary node domains or the node root.
+func TestExecutionAllowsRegisteredNodeHomes(t *testing.T) {
+	cases := map[string][]goFile{
+		"sessionexec to hooks": {
+			{pkg: "internal/sessionexec", imports: []string{modulePath + "internal/node/hooks"}},
+		},
+		"agentexec to hookwire": {
+			{pkg: "internal/agentexec", imports: []string{modulePath + "internal/node/hooks/hookwire"}},
+		},
+		"execpolicy own subtree": {
+			{pkg: "internal/node/execpolicy", test: true, imports: []string{modulePath + "internal/node/execpolicy"}},
+			{pkg: "internal/node/execpolicy", imports: []string{modulePath + "internal/node/execpolicy/rules"}},
+		},
+		"agentexec to local preview executor": {
+			{pkg: "internal/agentexec", imports: []string{modulePath + "internal/node/preview/local"}},
+		},
 	}
-	if got := executionImportProblems(files); len(got) != 0 {
-		t.Fatalf("own-subtree imports = %v, want none", got)
+	for name, files := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := executionImportProblems(files); len(got) != 0 {
+				t.Fatalf("registered node-home imports = %v, want none", got)
+			}
+		})
 	}
-	for _, dep := range []string{"internal/node", "internal/node/nodekit", "internal/node/sessionexec"} {
-		got := executionImportProblems([]goFile{{pkg: own, imports: []string{modulePath + dep}}})
-		want := []string{own + " -> " + dep}
+
+	for _, dep := range []string{
+		"internal/node",
+		"internal/node/nodekit",
+		"internal/node/secgate",
+		"internal/node/agentexecutive", // segment look-alike of an execution home
+		"internal/nodecmd/localrpc",
+		"internal/hub",
+		"internal/assistant",
+	} {
+		got := executionImportProblems([]goFile{{pkg: "internal/sessionexec", imports: []string{modulePath + dep}}})
+		want := []string{"internal/sessionexec -> " + dep}
 		if !slices.Equal(got, want) {
 			t.Errorf("forbidden import %s problems = %v, want %v", dep, got, want)
+		}
+	}
+}
+
+// A shared dependency is traversed once per root, so the result is independent of
+// file order and each root reports the forbidden edge through its own path.
+func TestExecutionSharedDependenciesCheckedForEveryRoot(t *testing.T) {
+	shared := "internal/bridge"
+	files := []goFile{
+		{pkg: "internal/agentexec", imports: []string{modulePath + shared}},
+		{pkg: "internal/sessionexec", imports: []string{modulePath + shared}},
+		{pkg: shared, imports: []string{modulePath + "internal/node/nodekit"}},
+	}
+	want := []string{
+		"internal/agentexec -> internal/bridge -> internal/node/nodekit",
+		"internal/sessionexec -> internal/bridge -> internal/node/nodekit",
+	}
+	for _, ordered := range [][]goFile{files, {files[2], files[1], files[0]}} {
+		got := executionImportProblems(ordered)
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("shared-dependency problems = %v, want %v", got, want)
 		}
 	}
 }
