@@ -96,7 +96,7 @@ function mergeSummarySnapshots(
   existing: HealthSummarySnapshot | undefined,
   incoming: HealthSummarySnapshot,
   repairClockSkew: boolean = false
-): HealthSummarySnapshot {
+): DailySnapshot {
   const mergedRows: Record<string, Record<string, Object>> = {};
   const metricSet: Set<string> = new Set<string>();
   const existingAsOf = existing && typeof existing.asOfMs === 'number' && Number.isFinite(existing.asOfMs)
@@ -133,7 +133,7 @@ function mergeSummarySnapshots(
   // Enforce bounded RDB payload ceiling (<= 256 KiB UTF-8 bytes) by pruning oldest days first.
   const days = Object.keys(mergedRows).sort();
   let keptStart = Math.max(0, days.length - 90);
-  const buildBounded = (startIdx: number): HealthSummarySnapshot => {
+  const buildBounded = (startIdx: number): DailySnapshot => {
     const trimmedRows: Record<string, Record<string, Object>> = {};
     for (let i = startIdx; i < days.length; i++) {
       trimmedRows[days[i]] = mergedRows[days[i]];
