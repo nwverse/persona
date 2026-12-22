@@ -147,7 +147,8 @@ func TestScheduleDefaultAndWorkoutDefaultRuntimeRouting(t *testing.T) {
 	followup := Task{ID: "fu_modeless", Title: "Check status", Prompt: "Check status", Repeat: RepeatOnce, At: now, Enabled: true}
 	tiered := Task{ID: "fu_tiered", Title: "Tiered follow-up", Prompt: "Check tier", Repeat: RepeatOnce, At: now, Enabled: true, Tier: "fast"}
 	workout := Task{ID: "workout-abc", WorkoutID: "abc", Title: "Morning run", Prompt: "Analyze workout", Repeat: RepeatOnce, At: now, Enabled: true, Space: identity.SpaceHealth}
-	setTasks(c, followup, tiered, workout)
+	workout2 := Task{ID: "workout-def", WorkoutID: "def", Title: "Evening ride", Prompt: "Analyze workout", Repeat: RepeatOnce, At: now, Enabled: true, Space: identity.SpaceHealth}
+	setTasks(c, followup, tiered, workout, workout2)
 
 	// 1. Unset: both model-less follow-up and workout report inherit main chat, and HasOwnModel stays false.
 	if own, err := c.HasOwnModel(ctx, followup); err != nil || own {
@@ -223,7 +224,7 @@ func TestScheduleDefaultAndWorkoutDefaultRuntimeRouting(t *testing.T) {
 	h.sourceSends = nil
 	h.mu.Unlock()
 
-	res = c.runTaskOnce(workout, now, now, false, false, 0, &scheduledDispatchTracker{ctx: ctx})
+	res = c.runTaskOnce(workout2, now, now, false, false, 0, &scheduledDispatchTracker{ctx: ctx})
 	if res.err != nil || !res.handled {
 		t.Fatalf("workout dispatch with matching Health chat failed: %+v", res)
 	}
