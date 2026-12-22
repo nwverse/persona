@@ -588,3 +588,22 @@ func TestDevelopmentResolveFloorPreview(t *testing.T) {
 		})
 	}
 }
+
+// ValidBuildNumberMatchesDevicewire keeps this package's build-number rule and the contract package's validBuild in
+// step. The comparison lives here, not in devicewire: a contract package imports no business package, and update
+// imports assistantwire (which imports devicewire), so devicewire's test cannot import update without a cycle.
+func TestValidBuildNumberMatchesDevicewire(t *testing.T) {
+	for _, s := range []string{"0", "42", "-1", "202611230942", "202611239942", "202602290000", "202402290000", "202612312359", "202612312360",
+		"999999999999", "100000000000", "99999999999", "1000000000000", "-20261123094"} {
+		_, err := ParseNumber(s)
+		want := len(s) == 12
+		if want {
+			if _, perr := time.Parse("200601021504", s); perr != nil {
+				want = false
+			}
+		}
+		if want != (err == nil) {
+			t.Errorf("ParseNumber(%q) = %v, devicewire.validBuild says %v", s, err, want)
+		}
+	}
+}
