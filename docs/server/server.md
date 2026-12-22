@@ -278,6 +278,16 @@ when joining them, never a display-name match.
   TLS, compression or physical wire-byte measurements. WebSocket ping/pong buckets
   count attempts/replies and the latter's elapsed time; the persisted device-session
   history retains connection duration and observed close reasons.
+- A machine's whole session list (`type=sessions`: a delta app's snapshot on connect,
+  every list an older app gets) also counts as `event=websocket_list action=sessions`
+  with its bytes before compression, and each socket counts once as
+  `event=websocket_compression action=deflate|none`, by whether its upgrade negotiated
+  per-message deflate. Together they say how many whole lists each platform gets, how
+  big, and whether they travel compressed (#38408). A whole list over 512 KiB also logs
+  `warn: oversized websocket frame` with its rows, its biggest row's bytes and session,
+  and that row's biggest field: `largest_field`, a key path at most three plain
+  identifiers deep (`*` for any other key, which may be data; never a value), and
+  `largest_field_bytes`.
 - Push buckets distinguish alert, background categories and Live Activity
   start/update/end, with logical attempt and accepted/failed actions. A successful
   transport retry produces one terminal result for the logical send; do not add
@@ -916,7 +926,7 @@ A hub-side switch (`hub_settings` key `hub.ln_mode`, default on when unset; expl
 
 ### Attention modes (`assistantwire/attention.go`, `hub/push_attention.go`, #13503)
 
-A mode the user sets for a while that reinterprets the push levels for every device: `normal` (today: `hub.ln_mode` decides), `fragment` (between things: only what takes seconds to decide interrupts), `immersive` (a block of deep work) and `quiet` (sleep or rest). The manager keeps it (`assistant.attention` in its settings; `GET` / `PUT /api/v1/assistant/attention`, neither open to extension tokens, the PUT for the user only) and reports it to the hub in its profile (`assistantwire.Profile.Attention`), which the hub keeps across a restart like the rest of the profile. Every mode but `normal` has a time limit (1 minute to 24 hours) and ends by itself: the hub reads the end itself (`Attention.Effective`), and the manager stores `normal` again (`set_by: system`) and reports it (`assistant/attentionmode/attention.go` `Loop`).
+A mode the user sets for a while that reinterprets the push levels for every device: `normal` (today: `hub.ln_mode` decides), `fragment` (between things: only what takes seconds to decide interrupts), `immersive` (a block of deep work) and `quiet` (sleep or rest). The manager keeps it (`assistant.attention` in its settings; `GET` / `PUT /api/v1/assistant/attention`, neither open to extension tokens, the PUT for the user only) and reports it to the hub in its profile (`assistantwire.Profile.Attention`), which the hub keeps across a restart like the rest of the profile. Every mode but `normal` has a time limit (1 minute to 24 hours) and ends by itself: the hub reads the end itself (`Attention.Effective`), and the manager stores `normal` again (`set_by: system`) and reports it (`assistant/attentionmode/attention.go` `Loop`). Writes of the mode take turns: one lock covers the store's write and the cache's refresh, and `Loop` reads the store again under it before it stores `normal`, so a mode the user sets just as the old one ends is kept, and the cache never ends on an older write than the store (#37745).
 
 | | `fragment` | `immersive` | `quiet` |
 | --- | --- | --- | --- |

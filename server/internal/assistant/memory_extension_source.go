@@ -18,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
-// Memory-extension source (#13586): extmgr reads memory_sources, memoryExtensionBatchOf maps pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
+// Memory-extension source (#13586): extmgr reads memory_sources, memoryapp validates and merges the pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
 
 // memorySourceReader is the extensions' manager as the memory source reads it.
 type memorySourceReader interface {
@@ -267,7 +267,7 @@ func (s *Service) withStandingMemoryWith(ctx context.Context, machine, session, 
 
 // agentStartMemory is the memory block for an Agent started outside a plan: general query-selected entries on the owner's computer, never sensitive ones.
 func (s *Service) agentStartMemory(ctx context.Context, machine, query string) string {
-	if machine == "" || machine != s.settings(ctx).MachineID {
+	if machine == "" || machine != s.settings(ctx).MachineID || s.visitorTodo(ctx, "") != "" {
 		return ""
 	}
 	b := s.extensionMemoryBatch(ctx)
