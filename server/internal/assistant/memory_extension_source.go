@@ -10,14 +10,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Memory-extension source (#13586): extmgr reads memory_sources, memoryExtensionBatchOf maps pages, and the cache serves standing, dispatch, Inbox and recall assemblies.
@@ -109,26 +107,7 @@ func (b memoryExtensionBatch) standingOnly() memoryExtensionBatch {
 
 // assembleExtension assembles only b's extension entries under f; the ledger is assembled separately.
 func (s *Service) assembleExtension(ctx context.Context, f assembleFor, b memoryExtensionBatch) assembled {
-	if f.Role == memoryapp.RoleStanding {
-		b = b.standingOnly()
-	}
-	if recallMode() != entrysources.RecallLegacy() {
-		sources := recallSources(nil, b)
-		assembled, err := s.recallAssembly(ctx, f, proto.AssistantEntriesParams{}, true, &sources)
-		if err != nil {
-			s.logf("memory: unified extension recall provider failure")
-		}
-		return assembled
-	}
-	all, info := s.memorySources(ctx, nil, b, f)
-	if len(all) == 0 {
-		return assembled{}
-	}
-	f.ExtensionStanding = b.standingBudget(s.memoryExtensionStandingBytes(ctx))
-	if f.handoffRules {
-		return assembleHandoffChannels(all, f, info, b)
-	}
-	return assembleEntries(all, f, info)
+	return s.assembleMemorySources(ctx, f, nil, b, true, recallMode())
 }
 
 func (s *Service) extensionMemoryBatch(ctx context.Context) memoryExtensionBatch {

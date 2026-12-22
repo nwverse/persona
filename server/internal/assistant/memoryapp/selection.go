@@ -137,29 +137,33 @@ func SelectEntries(entries []proto.AssistantEntry, f Assembly, info func(proto.A
 	return selected, sensitive
 }
 
-// SelectRecall runs the shared selection twice, keeping the legacy and unified
-// results available for the Manager's shadow trace. Handoff rules and facts
-// are partitioned before either selection so the standing rule channel cannot
-// consume the fact budget.
-func SelectRecall(ledger []proto.AssistantEntry, ext []Entry, tagged bool, f Assembly, language string, ledgerUse, extUse func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) (legacy []proto.AssistantEntry, legacySensitive []string, unified []proto.AssistantEntry, unifiedSensitive []string) {
-	all, info := Sources(ledger, ext, f.scene, language, ledgerUse, extUse)
-	if f.handoffRules {
-		ruleIDs := make([]string, 0, len(ext))
-		for _, e := range ext {
-			if e.IsStanding() {
-				ruleIDs = append(ruleIDs, ExtensionEntryIDPrefix+e.ID())
-			}
-		}
-		rules, facts := PartitionHandoff(all, ruleIDs)
-		if f.role == RoleHandOffRules {
-			all = rules
-		} else if f.role == RoleHandOff {
-			all = facts
+// SelectRecall applies scene policy to one snapshot of the recall providers.
+func SelectRecall(ledger []proto.AssistantEntry, ext []Entry, f Assembly, ledgerUse, extUse func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) ([]proto.AssistantEntry, []string) {
+	if f.role == RoleStanding {
+		ext = StandingOnly(ext)
+	}
+	all, info := Sources(ledger, ext, f.scene, f.memoryLang, ledgerUse, extUse)
+	if f.role == RoleHandOff && f.handoffRules {
+		return SelectHandoff(all, ext, f, info, rule)
+	}
+	return SelectEntries(all, f, info, rule)
+}
+
+// SelectHandoff keeps the standing-rule and fact budgets independent and joins
+// the two channels in their delivery order.
+func SelectHandoff(all []proto.AssistantEntry, ext []Entry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) ([]proto.AssistantEntry, []string) {
+	ruleIDs := make([]string, 0, len(ext))
+	for _, entry := range ext {
+		if entry.IsStanding() {
+			ruleIDs = append(ruleIDs, ExtensionEntryIDPrefix+entry.ID())
 		}
 	}
-	legacy, legacySensitive = SelectEntries(all, f, info, rule)
-	unified, unifiedSensitive = SelectEntries(all, f, info, rule)
-	return legacy, legacySensitive, unified, unifiedSensitive
+	rules, facts := PartitionHandoff(all, ruleIDs)
+	ruleAssembly := f
+	ruleAssembly.role = RoleHandOffRules
+	rules, ruleSensitive := SelectEntries(rules, ruleAssembly, info, rule)
+	facts, factSensitive := SelectEntries(facts, f, info, rule)
+	return MergeHandoff(rules, facts), MergeIDs(ruleSensitive, factSensitive)
 }
 
 // EntryBytes sums the rendered entry bodies used by the Recall trace.

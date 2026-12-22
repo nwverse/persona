@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -45,49 +44,11 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if t.OwnerStarted && t.Parent == "" && len(t.MemoryTopic) > 0 {
 		f.Topic, f.TopicKnown = t.MemoryTopic, true
 	}
-	if recallMode() != entrysources.RecallLegacy() {
-		sources := recallSources(entries, ext)
-		if !rulesOn {
-			a, _ := s.recallAssembly(ctx, f, proto.AssistantEntriesParams{}, personal, &sources)
-			a.project = t.Project
-			return a
-		}
-		rf := f
-		rf.Role = memoryapp.RoleHandOffRules
-		facts := f
-		ra, _ := s.recallAssembly(ctx, rf, proto.AssistantEntriesParams{}, personal, &sources)
-		fa, _ := s.recallAssembly(ctx, facts, proto.AssistantEntriesParams{}, personal, &sources)
-		return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive), project: t.Project}
-	}
-	all, info := s.memorySources(ctx, entries, ext, f)
-	if len(all) == 0 {
-		return assembled{}
-	}
-	if !rulesOn {
-		a := assembleEntries(all, f, info)
-		a.project = t.Project
-		return a
-	}
-	f.ExtensionStanding = ext.standingBudget(s.memoryExtensionStandingBytes(ctx))
-	a := assembleHandoffChannels(all, f, info, ext)
+	a := s.assembleMemorySources(ctx, f, entries, ext, personal, recallMode())
 	a.project = t.Project
 	return a
 }
 
-func assembleHandoffChannels(all []proto.AssistantEntry, f assembleFor, info func(proto.AssistantEntry) infoUse, ext memoryExtensionBatch) assembled {
-	ruleIDs := make([]string, 0, len(ext.Entries))
-	for _, e := range ext.Entries {
-		if e.IsStanding() {
-			ruleIDs = append(ruleIDs, memoryExtensionIDPrefix+e.ID())
-		}
-	}
-	rules, facts := memoryapp.PartitionHandoff(all, ruleIDs)
-	rf := f
-	rf.Role = memoryapp.RoleHandOffRules
-	ra := assembleEntries(rules, rf, info)
-	fa := assembleEntries(facts, f, info)
-	return assembled{Entries: memoryapp.MergeHandoff(ra.Entries, fa.Entries), Sensitive: memoryapp.MergeIDs(ra.Sensitive, fa.Sensitive)}
-}
 func (s *Service) handOffMemoryContext(ctx context.Context, t PlanTask, machine string) (string, assembled) {
 	a := s.handOffMemory(ctx, t, machine)
 	if len(a.Entries) == 0 {
