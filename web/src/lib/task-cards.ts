@@ -30,17 +30,13 @@ export function upsertTaskCards(previous: TaskCardMetadata[], incoming?: TaskCar
 }
 
 /** Whether a task belongs in this conversation's tray: its origin, or a task it currently supervises in any
- *  state (a handed-over task is the supervisor's responsibility while it runs, #28499). The server-resolved
- *  `effective_direction_id` (explicit direction / supervisor / origin / parent-chain, the same resolution as the
- *  To-dos board) homes a narrow Core summary row that carries no `origin`/`supervision` projection yet, so a
- *  direction conversation still owns its waiting tasks after the `/tasks` backbone cutover. An expired ask_user
+ *  state (a handed-over task is the supervisor's responsibility while it runs, #28499). An expired ask_user
  *  question (todo_ask_*, #1617) has no origin by design (it is no task), but its open ask carries the conversation
  *  the card came from, so it stays in that conversation's Needs-you tray until answered or closed. */
 export function taskInConversation(todo: Todo, conversation: string, everyTodo = false): boolean {
   const supervised = todo.supervision?.supervisor === conversation;
-  const effectiveDirection = todo.effective_direction_id?.trim() === conversation;
   const askedHere = todo.id.startsWith("todo_ask_") && todo.ask?.ask_conversation === conversation;
-  return everyTodo || todo.origin === conversation || supervised || effectiveDirection || askedHere;
+  return everyTodo || todo.origin === conversation || supervised || askedHere;
 }
 
 /** Legacy hubs keep their audit events. Fold those events into the same plan-slot identities. `everyTodo`: the main

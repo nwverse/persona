@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TaskDetailRow, TaskSummary } from "../features/tasks/types";
 import {
+  directionOriginFallback,
   enrichDomainTaskRows,
   isPersonalDomainRow,
   mergeDomainTodoRows,
@@ -118,6 +119,35 @@ describe("narrowWaitingFallback", () => {
   });
 });
 
+describe("directionOriginFallback", () => {
+  it("stamps the resolved direction onto origin when detail has neither origin nor supervisor", () => {
+    expect(directionOriginFallback({ effective_direction_id: "dir-a" as never }, { id: "t" } as never))
+      .toEqual({ origin: "dir-a" });
+  });
+
+  it("prefers the detail's own effective direction over the summary's", () => {
+    expect(directionOriginFallback(
+      { effective_direction_id: "summary-dir" as never },
+      { id: "t", effective_direction_id: "detail-dir" } as never,
+    )).toEqual({ origin: "detail-dir" });
+  });
+
+  it("does not override a real origin or supervision supervisor", () => {
+    expect(directionOriginFallback(
+      { effective_direction_id: "dir-a" as never },
+      { id: "t", origin: "main" } as never,
+    )).toBeUndefined();
+    expect(directionOriginFallback(
+      { effective_direction_id: "dir-a" as never },
+      { id: "t", supervision: { supervisor: "sup" } } as never,
+    )).toBeUndefined();
+  });
+
+  it("stays undefined when no direction is known", () => {
+    expect(directionOriginFallback({}, { id: "t" } as never)).toBeUndefined();
+  });
+});
+
 describe("enrichDomainTaskRows", () => {
   const waiting = summary({ id: "w1" as TaskSummary["id"], phase: "needs_you", effective_direction_id: "dir-a" as never });
   const verify = summary({ id: "v1" as TaskSummary["id"], phase: "pending_review" });
@@ -132,6 +162,12 @@ describe("enrichDomainTaskRows", () => {
     expect(byId.get("v1")?.supervision).toMatchObject({ state: "user_check" });
     // Ordinary working rows stay narrow with no synthesized supervision.
     expect(byId.get("r1")?.supervision).toBeUndefined();
+  });
+
+  it("homes a detail row lacking origin/supervisor via the summary effective direction", () => {
+    const details = new Map([["w1", { id: "w1", ask: { outcome: "decide" } } as never]]);
+    const rows = enrichDomainTaskRows([waiting], details);
+    expect(rows[0].origin).toBe("dir-a");
   });
 });
 

@@ -129,14 +129,6 @@ describe("taskInConversation supervisor membership (#28499)", () => {
     expect(taskInConversation(review, "leader-1")).toBe(true);
     expect(taskInConversation(todo, "main", true)).toBe(true);
   });
-
-  it("homes a narrow Core summary row by its server-resolved effective direction (#38519)", () => {
-    const narrow: Todo = { ...todo, origin: undefined, supervision: undefined, effective_direction_id: "dir-a" };
-    expect(taskInConversation(narrow, "dir-a")).toBe(true);
-    expect(taskInConversation(narrow, "dir-b")).toBe(false);
-    // Explicit origin/supervision still win and the main everyTodo path is unchanged.
-    expect(taskInConversation({ ...narrow, origin: "main" }, "main")).toBe(true);
-  });
 });
 
 describe("expired ask_user question homes to its asking conversation (#1617)", () => {

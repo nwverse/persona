@@ -119,6 +119,21 @@ export function narrowWaitingFallback(summary: Pick<TaskSummary, "phase" | "effe
 }
 
 /**
+ * Last-resort conversation home for a merged detail row. The shared membership rule
+ * (`todoBelongsToConversation`, #35045) homes a task by `origin` or `supervision.supervisor`; a Core detail can
+ * carry the resolved `effective_direction_id` without either membership field (the narrow summary carries it too).
+ * When neither home field is present, stamp the resolved direction onto `origin` so direction conversations and the
+ * workspace roster attribute the row correctly without touching `task-cards.ts`. Returns undefined when no fallback
+ * is needed (a real origin/supervisor exists, or no direction is known).
+ */
+export function directionOriginFallback(summary: Pick<TaskSummary, "effective_direction_id">, detail: Todo): Pick<Todo, "origin"> | undefined {
+  const direction = detail.effective_direction_id?.trim() || summary.effective_direction_id?.trim();
+  if (!direction) return undefined;
+  if (detail.origin?.trim() || detail.supervision?.supervisor?.trim()) return undefined;
+  return { origin: direction };
+}
+
+/**
  * Fold an enriched detail row back over its narrow summary row. The detail's rich fields win; a waiting row without a
  * detail (read failure or the bounded cap) keeps the summary scalars plus the conservative classification floor so
  * the Needs-you / To-verify surfaces still place it. Pure and id-keyed; returns a new array.
@@ -130,7 +145,9 @@ export function enrichDomainTaskRows(
   return summaries.map((summary) => {
     const base = taskSummaryToTodo(summary);
     const detail = details.get(summary.id);
-    if (detail) return { ...base, ...detail };
+    if (detail) {
+      return { ...base, ...detail, ...directionOriginFallback(summary, detail) };
+    }
     if (taskDetailEnrichmentNeeded(summary)) {
       return { ...base, ...narrowWaitingFallback(summary) };
     }

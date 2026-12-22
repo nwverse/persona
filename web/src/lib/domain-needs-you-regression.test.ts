@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assistantEntries } from "./assistant-entries";
 import { homeNeedsYouDecisions } from "./home-needs-you";
 import { getState, refreshTodos, reset } from "./store";
+import { taskInConversation } from "./task-cards";
 import { taskSummaryToTodo } from "./todo-domain-wire";
 
 const T1 = "2026-12-10T08:00:00Z";
@@ -220,5 +221,59 @@ describe("domain backbone needs-you regression (#38519)", () => {
     // The user_check fallback still reaches To verify and is not misfiled as Running.
     expect(mainEntries.verify.map((i) => i.todo.id)).toContain(verifySummary.id);
     expect(mainEntries.running.map((i) => i.kind === "task" ? i.todo.id : i.key)).not.toContain(verifySummary.id);
+  });
+
+  it("homes a direction row whose detail lacks origin/supervisor via the wire origin fallback (#35045)", async () => {
+    // A Core detail that carries the effective direction but neither origin nor supervision supervisor.
+    const bareSummary = {
+      id: "todo_bare_dir",
+      manager: "assistant",
+      title: "Bare direction decision",
+      phase: "needs_you",
+      ask_pending: true,
+      effective_direction_id: DIR_A,
+      created_at: T1,
+      updated_at: T2,
+    };
+    const bareDetail = {
+      id: bareSummary.id,
+      manager: "assistant",
+      title: bareSummary.title,
+      phase: "needs_you",
+      updated_at: T2,
+      created_at: T1,
+      effective_direction_id: DIR_A,
+      agents: [],
+      ask: { verdict: "decide", asked_at: T2, outcome: "decide", question: "Which way?" },
+    };
+    const fetchMock = vi.fn((url: string) => {
+      const u = new URL(url, "http://hub");
+      const path = u.pathname;
+      if (path === "/api/v1/tasks" && u.searchParams.get("filter") === "active") {
+        return json({ tasks: [bareSummary] });
+      }
+      if (path === "/api/v1/tasks") return json({ tasks: [] });
+      if (path === `/api/v1/tasks/${bareSummary.id}`) return json({ task: bareDetail, decisions: [], rounds: [], criteria: [] });
+      return json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await refreshTodos();
+
+    const row = getState().todos.find((t) => t.id === bareSummary.id);
+    expect(row?.origin).toBe(DIR_A);
+    // The unchanged task-cards membership rule (including #35045's todoBelongsToConversation) now homes it.
+    expect(taskInConversation(row!, DIR_A)).toBe(true);
+    expect(taskInConversation(row!, "dir-other")).toBe(false);
+
+    const dirEntries = assistantEntries({
+      conversation: DIR_A,
+      todos: getState().todos,
+      sessions: [],
+      interactions: [],
+      plans: {},
+      feed: [],
+      now: Date.parse(T2) + 1000,
+    });
+    expect(dirEntries.needsYou.map((i) => i.kind === "task" ? i.todo.id : i.key)).toContain(bareSummary.id);
   });
 });
