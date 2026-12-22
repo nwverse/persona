@@ -63,13 +63,9 @@ struct HealthConversationHistory: View {
         List {
             Section {
                 ForEach(model.healthConversations) { session in
-                    Button { model.openAssistantConversation(session.key) } label: {
-                        Label(session.title.isEmpty ? String(localized: "New Chat [Quick Actions ea4b29]") : session.title,
-                              systemImage: Theme.Icon.health)
-                            .foregroundStyle(.primary).lineLimit(1)
-                    }
-                    .themedRow()
-                    .accessibilityIdentifier("health-conversation")
+                    ConversationHistoryRow(session: session) { model.openAssistantConversation($0) }
+                        .themedRow()
+                        .accessibilityIdentifier("health-conversation")
                 }
             } header: {
                 Text("Health is switched off.")
