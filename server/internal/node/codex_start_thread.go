@@ -206,13 +206,6 @@ func codexRolloutExists(path string) bool { return codexstart.RolloutExists(path
 
 const codeReadonlyReportChannel = readonlyreport.ChannelCode
 
-func (n *Node) verifyPreparedReadonlyReportChannel(ctx context.Context, c *codexRemote, thread string) error {
-	return readonlyreport.VerifyPreparedStatus(ctx, thread, c.wire.call, func(err error) bool {
-		var re *codexError
-		return errors.As(err, &re) && codexstart.MethodNotFound(re.Code)
-	})
-}
-
 // A nil thread and nil error allow terminal fallback. An ambiguous creation error
 // stops the start: retrying could create a second conversation.
 func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, argv []string, cwd string, e modelExecution, reportToken string) (*codexPreparedThread, error) {
@@ -374,7 +367,10 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		}
 	}
 	if reportToken != "" {
-		if err := n.verifyPreparedReadonlyReportChannel(ctx, c, t.raw); err != nil {
+		if err := readonlyreport.VerifyPreparedStatus(ctx, t.raw, c.wire.call, func(err error) bool {
+			var re *codexError
+			return errors.As(err, &re) && codexstart.MethodNotFound(re.Code)
+		}); err != nil {
 			return nil, readonlyreport.Refusal(reportToken, err)
 		}
 	}

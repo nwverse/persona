@@ -230,7 +230,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		return nil, err
 	}
 	runs := n.codexOwnEffort(ctx, argv, codexPaneEnv(launch), cwd, execution)
-	localReports := n.localReadonlyReports(launcher, argv, mode)
+	localReports := n.readonlyReportsReasonOn(runtime.GOOS, launcher, argv, mode) == ""
 	if codexModeIsReadOnly(mode) {
 		if reason := n.readonlyReportsReasonOn(runtime.GOOS, launcher, argv, mode); reason != "" {
 			n.logf("codex %s: local read-only reporting channel unavailable: %s", launcher, reason)

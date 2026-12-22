@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -1049,7 +1050,7 @@ var codexResumeWait = 60 * time.Second
 func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string, st sessionState, argv []string, prompt, ws, tabName string) error {
 	var reportToken string
 	keepReports := false
-	if n.localReadonlyReports(st.Launcher, argv, st.AppMode) {
+	if n.readonlyReportsReasonOn(runtime.GOOS, st.Launcher, argv, st.AppMode) == "" {
 		var err error
 		reportToken, err = n.issueReadonlyReports()
 		if err != nil {

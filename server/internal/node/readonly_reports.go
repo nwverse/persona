@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"os"
-	"runtime"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
@@ -19,10 +18,6 @@ func (n *Node) readonlyReportsReasonOn(goos, launcher string, argv []string, mod
 	managed, _ := n.managedLauncher(launcher)
 	return readonlyreport.UnavailableReason(goos, codexModeIsReadOnly(mode), n.bin,
 		codexOnRemote(argv), codexOnRemote(managed.Args), launchhook.Configured(os.Environ()))
-}
-
-func (n *Node) localReadonlyReports(launcher string, argv []string, mode string) bool {
-	return n.readonlyReportsReasonOn(runtime.GOOS, launcher, argv, mode) == ""
 }
 
 func (n *Node) readonlyRegistryLocked() *readonlyreport.Registry {
