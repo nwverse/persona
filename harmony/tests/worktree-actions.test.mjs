@@ -104,6 +104,22 @@ function fixture() {
   return { form: createForm(), root, owner, tree, behavior, writes, queries, finished, blocked, replayed, reads, views, cleanupResult: removed };
 }
 
+test('a worktree removal retry cannot follow the owner into a different connection or scope', async () => {
+  for (const change of ['generation', 'scope', 'disconnect']) {
+    const { owner } = fixture();
+    let attempts = 0;
+    owner.repo().call = async () => {
+      attempts++;
+      if (change === 'generation') owner.epoch++;
+      if (change === 'scope') owner.name = 'other';
+      if (change === 'disconnect') owner.connected = false;
+      throw new HttpFailure(409, 'worktree_in_use');
+    };
+    await assert.rejects(WorktreeActions.removeAgentWorktree(owner, 'machine', '/qa/child', '', true, false, 1, 0), /request_updated/);
+    assert.equal(attempts, 1, change);
+  }
+});
+
 test('typed branch follows the prepared directory, while an explicitly edited directory survives typing', async () => {
   const { form, root, tree, writes } = fixture();
   await form.open(root, tree, 'create');
@@ -830,7 +846,7 @@ function nativeMethods(path, names, dependencies) {
 
 const NativeProjects = nativeMethods('components/ProjectsPage.ets',['complete','editorDismissed','menuTarget'],{});
 const NativeRoute = nativeMethods(['models/ShellRoutes.ets', 'models/ShellAgentLaunch.ets'],['worktreeChanged','prepareAgent','selectedAgentTree','agentDraftKey',
-  'agentMachines','machineKey','agentMachineOnline','chosenAgentMachine'],{ResourceRow,Wire,normalizeDirectoryInput,usableProjectFolder,tr:key=>key});
+  'clearFormTransientState','agentMachines','machineKey','agentMachineOnline','chosenAgentMachine'],{ResourceRow,Wire,normalizeDirectoryInput,usableProjectFolder,tr:key=>key});
 const nextFrame = () => new Promise(resolve=>setImmediate(resolve));
 
 async function projectCreateUI(origin = 'project_tree', section = 4) {
@@ -846,6 +862,7 @@ async function projectCreateUI(origin = 'project_tree', section = 4) {
   const refreshed=Promise.withResolvers();catalog.saveParent=async()=>{};catalog.refresh=()=>refreshed.promise;
   const stack={size:()=>routes.length,getAllPathName:()=>routes.map(r=>r.name),getParamByIndex:i=>routes[i]?.key};
   const route=Object.assign(new NativeRoute(),{model:root,projectCatalog:catalog,stack,navigationIntent:0,agentFormRevision:0,
+    newAgentAttachments:{cancelUploads(){},reset(){}},agentReconnectRetry:{disarm(){}},
     machineIntent:0,showSheet:false,chatForward:{clearNew(){}},startWorktree:{close(){}},launchChoices:{clear(){}},
     loadRecentSetups(){},loadAgentLaunchers(){},pushPlace(name,key){routes.push({name,key});this.navigationIntent++;}});
   route.host = { prepareAgent: (...args) => route.prepareAgent(...args), agentMachineOnline: row => route.agentMachineOnline(row), closeReader: () => { route.readerShown = false; } };

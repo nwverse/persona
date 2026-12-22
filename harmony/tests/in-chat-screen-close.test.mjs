@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -22,14 +23,18 @@ function panel(wide) {
   state.closeInChatScreen = new Function(method('closeInChatScreen')).bind(state);
   state.releaseInChatScreen = new Function(method('releaseInChatScreen')).bind(state);
   state.screenGeneration = 1;
-  state.screenDisappeared = new Function('generation', method('screenDisappeared')).bind(state);
+  state.screenPhonePresentationToken = 2;
+  state.screenDisappeared = new Function('generation', 'presentationToken', method('screenDisappeared')).bind(state);
   return state;
 }
 
-function sheetOptions() {
-  const start = modal.indexOf('this.inChatScreenSheetSystem(), {');
+function sheetOptions(routes, presentation = [1, 2]) {
+  const marker = 'this.inChatScreenSheetSystem(), ';
+  const start = modal.indexOf(marker);
   assert.ok(start >= 0, 'the phone presents the in-chat screen as a sheet');
-  return modal.slice(start, modal.indexOf('\n        })', start));
+  const body = modal.slice(start + marker.length, modal.indexOf('\n        })', start)) + '}';
+  const factory = new Function('presentation', 'SheetSize', 'SheetType', 'return ' + stripTypeScriptTypes(`(${body})`));
+  return factory.call({ routes, wide: false }, presentation, {}, {});
 }
 
 test('closing the phone sheet keeps its content until the sheet has gone', () => {
@@ -39,9 +44,7 @@ test('closing the phone sheet keeps its content until the sheet has gone', () =>
   assert.deepEqual(state.inChatScreenRow, { id: 'machine' }, 'the sheet still has its content while it slides down');
   assert.deepEqual(state.inChatScreenSession, { id: 'session' });
 
-  const onDisappear = sheetOptions().match(/onDisappear: \(\): void => (this\.routes\.screenDisappeared\(generation\))/);
-  assert.ok(onDisappear, 'the sheet has an onDisappear handler');
-  new Function('generation', onDisappear[1]).call({ routes: state }, 1);
+  sheetOptions(state).onDisappear();
   assert.equal(state.inChatScreenRow, undefined, 'the row is released once the sheet has gone');
   assert.equal(state.inChatScreenSession, undefined);
 });
@@ -64,5 +67,13 @@ test('a late onDisappear does not release a panel that was opened again', () => 
 });
 
 test('a swipe-down dismissal goes through the same close', () => {
-  assert.match(sheetOptions(), /onWillDismiss: \(dismiss: DismissSheetAction\): void => \{\s+if \(generation === this\.routes\.screenGeneration && !this\.wide\) this\.routes\.closeInChatScreen\(\);\s+dismiss\.dismiss\(\);\s+\}/);
+  const state = panel(false);
+  let dismissals = 0;
+  const dismiss = { dismiss: () => dismissals++ };
+  sheetOptions(state, [1, 1]).onWillDismiss(dismiss);
+  assert.equal(state.inChatScreenOpen, true);
+  sheetOptions(state).onWillDismiss(dismiss);
+  assert.equal(state.inChatScreenOpen, false);
+  assert.equal(dismissals, 2);
+  assert.equal(state.inChatScreenRow.id, 'machine');
 });

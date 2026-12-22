@@ -832,6 +832,21 @@ test('a landed dock and model reject UI aliases, new inputs, controls and presen
   assertRejected(cases);
 });
 
+test('governed fragments reject content covers, dialogs and action menus before and after extraction', () => {
+  const cases = [];
+  for (const path of [fold, modals, routes, launch]) {
+    for (const api of ['bindContentCover', 'openCustomDialog', 'showDialog', 'showActionMenu']) {
+      const receiver = api === 'bindContentCover' ? 'Row()' : 'promptAction';
+      const files = { ...extractedIndex, [path]: extractedIndex[path] + ` function extra() { ${receiver}.${api}({}) }` };
+      // Even a landed copy containing the call must not grandfather it.
+      for (const before of [{ [index]: legacy }, extractedIndex, files]) {
+        cases.push([files, before, new RegExp(`unexpected presentation ${api}`), `${path}: ${api}`]);
+      }
+    }
+  }
+  assertRejected(cases);
+});
+
 test('workbench and modal inputs are private and new model budgets are independent', () => {
   const dep = "import { ResourceRow } from './Wire';";
   const base = { [index]: dep.replace('./Wire', '../models/Wire') + legacy };

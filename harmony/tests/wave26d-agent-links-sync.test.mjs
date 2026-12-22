@@ -1132,7 +1132,7 @@ test('extension compose opens only a fresh editable draft and leaves the main dr
   const Shell = new Function('return ' + stripTypeScriptTypes(`class Shell { ${methods.join('\n')} }`))();
   const shell = Object.assign(new Shell(), {
     model: client, detailModel: client, shownName: 'conversation', navigationIntent: 0,
-    creatingConversations: new Map(), stack: { clear() {} }, savePath() {},
+    creatingConversations: new Set(), stack: { clear() {} }, savePath() {},
     pushChat: row => opened.push(row.id)
   });
   await shell.handoffComposeToAssistant(client, 'What happened?');

@@ -14,6 +14,7 @@ interface ShellAgentLaunchHost {
   model: () => ClientModel;
   projectCatalog: () => ProjectCatalog;
   chatForward: () => PhoneChatForward;
+  navigationIntent: () => number;
   promptOptional: () => boolean;
   permissionTitle: (id: string) => string;
   closeReader: () => void;
@@ -88,6 +89,10 @@ export class ShellAgentLaunch {
 
   formDisappeared(revision: number): void {
     if (revision !== this.agentFormRevision || this.sheetKind !== 'newagent') return;
+    this.clearFormTransientState();
+  }
+
+  clearFormTransientState(): void {
     this.newAgentAttachments.cancelUploads();
     this.newAgentAttachments.reset();
     this.agentWaitingForReconnect = false;
@@ -339,12 +344,22 @@ export class ShellAgentLaunch {
     return '';
   }
   async autoStartAfterReconnect(): Promise<void> {
-    if (!this.showSheet || this.sheetKind !== 'newagent') return;
-    if (!this.launchListReady) await this.loadAgentLaunchers();
-    if (!this.directory && !this.pickedAgentTree) await this.loadInitialAgentDirectory();
-    if (this.showSheet && this.sheetKind === 'newagent' && this.canStartAgent()) {
-      await this.createAgent();
+    const retry = this.agentReconnectRetry, token = retry.token, revision = this.agentFormRevision;
+    const owner = this.agentModel, generation = owner.connectionGeneration(), scope = owner.scope();
+    const intent = this.machineIntent, machine = this.chosenAgentMachine();
+    const current = (): boolean => this.showSheet && this.sheetKind === 'newagent' && revision === this.agentFormRevision &&
+      retry === this.agentReconnectRetry && retry.token === token && owner === this.agentModel && owner.connected &&
+      owner.owns(generation, scope) && intent === this.machineIntent && !!machine && this.sameMachine(machine, this.chosenAgentMachine());
+    if (!current()) return;
+    if (!this.launchListReady) {
+      await this.loadAgentLaunchers();
+      if (!current()) return;
     }
+    if (!this.directory && !this.pickedAgentTree) {
+      await this.loadInitialAgentDirectory();
+      if (!current()) return;
+    }
+    if (this.canStartAgent() && current()) await this.createAgent();
   }
   currentDiscardSnapshot(): AgentLaunchDiscardSnapshot { return { ownerScope: this.agentModel.scope(), generation: this.agentModel.connectionGeneration(), formRevision: this.agentFormRevision, draftKey: this.agentDraftKey(), fingerprint: this.agentFingerprint() }; }
   canDiscardCurrentAgentLaunch(): boolean { return canDiscardFailedAgentLaunch({ hasFailure: !!this.startFailure, creating: this.creatingAgent, uncertain: this.startFailureUncertain, desktopSetupIncomplete: this.startFailureDesktopSetup, definitive: this.startFailureDefinitive, operationBlocked: this.agentModel.operationBlocked('/api/v1/sessions') }); }
@@ -404,12 +419,13 @@ export class ShellAgentLaunch {
   private agentDraftKey(): string { return 'new-agent:' + (this.agentWorktree?.key || this.agentTodo?.id || 'standalone'); }
   async prepareAgent(todo?: ResourceRow, tree?: ProjectWorktree, keepForward: boolean = false, atDestination?: () => boolean, computer?: ResourceRow): Promise<void> {
     if (!keepForward) this.chatForward.clearNew();
+    if (this.sheetKind === 'newagent') this.showSheet = false;
+    this.clearFormTransientState();
     const revision = ++this.agentFormRevision, generation = this.model.connectionGeneration(), scope = this.model.scope();
     const current = (): boolean => revision === this.agentFormRevision && this.model.owns(generation,scope) && (!atDestination || atDestination());
     this.focusedAgentField = ''; this.agentTabName = '';
     this.startTreeSource = undefined; this.startWorktree.close(); this.startFailure = ''; this.startFailureUncertain = false; this.startFailureDesktopSetup = false; this.startFailureDefinitive = false; this.agentPanel = '';
     this.launchChoices.clear(); this.recentSetups = []; this.recentAgentDirectories = []; this.agentModelId = ''; this.agentEffort = ''; this.agentPermissionMode = ''; this.loadingLaunchers = false;
-    this.agentWaitingForReconnect = false; this.agentReconnectRetry?.disarm(); this.newAgentAttachments?.reset();
     this.startInNewWorktree = false; this.startWorktreeBranch = '';
     this.machineIntent++; this.switchingAgentMachine = false; this.agentMachineKey = ''; this.agentPreset = ''; this.projectCatalog.startError = false; this.host.closeReader(); this.creatingAgent = false; this.newTask = ''; this.directory = ''; this.launcher = ''; this.agentTodo = todo; this.agentWorktree = undefined; this.pickedAgentTree = '';
     try {
@@ -430,25 +446,28 @@ export class ShellAgentLaunch {
       const raw = await owner.loadView(this.agentDraftKey());
       if (!current()) return;
       const saved = Wire.parse(raw); this.newTask = Wire.text(saved, 'task', todo ? todo.title + (Wire.text(todo.data(), 'notes') ? '\n\n' + Wire.text(todo.data(), 'notes') : '') : '');
-      if (!tree) {
-        const index = this.agentMachines().findIndex((row: ResourceRow): boolean => row.id === Wire.text(saved, 'machine') && (!row.group || row.group === owner.profile.id) && (!row.manager || row.manager === owner.profile.manager));
-        if (index >= 0) this.agentMachineKey = this.machineKey(this.agentMachines()[index]);
-        this.pickedAgentTree = Wire.text(saved, 'tree');
-      }
-      this.directory = tree ? normalizeDirectoryInput(tree.cwd) : (usableProjectFolder(Wire.text(saved, 'directory')) || '');
-      this.launcher = Wire.text(saved, 'launcher'); this.agentPreset = Wire.text(saved,'preset');
-      this.agentModelId = Wire.text(saved,'model'); this.agentEffort = Wire.text(saved,'effort');
-      if (!this.agentMachineKey) {
-        const local = this.agentMachines().filter((m:ResourceRow): boolean => (!m.group || m.group === owner.profile.id) && (!m.manager || m.manager === owner.profile.manager));
-        const m = local.find((v:ResourceRow): boolean => v.id === Wire.text(saved,'machine')) || local.find((v:ResourceRow): boolean => this.agentMachineOnline(v));
-        if (m) this.agentMachineKey = this.machineKey(m);
-      }
-      this.sheetKind = 'newagent'; this.showSheet = true;
+      const savedMachine = Wire.text(saved, 'machine');
       if (computer) {
-        const index = this.agentMachines().findIndex((candidate: ResourceRow): boolean => this.sameMachine(candidate, computer));
-        if (index < 0) throw new Error('request_updated');
-        this.agentMachineKey = this.machineKey(this.agentMachines()[index]);
+        const target = this.agentMachines().find((candidate: ResourceRow): boolean => this.sameMachine(candidate, computer));
+        if (!target || !this.agentOwnsMachine(target)) throw new Error('request_updated');
+        this.agentMachineKey = this.machineKey(target);
+      } else if (!tree) {
+        const local = this.agentMachines().filter((row: ResourceRow): boolean => this.agentOwnsMachine(row));
+        const target = local.find((row: ResourceRow): boolean => row.id === savedMachine) ||
+          local.find((row: ResourceRow): boolean => this.agentMachineOnline(row));
+        if (target) this.agentMachineKey = this.machineKey(target);
       }
+      // The prompt can travel to an explicit target, but launch settings belong to its machine.
+      if (!computer || savedMachine === this.chosenAgentMachine()?.id) {
+        if (!tree) {
+          this.pickedAgentTree = Wire.text(saved, 'tree');
+          this.directory = usableProjectFolder(Wire.text(saved, 'directory')) || '';
+        }
+        this.launcher = Wire.text(saved, 'launcher'); this.agentPreset = Wire.text(saved,'preset');
+        this.agentModelId = Wire.text(saved,'model'); this.agentEffort = Wire.text(saved,'effort');
+      }
+      if (tree) this.directory = normalizeDirectoryInput(tree.cwd);
+      this.sheetKind = 'newagent'; this.showSheet = true;
       const first = this.chosenAgentMachine();
       if (first && first.group && (first.group !== owner.profile.id || first.manager !== owner.profile.manager)) this.pickAgentMachine(first,true);
       else { this.loadAgentLaunchers(); this.loadRecentSetups(); }
@@ -498,10 +517,11 @@ export class ShellAgentLaunch {
     const machine = this.chosenAgentMachine(), owner = this.agentModel, revision = this.agentFormRevision, intent = this.machineIntent;
     if (!machine || this.agentWorktree || !this.agentOwnsMachine(machine)) return;
     const epoch = owner.connectionGeneration(), scope = owner.scope();
+    const current = (): boolean => owner === this.agentModel && owner.owns(epoch, scope) && this.agentFormRevision === revision &&
+      this.machineIntent === intent && this.showSheet && this.sheetKind === 'newagent' && this.sameMachine(machine, this.chosenAgentMachine());
     try {
       const result = await owner.repo().call('/api/v1/machines/'+encodeURIComponent(machine.id)+'/dirs?path=');
-      if (owner !== this.agentModel || !owner.owns(epoch,scope) || this.agentFormRevision !== revision || this.machineIntent !== intent ||
-        !this.showSheet || this.sheetKind !== 'newagent' || !this.sameMachine(machine,this.chosenAgentMachine())) return;
+      if (!current()) return;
       this.recentAgentDirectories = recentLaunchDirectories(result);
       if (!this.pickedAgentTree && !this.agentPanel && !usableProjectFolder(this.directory)) {
         const history = (owner.sessions || []).map((row: ResourceRow): RecentSessionFolderCandidate => ({
@@ -525,7 +545,7 @@ export class ShellAgentLaunch {
         });
       }
     } catch (_) {
-      if (owner === this.agentModel && owner.owns(epoch, scope) && !this.pickedAgentTree && !this.agentPanel && !usableProjectFolder(this.directory)) {
+      if (current() && !this.pickedAgentTree && !this.agentPanel && !usableProjectFolder(this.directory)) {
         const home = Wire.text(machine.data(), 'home');
         this.directory = resolveDefaultAgentFolder({
           saved: this.directory,
@@ -589,9 +609,26 @@ export class ShellAgentLaunch {
   agentFingerprint(): string { return JSON.stringify([this.agentModel.scope(), this.agentTodo?.id || '', this.chosenAgentMachine()?.id || '', this.newTask, this.agentTabName, this.directory, this.launcher, this.agentModelId, this.agentEffort, this.agentPermissionMode, this.agentWorktree?.key || this.pickedAgentTree, this.selectedAgentTree()?.key || '', this.selectedAgentTree()?.cwd || '', this.startInNewWorktree, this.startWorktreeBranch]); }
   async createAgent(): Promise<void> {
     const machine = this.chosenAgentMachine(), tree = this.selectedAgentTree(); if (!machine || !this.canStartAgent()) return;
-    const owner = this.agentModel, generation = owner.connectionGeneration(), scope = owner.scope(), rootGeneration = this.model.connectionGeneration(), rootScope = this.model.scope(), revision = this.agentFormRevision, fingerprint = this.agentFingerprint(), draftKey = this.agentDraftKey();
-    const valid = (): boolean => owner.owns(generation, scope) && this.model.owns(rootGeneration, rootScope) && revision === this.agentFormRevision && this.showSheet && this.sheetKind === 'newagent' && fingerprint === this.agentFingerprint() &&
+    const owner = this.agentModel, ownerGeneration = owner.connectionGeneration(), ownerScope = owner.scope();
+    const root = this.model, rootGeneration = root.connectionGeneration(), rootScope = root.scope();
+    const revision = this.agentFormRevision, fingerprint = this.agentFingerprint(), draftKey = this.agentDraftKey();
+    const navigation = this.host.navigationIntent();
+    const ownsConnection = (): boolean => owner.owns(ownerGeneration, ownerScope) && root === this.model && root.owns(rootGeneration, rootScope);
+    const currentForm = (): boolean => ownsConnection() && owner === this.agentModel && revision === this.agentFormRevision;
+    const canNavigate = (): boolean => currentForm() && navigation === this.host.navigationIntent();
+    const valid = (): boolean => currentForm() && this.showSheet && this.sheetKind === 'newagent' && fingerprint === this.agentFingerprint() &&
       (!this.agentWorktree?.receiptCurrent || this.selectedAgentTree()?.canStart === true && !!this.chosenAgentMachine() && this.agentMachineOnline(this.chosenAgentMachine()!));
+    let createdWorktreePath = '', createdWorktreeHost = '';
+    const rollback = async (): Promise<void> => {
+      if (!createdWorktreePath || !owner.connected || !ownsConnection()) return;
+      await WorktreeActions.removeAgentWorktree(owner, machine.id, createdWorktreePath, createdWorktreeHost, true, false).catch((): void => {});
+    };
+    let awaitingCreation = false, refusedDispatch = false;
+    const admit = (): boolean => {
+      const allowed = valid();
+      if (!allowed) refusedDispatch = true;
+      return allowed;
+    };
     this.creatingAgent = true; this.startFailure = ''; this.startFailureUncertain = false; this.startFailureDesktopSetup = false; this.startFailureDefinitive = false;
     try {
       const effort = this.startAgentEffort();
@@ -599,8 +636,6 @@ export class ShellAgentLaunch {
       let submittedDir = normalizeSubmittedDirectory(this.directory, tree?.cwd);
       let boundWorkspaceId = tree?.boundStart ? tree.sourceId : '';
       let boundHost = tree?.boundStart ? tree.source : '';
-      let createdWorktreePath = '';
-      let createdWorktreeHost = '';
       if (this.startInNewWorktree && submittedDir && !tree) {
         const added = await WorktreeActions.createAgentWorktree(
           owner,
@@ -621,61 +656,67 @@ export class ShellAgentLaunch {
           createdWorktreeHost = boundHost;
         }
         if (!valid()) {
-          if (createdWorktreePath && owner.connected) {
-            WorktreeActions.removeAgentWorktree(owner, machine.id, createdWorktreePath, createdWorktreeHost, true, false).catch((): void => {});
-          }
+          void rollback();
           return;
         }
       }
-      const hasStagedAttachments = !!this.newAgentAttachments?.needsPostStartDelivery();
+      const batch = this.newAgentAttachments?.needsPostStartDelivery() ? this.newAgentAttachments.deliveryBatch() : undefined;
       const forwarded = this.chatForward.newFor(owner);
       const hasForwardImages = !!forwarded?.images.length;
-      const note = this.newTask;
-      const prompt = hasStagedAttachments ? '' : this.chatForward.newPrompt(owner, note);
-      let row: ResourceRow;
-      try {
-        row = await owner.createAgent(prompt, machine, submittedDir, this.launcher, this.agentTodo?.id || '', valid, boundWorkspaceId, boundHost, this.agentModelId, effort, this.agentTabName, '', permissionMode);
-      } catch (createErr) {
-        if (createdWorktreePath && owner.connected) {
-          await WorktreeActions.removeAgentWorktree(owner, machine.id, createdWorktreePath, createdWorktreeHost, true, false).catch((): void => {});
-        }
-        throw createErr instanceof Error ? createErr : new Error(String(createErr));
-      }
-      if (!owner.owns(generation, scope) || !this.model.owns(rootGeneration, rootScope)) return;
+      const note = this.newTask, prompt = this.chatForward.newPrompt(owner, note);
+      awaitingCreation = true;
+      const row = await owner.createAgent(batch ? '' : prompt, machine, submittedDir, this.launcher, this.agentTodo?.id || '',
+        admit, boundWorkspaceId, boundHost, this.agentModelId, effort, this.agentTabName, '', permissionMode);
+      awaitingCreation = false;
+      if (!ownsConnection()) return;
+      row.group = owner.profile.id; row.manager = owner.profile.manager;
 
       // Once the Hub has created the session, record setup and dismiss the Start sheet before post-create
       // delivery so a failed attachment upload never causes a duplicate createAgent() on retry.
-      const setup = new RecentAgentSetup(); setup.machine = this.machineKey(machine); setup.cwd = submittedDir; setup.tree = tree?.key || '';
-      setup.launcher = this.launcher; setup.model = this.agentModelId; setup.effort = effort; setup.preset = this.agentPreset;
-      const updated = rememberAgentSetup(this.recentSetups,setup);
-      owner.saveView('recent-agent-setups',JSON.stringify(Wire.payload(['entries'],[updated]))).catch((): void => {});
-      this.agentWaitingForReconnect = false; this.agentReconnectRetry?.disarm();
-      this.showSheet = false; this.newTask = ''; this.agentPermissionMode = ''; this.startInNewWorktree = false; this.startWorktreeBranch = ''; this.startFailure = ''; this.startFailureUncertain = false; this.startFailureDesktopSetup = false; this.startFailureDefinitive = false; owner.saveView(draftKey, '').catch((): void => {});
-      row.group = owner.profile.id; row.manager = owner.profile.manager;
-
-      const afterCreateValid = (): boolean => owner.owns(generation, scope) && this.model.owns(rootGeneration, rootScope);
+      if (currentForm()) {
+        const setup = new RecentAgentSetup(); setup.machine = this.machineKey(machine); setup.cwd = submittedDir; setup.tree = tree?.key || '';
+        setup.launcher = this.launcher; setup.model = this.agentModelId; setup.effort = effort; setup.preset = this.agentPreset;
+        const updated = rememberAgentSetup(this.recentSetups,setup);
+        owner.saveView('recent-agent-setups',JSON.stringify(Wire.payload(['entries'],[updated]))).catch((): void => {});
+        this.clearFormTransientState();
+        this.showSheet = false; this.newTask = ''; this.agentPermissionMode = ''; this.startInNewWorktree = false; this.startWorktreeBranch = '';
+        this.startFailure = ''; this.startFailureUncertain = false; this.startFailureDesktopSetup = false; this.startFailureDefinitive = false;
+        owner.saveView(draftKey, '').catch((): void => {});
+      }
+      // A replacement form owns its own UI, not the accepted session's first message.
       try {
-        if (hasStagedAttachments) {
-          const typedForStage = hasForwardImages ? '' : this.chatForward.newPrompt(owner, note);
-          await this.newAgentAttachments.deliverAfterCreate(owner, row, typedForStage, afterCreateValid);
-          if (hasForwardImages && afterCreateValid()) {
-            await this.chatForward.afterNew(owner, row, note);
-          } else if (forwarded && !hasForwardImages) {
-            this.chatForward.clearNew();
+        if (batch) await batch.deliverAfterCreate(owner, row, hasForwardImages ? '' : prompt, ownsConnection);
+        if (forwarded && ownsConnection()) {
+          if (hasForwardImages && !canNavigate()) {
+            await this.chatForward.deliverDetached(owner, row, forwarded, note, ownsConnection);
+          } else if (currentForm() && this.chatForward.newFor(owner) === forwarded) {
+            if (hasForwardImages) await this.chatForward.afterNew(owner, row, note, canNavigate);
+            else this.chatForward.clearNew();
           }
-        } else {
-          await this.chatForward.afterNew(owner, row, note);
         }
       } catch (deliveryError) {
-        if (afterCreateValid() && typeof owner.reportError === 'function') {
-          owner.reportError(deliveryError as Error);
-        }
-      } finally {
-        this.newAgentAttachments?.reset();
+        if (ownsConnection()) owner.reportError(deliveryError as Error);
       }
-      if (!afterCreateValid()) return;
+      if (!canNavigate()) return;
       if (this.host.projectPlace() || this.agentTodo) this.host.openLinkedResource(row); else this.host.openPickedChat(row);
-    } catch (error) { if (valid()) { const errObj = error as Object as Record<string, Object>; const rawErr = (error as Error).message || 'failed'; const c = classifyAgentLaunchFailure({ message: rawErr, code: Wire.text(errObj, 'code'), status: Wire.number(errObj, 'status', 0), resultUnknown: Wire.bool(errObj, 'resultUnknown'), resultPending: Wire.bool(errObj, 'resultPending'), operationBlocked: owner.operationBlocked('/api/v1/sessions') }); this.startFailureUncertain = c.uncertain; this.startFailureDesktopSetup = c.desktopSetupIncomplete; this.startFailureDefinitive = c.definitive; this.startFailure = worktreeErrorKey(rawErr); } }
-    finally { if (revision === this.agentFormRevision) this.creatingAgent = false; }
+    } catch (error) {
+      if (!ownsConnection()) return;
+      const fields = Wire.record(error as Object);
+      const message = Wire.text(fields, 'message') || 'failed';
+      const code = Wire.text(fields, 'code'), status = Wire.number(fields, 'status');
+      const pending = Wire.bool(fields, 'resultPending'), uncertain = Wire.bool(fields, 'resultUnknown');
+      const blocked = owner.operationBlocked('/api/v1/sessions');
+      const failure = classifyAgentLaunchFailure({ message: message, code: code, status: status,
+        resultUnknown: uncertain, resultPending: pending, operationBlocked: blocked });
+      // Only our own pre-dispatch veto proves a request_updated failure never reached the Hub.
+      const notSent = refusedDispatch && (code || message) === 'request_updated' && status === 0 && !pending && !uncertain && !blocked;
+      if (awaitingCreation && (notSent || failure.definitive)) await rollback();
+      if (!valid()) return;
+      this.startFailureUncertain = failure.uncertain; this.startFailureDesktopSetup = failure.desktopSetupIncomplete;
+      this.startFailureDefinitive = failure.definitive; this.startFailure = worktreeErrorKey(message);
+    } finally {
+      // Release only this revision's busy lock, even if its connection was lost.
+      if (revision === this.agentFormRevision) this.creatingAgent = false;
+    }
   }
 }

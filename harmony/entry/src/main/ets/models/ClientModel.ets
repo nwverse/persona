@@ -2576,7 +2576,7 @@ export class ClientModel {
   isNewConversation(): boolean {
     return this.newConversationSelection === this.selectionGeneration && !this.messages.length && this.selected.id !== this.mainId;
   }
-  async newConversation(machineId: string = ''): Promise<ResourceRow> {
+  async newConversation(machineId: string = '', wanted?: () => boolean): Promise<ResourceRow> {
     const generation = this.generation, scope = this.scope(), repository = this.repo();
     const token = this.startGate.tryAcquire(scope, 'typed');
     if (token === 0) throw new Error('start_in_progress');
@@ -2589,7 +2589,8 @@ export class ClientModel {
       this.startGate.release(scope, token);
     }
     if (!this.owns(generation, scope) || this.repository !== repository) throw new Error('request_updated');
-    await this.select(row);
+    if (wanted && !wanted()) return row;
+    await this.select(row, true, wanted);
     if (!this.owns(generation, scope) || this.selected.key() !== row.key()) throw new Error('request_updated');
     this.newConversationSelection = this.selectionGeneration;
     return row;

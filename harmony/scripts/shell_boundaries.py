@@ -631,7 +631,7 @@ def presentation_slots(path, source):
         if (w[i + 1] in ('(', '{') and (name in native.CONTROLS or native.extra_control(name))
                 and not native.in_type_position(w, i) and native.control(source, i, strict=True)[1] is None):
             yield f'{path}: keep {name} in Index'
-        if name not in ('bindSheet', 'bindPopup', 'bindMenu', 'bindContextMenu', 'bindSelectionMenu', 'showAlertDialog'):
+        if name not in PRESENTATIONS:
             continue
         if w[i + 1:i + 4] == ['?', '.', '(']:
             yield f'{path}: unexpected optional presentation {name}'

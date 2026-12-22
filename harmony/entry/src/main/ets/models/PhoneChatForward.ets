@@ -340,17 +340,33 @@ export class PhoneChatForward {
     if(ready.images.length)return '';
     return withSourceContext(note,JSON.stringify(Wire.payload(['contexts'],[ready.refs])),owner.features).trimEnd();
   }
+  // An accepted launch may outlive its form. Deliver to that row without selecting
+  // it, reading another form's forward tray or replacing the current chat draft.
+  async deliverDetached(owner: ClientModel, row: ResourceRow, ready: CompletedForward, note: string,
+    ownsConnection: () => boolean): Promise<void> {
+    const valid = (): boolean => ownsConnection() && owner.canForwardTo(row, true, true);
+    if (!valid()) throw new Error('request_updated');
+    const text = note.trim() ? note : tr(ready.refs.length > 1 ? 'chat_forward_several_note' : 'chat_forward_single_note');
+    const images = ready.images.map((image: DraftForwardImage): Object => Wire.payload(['mime', 'data'], [image.mime, image.data]));
+    let prompt: string, operation: string;
+    try {
+      prompt = withSourceContext(text, JSON.stringify(Wire.payload(['contexts'], [ready.refs])), owner.features);
+      operation = util.generateRandomUUID();
+    } catch (_) { throw new Error('failed'); }
+    await owner.repo().send(row, prompt, operation, '', images, valid, owner.imageLimits(row).requestBytes);
+  }
+
   /** Only run after the user confirms the normal New Agent form and its start has returned a real session. */
-  async afterNew(owner:ClientModel,row:ResourceRow,note:string):Promise<void> {
+  async afterNew(owner:ClientModel,row:ResourceRow,note:string,wanted:()=>boolean):Promise<void> {
     const ready=this.newFor(owner),source=this.source;
     if(!ready || !source)return;
     if(!ready.images.length){this.clearNew();return;}
     const group=owner.profile.id,scope=owner.scope(),gen=owner.connectionGeneration();
-    const valid=():boolean=>owner.owns(gen,scope) && owner.profile.id===group && this.newFor(owner)===ready;
+    const valid=():boolean=>wanted() && owner.owns(gen,scope) && owner.profile.id===group && this.newFor(owner)===ready;
     try{
       await source.receiveForward(row,ready.refs,ready.images,ready.transfer,valid);
       if(!valid())return;
-      await owner.select(row);
+      await owner.select(row,true,valid);
       if(!valid() || owner.selected.id!==row.id || owner.selected.machine!==row.machine)return;
       if(note)owner.updateDraft(owner.draft?owner.draft+'\n\n'+note:note);
       await owner.persistDraft();

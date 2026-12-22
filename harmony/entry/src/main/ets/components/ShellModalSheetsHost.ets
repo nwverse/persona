@@ -38,6 +38,11 @@ export struct ShellModalSheetsHost {
   @BuilderParam permissions: () => void;
   @BuilderParam screen: () => void;
 
+  @Monitor('wide')
+  private screenLayoutChanged(): void {
+    if (!this.wide && this.routes.inChatScreenOpen) this.routes.screenPhonePresentationToken++;
+  }
+
   @Builder quickPaletteSheet() { this.palette() }
   @Builder groupEditorSheet() { this.editor() }
   @Builder topicsSheetContent() { this.topics() }
@@ -106,17 +111,18 @@ export struct ShellModalSheetsHost {
         preferType:SheetType.BOTTOM,dragBar:true,showClose:false,
         onDisappear:():void => { this.onCancelForward(); }})
       // Ignore a retiring phone sheet after reopening or moving to split view.
-      ForEach([this.routes.screenGeneration], (generation: number): void => {
+      ForEach([[this.routes.screenGeneration, this.routes.screenPhonePresentationToken]], (presentation: number[]): void => {
         Column().width(0).height(0).bindSheet(this.routes.inChatScreenOpen && !this.wide && !!this.routes.inChatScreenRow &&
           (this.routes.shownName === 'session' || this.routes.shownName === 'conversation'), this.inChatScreenSheetSystem(), {
           height: SheetSize.LARGE, preferType: SheetType.BOTTOM, showClose: false, dragBar: false,
           onWillDismiss: (dismiss: DismissSheetAction): void => {
-            if (generation === this.routes.screenGeneration && !this.wide) this.routes.closeInChatScreen();
+            if (presentation[0] === this.routes.screenGeneration && presentation[1] === this.routes.screenPhonePresentationToken &&
+              !this.wide) this.routes.closeInChatScreen();
             dismiss.dismiss();
           },
-          onDisappear: (): void => this.routes.screenDisappeared(generation)
+          onDisappear: (): void => this.routes.screenDisappeared(presentation[0], presentation[1])
         })
-      }, (generation: number): string => String(generation))
+      }, (presentation: number[]): string => presentation.join(':'))
     }.width(0).height(0)
   }
 }
