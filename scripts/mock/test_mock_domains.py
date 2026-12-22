@@ -292,6 +292,7 @@ class RegistryTests(unittest.TestCase):
                 row("failed", start_error="The computer is offline", done_at=at),
                 row("failed_supervised", start_error="The computer is offline", done_at=at, supervision={"supervisor": "lead-a"}),
                 row("someday", view={"phase": "someday", "section": "someday", "reason": "deferred"}),
+                row("piece", part_of="stopped", seen_at=at),
             ])
         rows = {t["id"]: t for t in core.ledger_tasks(hub)}
         self.assertEqual(rows["starting"]["working"], {"reason": "starting"})
@@ -309,6 +310,8 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual((rows["failed_supervised"]["phase"], rows["failed_supervised"]["idle"]), ("idle", {"reason": "start_failed"}))
         self.assertEqual(rows["someday"]["phase"], "idle")
         self.assertNotIn("idle", rows["someday"])
+        self.assertEqual((rows["piece"]["part_of"], rows["piece"]["seen_at"]), ("stopped", at))
+        self.assertFalse({"part_of", "seen_at"} & set(rows["stopped"]))
 
     def test_assistant_archived_mock_sessions(self):
         """MOCK_ASSISTANT_ARCHIVED=<n> (#25970): n archived chats with the ids, titles and ages mock_hub.py gave them."""

@@ -164,6 +164,11 @@ def ledger_tasks(hub):
             t["ask_pending"] = True
         if row.get("quiet"):
             t["quiet"] = True
+        # when the owner last looked, and whose subtask it is (#39005), as the manager sends them
+        if row.get("seen_at"):
+            t["seen_at"] = row["seen_at"]
+        if row.get("part_of"):
+            t["part_of"] = row["part_of"]
         out.append(t)
     return out
 
