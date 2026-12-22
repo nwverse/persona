@@ -157,23 +157,17 @@ func (h *Hub) carrying(w http.ResponseWriter, r *http.Request, m *Machine, start
 	if !starting && r.PathValue("sid") == "" {
 		return end, true, false
 	}
-	asked, visitor = h.forksCheck(w, r, m, start, first)
+	asked, visitor = h.forks(w, r, m, start, first)
 	return end, asked, visitor
 }
 
 // forks: m's session sid may be carried into a new session, as its manager says (not a private-DM visitor's, nor one
 // whose tree cannot be told, #33523), which notes start (one the hub makes now; "" none; first: AgentForksParams) as the
 // owner's start under way; else, also while no manager can be asked, 409 visitor_session (w nil: none written, the caller
-// goes on). An older manager, which keeps no visitor's tree from these (no agent_forks), is not asked.
-func (h *Hub) forks(w http.ResponseWriter, r *http.Request, m *Machine, start assistantwire.StartKey, first bool) bool {
-	ok, _ := h.forksCheck(w, r, m, start, first)
-	return ok
-}
-
-// endorseVisitorSend is superseded by forksCheck called directly in sendMessageOnce.
-// forksCheck asks the connected manager whether m's session sid may be carried (forks) or belongs to a private-DM
-// visitor's tree (visitor: !Forks && !Unsure). On error or Unsure, visitor is false so an owner session is never marked.
-func (h *Hub) forksCheck(w http.ResponseWriter, r *http.Request, m *Machine, start assistantwire.StartKey, first bool) (forks, visitor bool) {
+// goes on). visitor is true only when the connected manager confirms the session belongs to a private-DM visitor's tree
+// (!Forks && !Unsure); on error or Unsure, visitor is false so an owner session is never marked. An older manager, which
+// keeps no visitor's tree from these (no agent_forks), is not asked.
+func (h *Hub) forks(w http.ResponseWriter, r *http.Request, m *Machine, start assistantwire.StartKey, first bool) (forks, visitor bool) {
 	ref := assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: r.PathValue("sid")}
 	if conn, asks := h.startConnection(h.sessionOwner(ref.MachineID, ref.SessionID), assistantwire.CapabilityAgentForks); conn != nil && !asks {
 		return true, false
