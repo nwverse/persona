@@ -216,6 +216,7 @@ func TestASubagentCardTheRowsOnItsWayUpSee(t *testing.T) {
 		{"handed over", []string{"s-agent"}, []proto.Interaction{card("ix-1", "s-agent", false)}, true},
 		{"one held, one handed over", []string{"s-agent"}, []proto.Interaction{card("ix-1", "s-agent", false), card("ix-2", "s-agent", true)}, true},
 		{"seen by two runs", []string{"s-agent", "s-root"}, []proto.Interaction{card("ix-1", "s-agent", false), card("ix-1", "s-root", false)}, true},
+		{"two cards with no id", []string{"s-agent", "s-root"}, []proto.Interaction{card("", "s-agent", false), card("", "s-root", false)}, true},
 	} {
 		f := Facts{ID: "todo_alpha_sub", Title: "Run the alpha checks", CreatedAt: hours(-4), UpdatedAt: hours(-1), Interactions: c.cards,
 			Supervision: &Supervision{Supervisor: "dir-alpha", UpdatedAt: hours(-2)}}
@@ -223,8 +224,12 @@ func TestASubagentCardTheRowsOnItsWayUpSee(t *testing.T) {
 			f.Agents, f.Sessions = append(f.Agents, Agent{MachineID: "m-alpha", SessionID: sid}), append(f.Sessions, run(sid))
 		}
 		v := Views([]Facts{f}, testNow)[0]
-		if got := v.Section == assistantwire.TodoListSectionNeedsYou; got != c.needsYou || c.needsYou && (len(v.Asks) != 1 || string(v.Asks[0].Interaction) != "ix-1") {
-			t.Errorf("%s: %s/%s asks %+v, want needs_you=%v asking ix-1 once", c.name, v.Section, v.Reason, v.Asks, c.needsYou)
+		want := 1 // cards with no id are never taken for one card: each run asks its own
+		if c.cards[0].ID == "" {
+			want = len(c.runs)
+		}
+		if got := v.Section == assistantwire.TodoListSectionNeedsYou; got != c.needsYou || c.needsYou && (len(v.Asks) != want || string(v.Asks[0].Interaction) != c.cards[0].ID) {
+			t.Errorf("%s: %s/%s asks %+v, want needs_you=%v with %d asks", c.name, v.Section, v.Reason, v.Asks, c.needsYou, want)
 		}
 	}
 }

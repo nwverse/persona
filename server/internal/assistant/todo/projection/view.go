@@ -326,9 +326,9 @@ func (r *reading) runAsks() (placement, bool) {
 	var asking []run
 	asked := map[string]bool{}
 	for _, rn := range r.runs {
-		if rn.kind == runAsks && (rn.card == nil || !asked[rn.card.ID]) {
+		if rn.kind == runAsks && (rn.card == nil || rn.card.ID == "" || !asked[rn.card.ID]) {
 			asking = append(asking, rn)
-			if rn.card != nil {
+			if rn.card != nil && rn.card.ID != "" {
 				asked[rn.card.ID] = true
 			}
 		}
