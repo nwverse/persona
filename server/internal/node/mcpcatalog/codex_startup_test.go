@@ -277,7 +277,7 @@ func TestCodexStartupGivesAReloadItsOwnBudget(t *testing.T) {
 	f := &fakeAppServer{statuses: []string{serverStatus("failed", "synthetic"), serverStatus("connected", "", "kb_search")}}
 	s := armed(false, &events)
 	s.wait, s.reloadWait = 20*time.Millisecond, 5*time.Second
-	f.onReload = func() { time.Sleep(60 * time.Millisecond) } // slower than the first budget
+	f.onReload = func() { <-time.NewTimer(60 * time.Millisecond).C } // slower than the first budget
 	if _, err := s.StartTurn(context.Background(), "thread", f.call, nil, nil); err != nil {
 		t.Fatalf("err = %v, calls = %v", err, f.calls)
 	}
