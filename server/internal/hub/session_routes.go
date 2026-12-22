@@ -130,7 +130,7 @@ func (h *Hub) forkSession(w http.ResponseWriter, r *http.Request, m *Machine) {
 // that start to the manager, then reports its end under the session the node answered (its "session_id"). With neither
 // a session nor a start, it is callNode.
 func (h *Hub) carry(w http.ResponseWriter, r *http.Request, m *Machine, method string, params any, wait time.Duration, outdated string, starting bool) (json.RawMessage, bool) {
-	end, ok := h.carrying(w, r, m, starting)
+	end, ok, _ := h.carrying(w, r, m, starting, false)
 	err := errors.New("refused") // unless callNode reads the node's error
 	if ok {
 		var made assistantwire.AgentStartResult // the node's answer: {"session_id"}
@@ -141,35 +141,46 @@ func (h *Hub) carry(w http.ResponseWriter, r *http.Request, m *Machine, method s
 	return nil, false
 }
 
-// carrying asks forks before m's node is called from session sid (none: a pane's agent), naming the start (starting) it
-// makes a new session under; end reports that start's end with the session the node answered under (none: no
-// result ID, no launcher's to count) and says ok.
-func (h *Hub) carrying(w http.ResponseWriter, r *http.Request, m *Machine, starting bool) (end func(ok bool, id wireids.SessionID, err error) bool, asked bool) {
+// carrying asks forks before m's node is called from session sid (none: a pane's agent), naming the start (starting; first:
+// a plain message to sid's waiting row) it makes a new session under; end reports that start's end with the session the
+// node answered under (none: no result ID, no launcher's to count). asked is true when the session may be carried;
+// visitor is true when the connected manager confirmed the session belongs to a private-DM visitor's tree (!Forks && !Unsure).
+func (h *Hub) carrying(w http.ResponseWriter, r *http.Request, m *Machine, starting, first bool) (end func(ok bool, id wireids.SessionID, err error) bool, asked, visitor bool) {
 	start := map[bool]assistantwire.StartKey{true: assistantwire.StartKey(randomHex(8))}[starting]
-	return func(ok bool, id wireids.SessionID, err error) bool {
+	end = func(ok bool, id wireids.SessionID, err error) bool {
 		if starting {
 			h.startEnded(h.sessionOwner(m.cfg.ID, r.PathValue("sid")), nil, assistantwire.StartEnded{MachineID: m.cfg.ID, OK: ok, Start: start,
 				Result: &assistantwire.AgentStartResult{SessionID: id}}, map[bool]error{false: err}[ok])
 		}
 		return ok
-	}, !starting && r.PathValue("sid") == "" || h.forks(w, r, m, start)
+	}
+	if !starting && r.PathValue("sid") == "" {
+		return end, true, false
+	}
+	asked, visitor = h.forksCheck(w, r, m, start, first)
+	return end, asked, visitor
 }
 
 // forks: m's session sid may be carried into a new session, as its manager says (not a private-DM visitor's, nor one
-// whose tree cannot be told, #33523), which notes start (one the hub makes now; "" none) as the owner's start under
-// way; else, also while no manager can be asked, 409 visitor_session. An older manager, which keeps no visitor's tree
-// from these (no agent_forks), is not asked.
-func (h *Hub) forks(w http.ResponseWriter, r *http.Request, m *Machine, start assistantwire.StartKey) bool {
+// whose tree cannot be told, #33523), which notes start (one the hub makes now; "" none; first: AgentForksParams) as the
+// owner's start under way; else, also while no manager can be asked, 409 visitor_session (w nil: none written, the caller
+// goes on). An older manager, which keeps no visitor's tree from these (no agent_forks), is not asked.
+func (h *Hub) forks(w http.ResponseWriter, r *http.Request, m *Machine, start assistantwire.StartKey, first bool) bool {
+	ok, _ := h.forksCheck(w, r, m, start, first)
+	return ok
+}
+
+func (h *Hub) forksCheck(w http.ResponseWriter, r *http.Request, m *Machine, start assistantwire.StartKey, first bool) (forks, visitor bool) {
 	ref := assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: r.PathValue("sid")}
 	if conn, asks := h.startConnection(h.sessionOwner(ref.MachineID, ref.SessionID), assistantwire.CapabilityAgentForks); conn != nil && !asks {
-		return true
+		return true, false
 	}
 	res, err := callAssistant(r.Context(), h.asstOf(h.sessionOwner(ref.MachineID, ref.SessionID)), assistantwire.AgentForksMethod,
-		assistantwire.AgentForksParams{SessionRef: ref, Start: start})
-	if err != nil || !res.Forks {
+		assistantwire.AgentForksParams{SessionRef: ref, Start: start, FirstMessage: first})
+	if (err != nil || !res.Forks) && w != nil {
 		writeErrCode(w, http.StatusConflict, "visitor_session", i18n.Err("hub-session_side.visitor_session"))
 	}
-	return err == nil && res.Forks
+	return err == nil && res.Forks, err == nil && !res.Forks && !res.Unsure
 }
 
 // endorseVisitorSend vouches "visitor": true on a non-assistant Agent send only when the connected manager confirms
@@ -181,12 +192,7 @@ func (h *Hub) endorseVisitorSend(w http.ResponseWriter, r *http.Request, m *Mach
 	if conn, asks := h.startConnection(owner, assistantwire.CapabilityAgentForks); conn == nil || !asks {
 		return true
 	}
-	res, err := callAssistant(r.Context(), h.asstOf(owner), assistantwire.AgentForksMethod,
-		assistantwire.AgentForksParams{SessionRef: assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: sid}})
-	if err != nil || res.Unsure {
-		return true
-	}
-	if !res.Forks {
+	if _, visitor := h.forksCheck(nil, r, m, "", false); visitor {
 		p["visitor"] = true
 	}
 	return true

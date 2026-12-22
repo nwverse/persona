@@ -75,7 +75,7 @@ func (b *blockingBusIdents) BusIdentities(ctx context.Context) ([]db.BusIdentity
 
 func configHasMachine(cfg devicewire.Config, machineID string) bool {
 	return slices.ContainsFunc(cfg.Machines, func(raw json.RawMessage) bool {
-		var m struct{ ID string }
+		var m struct{ ID string } // "id", matched as encoding/json matches a field's name
 		return json.Unmarshal(raw, &m) == nil && m.ID == machineID
 	})
 }
