@@ -417,7 +417,8 @@ object RolePipelineStateSerializer : KSerializer<RolePipelineState> {
  * The server's unified pipeline projection: the stored state fused with the task's waiting/closed state and the bound
  * stage session's live state. receipt_missing means the stage session stopped normally without delivering its
  * structured receipt; interrupted, usage_limit and failed are abnormal stops; task_waiting means the task is waiting
- * outside the pipeline; closed means the task or an operator settled the pipeline out of its active states. A value
+ * outside the pipeline; closed means the task or an operator settled the pipeline out of its active states; blocked
+ * means the stored pipeline needs user input or failed internally while no real user decision card is open. A value
  * this app does not know decodes to Unknown with the raw value, and encodes back as it came.
  */
 @Serializable(with = RolePipelineEffectiveStateSerializer::class)
@@ -437,12 +438,13 @@ sealed interface RolePipelineEffectiveState {
     data object Failed : RolePipelineEffectiveState { override val raw: String = "failed" }
     data object TaskWaiting : RolePipelineEffectiveState { override val raw: String = "task_waiting" }
     data object Closed : RolePipelineEffectiveState { override val raw: String = "closed" }
+    data object Blocked : RolePipelineEffectiveState { override val raw: String = "blocked" }
 
     /** A value this app does not know, kept as it came. */
     data class Unknown(override val raw: String) : RolePipelineEffectiveState
 
     companion object {
-        val ALL: List<RolePipelineEffectiveState> = listOf(RolePipelineEffectiveState.Ready, RolePipelineEffectiveState.Running, RolePipelineEffectiveState.Rework, RolePipelineEffectiveState.PendingReview, RolePipelineEffectiveState.Completed, RolePipelineEffectiveState.NeedsUser, RolePipelineEffectiveState.Cancelled, RolePipelineEffectiveState.ReceiptMissing, RolePipelineEffectiveState.Interrupted, RolePipelineEffectiveState.UsageLimit, RolePipelineEffectiveState.Failed, RolePipelineEffectiveState.TaskWaiting, RolePipelineEffectiveState.Closed)
+        val ALL: List<RolePipelineEffectiveState> = listOf(RolePipelineEffectiveState.Ready, RolePipelineEffectiveState.Running, RolePipelineEffectiveState.Rework, RolePipelineEffectiveState.PendingReview, RolePipelineEffectiveState.Completed, RolePipelineEffectiveState.NeedsUser, RolePipelineEffectiveState.Cancelled, RolePipelineEffectiveState.ReceiptMissing, RolePipelineEffectiveState.Interrupted, RolePipelineEffectiveState.UsageLimit, RolePipelineEffectiveState.Failed, RolePipelineEffectiveState.TaskWaiting, RolePipelineEffectiveState.Closed, RolePipelineEffectiveState.Blocked)
 
         fun of(raw: String): RolePipelineEffectiveState = when (raw) {
             "ready" -> RolePipelineEffectiveState.Ready
@@ -458,6 +460,7 @@ sealed interface RolePipelineEffectiveState {
             "failed" -> RolePipelineEffectiveState.Failed
             "task_waiting" -> RolePipelineEffectiveState.TaskWaiting
             "closed" -> RolePipelineEffectiveState.Closed
+            "blocked" -> RolePipelineEffectiveState.Blocked
             else -> RolePipelineEffectiveState.Unknown(raw)
         }
     }
@@ -629,6 +632,11 @@ data class RolePipelineSummary(
      * The authoritative server-side effective pipeline state. Older managers omit it; clients fall back to state.
      */
     @SerialName("effective_state") val effectiveState: RolePipelineEffectiveState? = null,
+    /**
+     * The stored pipeline document revision this summary projects. Older managers omit it; clients fall back to
+     * matching the bounded fields.
+     */
+    val revision: Int? = null,
     val current: Int,
     val total: Int,
     @SerialName("rework_rounds") val reworkRounds: Int,

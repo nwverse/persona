@@ -11,12 +11,12 @@ import { refreshTodos, useStore } from "../../lib/store";
 import { cx, Menu, toast, useMenu } from "../../ui/atoms";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
-import { rolePipelineEffectiveState, rolePipelineStateWord, useStoppedStages } from "./role-pipeline-status";
+import { normalizeRolePipelineSummary, rolePipelineEffectiveState, rolePipelineStateWord, useStoppedStages } from "./role-pipeline-status";
 import { VerifySeatPills } from "./role-pipeline-seats";
 
-const ACTIVE: readonly string[] = ["running", "rework", "pending_review", "receipt_missing", "interrupted", "usage_limit", "failed"];
+const ACTIVE: readonly string[] = ["running", "rework", "blocked", "pending_review", "receipt_missing", "interrupted", "usage_limit", "failed"];
 
-const dot = (state: string) => state === "rework" || state === "needs_user" || state === "task_waiting"
+const dot = (state: string) => state === "rework" || state === "needs_user" || state === "blocked" || state === "task_waiting"
   ? "bg-orange"
   : state === "pending_review" || state === "completed" ? "bg-green"
     : state === "cancelled" || state === "closed" ? "bg-ink-3"
@@ -75,10 +75,12 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
       {!collapsed && (
         <div data-direction-pipeline-cards className="flex snap-x gap-2 overflow-x-auto px-4 pb-2">
           {pipelines.map((todo, at) => {
-            const rp = todo.role_pipeline!;
+            const rp = normalizeRolePipelineSummary(todo.role_pipeline!);
             const state = rolePipelineEffectiveState(rp)!;
             const stopped = stops[at];
             const rework = state === "rework" || state === "needs_user";
+            const blocked = state === "blocked";
+            const attention = rework || blocked;
             const active = state === "running" || state === "rework" || stopped !== undefined;
             const parallelCurrent = (rp.stages[rp.current]?.verify_seats?.length ?? 0) > 1;
             const shown = rp.stages.slice(0, 3);
@@ -88,7 +90,7 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                 data-direction-pipeline-stopped={stopped?.stop}
                 className={cx("flex w-64 shrink-0 snap-start flex-col gap-1 rounded-card border-l-2 p-2.5",
                   stopped ? (stopped.red ? "border-red bg-red-tint/50" : "border-orange bg-orange-tint/60")
-                    : rework ? "border-orange bg-orange-tint/60" : "border-transparent bg-inset")}>
+                    : attention ? "border-orange bg-orange-tint/60" : "border-transparent bg-inset")}>
                 <div className="flex min-w-0 items-center gap-1.5">
                   <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", stopped ? (stopped.red ? "bg-red" : "bg-orange") : dot(state))} />
                   <button type="button" onClick={() => openTask(todo.id)} className="min-w-0 flex-1 truncate text-left text-meta font-medium text-ink hover:underline" title={todo.title}>
@@ -101,6 +103,10 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                   ) : rework ? (
                     <span data-direction-pipeline-rework className="shrink-0 whitespace-nowrap rounded-full bg-orange-tint px-1.5 py-px text-xs font-medium text-orange">
                       {rp.max_rework_rounds > 0 ? t("role-pipeline.rework_count", { count: rp.rework_rounds, max: rp.max_rework_rounds }) : t("role-pipeline.state_rework")}
+                    </span>
+                  ) : blocked ? (
+                    <span data-direction-pipeline-blocked className="shrink-0 whitespace-nowrap rounded-full bg-orange-tint px-1.5 py-px text-xs font-medium text-orange">
+                      {rolePipelineStateWord(state)}
                     </span>
                   ) : (
                     <span className="shrink-0 whitespace-nowrap text-xs text-ink-3">{rolePipelineStateWord(state)}</span>
@@ -118,9 +124,9 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                     const current = Boolean(stage.current) || i === rp.current;
                     const sentBack = rework && stage.sent_back;
                     const halted = current && stopped !== undefined;
-                    const glyph = sentBack || halted ? "!" : stage.done ? "✓" : current ? "●" : "○";
+                    const glyph = sentBack || (blocked && current) || halted ? "!" : stage.done ? "✓" : current ? "●" : "○";
                     const tone = halted ? (stopped.red ? "text-red" : "text-orange") : sentBack ? "text-orange" : stage.done ? "text-green"
-                      : current ? (rework ? "text-orange" : "text-accent-ink") : "text-ink-3";
+                      : current ? (attention ? "text-orange" : "text-accent-ink") : "text-ink-3";
                     return (
                       <span key={`${stage.id}-${i}`} className="flex shrink-0 items-center gap-1">
                         <span className={`text-xs ${tone}`} aria-hidden>{glyph}</span>
@@ -134,7 +140,7 @@ export default function DirectionPipelineStrip({ sid, name, manager }: { sid: st
                 {rp.stages.map((stage, i) => (stage.verify_seats?.length ?? 0) > 1 ? (
                   <div key={`seats-${stage.id}-${i}`} data-direction-pipeline-seats={i} className="flex min-w-0 flex-wrap items-center gap-1 text-xs">
                     <span className="shrink-0 text-ink-3">{t("role-pipeline.parallel_label")}</span>
-                    <VerifySeatPills seats={stage.verify_seats!} live={active && i === rp.current} />
+                    <VerifySeatPills seats={stage.verify_seats!} live={(state === "running" || state === "rework") && i === rp.current} />
                   </div>
                 ) : null)}
               </div>

@@ -276,10 +276,11 @@ export function parseRolePipelineState(raw: string): RolePipelineState | Unknown
  * The server's unified pipeline projection: the stored state fused with the task's waiting/closed state and the bound
  * stage session's live state. receipt_missing means the stage session stopped normally without delivering its
  * structured receipt; interrupted, usage_limit and failed are abnormal stops; task_waiting means the task is waiting
- * outside the pipeline; closed means the task or an operator settled the pipeline out of its active states.
+ * outside the pipeline; closed means the task or an operator settled the pipeline out of its active states; blocked
+ * means the stored pipeline needs user input or failed internally while no real user decision card is open.
  */
-export type RolePipelineEffectiveState = "ready" | "running" | "rework" | "pending_review" | "completed" | "needs_user" | "cancelled" | "receipt_missing" | "interrupted" | "usage_limit" | "failed" | "task_waiting" | "closed";
-export const ROLE_PIPELINE_EFFECTIVE_STATES: readonly RolePipelineEffectiveState[] = ["ready", "running", "rework", "pending_review", "completed", "needs_user", "cancelled", "receipt_missing", "interrupted", "usage_limit", "failed", "task_waiting", "closed"];
+export type RolePipelineEffectiveState = "ready" | "running" | "rework" | "pending_review" | "completed" | "needs_user" | "cancelled" | "receipt_missing" | "interrupted" | "usage_limit" | "failed" | "task_waiting" | "closed" | "blocked";
+export const ROLE_PIPELINE_EFFECTIVE_STATES: readonly RolePipelineEffectiveState[] = ["ready", "running", "rework", "pending_review", "completed", "needs_user", "cancelled", "receipt_missing", "interrupted", "usage_limit", "failed", "task_waiting", "closed", "blocked"];
 
 /** A RolePipelineEffectiveState this app does not know, kept as it came. */
 export interface UnknownRolePipelineEffectiveState {
@@ -401,6 +402,11 @@ export interface RolePipelineSummary {
   state: RolePipelineState;
   /** The authoritative server-side effective pipeline state. Older managers omit it; clients fall back to state. */
   effective_state?: RolePipelineEffectiveState;
+  /**
+   * The stored pipeline document revision this summary projects. Older managers omit it; clients fall back to
+   * matching the bounded fields.
+   */
+  revision?: number;
   current: number;
   total: number;
   rework_rounds: number;

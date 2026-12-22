@@ -63,9 +63,9 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 			if state == "" || !state.Valid() {
 				state = assistantwire.RolePipelineSeatStatePending
 			}
-			// Only the current live parallel stage can own running seats; a closed, paused or superseded group must
-			// never keep showing a seat as running.
-			if state == assistantwire.RolePipelineSeatStateRunning && !(live && i == p.Current) {
+			// Only an active parallel verification group can own running seats; a closed, paused, ready or superseded
+			// group must never keep showing a seat as running.
+			if state == assistantwire.RolePipelineSeatStateRunning && !ParallelStageActive(p, i) {
 				state = assistantwire.RolePipelineSeatStatePending
 			}
 			seats = append(seats, assistantwire.RolePipelineSummarySeat{Role: seat.Role, State: state})
@@ -105,10 +105,28 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 		h := p.HotSwaps[len(p.HotSwaps)-1]
 		lastSwap = &assistantwire.RolePipelineSummarySwap{FromRole: h.FromRole, ToRole: h.ToRole}
 	}
-	return &assistantwire.RolePipelineSummary{State: p.State, EffectiveState: BaseEffectiveState(p), Current: p.Current, Total: len(p.Stages),
+	return &assistantwire.RolePipelineSummary{State: p.State, EffectiveState: BaseEffectiveState(p), Revision: int(p.Revision), Current: p.Current, Total: len(p.Stages),
 		ReworkRounds: p.ReworkRounds, MaxReworkRounds: p.MaxReworkRounds, Stages: stages,
 		LastHead: lastHead, LastArtifact: lastArtifact, LastFinding: lastFinding, LastSwap: lastSwap,
 		UpdatedAt: p.UpdatedAt}
+}
+
+// NormalizeSummarySeats clears residual running seat states on a projected summary unless the effective pipeline is
+// actively running a parallel group at the current stage. Older managers may send raw running states.
+func NormalizeSummarySeats(sum *assistantwire.RolePipelineSummary) {
+	if sum == nil {
+		return
+	}
+	active := sum.EffectiveState == assistantwire.RolePipelineEffectiveStateRunning ||
+		sum.EffectiveState == assistantwire.RolePipelineEffectiveStateRework
+	for i := range sum.Stages {
+		live := active && i == sum.Current && len(sum.Stages[i].VerifySeats) > 1
+		for j := range sum.Stages[i].VerifySeats {
+			if sum.Stages[i].VerifySeats[j].State == assistantwire.RolePipelineSeatStateRunning && !live {
+				sum.Stages[i].VerifySeats[j].State = assistantwire.RolePipelineSeatStatePending
+			}
+		}
+	}
 }
 
 // FinalPassed reports whether the pipeline's final stage has a genuine passing receipt in the current round. A request
@@ -342,8 +360,21 @@ func SyncTaskReviewDetailed(p *assistantwire.RolePipeline, verdict, note string,
 // handoff evidence on a rework. It is pure: on a refusal (read-only stage without a writable producer, exhausted
 // rework budget or a pending handoff) the document is unchanged and the caller must refuse before recording a ledger.
 func SyncTaskReviewWithChecks(p *assistantwire.RolePipeline, verdict, note string, checks []assistantwire.ReviewCheck, now time.Time) TaskReviewSync {
+	return SyncTaskReviewWithRequest(p, verdict, note, checks, "", now)
+}
+
+// SyncTaskReviewWithRequest is SyncTaskReviewWithChecks with an idempotency key for the caller's operation. When the
+// latest recorded rework already carries the same key, the request is treated as applied without adding a round.
+func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note string, checks []assistantwire.ReviewCheck, requestKey string, now time.Time) TaskReviewSync {
 	if p == nil || p.State == assistantwire.RolePipelineCancelled {
 		return TaskReviewSync{}
+	}
+	if verdict == "rework" && requestKey != "" {
+		for i := len(p.Reworks) - 1; i >= 0; i-- {
+			if p.Reworks[i].RequestKey == requestKey {
+				return TaskReviewSync{Rerouted: true, Dispatch: p.State == assistantwire.RolePipelineStateRework && p.Delivery == nil}
+			}
+		}
 	}
 	switch verdict {
 	case "accepted":
@@ -395,7 +426,7 @@ func SyncTaskReviewWithChecks(p *assistantwire.RolePipeline, verdict, note strin
 			if p.ReworkRounds >= p.MaxReworkRounds {
 				return TaskReviewSync{BudgetExhausted: true}
 			}
-			reopenTaskRework(p, target, note, checks, now)
+			reopenTaskRework(p, target, note, checks, requestKey, now)
 			return TaskReviewSync{Changed: true, Dispatch: true, Rerouted: true}
 		case assistantwire.RolePipelineRunning, assistantwire.RolePipelineStateRework:
 			target, ok := activeReworkTarget(p)
@@ -408,7 +439,7 @@ func SyncTaskReviewWithChecks(p *assistantwire.RolePipeline, verdict, note strin
 			if p.ReworkRounds >= p.MaxReworkRounds {
 				return TaskReviewSync{BudgetExhausted: true}
 			}
-			reopenTaskRework(p, target, note, checks, now)
+			reopenTaskRework(p, target, note, checks, requestKey, now)
 			return TaskReviewSync{Changed: true, Dispatch: true, Rerouted: true}
 		default:
 			return TaskReviewSync{}

@@ -38,6 +38,7 @@ function segmentClass(
   sentBack: boolean,
   rework: boolean,
   needsUser: boolean,
+  blocked: boolean,
   inactive: boolean,
   stopped?: StoppedStage,
 ): string {
@@ -45,9 +46,9 @@ function segmentClass(
   // colours stages that have no genuine receipt.
   if (inactive) return done ? "bg-green" : "bg-line";
   if (current && stopped) return stopped.red ? "bg-red" : "bg-orange";
-  if (rework && sentBack) return "bg-orange";
+  if ((rework || blocked) && sentBack) return "bg-orange";
   if (current) {
-    if (needsUser || rework) return "bg-orange";
+    if (needsUser || rework || blocked) return "bg-orange";
     return "bg-accent";
   }
   if (done) return "bg-green";
@@ -71,8 +72,9 @@ export function MicroStageBar({
   const state = rolePipelineEffectiveState(summary)!;
   const rework = state === "rework";
   const needsUser = state === "needs_user";
+  const blocked = state === "blocked";
   const inactive = state === "task_waiting" || state === "closed" || state === "cancelled" || state === "completed";
-  const currentActive = state === "ready" || state === "running" || state === "rework" || stopped !== undefined;
+  const currentActive = state === "ready" || state === "running" || state === "rework" || blocked || stopped !== undefined;
   const shouldIgnite = ignite && !reducedMotion();
   return (
     <span
@@ -96,7 +98,7 @@ export function MicroStageBar({
             className={cx(
               "h-[3.5px] rounded-full",
               isCurrent ? "w-3.5" : "w-2.5",
-              segmentClass(isDone, isCurrent, !!stage.sent_back, rework, needsUser, inactive, stopped),
+              segmentClass(isDone, isCurrent, !!stage.sent_back, rework, needsUser, blocked, inactive, stopped),
             )}
           />
         );
@@ -114,9 +116,11 @@ export default function PipelineLaunchReceipt({ todo }: { todo: Todo }) {
   const state = rolePipelineEffectiveState(summary)!;
   const rework = state === "rework";
   const needsUser = state === "needs_user";
+  const blocked = state === "blocked";
+  const attention = rework || needsUser || blocked;
   const total = summary.total || summary.stages.length;
   const stepNum = Math.min(total, Math.max(1, summary.current + 1));
-  const currentActive = state === "ready" || state === "running" || state === "rework" || stopped !== undefined;
+  const currentActive = state === "ready" || state === "running" || state === "rework" || blocked || stopped !== undefined;
 
   const stateWord = stopped
     ? stopped.label
@@ -142,7 +146,7 @@ export default function PipelineLaunchReceipt({ todo }: { todo: Todo }) {
         {summary.stages.slice(0, 6).map((stage, i) => {
           const isCurrent = currentActive && (!!stage.current || i === summary.current);
           const isDone = !!stage.done && !isCurrent && !(rework && stage.sent_back);
-          const isAlert = (isCurrent && !!stopped) || ((rework || needsUser) && !!stage.sent_back);
+          const isAlert = (isCurrent && (!!stopped || blocked)) || (attention && !!stage.sent_back);
           return (
             <span key={`${stage.id}-${i}`} className="inline-flex min-w-0 items-center gap-1">
               <span
@@ -166,6 +170,11 @@ export default function PipelineLaunchReceipt({ todo }: { todo: Todo }) {
       <span className={cx("shrink-0 font-medium tabular-nums", badgeTone)}>
         {stateWord}
       </span>
+      {blocked && summary.last_finding && (
+        <span data-pipeline-launch-blocked-finding className="min-w-0 flex-1 truncate text-orange">
+          {summary.last_finding}
+        </span>
+      )}
     </span>
   );
 }

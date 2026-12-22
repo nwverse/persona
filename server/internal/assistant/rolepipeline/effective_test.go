@@ -102,10 +102,23 @@ func TestEffectiveStateFusesTasksAndBoundSessions(t *testing.T) {
 	if got := EffectiveState(p, TaskFacts{Waiting: true}, assistantwire.RolePipelineEffectiveStateInterrupted); got != assistantwire.RolePipelineEffectiveStateTaskWaiting {
 		t.Fatalf("task wait must override session observation: %s", got)
 	}
-	completed := Clone(p)
-	completed.State = assistantwire.RolePipelineCompleted
+	// A legacy document that stored completed without a genuine passing receipt projects closed, never green.
+	legacy := Clone(p)
+	legacy.State = assistantwire.RolePipelineCompleted
+	if got := EffectiveState(legacy, TaskFacts{Done: true, Waiting: true}, ""); got != assistantwire.RolePipelineEffectiveStateClosed {
+		t.Fatalf("unpassed completed must project closed: %s", got)
+	}
+	completed := testPipeline(t, 2)
+	head := progressToReview(t, completed, time.Now())
+	if _, err := Decide(completed, assistantwire.RolePipelineReceipt{StageIndex: 2, Kind: assistantwire.RoleReceiptDone,
+		Head: head, Verdict: assistantwire.RoleVerdictPass}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if res := SyncTaskReviewDetailed(completed, "accepted", "", time.Now()); !res.Changed {
+		t.Fatalf("acceptance: %+v", res)
+	}
 	if got := EffectiveState(completed, TaskFacts{Done: true, Waiting: true}, ""); got != assistantwire.RolePipelineEffectiveStateCompleted {
-		t.Fatalf("completed must stay completed: %s", got)
+		t.Fatalf("genuinely passed completed must stay completed: %s", got)
 	}
 }
 
@@ -352,5 +365,58 @@ func TestObserveSessionsClassifiesBoundStageOnly(t *testing.T) {
 	done.State = assistantwire.RolePipelinePendingReview
 	if got := ObserveSessions(done, []proto.Session{stopped}, now); got != "" {
 		t.Fatalf("pending review observed: %s", got)
+	}
+}
+
+func TestEffectiveStateNeedsUserRequiresOpenDecision(t *testing.T) {
+	p := testPipeline(t, 2)
+	p.State = assistantwire.RolePipelineNeedsUser
+	cases := []struct {
+		name string
+		f    TaskFacts
+		want assistantwire.RolePipelineEffectiveState
+	}{
+		{"open decision", TaskFacts{DecisionOpen: true}, assistantwire.RolePipelineEffectiveStateNeedsUser},
+		{"no decision blocked", TaskFacts{}, assistantwire.RolePipelineEffectiveStateBlocked},
+		{"parked waiting", TaskFacts{Waiting: true}, assistantwire.RolePipelineEffectiveStateTaskWaiting},
+		{"done closed", TaskFacts{Done: true}, assistantwire.RolePipelineEffectiveStateClosed},
+		{"cancelled closed", TaskFacts{Cancelled: true}, assistantwire.RolePipelineEffectiveStateClosed},
+		{"taken over closed", TaskFacts{TakenOver: true}, assistantwire.RolePipelineEffectiveStateClosed},
+		{"start failed", TaskFacts{StartFailed: true, Done: true}, assistantwire.RolePipelineEffectiveStateFailed},
+		{"active rework", TaskFacts{SessionActive: true, Reworking: true}, assistantwire.RolePipelineEffectiveStateRework},
+		{"active running", TaskFacts{SessionActive: true}, assistantwire.RolePipelineEffectiveStateRunning},
+		{"reworking idle blocked", TaskFacts{Reworking: true}, assistantwire.RolePipelineEffectiveStateBlocked},
+	}
+	for _, tc := range cases {
+		if got := EffectiveState(p, tc.f, ""); got != tc.want {
+			t.Fatalf("%s: effective = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+	// A live observation without a real open decision never exposes needs_user either.
+	p.State = assistantwire.RolePipelineRunning
+	if got := EffectiveState(p, TaskFacts{}, assistantwire.RolePipelineEffectiveStateNeedsUser); got != assistantwire.RolePipelineEffectiveStateBlocked {
+		t.Fatalf("observed needs_user without decision = %s", got)
+	}
+	if got := EffectiveState(p, TaskFacts{DecisionOpen: true}, assistantwire.RolePipelineEffectiveStateNeedsUser); got != assistantwire.RolePipelineEffectiveStateNeedsUser {
+		t.Fatalf("observed needs_user with decision = %s", got)
+	}
+}
+
+func TestHasActiveSessionChecksBoundStageOnly(t *testing.T) {
+	now := time.Now()
+	p := testPipeline(t, 2)
+	p.State, p.Current = assistantwire.RolePipelineNeedsUser, 1
+	p.StageSessions = []assistantwire.RolePipelineStageSession{{StageIndex: 1, MachineID: "box", SessionID: "writer"}}
+	working := []proto.Session{{MachineID: "box", SessionID: "writer", State: proto.StateWorking}}
+	if !HasActiveSession(p, working, now) {
+		t.Fatal("bound working session was not active")
+	}
+	other := []proto.Session{{MachineID: "box", SessionID: "other", State: proto.StateWorking}}
+	if HasActiveSession(p, other, now) {
+		t.Fatal("unbound session counted as active")
+	}
+	idle := []proto.Session{{MachineID: "box", SessionID: "writer", State: proto.StateIdle}}
+	if HasActiveSession(p, idle, now) {
+		t.Fatal("idle session counted as active")
 	}
 }

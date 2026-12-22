@@ -587,7 +587,8 @@ public nonisolated enum RolePipelineState: Codable, Hashable, Sendable {
 /// The server's unified pipeline projection: the stored state fused with the task's waiting/closed state and the
 /// bound stage session's live state. receipt_missing means the stage session stopped normally without delivering its
 /// structured receipt; interrupted, usage_limit and failed are abnormal stops; task_waiting means the task is waiting
-/// outside the pipeline; closed means the task or an operator settled the pipeline out of its active states.
+/// outside the pipeline; closed means the task or an operator settled the pipeline out of its active states; blocked
+/// means the stored pipeline needs user input or failed internally while no real user decision card is open.
 /// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
 public nonisolated enum RolePipelineEffectiveState: Codable, Hashable, Sendable {
     case ready
@@ -603,10 +604,11 @@ public nonisolated enum RolePipelineEffectiveState: Codable, Hashable, Sendable 
     case failed
     case taskWaiting
     case closed
+    case blocked
     /// A value this app does not know, kept as it came.
     case unknown(String)
 
-    public static let all: [RolePipelineEffectiveState] = [.ready, .running, .rework, .pendingReview, .completed, .needsUser, .cancelled, .receiptMissing, .interrupted, .usageLimit, .failed, .taskWaiting, .closed]
+    public static let all: [RolePipelineEffectiveState] = [.ready, .running, .rework, .pendingReview, .completed, .needsUser, .cancelled, .receiptMissing, .interrupted, .usageLimit, .failed, .taskWaiting, .closed, .blocked]
 
     public init(rawValue: String) {
         switch rawValue {
@@ -623,6 +625,7 @@ public nonisolated enum RolePipelineEffectiveState: Codable, Hashable, Sendable 
         case "failed": self = .failed
         case "task_waiting": self = .taskWaiting
         case "closed": self = .closed
+        case "blocked": self = .blocked
         default: self = .unknown(rawValue)
         }
     }
@@ -642,6 +645,7 @@ public nonisolated enum RolePipelineEffectiveState: Codable, Hashable, Sendable 
         case .failed: "failed"
         case .taskWaiting: "task_waiting"
         case .closed: "closed"
+        case .blocked: "blocked"
         case .unknown(let raw): raw
         }
     }
@@ -900,6 +904,9 @@ public nonisolated struct RolePipelineSummary: Codable, Hashable, Sendable {
     public var state: RolePipelineState
     /// The authoritative server-side effective pipeline state. Older managers omit it; clients fall back to state.
     public var effectiveState: RolePipelineEffectiveState?
+    /// The stored pipeline document revision this summary projects. Older managers omit it; clients fall back to
+    /// matching the bounded fields.
+    public var revision: Int?
     public var current: Int
     public var total: Int
     public var reworkRounds: Int
@@ -911,9 +918,10 @@ public nonisolated struct RolePipelineSummary: Codable, Hashable, Sendable {
     public var lastSwap: RolePipelineSummarySwap?
     public var updatedAt: String
 
-    public init(state: RolePipelineState = .unknown(""), effectiveState: RolePipelineEffectiveState? = nil, current: Int = 0, total: Int = 0, reworkRounds: Int = 0, maxReworkRounds: Int = 0, stages: [RolePipelineSummaryStage] = [], lastHead: String? = nil, lastArtifact: String? = nil, lastFinding: String? = nil, lastSwap: RolePipelineSummarySwap? = nil, updatedAt: String = "") {
+    public init(state: RolePipelineState = .unknown(""), effectiveState: RolePipelineEffectiveState? = nil, revision: Int? = nil, current: Int = 0, total: Int = 0, reworkRounds: Int = 0, maxReworkRounds: Int = 0, stages: [RolePipelineSummaryStage] = [], lastHead: String? = nil, lastArtifact: String? = nil, lastFinding: String? = nil, lastSwap: RolePipelineSummarySwap? = nil, updatedAt: String = "") {
         self.state = state
         self.effectiveState = effectiveState
+        self.revision = revision
         self.current = current
         self.total = total
         self.reworkRounds = reworkRounds
@@ -929,6 +937,7 @@ public nonisolated struct RolePipelineSummary: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case state
         case effectiveState = "effective_state"
+        case revision
         case current
         case total
         case reworkRounds = "rework_rounds"
@@ -945,6 +954,7 @@ public nonisolated struct RolePipelineSummary: Codable, Hashable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.state = try c.decode(RolePipelineState.self, forKey: .state)
         self.effectiveState = try c.decodeIfPresent(RolePipelineEffectiveState.self, forKey: .effectiveState)
+        self.revision = try c.decodeIfPresent(Int.self, forKey: .revision)
         self.current = try c.decode(Int.self, forKey: .current)
         self.total = try c.decode(Int.self, forKey: .total)
         self.reworkRounds = try c.decode(Int.self, forKey: .reworkRounds)

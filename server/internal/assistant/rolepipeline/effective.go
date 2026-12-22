@@ -20,6 +20,13 @@ type taskFacts struct {
 	StartFailed bool
 	Waiting     bool
 	TakenOver   bool
+	// DecisionOpen says a real user decision card/ask is open for the task. It shares the source of the task's
+	// "Needs you" state: an open ask or a supervisor review in needs_user on an open task.
+	DecisionOpen bool
+	// Reworking says the task's supervision ledger is in its rework state.
+	Reworking bool
+	// SessionActive says a session bound to the pipeline's current stage is actively working now.
+	SessionActive bool
 }
 
 type TaskFacts = taskFacts
@@ -39,22 +46,7 @@ func ObserveSessions(p *assistantwire.RolePipeline, sessions []proto.Session, no
 	if p == nil || !ObservesLive(p) || p.Current < 0 || p.Current >= len(p.Stages) {
 		return ""
 	}
-	refs := map[[2]string]bool{}
-	st := p.Stages[p.Current]
-	for _, seat := range st.VerifySeats {
-		if seat.SessionID != "" {
-			refs[[2]string{string(seat.MachineID), string(seat.SessionID)}] = true
-		}
-	}
-	if ss, ok := StageSessionFor(p, p.Current); ok && ss.SessionID != "" {
-		refs[[2]string{string(ss.MachineID), string(ss.SessionID)}] = true
-	}
-	matched := make([]proto.Session, 0, len(sessions))
-	for _, c := range sessions {
-		if len(refs) == 0 || refs[[2]string{c.MachineID, c.SessionID}] {
-			matched = append(matched, c)
-		}
-	}
+	matched := matchedStageSessions(p, sessions)
 	if len(matched) == 0 {
 		return ""
 	}
@@ -85,6 +77,40 @@ func ObserveSessions(p *assistantwire.RolePipeline, sessions []proto.Session, no
 	}
 }
 
+func matchedStageSessions(p *assistantwire.RolePipeline, sessions []proto.Session) []proto.Session {
+	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+		return nil
+	}
+	refs := map[[2]string]bool{}
+	st := p.Stages[p.Current]
+	for _, seat := range st.VerifySeats {
+		if seat.SessionID != "" {
+			refs[[2]string{string(seat.MachineID), string(seat.SessionID)}] = true
+		}
+	}
+	if ss, ok := StageSessionFor(p, p.Current); ok && ss.SessionID != "" {
+		refs[[2]string{string(ss.MachineID), string(ss.SessionID)}] = true
+	}
+	matched := make([]proto.Session, 0, len(sessions))
+	for _, c := range sessions {
+		if len(refs) == 0 || refs[[2]string{c.MachineID, c.SessionID}] {
+			matched = append(matched, c)
+		}
+	}
+	return matched
+}
+
+// HasActiveSession reports whether any session bound to the current stage is actively working now, even when the
+// stored document is in needs_user and ObserveSessions therefore does not classify it.
+func HasActiveSession(p *assistantwire.RolePipeline, sessions []proto.Session, now time.Time) bool {
+	for _, c := range matchedStageSessions(p, sessions) {
+		if sessionActive(c) && !usagelimit.Waiting(c, now) && c.TurnError == "" {
+			return true
+		}
+	}
+	return false
+}
+
 func sessionActive(c proto.Session) bool {
 	return c.State == proto.StateWorking || c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || livesnapshot.AgentWaits(c)
 }
@@ -99,7 +125,12 @@ func EffectiveState(p *assistantwire.RolePipeline, facts TaskFacts, observed ass
 		return ""
 	}
 	if p.State == assistantwire.RolePipelineCompleted {
-		return assistantwire.RolePipelineEffectiveStateCompleted
+		if FinalPassed(p) {
+			return assistantwire.RolePipelineEffectiveStateCompleted
+		}
+		// Older builds could store completed without a genuine final passing receipt. Keep the honest closed
+		// projection instead of painting an unpassed pipeline green.
+		return assistantwire.RolePipelineEffectiveStateClosed
 	}
 	if p.State == assistantwire.RolePipelineCancelled {
 		if p.ClosedReason != "" {
@@ -114,10 +145,28 @@ func EffectiveState(p *assistantwire.RolePipeline, facts TaskFacts, observed ass
 		return assistantwire.RolePipelineEffectiveStateClosed
 	case facts.Waiting:
 		return assistantwire.RolePipelineEffectiveStateTaskWaiting
+	case p.State == assistantwire.RolePipelineNeedsUser:
+		if facts.DecisionOpen {
+			return assistantwire.RolePipelineEffectiveStateNeedsUser
+		}
+		if facts.SessionActive {
+			if facts.Reworking {
+				return assistantwire.RolePipelineEffectiveStateRework
+			}
+			return assistantwire.RolePipelineEffectiveStateRunning
+		}
+		return assistantwire.RolePipelineEffectiveStateBlocked
 	case ObservesLive(p) && observed != "":
+		if observed == assistantwire.RolePipelineEffectiveStateNeedsUser && !facts.DecisionOpen {
+			return assistantwire.RolePipelineEffectiveStateBlocked
+		}
 		return observed
 	default:
-		return assistantwire.RolePipelineEffectiveState(p.State)
+		state := assistantwire.RolePipelineEffectiveState(p.State)
+		if state == assistantwire.RolePipelineEffectiveStateNeedsUser && !facts.DecisionOpen {
+			return assistantwire.RolePipelineEffectiveStateBlocked
+		}
+		return state
 	}
 }
 
@@ -170,10 +219,17 @@ const (
 // attemptPassed reports whether a is a genuine accepted done receipt for stage index in round. A verdict stage must
 // have passed; a changes verdict or a blocked receipt is never a pass.
 func attemptPassed(p *assistantwire.RolePipeline, index int, a assistantwire.RolePipelineAttempt, currentOnly bool) bool {
-	if p == nil || a.StageIndex != index || a.Kind != assistantwire.RoleReceiptDone || !a.Accepted {
+	if !attemptPassedReceipt(p, index, a) {
 		return false
 	}
 	if currentOnly && !(a.Round == p.ReworkRounds+1 || a.Round == 0 && p.ReworkRounds == 0) {
+		return false
+	}
+	return true
+}
+
+func attemptPassedReceipt(p *assistantwire.RolePipeline, index int, a assistantwire.RolePipelineAttempt) bool {
+	if p == nil || a.StageIndex != index || a.Kind != assistantwire.RoleReceiptDone || !a.Accepted {
 		return false
 	}
 	if index >= 0 && index < len(p.Stages) {
@@ -190,34 +246,82 @@ func attemptPassed(p *assistantwire.RolePipeline, index int, a assistantwire.Rol
 // parallelStagePassed reports whether every parallel verification seat genuinely passed the current produced head,
 // with an accepted pass receipt in the current round for each seat.
 func parallelStagePassed(p *assistantwire.RolePipeline, index int) bool {
+	want, ok := parallelLockedHead(p, index)
+	if !ok || want != LastProducedHead(p) {
+		return false
+	}
+	return parallelSeatsPassed(p, index, want, p.ReworkRounds+1, true)
+}
+
+// parallelStageEverPassed reports whether the historical parallel group genuinely passed the head it locked, in one
+// common round. A later rework of another stage must not erase a group that really passed, and a group reset by its
+// own rework is no longer passed.
+func parallelStageEverPassed(p *assistantwire.RolePipeline, index int) bool {
+	want, ok := parallelLockedHead(p, index)
+	if !ok {
+		return false
+	}
+	return parallelSeatsPassed(p, index, want, 0, false)
+}
+
+func parallelLockedHead(p *assistantwire.RolePipeline, index int) (string, bool) {
 	if p == nil || index < 0 || index >= len(p.Stages) {
-		return false
+		return "", false
 	}
-	st := p.Stages[index]
-	if len(st.VerifySeats) == 0 {
-		return false
+	seats := p.Stages[index].VerifySeats
+	if len(seats) == 0 {
+		return "", false
 	}
-	want := LastProducedHead(p)
+	want := seats[0].Head
 	if want == "" {
+		return "", false
+	}
+	for _, seat := range seats {
+		if seat.State != assistantwire.RolePipelineSeatStatePassed || seat.Head != want {
+			return "", false
+		}
+	}
+	return want, true
+}
+
+func parallelSeatsPassed(p *assistantwire.RolePipeline, index int, head string, round int, currentOnly bool) bool {
+	if p == nil || index < 0 || index >= len(p.Stages) || head == "" {
 		return false
 	}
-	for _, seat := range st.VerifySeats {
-		if seat.State != assistantwire.RolePipelineSeatStatePassed || seat.Head != want {
-			return false
+	seats := p.Stages[index].VerifySeats
+	if len(seats) == 0 {
+		return false
+	}
+	// Group by receipt round: every seat must have an accepted pass receipt for the same locked head in one common
+	// round. A pass from one seat in round 1 and another in round 2 is never a group pass.
+	byRound := map[int]map[string]bool{}
+	for _, a := range p.Attempts {
+		if a.Head != head || a.Verdict != assistantwire.RoleVerdictPass || !attemptPassedReceipt(p, index, a) {
+			continue
 		}
-		receipt := false
-		for _, a := range p.Attempts {
-			if strings.EqualFold(string(a.Role), string(seat.Role)) && a.Head == want && a.Verdict == assistantwire.RoleVerdictPass &&
-				attemptPassed(p, index, a, true) {
-				receipt = true
+		if currentOnly && !(a.Round == round || a.Round == 0 && p.ReworkRounds == 0) {
+			continue
+		}
+		roles := byRound[a.Round]
+		if roles == nil {
+			roles = map[string]bool{}
+			byRound[a.Round] = roles
+		}
+		roles[strings.ToLower(string(a.Role))] = true
+	}
+	for _, roles := range byRound {
+		complete := true
+		for _, seat := range seats {
+			if !roles[strings.ToLower(string(seat.Role))] {
+				complete = false
 				break
 			}
 		}
-		if !receipt {
-			return false
+		if complete {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // stageAccepted reports whether stage index has a genuine passing done receipt in the current round. A blocked
@@ -246,7 +350,7 @@ func stageEverAccepted(p *assistantwire.RolePipeline, index int) bool {
 		return false
 	}
 	if len(p.Stages[index].VerifySeats) > 0 {
-		return parallelStagePassed(p, index)
+		return parallelStageEverPassed(p, index)
 	}
 	for i := len(p.Attempts) - 1; i >= 0; i-- {
 		a := p.Attempts[i]
@@ -286,7 +390,7 @@ func activeReworkTarget(p *assistantwire.RolePipeline) (int, bool) {
 	return -1, false
 }
 
-func reopenTaskRework(p *assistantwire.RolePipeline, target int, note string, checks []assistantwire.ReviewCheck, now time.Time) {
+func reopenTaskRework(p *assistantwire.RolePipeline, target int, note string, checks []assistantwire.ReviewCheck, requestKey string, now time.Time) {
 	from := p.Current
 	p.ReworkRounds++
 	fullNote := strings.TrimSpace(note)
@@ -312,7 +416,7 @@ func reopenTaskRework(p *assistantwire.RolePipeline, target int, note string, ch
 	evidence := make([]assistantwire.ReviewCheck, len(checks))
 	copy(evidence, checks)
 	p.Reworks = append(p.Reworks, assistantwire.RolePipelineRework{FromStage: from, ToStage: target, Round: p.ReworkRounds,
-		Findings: findings, Checks: evidence, Head: LastProducedHead(p), ArtifactRef: lastAcceptedArtifact(p), Summary: fullNote, At: now})
+		Findings: findings, Checks: evidence, Head: LastProducedHead(p), ArtifactRef: lastAcceptedArtifact(p), Summary: fullNote, RequestKey: requestKey, At: now})
 	// A new round invalidates the prior parallel verification group; its old sessions are released by the manager.
 	if from >= 0 && from < len(p.Stages) && len(p.Stages[from].ParallelRoles) > 0 {
 		p.Stages[from].VerifySeats = InitialSeats(p.Stages[from].ParallelRoles)

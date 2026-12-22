@@ -827,6 +827,27 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if verdict == reviewAccepted && t.DoneAt == nil {
 		deferredScopeAdvisory += s.reviewNextStepAdvisory(ctx, t, a.Note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
 	}
+	var pipelineCommit *rolePipelineReviewCommit
+	var pipelineWrite *db.TodoRolePipelineWrite
+	pipelinePlannedVerdict := verdict
+	pipelineSkipped := false
+	if ledger && !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework) {
+		var planErr error
+		pipelineCommit, planErr = s.planRolePipelineReview(ctx, t, verdict, note, checks, "", time.Now().UTC(), verdict == reviewRework)
+		if planErr != nil {
+			if verdict == reviewRework || pipelineCommit == nil {
+				return "", planErr
+			}
+			s.logf("task %s: task_review pipeline plan: %v", t.ID, planErr)
+			pipelineCommit = nil
+		}
+		if pipelineCommit != nil && pipelineCommit.Write != nil {
+			pipelineWrite = pipelineCommit.Write
+			if closing != nil {
+				closing.expected.Pipeline = pipelineWrite
+			}
+		}
+	}
 	if ledger {
 		var ownerResultChanged, curOpen bool
 		var followUpErr error
@@ -1050,6 +1071,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				round, stalled := v.applyReworkAccounting(a.ReworkKind)
 				r.Round, r.ReworkKind, r.StalledReworkRounds, r.QualityDefect = round, a.ReworkKind, stalled, a.QualityDefect
 			}
+			if pipelineWrite != nil && verdict != pipelinePlannedVerdict {
+				pipelineWrite.Pipeline = nil
+				pipelineSkipped = true
+			}
 			if verdict == reviewParked {
 				r.Reason, r.Until, r.WaitingOn, r.Parks = park.Reason, park.Until, park.WaitingOn, park.Count
 				r.WaitReading = waitReading
@@ -1091,7 +1116,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				v.Reviews = v.Reviews[len(v.Reviews)-20:]
 			}
 			return true
-		}, closing, db.TodoSupervisionGuard{Run: run, Delivery: pendingGuard})
+		}, closing, func() db.TodoSupervisionGuard {
+			g := db.TodoSupervisionGuard{Run: run, Delivery: pendingGuard}
+			if closing == nil {
+				g.Pipeline = pipelineWrite
+			}
+			return g
+		}())
 		if verdict == reviewAccepted && closing == nil {
 			s.tasks.completionMu.Unlock()
 		}
@@ -1112,6 +1143,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		err = findingErr
 	}
 	if err != nil {
+		if errors.Is(err, db.ErrTodoRolePipelineConflict) {
+			s.rolePipelines.mu.Lock()
+			delete(s.rolePipelines.byTodo, t.ID)
+			s.rolePipelines.mu.Unlock()
+			return "", errors.New("the collaboration pipeline changed before the review could be applied; retry task_review; nothing was recorded")
+		}
 		if rechecking && (errors.Is(err, db.ErrTodoDeliveryChanged) || errors.Is(err, db.ErrTodoRepositoryRevision)) {
 			if retryErr := s.requestAcceptanceRecheck(ctx, t.ID); retryErr != nil {
 				s.logf("task %s: refresh acceptance recheck: %v", t.ID, retryErr)
@@ -1126,9 +1163,31 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		s.markRound(ctx, t.ID, time.Time{}) // reviewed: a new round starts where its links are now
 	}
 	pipelineSync := rolepipeline.TaskReviewSync{}
-	if ledgerChanged && !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework || verdict == reviewParked) {
+	if pipelineCommit != nil {
+		pipelineSync = pipelineCommit.Plan.Sync
+	}
+	if ledgerChanged && pipelineCommit != nil && !pipelineSkipped {
 		var pipelineErr error
-		pipelineSync, pipelineErr = s.syncRolePipelineTaskReviewChecks(ctx, t, verdict, note, checks, reviewedAt)
+		if pipelineWrite != nil && len(pipelineWrite.Pipeline) > 0 && s.supervisionDB() != nil && s.todoDB() != nil {
+			saved := rolepipeline.Clone(pipelineCommit.Plan.Next)
+			if saved != nil {
+				saved.Revision = pipelineWrite.ExpectedRevision + 1
+				saved.UpdatedAt = pipelineWrite.At
+				s.rolePipelines.mu.Lock()
+				if s.rolePipelines.byTodo == nil {
+					s.rolePipelines.byTodo = map[string]*assistantwire.RolePipeline{}
+				}
+				s.rolePipelines.byTodo[t.ID] = rolepipeline.Clone(saved)
+				s.rolePipelines.mu.Unlock()
+				s.todosChanged(ctx)
+				pipelineErr = s.finishRolePipelineReviewCommit(ctx, t, pipelineCommit, saved)
+			}
+		} else if !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework) {
+			_, pipelineErr = s.syncRolePipelineTaskReviewRequest(ctx, t, verdict, note, checks, "", reviewedAt)
+		}
+		if pipelineErr == nil && verdict == reviewRework && pipelineCommit.Plan.Sync.Rerouted && !pipelineSync.Rerouted {
+			pipelineErr = errors.New("the collaboration pipeline changed before the rework could be applied; retry task_review")
+		}
 		if pipelineErr != nil {
 			if verdict == reviewRework {
 				return "", fmt.Errorf("recorded rework round %d, but the collaboration pipeline reroute failed: %v; the rework was not sent to the read-only reviewer. Retry task_review or finish the pipeline rework before continuing", v.Round, pipelineErr)

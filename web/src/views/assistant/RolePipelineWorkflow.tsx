@@ -59,10 +59,19 @@ type Row = {
   tone: "done" | "active" | "attention" | "error" | "muted";
 };
 
+function workflowSeats(p: RolePipeline, stage: RolePipelineStage, index: number, state: string): RolePipelineVerifySeat[] | undefined {
+  const seats = stage.verify_seats;
+  if (!seats) return seats;
+  const live = (state === "running" || state === "rework") && index === p.current &&
+    ((stage.parallel_roles?.length ?? 0) > 0 || seats.length > 1);
+  return seats.map((seat) => seat.state === "running" && !live ? { ...seat, state: "pending" as const } : seat);
+}
+
 function workflowRows(p: RolePipeline, workflow: TaskWorkflow, currentLabel: string, stopped?: StoppedStage): Row[] {
   const summary = matchingRolePipelineSummary(p, workflow.summary);
-  const state = summary ? rolePipelineEffectiveState(summary)! : p.state;
-  return p.stages.flatMap((stage, index) => {
+  const state = summary ? rolePipelineEffectiveState(summary)! : (workflow.summary.effective_state ?? p.state);
+  return p.stages.flatMap((rawStage, index) => {
+    const stage: RolePipelineStage = { ...rawStage, verify_seats: workflowSeats(p, rawStage, index, state) };
     const projection = summary?.stages[index];
     const current = index === p.current;
     const seats = stage.verify_seats?.slice(0, 4) ?? [];
@@ -77,6 +86,9 @@ function workflowRows(p: RolePipeline, workflow: TaskWorkflow, currentLabel: str
       row.tone = stopped.red ? "error" : "attention";
     } else if (current && (state === "needs_user" || p.personal_turn?.waiting)) {
       row.status = t("role-pipeline.awaiting_agent");
+      row.tone = "attention";
+    } else if (current && state === "blocked") {
+      row.status = rolePipelineStateWord(state);
       row.tone = "attention";
     } else if (current && (state === "running" || state === "ready" || state === "rework")) {
       row.status = currentLabel;
@@ -206,6 +218,9 @@ function Session({ row, pipeline, workflow }: { row: Row; pipeline: RolePipeline
 
 function RowDetail({ row, pipeline, workflow }: { row: Row; pipeline: RolePipeline; workflow: TaskWorkflow }) {
   const { seat, stage, index } = row;
+  const matched = matchingRolePipelineSummary(pipeline, workflow.summary);
+  const blockedFinding = rolePipelineEffectiveState(matched ?? workflow.summary) === "blocked" && index === pipeline.current
+    ? (matched?.last_finding ?? workflow.summary.last_finding ?? "") : "";
   const receipts = pipeline.attempts?.filter((a) => a.stage_index === index && (!seat || a.role === seat.role)).reverse() ?? [];
   // Receipts retain the reporting role and round. A retry can be running again
   // before it has a receipt, while stages before the return point remain valid.
@@ -227,6 +242,12 @@ function RowDetail({ row, pipeline, workflow }: { row: Row; pipeline: RolePipeli
       </div>
       {index === pipeline.current && pipeline.personal_turn?.id && !pipeline.personal_turn.session_key &&
         <span className="text-attention">{t("role-pipeline.delivery_unconfirmed")}</span>}
+      {blockedFinding && (
+        <div data-workflow-blocked-finding className="flex min-w-0 flex-col gap-1">
+          <span className="text-label font-medium text-ink-2">{t("role-pipeline.finding_label")}</span>
+          <span className="whitespace-pre-wrap text-attention">{blockedFinding}</span>
+        </div>
+      )}
       {row.parallel ? (
         stage.verify_seats?.slice(0, 4).map((s) => (s.summary || s.findings?.length) ? (
           <div key={s.role} className="flex min-w-0 flex-col gap-1">

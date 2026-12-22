@@ -1,6 +1,7 @@
 // The multi-role stage pipeline (Labs: collaboration_roles): one durable document per to-do, served by the manager.
 // Only loaded when the Labs switch is on; a default install makes no request.
 import { api } from "./api";
+import type { CriterionArtifact } from "./criterion-evidence-wire";
 import { MANAGER_HEADER } from "./manager-choice";
 import { apiTaskTwin } from "./task-twin";
 import type { RolePipelineEffectiveState, RolePipelineSeatState, RolePipelineStageKind, RolePipelineState } from "./task-core-wire";
@@ -72,6 +73,8 @@ export interface RolePipelineReviewCheck {
   met: boolean;
   evidence?: string;
   index?: number;
+  /** Structured artifacts attached to this check by task_review. */
+  artifacts?: CriterionArtifact[];
 }
 
 export interface RolePipelineRework {

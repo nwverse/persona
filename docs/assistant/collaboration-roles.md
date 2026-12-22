@@ -69,7 +69,8 @@ bound current-stage session's live state:
 
 | `effective_state` | Meaning |
 | --- | --- |
-| `ready`, `running`, `rework`, `pending_review`, `needs_user`, `completed`, `cancelled` | The pipeline document's own state, unchanged. |
+| `ready`, `running`, `rework`, `pending_review`, `needs_user`, `completed`, `cancelled` | The pipeline document's own state, unchanged. `completed` requires a genuine final passing receipt; a legacy document that stored `completed` without one projects as `closed`, never green. |
+| `blocked` | The stored pipeline is `needs_user` (for example a handoff could not start, a workspace is not a Git repository, or the rework budget is exhausted) but no real owner decision is open. `needs_user` is projected only while the task is open and either an unanswered decision card asks the owner or the supervision state is `needs_user`; without an open decision, a pipeline waiting on the owner projects as `blocked` (orange attention, showing `last_finding`) and is never counted as "Needs you". If a bound current-stage session is actively working, it projects as `rework` when the task is reworking and `running` otherwise. |
 | `receipt_missing` | The bound current-stage Agent stopped normally without delivering a structured receipt. |
 | `interrupted`, `usage_limit`, `failed` | The bound current-stage Agent stopped with a turn error, is waiting on a provider usage limit, or the task failed to start. |
 | `task_waiting` | The task moved to a temporary external wait the pipeline does not drive (for example waiting on a PR or a parked task). The pipeline document stays active and recoverable: when the wait ends or a watch wakes the task, its stages and receipts continue or can still receive a rework. |
@@ -86,6 +87,11 @@ in every Web pipeline entry point even when the failed task row also carries `do
 optional additive field in the Task wire contract (N-1 compatible: an older manager omits it, and clients then fall
 back to the task's own status for the same word and tone).
 
+Each task summary carries the pipeline document `revision`; Web surfaces match a hydrated summary only to the same
+revision (or every bounded field from an older manager that omits it) and normalize residual `running` parallel
+seats outside an active current group. A parallel stage that already completed its locked group head and common round
+stays `done` on historical rounds even after later rework rounds reset the current seats.
+
 When a running collaboration pipeline receives `task_review(verdict="rework")` while its current stage is a read-only
 review or verify stage, the server validates the pipeline transition before writing the review ledger, routes the
 rework through the orchestration back to the nearest earlier writable producing stage (within `max_rework_rounds`),
@@ -93,12 +99,24 @@ preserves the full structured checks, handoff commit/artifact and note in the re
 parallel verification seats, and dispatches the writable stage instead of sending the rework text to the read-only
 reviewing session. A read-only stage with no writable producer, an exhausted pipeline rework budget, an unreadable
 pipeline or an unfinished handoff is refused with an explicit error and no ledger, feed or pipeline side effects. A
-committed reroute claims its durable delivery synchronously so startup reconciliation can recover a lost reply. When
+committed reroute claims its durable delivery synchronously so startup reconciliation can recover a lost reply. The
+review ledger write and the pipeline transition, including the prepared handoff claim, commit atomically through the
+same database transaction when both stores exist; a conflict or state change between preflight and commit is retried
+from a fresh pipeline snapshot and, if the pipeline changed or persistently conflicts, returns a retryable error
+instead of falling back to an ordinary send. A failed claim, handoff or pipeline save is reported back to the caller
+rather than swallowed, and a committed rework never reports success before its route is persisted. In a non-Git
+workspace a writable stage stays in the task workspace without creating a worktree and reuses a compatible producer
+session; if a handoff is truly blocked the projection is `blocked`, not a fake `needs_user` decision card. When
 the task is accepted, cancelled, closed or taken over by a new agent, the server explicitly closes the active pipeline
 (`closed_reason`/`closed_at`) while keeping every accepted attempt and incomplete stage record; parking only projects
 `effective_state: task_waiting`. Owner feedback on a `user_check` task reopens it and synchronously applies the same
 pipeline rework, returning the feedback to the writable producing stage instead of relaying it to the review session;
-an owner Pass completes the pipeline as `task_review(accepted)` would.
+a persisted round marker and deterministic request key make a failed reopen, pipeline save or feed write retryable in
+the same acceptance round without duplicating the rework round, feed item or Agent delivery. An owner Pass completes
+the pipeline as `task_review(accepted)` would, and a pipeline save failure returns an error instead of reporting the
+Pass as successful. Structured checks preserve the full multiline note and each check's `artifacts`; an older manager
+omitting `revision` or the `blocked` state still renders through the documented fallback without ever showing
+"Needs you" for a non-decision block.
 
 Upgrading an open single-Agent task by hand is a low-frequency secondary action: with the Labs switch on, its `⋯`
 menu offers **Run as a role pipeline…**, which opens a dialog with the stage composer. If the task already has a
@@ -157,7 +175,9 @@ The same transitions are available over REST for apps and tests:
 | `POST /api/v1/todos/{id}/pipeline/cancel` | stop it |
 
 Every write is compare-and-set on the row's revision, so a receipt based on a stale view is refused (`pipeline_conflict`)
-and retried once. The document survives a Manager restart because the row is the state.
+and retried once. The document survives a Manager restart because the row is the state. Pipeline summaries include a `revision` field
+additive to the Task wire contract (N-1 compatible: older managers omit it and clients fall back to `updated_at` and
+field comparison); `effective_state` also includes the additive `blocked` value.
 
 ### Read-only parallel verification group (optional)
 

@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -30,14 +31,74 @@ type reviewStore struct {
 	pipeRevs     map[string]int64
 	pipeTimes    map[string]time.Time
 	conflictOnce map[string]bool
+	conflictFunc map[string]func(*assistantwire.RolePipeline)
 	putCalls     map[string]int
+	putErr       error
+	feed         map[string]db.FeedRow
+	feedFailOnce bool
 }
 
 func newReviewStore(mem *platformtest.MemStore) *reviewStore {
 	return &reviewStore{
 		MemStore: mem, pipeRows: map[string][]byte{}, pipeRevs: map[string]int64{}, pipeTimes: map[string]time.Time{},
-		conflictOnce: map[string]bool{}, putCalls: map[string]int{},
+		conflictOnce: map[string]bool{}, conflictFunc: map[string]func(*assistantwire.RolePipeline){},
+		putCalls: map[string]int{}, feed: map[string]db.FeedRow{},
 	}
+}
+
+func (s *reviewStore) AppendFeed(_ context.Context, row db.FeedRow) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.feedFailOnce {
+		s.feedFailOnce = false
+		return errors.New("feed store down")
+	}
+	if s.feed == nil {
+		s.feed = map[string]db.FeedRow{}
+	}
+	s.feed[row.ID] = row
+	return nil
+}
+
+func (s *reviewStore) feedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.feed)
+}
+
+func (s *reviewStore) FeedItem(_ context.Context, id string) (*db.FeedRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, ok := s.feed[id]
+	if !ok {
+		return nil, nil
+	}
+	return &row, nil
+}
+
+func (s *reviewStore) FeedByRef(_ context.Context, ref string, kinds []string, limit int) ([]db.FeedRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]db.FeedRow, 0)
+	for _, row := range s.feed {
+		if row.Ref != ref {
+			continue
+		}
+		match := len(kinds) == 0
+		for _, kind := range kinds {
+			if row.Kind == kind {
+				match = true
+				break
+			}
+		}
+		if match {
+			out = append(out, row)
+		}
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 func (s *reviewStore) seedPipeline(t *testing.T, id string, p *assistantwire.RolePipeline) {
@@ -56,6 +117,19 @@ func (s *reviewStore) seedPipeline(t *testing.T, id string, p *assistantwire.Rol
 func (s *reviewStore) conflictNextPut(id string) {
 	s.mu.Lock()
 	s.conflictOnce[id] = true
+	s.mu.Unlock()
+}
+
+func (s *reviewStore) conflictNextPutWith(id string, mutate func(*assistantwire.RolePipeline)) {
+	s.mu.Lock()
+	s.conflictOnce[id] = true
+	s.conflictFunc[id] = mutate
+	s.mu.Unlock()
+}
+
+func (s *reviewStore) failPut(err error) {
+	s.mu.Lock()
+	s.putErr = err
 	s.mu.Unlock()
 }
 
@@ -122,9 +196,22 @@ func (s *reviewStore) PutTodoRolePipeline(_ context.Context, id string, pipeline
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.putCalls[id]++
+	if s.putErr != nil {
+		return nil, s.putErr
+	}
 	if s.conflictOnce[id] {
 		s.conflictOnce[id] = false
 		// Simulate another writer committing a new revision just before this compare-and-set.
+		if mutate := s.conflictFunc[id]; mutate != nil {
+			delete(s.conflictFunc, id)
+			var doc assistantwire.RolePipeline
+			if json.Unmarshal(s.pipeRows[id], &doc) == nil {
+				mutate(&doc)
+				if raw, err := json.Marshal(doc); err == nil {
+					s.pipeRows[id] = raw
+				}
+			}
+		}
 		s.pipeRevs[id]++
 		s.pipeTimes[id] = at.Add(time.Second)
 		return nil, db.ErrTodoRolePipelineConflict
@@ -654,4 +741,214 @@ func (s *roleStore) pipelineDocumentForTest(t *testing.T, id string) assistantwi
 
 func (s *roleStore) UpdateTodoAgentSnapshot(context.Context, string, string, string, string) error {
 	return nil
+}
+
+func TestAnsweringDecisionCardLeavesNeedsUserAndPushesBlockedProjection(t *testing.T) {
+	now := time.Now().UTC()
+	hub := &roleTestHub{}
+	svc, mem, st := newReviewService(t, hub)
+	id := createReviewTodo(t, svc, "Answer a pipeline decision card")
+	var seeded assistantwire.RolePipeline
+	if err := json.Unmarshal(needsUserPipeline(t, id, "sess_decision", now), &seeded); err != nil {
+		t.Fatal(err)
+	}
+	st.seedPipeline(t, id, &seeded)
+	if res := reviewTodo(t, svc, id, map[string]any{"verdict": "accepted", "user_check": true, "note": "Ready for owner"}); res.IsError {
+		t.Fatalf("accepted user_check: %s", toolResultText(res))
+	}
+	res := reviewTodo(t, svc, id, map[string]any{
+		"verdict": "needs_user", "why_owner": "priority", "prior_decision": "none",
+		"new_context": "Tests passed now", "reason": "Ship now?", "recommend": "Ship",
+		"options":         []map[string]any{{"label": "Ship", "leads_to": "Release now"}, {"label": "Wait", "leads_to": "Delay release"}},
+		"cost_of_waiting": "Delay release",
+	})
+	if res.IsError {
+		t.Fatalf("task_review needs_user: %s", toolResultText(res))
+	}
+	open := listProjectedTodo(t, svc, id)
+	if open.RolePipeline == nil || open.RolePipeline.EffectiveState != "needs_user" {
+		t.Fatalf("open decision effective_state = %+v, want needs_user", open.RolePipeline)
+	}
+	round := readAcceptanceAsk(t, mem, id).UTC().Format(time.RFC3339Nano)
+	before := len(hub.broadcastMessages())
+	watch := hub.watchBroadcasts()
+	raw, _ := json.Marshal(map[string]any{"asked_at": round, "option": "Ship"})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/todos/"+id+"/accept", strings.NewReader(string(raw)))
+	req.Header.Set(assistantwire.ManagerHeader, "assistant")
+	req.Header.Set(assistantwire.RoleHeader, "full")
+	w := httptest.NewRecorder()
+	svc.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("answer decision card: status=%d body=%s", w.Code, w.Body.String())
+	}
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for {
+		msgs := hub.broadcastMessages()
+		pushed := false
+		for _, msg := range msgs[before:] {
+			var event assistantwire.ChangedEvent
+			if json.Unmarshal(msg, &event) == nil && event.Type == assistantwire.TodosChanged {
+				pushed = true
+				break
+			}
+		}
+		if pushed {
+			break
+		}
+		select {
+		case <-watch:
+		case <-timer.C:
+			t.Fatalf("answering the decision card did not push a todos event; broadcasts=%s", hub.broadcastMessages())
+		}
+	}
+	after := listProjectedTodo(t, svc, id)
+	if after.RolePipeline == nil || after.RolePipeline.EffectiveState != "blocked" {
+		t.Fatalf("answered decision effective_state = %+v, want blocked", after.RolePipeline)
+	}
+	if after.RolePipeline.State != "needs_user" {
+		t.Fatalf("raw pipeline state changed unexpectedly: %q", after.RolePipeline.State)
+	}
+	todo := todoDetailJSON(t, svc, id)
+	sup, _ := todo["supervision"].(map[string]any)
+	if state, _ := sup["state"].(string); state == "needs_user" {
+		t.Fatalf("supervision stayed needs_user after answer: %+v", sup)
+	}
+}
+
+func TestTaskReviewConflictStateChangeDoesNotFallBackToOrdinarySend(t *testing.T) {
+	now := time.Now().UTC()
+	hub := &roleTestHub{}
+	svc, _, st := newReviewService(t, hub)
+	setReviewSessions(hub)
+	id := createReviewTodo(t, svc, "Conflict changes the pipeline state")
+	linkReviewAgent(t, svc, id, "server", "s-dev")
+	st.seedPipeline(t, id, pendingReviewPipeline(t, id, now, true))
+	if res := reviewTodo(t, svc, id, map[string]any{"verdict": "accepted", "user_check": true, "note": "Ready for owner"}); res.IsError {
+		t.Fatalf("accepted user_check: %s", toolResultText(res))
+	}
+	st.conflictNextPutWith(id, func(p *assistantwire.RolePipeline) {
+		p.State = assistantwire.RolePipelineCancelled
+		p.ClosedReason = assistantwire.RolePipelineClosedTaskAccepted
+	})
+	res := reviewTodo(t, svc, id, map[string]any{"verdict": "rework", "note": "Please fix the retry path"})
+	if !res.IsError {
+		t.Fatalf("state-changing conflict was reported as success: %s", toolResultText(res))
+	}
+	if sends := hub.sent(); len(sends) != 0 {
+		t.Fatalf("state-changing conflict fell back to an ordinary send: %+v", sends)
+	}
+	doc := st.pipelineDocument(t, id)
+	if doc.State != assistantwire.RolePipelineCancelled || doc.Delivery != nil || len(doc.Reworks) != 0 {
+		t.Fatalf("state-changing conflict wrote a delivery or rework: %+v", doc)
+	}
+	if !strings.Contains(toolResultText(res), "reroute failed") && !strings.Contains(toolResultText(res), "collaboration pipeline changed") {
+		t.Fatalf("state-changing conflict error = %q", toolResultText(res))
+	}
+}
+
+func TestTaskReviewPersistentPipelineFailureReturnsError(t *testing.T) {
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"store failure", errors.New("pipeline store down")},
+		{"persistent conflict", db.ErrTodoRolePipelineConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := &roleTestHub{}
+			svc, _, st := newReviewService(t, hub)
+			setReviewSessions(hub)
+			id := createReviewTodo(t, svc, "Persistent pipeline failure")
+			linkReviewAgent(t, svc, id, "server", "s-dev")
+			st.seedPipeline(t, id, pendingReviewPipeline(t, id, now, true))
+			if res := reviewTodo(t, svc, id, map[string]any{"verdict": "accepted", "user_check": true, "note": "Ready for owner"}); res.IsError {
+				t.Fatalf("accepted user_check: %s", toolResultText(res))
+			}
+			revBefore := st.pipelineRevision(id)
+			st.failPut(tc.err)
+			res := reviewTodo(t, svc, id, map[string]any{"verdict": "rework", "note": "Fix the broken handler"})
+			if !res.IsError {
+				t.Fatalf("persistent failure reported success: %s", toolResultText(res))
+			}
+			if sends := hub.sent(); len(sends) != 0 {
+				t.Fatalf("persistent failure sent the rework: %+v", sends)
+			}
+			doc := st.pipelineDocument(t, id)
+			if doc.State != assistantwire.RolePipelinePendingReview || doc.Current != 2 || doc.Delivery != nil || len(doc.Reworks) != 0 {
+				t.Fatalf("persistent failure changed the pipeline: %+v", doc)
+			}
+			if tc.err == db.ErrTodoRolePipelineConflict {
+				if st.pipelineRevision(id) != revBefore {
+					t.Fatalf("persistent conflict changed revision: %d -> %d", revBefore, st.pipelineRevision(id))
+				}
+				if writes := st.pipelineWrites(id); writes != 4 {
+					t.Fatalf("persistent conflict attempts = %d, want 4", writes)
+				}
+			}
+		})
+	}
+}
+
+func TestUserCheckFeedbackSameRoundRetryIsIdempotentAfterFeedFailure(t *testing.T) {
+	now := time.Now().UTC()
+	hub := &roleTestHub{}
+	svc, mem, st := newReviewService(t, hub)
+	setReviewSessions(hub)
+	id := createReviewTodo(t, svc, "Retry owner feedback after a feed failure")
+	linkReviewAgent(t, svc, id, "server", "s-dev")
+	st.seedPipeline(t, id, pendingReviewPipeline(t, id, now, true))
+	if res := reviewTodo(t, svc, id, map[string]any{"verdict": "accepted", "user_check": true, "note": "Ready for the owner"}); res.IsError {
+		t.Fatalf("accepted user_check: %s", toolResultText(res))
+	}
+	round := readAcceptanceAsk(t, mem, id).UTC().Format(time.RFC3339Nano)
+	body := map[string]any{"todo_id": id, "text": "Please add the missing retry test.", "asked_at": round, "verification": true}
+	raw, _ := json.Marshal(body)
+	post := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations/conv1/route", strings.NewReader(string(raw)))
+		w := httptest.NewRecorder()
+		svc.ServeHTTP(w, req)
+		return w
+	}
+	feedBefore := st.feedCount()
+	st.mu.Lock()
+	st.feedFailOnce = true
+	st.mu.Unlock()
+	first := post()
+	if first.Code == http.StatusOK {
+		t.Fatalf("feed failure was hidden as success: status=%d body=%s", first.Code, first.Body.String())
+	}
+	docAfterFailure := st.pipelineDocument(t, id)
+	if docAfterFailure.State != assistantwire.RolePipelineStateRework || docAfterFailure.Current != 1 || docAfterFailure.ReworkRounds != 1 {
+		t.Fatalf("pipeline after failed feed = %+v", docAfterFailure)
+	}
+	if st.feedCount() != feedBefore {
+		t.Fatalf("failed feed changed feed count: %d -> %d", feedBefore, st.feedCount())
+	}
+	reviewsBefore, _ := json.Marshal(todoDetailJSON(t, svc, id)["supervision"])
+	sendsBefore := len(hub.sent())
+	revBefore := st.pipelineRevision(id)
+	retry := post()
+	if retry.Code != http.StatusOK {
+		t.Fatalf("same-round retry: status=%d body=%s", retry.Code, retry.Body.String())
+	}
+	docAfterRetry := st.pipelineDocument(t, id)
+	if docAfterRetry.ReworkRounds != 1 || len(docAfterRetry.Reworks) != 1 || docAfterRetry.Current != 1 ||
+		docAfterRetry.Reworks[0].RequestKey != docAfterFailure.Reworks[0].RequestKey {
+		t.Fatalf("same-round retry duplicated or changed the rework: before=%+v after=%+v", docAfterFailure, docAfterRetry)
+	}
+	if st.pipelineRevision(id) != revBefore {
+		t.Fatalf("same-round retry rewrote the pipeline: rev %d -> %d", revBefore, st.pipelineRevision(id))
+	}
+	reviewsAfter, _ := json.Marshal(todoDetailJSON(t, svc, id)["supervision"])
+	if string(reviewsAfter) != string(reviewsBefore) {
+		t.Fatalf("same-round retry duplicated the supervision ledger review:\nbefore=%s\nafter=%s", reviewsBefore, reviewsAfter)
+	}
+	if st.feedCount() != feedBefore+1 {
+		t.Fatalf("same-round retry feed items = %d, want %d", st.feedCount(), feedBefore+1)
+	}
+	if len(hub.sent()) != sendsBefore {
+		t.Fatalf("same-round retry duplicated the producer delivery: before=%d after=%+v", sendsBefore, hub.sent())
+	}
 }

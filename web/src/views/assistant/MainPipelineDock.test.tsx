@@ -626,3 +626,60 @@ describe("Blind-spot fixes", () => {
     }
   });
 });
+
+
+describe("Blocked pipeline projection", () => {
+  it("renders blocked pipelines as orange attention with last_finding, never Needs you", () => {
+    Object.assign(getState(), {
+      todos: [makeTodo("t-blocked", "Blocked pipeline", makeSummary({
+        state: "needs_user", effective_state: "blocked", current: 1, last_finding: "This workspace isn't in a Git repository",
+        stages: [
+          { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), done: true },
+          { id: rolePipelineStageID("implement"), kind: "implement", role: collaborationRoleSlug("@dev"), current: true },
+          { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review") },
+        ],
+      }))],
+    });
+    renderDock();
+    const label = host.querySelector("[data-pipeline-dock-label]")?.textContent ?? "";
+    expect(label).toContain("编排受阻");
+    expect(label).not.toContain("需要你决定");
+    expect(host.querySelector("[data-pipeline-dock-capsule]")?.className).toContain("bg-orange-tint");
+    renderDock({ mode: "panel", open: true });
+    expect(host.querySelector("[data-pipeline-dock-pulse]")?.textContent).toContain("This workspace isn't in a Git repository");
+    expect(host.textContent).not.toContain("需要你决定");
+    expect(host.querySelector('[data-dock-stage="1"]')?.textContent).toContain("!");
+    expect(host.querySelector("[data-pipeline-dock-panel='single']")?.textContent).toContain("编排受阻");
+  });
+
+  it("does not count blocked pipelines as needs-you in the multi-pipeline capsule", () => {
+    Object.assign(getState(), {
+      todos: [
+        makeTodo("t-run", "Running task", makeSummary({ state: "running", current: 1 })),
+        makeTodo("t-blocked", "Blocked task", makeSummary({ state: "needs_user", effective_state: "blocked", current: 1, last_finding: "handoff failed" })),
+      ],
+    });
+    renderDock();
+    const label = host.querySelector("[data-pipeline-dock-label]")?.textContent ?? "";
+    expect(label).toContain("2 条流水线");
+    expect(label).toContain("1 项编排受阻");
+    expect(label).not.toContain("待处理");
+  });
+
+  it("shows a passing check for a terminal passed stage instead of the running dot", () => {
+    Object.assign(getState(), {
+      todos: [makeTodo("t-passed", "Passed review", makeSummary({
+        state: "pending_review", effective_state: "pending_review", current: 2,
+        stages: [
+          { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), done: true },
+          { id: rolePipelineStageID("implement"), kind: "implement", role: collaborationRoleSlug("@dev"), done: true },
+          { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review"), done: true },
+        ],
+      }))],
+    });
+    renderDock({ mode: "panel", open: true });
+    const stage = host.querySelector('[data-dock-stage="2"]')?.textContent ?? "";
+    expect(stage).toContain("✓");
+    expect(stage).not.toContain("●");
+  });
+});

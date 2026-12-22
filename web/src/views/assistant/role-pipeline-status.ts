@@ -8,7 +8,7 @@ import { useFeed } from "../../lib/feed";
 import { sameManager } from "../../lib/manager-choice";
 import { rolePipelineStop, type RolePipeline, type RolePipelineEffectiveState, type RolePipelineState, type RolePipelineStop } from "../../lib/role-pipeline";
 import { taskSessionLookup, useStore, type State } from "../../lib/store";
-import type { RolePipelineSummary } from "../../lib/task-core-wire";
+import type { RolePipelineSeatState, RolePipelineSummary, RolePipelineSummaryStage } from "../../lib/task-core-wire";
 import { TODO_STATUS_INFO, type Todo } from "../../lib/todos";
 import { answeredLookup } from "./answered-lookup";
 import { statusOf } from "./Tasks";
@@ -44,6 +44,7 @@ export function rolePipelineStateWord(state: RolePipelineEffectiveState | RolePi
     case "rework": return t("role-pipeline.state_rework");
     case "pending_review": return t("role-pipeline.state_pending_review");
     case "needs_user": return t("role-pipeline.state_needs_user");
+    case "blocked": return t("role-pipeline.state_blocked");
     case "completed": return t("role-pipeline.state_completed");
     case "cancelled": return t("role-pipeline.state_cancelled");
     case "receipt_missing": return t("role-pipeline.state_receipt_missing");
@@ -69,6 +70,7 @@ export function rolePipelineTone(state: RolePipelineEffectiveState | RolePipelin
     case "usage_limit":
     case "rework":
     case "needs_user":
+    case "blocked":
     case "task_waiting":
       return "orange";
     case "pending_review":
@@ -81,18 +83,55 @@ export function rolePipelineTone(state: RolePipelineEffectiveState | RolePipelin
   }
 }
 
-/** The stored pipeline summary matches this document snapshot when every bounded field agrees. */
+/** A parallel group's seats can be running only while its stage is the current one in an active run. */
+function activeParallelStage(state: RolePipelineState | RolePipelineEffectiveState | undefined, index: number, current: number, parallel: boolean): boolean {
+  return parallel && (state === "running" || state === "rework") && index === current;
+}
+
+/** Normalize residual running seat states in a compact summary from an older manager or stale projection. */
+export function normalizeRolePipelineSummary(summary: RolePipelineSummary): RolePipelineSummary {
+  if (!summary.stages?.some((stage) => stage.verify_seats?.some((seat) => seat.state === "running"))) return summary;
+  const state = rolePipelineEffectiveState(summary);
+  return {
+    ...summary,
+    stages: summary.stages.map((stage, i): RolePipelineSummaryStage => {
+      if (!stage.verify_seats) return stage;
+      const live = activeParallelStage(state, i, summary.current, stage.verify_seats.length > 1);
+      return {
+        ...stage,
+        verify_seats: stage.verify_seats.map((seat) => seat.state === "running" && !live
+          ? { ...seat, state: "pending" as RolePipelineSeatState } : seat),
+      };
+    }),
+  };
+}
+
+/** Normalize residual running seats in a stored pipeline document for the same matching comparison. */
+export function pipelineSeatState(pipeline: RolePipeline, index: number, seatState: string): string {
+  const stage = pipeline.stages[index];
+  const live = activeParallelStage(pipeline.state, index, pipeline.current,
+    (stage?.parallel_roles?.length ?? 0) > 0 || (stage?.verify_seats?.length ?? 0) > 1);
+  return seatState === "running" && !live ? "pending" : seatState;
+}
+
+/** The stored pipeline summary matches this document snapshot when its revision (or, for older managers, every
+ *  bounded field) agrees. Returned summaries have residual running seats normalized. */
 export function matchingRolePipelineSummary(pipeline: RolePipeline | null | undefined, summary: RolePipelineSummary | null | undefined): RolePipelineSummary | undefined {
   if (!pipeline || !summary) return undefined;
-  return summary.updated_at === pipeline.updated_at && summary.state === pipeline.state &&
-    summary.current === pipeline.current && summary.rework_rounds === pipeline.rework_rounds &&
-    summary.total === pipeline.stages.length && summary.stages?.length === summary.total &&
-    summary.stages.every((s, i) => {
+  const candidate = normalizeRolePipelineSummary(summary);
+  const sameDocument = typeof summary.revision === "number" && typeof pipeline.revision === "number"
+    ? summary.revision === pipeline.revision
+    : summary.updated_at === pipeline.updated_at;
+  return sameDocument && candidate.state === pipeline.state &&
+    candidate.current === pipeline.current && candidate.rework_rounds === pipeline.rework_rounds &&
+    candidate.total === pipeline.stages.length && candidate.stages?.length === candidate.total &&
+    candidate.stages.every((s, i) => {
       const stage = pipeline.stages[i];
       return s.id === stage.id && s.role === stage.role && s.kind === stage.kind &&
         (!s.verify_seats || (s.verify_seats.length === stage.verify_seats?.length &&
-          s.verify_seats.every((seat, j) => seat.role === stage.verify_seats?.[j].role && seat.state === stage.verify_seats[j].state)));
-    }) ? summary : undefined;
+          s.verify_seats.every((seat, j) => seat.role === stage.verify_seats?.[j].role &&
+            seat.state === pipelineSeatState(pipeline, i, stage.verify_seats[j].state))));
+    }) ? candidate : undefined;
 }
 
 function stoppedForStop(stop: RolePipelineStop): StoppedStage {

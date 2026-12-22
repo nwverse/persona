@@ -182,10 +182,13 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
   }
   if (!pipeline) { return null; }
 
-  const state = matchedSummary ? rolePipelineEffectiveState(matchedSummary)! : pipeline.state;
+  const hydrated = [storeTodo?.role_pipeline, workflow?.summary].find((summary) => summary?.effective_state);
+  const state = rolePipelineEffectiveState(matchedSummary ?? hydrated ?? pipeline)!;
   const stoppedState = state === "receipt_missing" || state === "interrupted" || state === "usage_limit" || state === "failed";
   const active = state === "running" || state === "rework" || state === "ready" || stoppedState;
   const rework = state === "rework" || state === "needs_user";
+  const blocked = state === "blocked";
+  const attention = rework || blocked;
   const currentStage = pipeline.stages[pipeline.current];
   const parallelCurrent = (currentStage?.parallel_roles?.length ?? 0) > 1 || (currentStage?.verify_seats?.length ?? 0) > 1;
   const stop = stopped?.stop;
@@ -210,6 +213,7 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
       setBusy(false);
     }
   };
+  const blockedFinding = blocked ? (matchedSummary?.last_finding || currentAttempt?.summary || "") : "";
   const needsInput = workflow && !stopped && (state === "needs_user" || turn?.waiting ||
     (state === "pending_review" && workflow.userCheck));
   return (
@@ -222,12 +226,12 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
           {pipeline.stages.map((stage, i) => {
             const projected = matchedSummary?.stages[i];
             const accepted = !!projected?.done;
-            const current = (projected?.current ?? (i === pipeline.current && (active || stopped !== undefined)));
+            const current = (projected?.current ?? (i === pipeline.current && (active || blocked || stopped !== undefined)));
             const sentBack = projected ? !!projected.sent_back : rework && lastRework?.from_stage === i;
             const halted = current && stopped !== undefined;
-            const glyph = sentBack || halted ? "!" : accepted ? "✓" : current ? "●" : "○";
+            const glyph = sentBack || (blocked && current) || halted ? "!" : accepted ? "✓" : current ? "●" : "○";
             const glyphTone = halted ? (stopped.red ? "text-red" : "text-orange") : sentBack ? "text-orange" : accepted ? "text-green"
-              : current ? (rework ? "text-orange" : "text-accent-ink") : "text-ink-3";
+              : current ? (attention ? "text-orange" : "text-accent-ink") : "text-ink-3";
             return (
               <span key={stage.id} className="flex shrink-0 items-center gap-1">
                 <span data-role-stage={i} data-role-stage-current={current || undefined} data-role-stage-stopped={halted ? stop : undefined}
@@ -275,7 +279,7 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
             <div key={`seats-${stage.id}-${i}`} data-role-pipeline-seats={i}
               className="flex min-w-0 flex-wrap items-center gap-1 px-3 pb-1.5 text-xs sm:px-4">
               <span className="shrink-0 text-ink-3">{t("role-pipeline.parallel_label")}</span>
-              <VerifySeatPills seats={seats!} live={active && i === pipeline.current} />
+              <VerifySeatPills seats={seats!} live={(state === "running" || state === "rework") && i === pipeline.current} />
             </div>
           );
         })}
@@ -288,10 +292,12 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
           onSelect: () => void swapTo(r.role),
         }))} />
       )}
-      {!workflow && rework && lastRework && (lastRework.findings.length > 0 || lastRework.head) && (
+      {!workflow && ((rework && lastRework && (lastRework.findings.length > 0 || lastRework.head)) || (blocked && blockedFinding)) && (
         <div data-role-pipeline-findings className="flex min-w-0 items-center gap-1.5 px-4 pb-1.5 text-xs text-orange">
-          {lastRework.head && <span className="shrink-0 font-mono text-ink-3">{shortHead(lastRework.head)}</span>}
-          {lastRework.findings[0] && <span className="min-w-0 truncate">{lastRework.findings[0]}</span>}
+          {rework && lastRework?.head && <span className="shrink-0 font-mono text-ink-3">{shortHead(lastRework.head)}</span>}
+          {(blocked ? blockedFinding : lastRework?.findings[0]) && (
+            <span className="min-w-0 truncate">{blocked ? blockedFinding : lastRework?.findings[0]}</span>
+          )}
         </div>
       )}
       {details && (

@@ -298,7 +298,8 @@ func (v *RolePipelineState) UnmarshalJSON(data []byte) error {
 // waiting/closed state and the bound stage session's live state. receipt_missing means the stage session stopped
 // normally without delivering its structured receipt; interrupted, usage_limit and failed are abnormal stops;
 // task_waiting means the task is waiting outside the pipeline; closed means the task or an operator settled the
-// pipeline out of its active states.
+// pipeline out of its active states; blocked means the stored pipeline needs user input or failed internally while no
+// real user decision card is open.
 // A value this side does not know keeps its raw string and is not Valid.
 type RolePipelineEffectiveState string
 
@@ -316,15 +317,16 @@ const (
 	RolePipelineEffectiveStateFailed         RolePipelineEffectiveState = "failed"
 	RolePipelineEffectiveStateTaskWaiting    RolePipelineEffectiveState = "task_waiting"
 	RolePipelineEffectiveStateClosed         RolePipelineEffectiveState = "closed"
+	RolePipelineEffectiveStateBlocked        RolePipelineEffectiveState = "blocked"
 )
 
 // RolePipelineEffectiveStates are the values of RolePipelineEffectiveState, in order.
-var RolePipelineEffectiveStates = []RolePipelineEffectiveState{RolePipelineEffectiveStateReady, RolePipelineEffectiveStateRunning, RolePipelineEffectiveStateRework, RolePipelineEffectiveStatePendingReview, RolePipelineEffectiveStateCompleted, RolePipelineEffectiveStateNeedsUser, RolePipelineEffectiveStateCancelled, RolePipelineEffectiveStateReceiptMissing, RolePipelineEffectiveStateInterrupted, RolePipelineEffectiveStateUsageLimit, RolePipelineEffectiveStateFailed, RolePipelineEffectiveStateTaskWaiting, RolePipelineEffectiveStateClosed}
+var RolePipelineEffectiveStates = []RolePipelineEffectiveState{RolePipelineEffectiveStateReady, RolePipelineEffectiveStateRunning, RolePipelineEffectiveStateRework, RolePipelineEffectiveStatePendingReview, RolePipelineEffectiveStateCompleted, RolePipelineEffectiveStateNeedsUser, RolePipelineEffectiveStateCancelled, RolePipelineEffectiveStateReceiptMissing, RolePipelineEffectiveStateInterrupted, RolePipelineEffectiveStateUsageLimit, RolePipelineEffectiveStateFailed, RolePipelineEffectiveStateTaskWaiting, RolePipelineEffectiveStateClosed, RolePipelineEffectiveStateBlocked}
 
 // Valid reports whether v is one of RolePipelineEffectiveStates.
 func (v RolePipelineEffectiveState) Valid() bool {
 	switch v {
-	case RolePipelineEffectiveStateReady, RolePipelineEffectiveStateRunning, RolePipelineEffectiveStateRework, RolePipelineEffectiveStatePendingReview, RolePipelineEffectiveStateCompleted, RolePipelineEffectiveStateNeedsUser, RolePipelineEffectiveStateCancelled, RolePipelineEffectiveStateReceiptMissing, RolePipelineEffectiveStateInterrupted, RolePipelineEffectiveStateUsageLimit, RolePipelineEffectiveStateFailed, RolePipelineEffectiveStateTaskWaiting, RolePipelineEffectiveStateClosed:
+	case RolePipelineEffectiveStateReady, RolePipelineEffectiveStateRunning, RolePipelineEffectiveStateRework, RolePipelineEffectiveStatePendingReview, RolePipelineEffectiveStateCompleted, RolePipelineEffectiveStateNeedsUser, RolePipelineEffectiveStateCancelled, RolePipelineEffectiveStateReceiptMissing, RolePipelineEffectiveStateInterrupted, RolePipelineEffectiveStateUsageLimit, RolePipelineEffectiveStateFailed, RolePipelineEffectiveStateTaskWaiting, RolePipelineEffectiveStateClosed, RolePipelineEffectiveStateBlocked:
 		return true
 	}
 	return false
@@ -458,7 +460,10 @@ type RolePipelineSummaryStage struct {
 type RolePipelineSummary struct {
 	State RolePipelineState `json:"state"`
 	// The authoritative server-side effective pipeline state. Older managers omit it; clients fall back to state.
-	EffectiveState  RolePipelineEffectiveState `json:"effective_state,omitempty"`
+	EffectiveState RolePipelineEffectiveState `json:"effective_state,omitempty"`
+	// The stored pipeline document revision this summary projects. Older managers omit it; clients fall back to matching
+	// the bounded fields.
+	Revision        int                        `json:"revision,omitempty"`
 	Current         int                        `json:"current"`
 	Total           int                        `json:"total"`
 	ReworkRounds    int                        `json:"rework_rounds"`

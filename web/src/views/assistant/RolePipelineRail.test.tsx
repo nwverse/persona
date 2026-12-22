@@ -229,3 +229,25 @@ it("prefers the latest store summary over a stale detail cache", async () => {
   expect(host.querySelector("[data-role-pipeline-state]")?.getAttribute("data-role-pipeline-state")).toBe("receipt_missing");
   expect(host.querySelector("[data-role-pipeline-state]")?.textContent).toContain("已停止，未收到回执");
 });
+
+
+it("renders blocked effective_state from the hydrated summary and shows its last_finding", async () => {
+  const p: RolePipeline = { ...running, state: "needs_user", current: 0, updated_at: "2026-12-14T01:00:00Z" };
+  const live = {
+    state: "needs_user", effective_state: "blocked", current: 0, total: 2, rework_rounds: 0, max_rework_rounds: 2,
+    stages: [
+      { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), current: true },
+      { id: rolePipelineStageID("review"), kind: "review", role: collaborationRoleSlug("@review") },
+    ],
+    last_finding: "This workspace isn't in a Git repository",
+    updated_at: p.updated_at,
+  };
+  reads.pipeline.mockResolvedValue(p);
+  Object.assign(getState(), { todos: [{ ...linked(), role_pipeline: live } as Todo], sessions: {} });
+  await act(async () => { root.render(<RolePipelineRail todoId="todo_1" />); });
+  const capsule = host.querySelector("[data-role-pipeline-state]");
+  expect(capsule?.getAttribute("data-role-pipeline-state")).toBe("blocked");
+  expect(capsule?.textContent).toContain("编排受阻");
+  expect(capsule?.textContent).not.toContain("需要你决定");
+  expect(host.querySelector("[data-role-pipeline-findings]")?.textContent).toContain("This workspace isn't in a Git repository");
+});

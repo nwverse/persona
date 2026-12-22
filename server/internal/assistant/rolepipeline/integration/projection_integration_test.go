@@ -419,3 +419,102 @@ func TestTodoListProjectsAuthoritativePipelineEffectiveState(t *testing.T) {
 		}
 	}
 }
+
+func needsUserPipeline(t *testing.T, todoID, sessionID string, now time.Time) []byte {
+	t.Helper()
+	var p assistantwire.RolePipeline
+	if err := json.Unmarshal(toReviewPipeline(t, todoID, sessionID, now), &p); err != nil {
+		t.Fatal(err)
+	}
+	p.State = assistantwire.RolePipelineNeedsUser
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestTodoListProjectsNeedsUserOnlyForOpenDecisions(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	doneAt := now.Add(-time.Minute)
+	on, off := true, false
+	mem := &platformtest.MemStore{}
+	if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
+		MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	type seed struct {
+		id      string
+		todo    db.TodoRow
+		sup     *db.TodoSupervisionRow
+		session proto.Session
+		want    string
+	}
+	seeds := []seed{
+		{id: "t_needs_open", want: "needs_user",
+			sup:     &db.TodoSupervisionRow{TodoID: "t_needs_open", Supervisor: "conv1", State: "needs_user", Reviews: json.RawMessage("[]"), UpdatedAt: now},
+			session: proto.Session{State: proto.StateIdle, Status: "idle"}},
+		{id: "t_needs_blocked", want: "blocked", session: proto.Session{State: proto.StateIdle, Status: "idle"}},
+		{id: "t_needs_parked", want: "task_waiting", todo: db.TodoRow{WaitingKind: db.WaitingKindExternal, WaitingOn: "PR merge"},
+			session: proto.Session{State: proto.StateIdle, Status: "idle"}},
+		{id: "t_needs_rework_active", want: "rework",
+			sup:     &db.TodoSupervisionRow{TodoID: "t_needs_rework_active", Supervisor: "conv1", State: "rework", Reviews: json.RawMessage("[]"), UpdatedAt: now},
+			session: proto.Session{State: proto.StateWorking, Status: "working"}},
+		{id: "t_needs_rework_blocked", want: "blocked",
+			sup:     &db.TodoSupervisionRow{TodoID: "t_needs_rework_blocked", Supervisor: "conv1", State: "rework", Reviews: json.RawMessage("[]"), UpdatedAt: now},
+			session: proto.Session{State: proto.StateIdle, Status: "idle"}},
+		{id: "t_needs_done", want: "closed", todo: db.TodoRow{DoneAt: &doneAt},
+			session: proto.Session{State: proto.StateIdle, Status: "idle"}},
+	}
+	todos := make([]db.TodoRow, 0, len(seeds))
+	agents := make([]db.TodoAgentRow, 0, len(seeds))
+	pipelines := map[string][]byte{}
+	sessions := make([]proto.Session, 0, len(seeds))
+	var supRows []db.TodoSupervisionRow
+	for _, sd := range seeds {
+		row := sd.todo
+		row.ID, row.Title, row.Origin = sd.id, "Task "+sd.id, "conv1"
+		row.CreatedAt, row.UpdatedAt = now.Add(-time.Hour), now
+		todos = append(todos, row)
+		sid := "sess_" + sd.id
+		agents = append(agents, db.TodoAgentRow{TodoID: sd.id, MachineID: "server", SessionID: sid, LinkedAt: now})
+		pipelines[sd.id] = needsUserPipeline(t, sd.id, sid, now)
+		session := sd.session
+		session.MachineID, session.SessionID = "server", sid
+		session.Title, session.Cwd = "Task", "/code"
+		sessions = append(sessions, session)
+		if sd.sup != nil {
+			supRows = append(supRows, *sd.sup)
+		}
+	}
+	hub := &roleTestHub{}
+	hub.setSessions(sessions)
+	st := newRoleStore(todos, agents, pipelines)
+	st.MemStore = mem
+	st.supRows = supRows
+	svc := assistant.New(assistant.Options{
+		Hub: hub, Store: func() assistant.Store { return st }, Logf: func(string, ...any) {},
+		Modules: kernel.Builtin(), ID: "assistant",
+	})
+	put := httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"collaboration_roles":true}`))
+	put.Header.Set(assistantwire.ManagerHeader, "assistant")
+	put.Header.Set(assistantwire.RoleHeader, "full")
+	putW := httptest.NewRecorder()
+	svc.ServeHTTP(putW, put)
+	if putW.Code != http.StatusOK || !strings.Contains(putW.Body.String(), `"collaboration_roles":true`) {
+		t.Fatalf("enable collaboration roles: status=%d body=%s", putW.Code, putW.Body.String())
+	}
+	for _, sd := range seeds {
+		projected := listProjectedTodo(t, svc, sd.id)
+		if projected.RolePipeline == nil || projected.RolePipeline.EffectiveState != sd.want {
+			t.Fatalf("%s effective_state = %+v, want %q", sd.id, projected.RolePipeline, sd.want)
+		}
+	}
+	detail := todoDetailJSON(t, svc, "t_needs_blocked")
+	rp, _ := detail["role_pipeline"].(map[string]any)
+	if rp == nil || rp["effective_state"] != "blocked" {
+		t.Fatalf("blocked detail projection = %+v", detail["role_pipeline"])
+	}
+}

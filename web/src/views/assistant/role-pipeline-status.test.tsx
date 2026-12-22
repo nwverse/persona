@@ -112,3 +112,17 @@ it("names receipt_missing, task_waiting and closed honestly from effective_state
     expect(out.getAttribute("data-open")).toBe("false");
   }
 });
+
+
+it("projects blocked as its own orange attention state, never Needs you", () => {
+  Object.assign(getState(), { assistant: { manager: "assistant", collaboration_roles: true }, todos: [todo()], sessions: {} });
+  act(() => root.render(<EffectiveProbe source={{ state: "needs_user", effective_state: "blocked" }} />));
+  const out = host.querySelector("output")!;
+  expect(out.getAttribute("data-stop")).toBeNull();
+  expect(out.getAttribute("data-word")).toBe(t("role-pipeline.state_blocked"));
+  expect(out.getAttribute("data-word")).not.toBe(t("role-pipeline.state_needs_user"));
+  expect(out.getAttribute("data-tone")).toBe("orange");
+  expect(out.getAttribute("data-open")).toBe("true");
+  act(() => root.render(<EffectiveProbe source={{ state: "needs_user", effective_state: "needs_user" }} />));
+  expect(host.querySelector("output")!.getAttribute("data-word")).toBe(t("role-pipeline.state_needs_user"));
+});

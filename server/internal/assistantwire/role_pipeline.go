@@ -215,7 +215,10 @@ type RolePipelineRework struct {
 	Head        string        `json:"head,omitempty"`
 	ArtifactRef string        `json:"artifact_ref,omitempty"`
 	Summary     string        `json:"summary,omitempty"`
-	At          time.Time     `json:"at"`
+	// RequestKey identifies the caller's operation so retrying the same owner acceptance round or review request
+	// does not append a second rework round once the first one committed.
+	RequestKey string    `json:"request_key,omitempty"`
+	At         time.Time `json:"at"`
 }
 
 // RolePipelineHotSwap is one in-task role switch: the current stage's role changes without a new session, so the

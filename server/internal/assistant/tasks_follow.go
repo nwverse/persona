@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
-	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
@@ -1271,22 +1270,6 @@ func (s *Service) successorOpens(ctx context.Context, t Todo, started proto.Sess
 	}
 }
 
-// appendUserCheckFeedbackFeed records owner feedback that was routed through the collaboration pipeline back to its
-// producing stage. It keeps the owner's words in the conversation without relaying them to the wrong Agent session.
-func (s *Service) appendUserCheckFeedbackFeed(ctx context.Context, conversation, todoID, text, relay, answer string, at time.Time) (FeedItem, error) {
-	if conversation == "" {
-		return FeedItem{}, nil
-	}
-	body := map[string]string{"text": text}
-	if relay != "" {
-		body["relay"] = relay
-		if short := clip(oneLine(answer), cardanswer.LineMax); short != "" {
-			body["answer"] = short
-		}
-	}
-	return s.appendFeedAt(ctx, conversation, feedRouted, todoID, body, at)
-}
-
 // routeToTask sends text straight to the agent of task todoID that most needs it, and keeps it in the conversation as
 // the user's (no from: a task card's Message, or a decision the owner made in Lark).
 func (s *Service) routeToTask(ctx context.Context, conversation, todoID, text string) (FeedItem, error) {
@@ -1295,18 +1278,36 @@ func (s *Service) routeToTask(ctx context.Context, conversation, todoID, text st
 	}
 	s.reviewDismissals.actions.acquire(todoID)
 	var err error
+	var feedItem FeedItem
 	rerouted := false
-	if t, ok := s.todoNow(todoID); ok && t.Origin == conversation && t.Supervision.state(t) == reviewUserCheck {
-		now := time.Now()
-		rerouted, err = s.preflightUserCheckFeedbackPipeline(ctx, t, text, now)
-		if err == nil {
-			err = s.reopenTodo(ctx, todoID)
-		}
-		if err == nil && rerouted {
-			var res rolepipeline.TaskReviewSync
-			res, err = s.syncUserCheckFeedbackRework(ctx, t, text, now)
-			if err == nil && !res.Rerouted {
-				err = errors.New("the collaboration pipeline changed while reopening the user_check task; the feedback was not sent")
+	if t, ok := s.todoNow(todoID); ok && t.Origin == conversation && t.StartError == "" {
+		a, _ := s.acceptAskLocked(todoID)
+		if pending := pendingUserCheckFeedback(a); pending != nil {
+			rerouted = true
+			feedItem, err = s.resumeUserCheckFeedbackRound(ctx, t, conversation, *pending)
+			if err == nil {
+				err = s.finishUserCheckFeedbackRound(ctx, todoID, pending.AskedAt)
+			}
+		} else if t.Supervision.state(t) == reviewUserCheck {
+			now := time.Now()
+			rerouted, err = s.preflightUserCheckFeedbackPipeline(ctx, t, text, now)
+			if err == nil && rerouted {
+				ask, present := s.askCopy(todoID)
+				if !present {
+					err = i18n.Err("assistant-feishu_cards.already_handled")
+				} else {
+					var round *acceptFeedbackRound
+					round, err = s.beginUserCheckFeedbackRound(ctx, todoID, ask, text, text, "", "", now)
+					if err == nil {
+						feedItem, err = s.resumeUserCheckFeedbackRound(ctx, t, conversation, *round)
+						if err == nil {
+							err = s.finishUserCheckFeedbackRound(ctx, todoID, round.AskedAt)
+						}
+					}
+				}
+			}
+			if err == nil && !rerouted {
+				err = s.reopenTodo(ctx, todoID)
 			}
 		}
 	}
@@ -1316,11 +1317,7 @@ func (s *Service) routeToTask(ctx context.Context, conversation, todoID, text st
 		return FeedItem{}, err
 	}
 	if rerouted {
-		item, feedErr := s.appendUserCheckFeedbackFeed(ctx, conversation, todoID, text, "", "", time.Now())
-		if feedErr != nil {
-			s.logf("task %s: user_check feedback feed: %v", todoID, feedErr)
-		}
-		return item, nil
+		return feedItem, nil
 	}
 	return s.routeToTaskChecked(ctx, conversation, todoID, text, nil)
 }
@@ -1334,7 +1331,7 @@ func (s *Service) routeVerificationFeedback(ctx context.Context, conversation, i
 	s.reviewDismissals.actions.acquire(id)
 	defer s.reviewDismissals.actions.release(id)
 	t, ok := s.todoNow(id)
-	if !ok || t.Origin != conversation || t.Supervision == nil || t.Supervision.state(t) != reviewUserCheck {
+	if !ok || t.Origin != conversation || t.Supervision == nil {
 		return FeedItem{}, i18n.Err("assistant-feishu_cards.already_handled")
 	}
 	a, err := s.acceptAskLocked(id)
@@ -1342,7 +1339,17 @@ func (s *Service) routeVerificationFeedback(ctx context.Context, conversation, i
 		return FeedItem{}, err
 	}
 	at, parseErr := time.Parse(timeKeyLayout, asked)
-	if a == nil || asked == "" || parseErr != nil || !a.AskedAt.Equal(at) || a.Outcome != "" || a.Conclusion || !a.AcceptedAt.IsZero() || acceptAskStale(a, t) {
+	if a == nil || asked == "" || parseErr != nil || !a.AskedAt.Equal(at) || a.Outcome != "" || a.Conclusion || !a.AcceptedAt.IsZero() {
+		return FeedItem{}, i18n.Err("assistant-feishu_cards.already_handled")
+	}
+	if pending := pendingUserCheckFeedback(a); pending != nil {
+		item, err := s.resumeUserCheckFeedbackRound(ctx, t, conversation, *pending)
+		if err == nil {
+			err = s.finishUserCheckFeedbackRound(ctx, id, pending.AskedAt)
+		}
+		return item, err
+	}
+	if t.Supervision.state(t) != reviewUserCheck || acceptAskStale(a, t) {
 		return FeedItem{}, i18n.Err("assistant-feishu_cards.already_handled")
 	}
 	now := time.Now()
@@ -1351,21 +1358,15 @@ func (s *Service) routeVerificationFeedback(ctx context.Context, conversation, i
 		return FeedItem{}, pipelineErr
 	}
 	if rerouted {
-		if err := s.reopenTodo(ctx, id); err != nil {
-			return FeedItem{}, err
+		round, beginErr := s.beginUserCheckFeedbackRound(ctx, id, *a, text, text, "", "", now)
+		if beginErr != nil {
+			return FeedItem{}, beginErr
 		}
-		res, err := s.syncUserCheckFeedbackRework(ctx, t, text, now)
-		if err != nil {
-			return FeedItem{}, err
+		item, err := s.resumeUserCheckFeedbackRound(ctx, t, conversation, *round)
+		if err == nil {
+			err = s.finishUserCheckFeedbackRound(ctx, id, round.AskedAt)
 		}
-		if !res.Rerouted {
-			return FeedItem{}, errors.New("the collaboration pipeline changed while reopening the user_check task; the feedback was not sent")
-		}
-		item, err := s.appendUserCheckFeedbackFeed(ctx, conversation, id, text, "", "", now)
-		if err != nil {
-			s.logf("task %s: user_check feedback feed: %v", id, err)
-		}
-		return item, nil
+		return item, err
 	}
 	item, sendErr := s.routeToTaskChecked(ctx, conversation, id, text, func(cur Todo) bool {
 		return cur.DoneAt == nil && cur.Origin == conversation && cur.Supervision != nil && cur.Supervision.state(cur) == reviewUserCheck && !acceptAskStale(a, cur)
