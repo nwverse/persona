@@ -220,12 +220,20 @@ func TestInterjectedTurnKeepsEveryOwnerMessageAndTheReply(t *testing.T) {
 				if !slices.Equal(ids, []string{"client-typed", "client-queued"}) {
 					t.Fatalf("sent messages on the page = %v", ids) // an app takes a missing one for undelivered
 				}
-				// conversation_read pages by the owner's questions and writes the raw window out.
-				start, _, _ := ScanBackgroundTurnWindow(items, 2, 0)
-				read := textfmt.FormatTranscriptRead("head", items[start:], false, 0, 0, "", nil, nil)
-				for _, text := range keep {
-					if !strings.Contains(read, text) {
-						t.Fatalf("conversation_read left out %q:\n%s", text, read)
+				// conversation_read writes out a raw window of whole prompts, two unless asked for more. A relay, notice
+				// or scheduled task counts as one, so with it the window opens at the typed message; supervision and
+				// wakes do not. Nothing between the window's start and the reply is ever left out.
+				want := map[int][]string{2: keep, 3: keep}
+				if IsPagePrompt(items[7]) {
+					want[2] = keep[1:]
+				}
+				for turns, texts := range want {
+					start, _, _ := ScanBackgroundTurnWindow(items, turns, 0)
+					read := textfmt.FormatTranscriptRead("head", items[start:], false, 0, 0, "", nil, nil)
+					for _, text := range texts {
+						if !strings.Contains(read, text) {
+							t.Fatalf("conversation_read of %d turns left out %q:\n%s", turns, text, read)
+						}
 					}
 				}
 			})

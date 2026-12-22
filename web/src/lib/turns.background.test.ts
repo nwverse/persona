@@ -290,8 +290,9 @@ describe("background rounds in the main conversation", () => {
     it("still folds a scheduled run that ends quietly inside that turn", () => {
       const quiet = call(9, "mcp__persona__schedule_run_quiet");
       const items = [...turn(notice({ source: { kind: "scheduled_task", title: "Morning brief" } }), []).slice(0, 6), quiet, result(10, quiet, '{"quiet":true}')];
-      expect(kinds(chatLines(items, { ...on, main: true }))).toContain("supervision");
-      const lines = chatLines([...items, reply], { ...on, main: true });
+      const graded = { ...on, main: true, pushGrading: true }; // the older rules open no round for a scheduled task
+      expect(kinds(chatLines(items, graded))).toContain("supervision");
+      const lines = chatLines([...items, reply], graded);
       expect(lines.filter((l) => l.kind === "segment" && l.seg.answer?.id === reply.id)).toHaveLength(1);
     });
     it("still folds a round that finishes silently inside that turn", () => {
