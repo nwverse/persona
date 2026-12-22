@@ -382,6 +382,37 @@ test('an unresolved settings model after refresh logs ACP default fallback attri
   }, true)
 })
 
+for (const [label, refreshed] of [
+  ['a missing refreshed model', { models: entries }],
+  ['a failed model refresh', { models: [], error: 'Catalog temporarily unavailable' }],
+]) {
+  test(`an unresolved apply with ${label} does not report a rejection`, async (t) => {
+    const logs = []
+    const requested = 'missing-apply-after-refresh'
+    const { n, home, catalog, settings, calls, modelsCalls } = await fixture(t, {
+      noStart: true,
+      initialCatalog: { models: [] },
+      catalogTtlMs: 0,
+      log: (line) => logs.push(line),
+    })
+    await until('cold catalog discovery settles', () => logs.some((line) => line.includes('agy model discovery error: agy models returned no models')))
+    // The cold cache and empty ACP catalog avoid the early not_in_catalog branch, so start reaches applySettingsModel.
+    customizeFakeAcp(home, [['availableModels: settings().models', 'availableModels: []']])
+    settings({ model: requested, agentMode: 'default' })
+    catalog(refreshed)
+    const { session } = await n.peer.call('session.start', { cwd: home })
+    assert.equal(modelsCalls().length, 2)
+    assert.equal(calls().filter((call) => call.method === 'session/set_model').length, 0)
+    assertFallbackAttribution(logs, {
+      conversation_id: session.session_id,
+      channel_id: 'native',
+      requested_model: requested,
+      actual_model: 'gemini-future',
+      reason: 'unresolved_after_refresh',
+    }, true)
+  })
+}
+
 test('a settings model rejected after refresh logs ACP default fallback attribution', async (t) => {
   const logs = []
   const { n, home, catalog, settings, calls, modelsCalls } = await fixture(t, { noStart: true, log: (line) => logs.push(line) })
