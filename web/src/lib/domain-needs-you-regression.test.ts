@@ -80,7 +80,12 @@ const verifyDetail = {
 };
 
 function json(body: unknown, init?: ResponseInit) {
-  return new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" }, ...init });
+  // The strict active reader (#38720) treats a missing X-Persona-Tasks-Owner-Rows marker as an N-1 hub and falls
+  // back to the legacy /todos ledger. These mocks emulate a manager that honors include=owner_rows.
+  return new Response(JSON.stringify(body), {
+    headers: { "Content-Type": "application/json", "X-Persona-Tasks-Owner-Rows": "1" },
+    ...init,
+  });
 }
 
 beforeEach(() => {

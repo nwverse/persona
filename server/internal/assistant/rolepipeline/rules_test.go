@@ -315,24 +315,51 @@ func TestHandoffDraftPreservesBypassAcrossReadonlyRework(t *testing.T) {
 	}
 	prev := p.StageSessions[1]
 	for _, tc := range []struct {
-		name    string
-		workdir string
-		source  string
-		cap     string
-		mode    string
-		wantCap string
-		wantMod string
-		wantCmp bool
+		name     string
+		workdir  string
+		source   string
+		cap      string
+		mode     string
+		cfgMode  string
+		liveMode string
+		wantCap  string
+		wantMod  string
+		wantCmp  bool
 	}{
 		{
-			name:    "launcher_default full bypassPermissions preserved on rework",
+			name:    "launcher_default full without provenance or live bypass fails closed",
 			workdir: "/code/task-1", source: "launcher_default", cap: "full", mode: "bypassPermissions",
+			wantCap: "workspace", wantMod: "", wantCmp: true,
+		},
+		{
+			name:    "launcher_default full observed live acceptEdits never escalates to bypass",
+			workdir: "/code/task-1", source: "launcher_default", cap: "full", mode: "bypassPermissions", liveMode: "acceptEdits",
+			wantCap: "workspace", wantMod: "", wantCmp: true,
+		},
+		{
+			name:    "launcher_default full with live bypassPermissions observation preserved on rework",
+			workdir: "/code/task-1", source: "launcher_default", cap: "full", mode: "bypassPermissions", liveMode: "bypassPermissions",
 			wantCap: "full", wantMod: "bypassPermissions", wantCmp: false,
 		},
 		{
-			name:    "reused workspace full bypassPermissions preserved on rework",
-			workdir: "/code/reused-prior-task", source: "launcher_default", cap: "full", mode: "bypassPermissions",
+			name:    "reused workspace explicit bypassPermissions preserved on rework",
+			workdir: "/code/reused-prior-task", source: "explicit", cap: "full", mode: "bypassPermissions",
 			wantCap: "full", wantMod: "bypassPermissions", wantCmp: false,
+		},
+		{
+			name:    "reused workspace configured winning preset bypassPermissions preserved on rework",
+			workdir: "/code/reused-prior-task", source: "preset", cap: "full", mode: "bypassPermissions", cfgMode: "bypassPermissions",
+			wantCap: "full", wantMod: "bypassPermissions", wantCmp: false,
+		},
+		{
+			name:    "explicit plan overriding lower-layer bypass default never escalates on rework",
+			workdir: "/code/task-1", source: "explicit", cap: "full", mode: "plan", cfgMode: "bypassPermissions",
+			wantCap: "workspace", wantMod: "", wantCmp: true,
+		},
+		{
+			name:    "launcher_default full with only lower-layer bypass cfgMode fails closed on rework",
+			workdir: "/code/task-1", source: "launcher_default", cap: "full", mode: "plan", cfgMode: "bypassPermissions",
+			wantCap: "workspace", wantMod: "", wantCmp: true,
 		},
 		{
 			name:    "explicit acceptEdits writer keeps workspace capability without empty cap",
@@ -350,7 +377,7 @@ func TestHandoffDraftPreservesBypassAcrossReadonlyRework(t *testing.T) {
 				if session == "writer-1" {
 					w := assistantwire.ResolvedLaunchWire{
 						Machine: "box", Runtime: "claude", Todo: string(p.TodoID), Workdir: tc.workdir,
-						Capability: tc.cap, LegacyMode: tc.mode,
+						Capability: tc.cap, LegacyMode: tc.mode, ConfiguredMode: tc.cfgMode,
 					}
 					w.Sources.Capability = tc.source
 					return w, true
@@ -360,7 +387,13 @@ func TestHandoffDraftPreservesBypassAcrossReadonlyRework(t *testing.T) {
 					Capability: "readonly", LegacyMode: "plan",
 				}, true
 			}
-			d, _, compatible := HandoffDraft(p, p.Stages[1], prev, "", "", lookup)
+			observed := func(machine, session string) string {
+				if session == "writer-1" {
+					return tc.liveMode
+				}
+				return ""
+			}
+			d, _, compatible := HandoffDraft(p, p.Stages[1], prev, "", "", lookup, observed)
 			if compatible != tc.wantCmp {
 				t.Fatalf("compatible = %t, want %t", compatible, tc.wantCmp)
 			}
@@ -384,6 +417,10 @@ func TestIsReleasedReadonlyStageCandidate(t *testing.T) {
 	}
 	if IsReleasedReadonlyStageCandidate(p, "box", "dev1") {
 		t.Fatal("writable dev stage session should not be flagged as readonly")
+	}
+	p.State = assistantwire.RolePipelinePendingReview
+	if !IsReleasedReadonlyStageCandidate(p, "box", "rev1") {
+		t.Fatal("pending_review pipeline should skip released readonly reviewer on answer_resume")
 	}
 	p.State = assistantwire.RolePipelineRunning
 	if IsReleasedReadonlyStageCandidate(p, "box", "rev1") {
@@ -416,6 +453,43 @@ func TestSyncTaskReviewManualReworkPreservesFindingsAndFullNote(t *testing.T) {
 	last := p.Reworks[len(p.Reworks)-1]
 	if len(last.Findings) != 3 || last.Findings[0] != longNote {
 		t.Fatalf("findings = %#v, want full note + 2 attempt findings", last.Findings)
+	}
+
+	parallel := testPipeline(t, 1)
+	parallel.Stages[2].VerifySeats = []assistantwire.RolePipelineVerifySeat{
+		{Role: "@review", State: assistantwire.RolePipelineSeatStatePassed, Summary: "lgtm"},
+		{Role: "@qa", State: assistantwire.RolePipelineSeatStateChanges, Findings: []string{"timer leak in retry"}, Summary: "qa failed"},
+		{Role: "@sec", State: assistantwire.RolePipelineSeatStateFailed, Summary: "scanner timeout"},
+	}
+	parallel.Current = 2
+	parallel.State = assistantwire.RolePipelineNeedsUser
+	parallel.Attempts = append(parallel.Attempts,
+		assistantwire.RolePipelineAttempt{StageIndex: 2, Round: 1, Role: "@qa", Verdict: "changes", Findings: []string{"timer leak in retry"}},
+		assistantwire.RolePipelineAttempt{StageIndex: 2, Round: 1, Role: "@review", Verdict: "pass", Summary: "lgtm"},
+	)
+	if changed, dispatch := SyncTaskReview(parallel, "rework", "", time.Now()); !changed || !dispatch {
+		t.Fatalf("parallel manual rework changed=%t dispatch=%t, want true/true", changed, dispatch)
+	}
+	joinedParallel := strings.Join(parallel.Reworks[len(parallel.Reworks)-1].Findings, "\n")
+	if !strings.Contains(joinedParallel, "timer leak in retry") || !strings.Contains(joinedParallel, "scanner timeout") {
+		t.Fatalf("parallel manual rework must merge non-passing seat findings even when another seat passed, got %#v", parallel.Reworks[len(parallel.Reworks)-1].Findings)
+	}
+
+	// Synthetic multi-attempt parallel round without VerifySeats must also merge every attempt in that round.
+	attemptsOnly := testPipeline(t, 1)
+	attemptsOnly.Current = 2
+	attemptsOnly.State = assistantwire.RolePipelineNeedsUser
+	attemptsOnly.Attempts = append(attemptsOnly.Attempts,
+		assistantwire.RolePipelineAttempt{StageIndex: 2, Round: 1, Role: "@review", Verdict: "changes", Findings: []string{"older round issue"}},
+		assistantwire.RolePipelineAttempt{StageIndex: 2, Round: 2, Role: "@qa", Verdict: "changes", Findings: []string{"missing race test"}},
+		assistantwire.RolePipelineAttempt{StageIndex: 2, Round: 2, Role: "@review", Verdict: "pass", Summary: "looks fine"},
+	)
+	if changed, dispatch := SyncTaskReview(attemptsOnly, "rework", "", time.Now()); !changed || !dispatch {
+		t.Fatalf("attempts-only manual rework changed=%t dispatch=%t, want true/true", changed, dispatch)
+	}
+	roundFindings := attemptsOnly.Reworks[len(attemptsOnly.Reworks)-1].Findings
+	if len(roundFindings) != 1 || roundFindings[0] != "missing race test" {
+		t.Fatalf("attempts-only parallel manual rework findings = %#v, want [\"missing race test\"]", roundFindings)
 	}
 }
 
@@ -457,5 +531,19 @@ func TestStageMessageNotesTruncationAndReworkChecklist(t *testing.T) {
 	}
 	if !strings.Contains(msgLong, "truncated; inspect artifact_ref or git log") {
 		t.Fatal("over-2k previous summary must include explicit truncation marker")
+	}
+
+	// Read-only investigate/review rework must NOT demand code edits or regression tests.
+	ro := testPipeline(t, 1)
+	ro.Stages[0].ReadOnly = true
+	ro.Current = 0
+	ro.State = assistantwire.RolePipelineStateRework
+	ro.ReworkRounds = 1
+	ro.Reworks = []assistantwire.RolePipelineRework{{
+		FromStage: 1, ToStage: 0, Round: 1, Findings: []string{"verify root cause"},
+	}}
+	roMsg := StageMessage(ro, 0, "en", "Audit", "notes")
+	if strings.Contains(roMsg, "combined boundary regression test") {
+		t.Fatalf("read-only stage rework prompt must not demand regression tests, got:\n%s", roMsg)
 	}
 }

@@ -6,7 +6,7 @@ import { compatibleEnvelope, setCompatibilityFeatures } from "./compatibility";
 // App-wide state: what the hub pushes over the WebSocket (machines, sessions, interactions), plus the assistant.
 // Views read it with useStore(selector); per-session item streams go to listeners (ChatView subscribes).
 
-import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager } from "./manager-choice";
+import { chosenManager, defaultKnown, defaultManager, fromShownManager, MANAGER_HEADER, managerHeaderFor, messageManager, noteConversation, noteItemManager, onDefaultManager, onManagerChoice, sameManager, shownManager, stampedHeaders } from "./manager-choice";
 import { BASE } from "./base";
 import { todoReadsChanged } from "./todo-read-changes";
 import { mainConversationMachine, clearMemoryPages, discardFeedCache, feedCacheScope, readFeedCache } from "./feed-cache";
@@ -48,15 +48,21 @@ import {
   mergeDomainTodoRows,
   moduleFeatureEnabled,
   personalItemToTodo,
+  strictClosedManagerIds,
   taskDetailEnrichmentNeeded,
   taskDetailToTodoRow,
   taskDomainBackboneEnabled,
   taskSummaryToTodo,
+  TASK_INCLUDE_OWNER_ROWS,
+  TASK_OWNER_ROWS_HEADER,
   PERSONAL_TODOS_MODULE_FEATURE,
   TASK_WORKSPACE_MODULE_FEATURE,
 } from "./todo-domain-wire";
 import { apiTaskTwin, isPreHandlerRouteAbsent, taskOwnerHeaders } from "./task-twin";
 import type { TaskDetailsResponse } from "../features/tasks/types";
+// currentRoster/initialRosterRead are read at call time only; the managers module already imports store, and the cycle
+// is safe because neither side reads the other's binding during module evaluation.
+import { currentRoster, initialRosterRead } from "./managers";
 import { HANDOFF_TODO_LEGACY_GRACE_MS } from "./handoff-todo-sync";
 import { releaseAttachments } from "./attachment-reads";
 import { dropElicitationDraft } from "./elicitation-drafts";
@@ -2457,14 +2463,17 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   let cursor: string | undefined;
   // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
   // page at 200). A safety bound keeps a pathological cursor from looping; the closed window stays bounded below.
+  // The include opt-in repeats on every cursor page: the cursor binds to the owner_rows projection.
   for (let page = 0; page < 10; page += 1) {
     let pageBody: DomainTasksPage;
+    let pageHonored = false;
     try {
       pageBody = await api<DomainTasksPage>("/tasks", {
-        query: { filter: "active", limit: "200", ...(cursor ? { cursor } : {}) },
+        query: { filter: "active", limit: "200", include: TASK_INCLUDE_OWNER_ROWS, ...(cursor ? { cursor } : {}) },
         dedupe: page === 0 ? dedupe : false,
         headers: tasksHeaders,
         onResponse: (headers) => {
+          pageHonored = headers?.get(TASK_OWNER_ROWS_HEADER) === "1";
           if (page === 0) {
             tasksEtag = headers?.get("ETag") ?? "";
             tasksRevision = headers?.get("X-Persona-Tasks-Revision") ?? "";
@@ -2477,6 +2486,9 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
       if (page === 0) throw error;
       break;
     }
+    // A marker-less 200 is an N-1 peer that ignored include=owner_rows: the strict projection omits standalone
+    // concerns and expired asks, so the complete legacy /todos ledger is the authoritative whole list.
+    if (!pageHonored) return readTodosLegacy(dedupe, null, owner);
     if (Array.isArray(pageBody.tasks)) activeTasks.push(...pageBody.tasks);
     cursor = pageBody.next_cursor;
     if (!cursor) break;
@@ -2485,14 +2497,45 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
   // The narrow active summaries lack the rich projections the Needs-you / To-verify trays and their decision cards
   // consume (`ask`/`supervision`/`view`/`agents`/`origin`/`delivery`). Fetch details only for the small waiting slice
   // (bounded concurrency/cap) and fold them over the summaries; failed reads keep a conservative classification floor.
-  // This runs alongside the bounded closed window and the module reads so the enrichment never serializes the first
-  // paint behind up to 30 detail requests.
+  // This runs alongside the per-manager closed window and the module reads so the enrichment never serializes the
+  // first paint behind up to 30 detail requests.
   const detailsPromise = enrichDomainWaitingRows(activeTasks, owner);
 
-  // The bounded closed window mirrors legacy `closed_limit=20`; a failure here must not lose the open backbone.
-  const closedPromise = api<DomainTasksPage>("/tasks", { query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT }, dedupe: false })
-    .then((closedPage) => (Array.isArray(closedPage.tasks) ? closedPage.tasks.map(taskSummaryToTodo) : []))
-    .catch(() => [] as Todo[]);
+  // The bounded closed window mirrors legacy `closed_limit=20`. The merged `/tasks` cursor is a cross-manager keyset
+  // that a manager-stamped `loadOlderClosed(manager)` replay cannot use, so each owner's closed window is read directly
+  // and its own cursor seeded into `closed_cursors` (the same per-manager shape the merged `/todos` answer carries).
+  // Wait for the roster when a cold read started before it landed; row managers and the local default cover gaps.
+  const closedWindowPromise = (async (): Promise<{ closedTasks: Todo[]; closedCursors: Record<string, TodoClosedCursor> }> => {
+    if (!currentRoster()) await initialRosterRead()?.catch(() => undefined);
+    const closedCursors: Record<string, TodoClosedCursor> = {};
+    const closedTasks: Todo[] = [];
+    const managerIds = strictClosedManagerIds(
+      currentRoster(),
+      activeTasks.map((task) => task?.manager),
+      defaultManager(),
+    );
+    await Promise.all(managerIds.map(async (manager) => {
+      try {
+        const closedPage = await api<DomainTasksPage>("/tasks", {
+          // include=owner_rows keeps the closed owner-only rows and mints a cursor bound to that projection; the
+          // matching loadOlderClosed replay sends the same include (the server rejects a cursor across projections).
+          query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT, include: TASK_INCLUDE_OWNER_ROWS },
+          dedupe: false,
+          headers: stampedHeaders(manager),
+        });
+        for (const summary of Array.isArray(closedPage.tasks) ? closedPage.tasks : []) {
+          closedTasks.push(taskSummaryToTodo(summary));
+        }
+        closedCursors[manager] = closedPage.next_cursor
+          ? { next_cursor: closedPage.next_cursor, has_more: true }
+          : { next_cursor: "", has_more: false };
+      } catch {
+        // One manager's closed window must not lose the open backbone or the other managers' history. No cursor is
+        // seeded; a cursor already held in state survives the answer merge.
+      }
+    }));
+    return { closedTasks, closedCursors };
+  })();
 
   // Personal domain: only when the module is advertised. An absent module degrades to no personal rows.
   const personalPromise: Promise<Todo[]> = moduleFeatureEnabled(state.features, PERSONAL_TODOS_MODULE_FEATURE)
@@ -2516,14 +2559,19 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
         })
     : Promise.resolve(undefined);
 
-  const [details, closedTasks, personalRows, board] = await Promise.all([detailsPromise, closedPromise, personalPromise, boardPromise]);
+  const [details, closedWindow, personalRows, board] = await Promise.all([detailsPromise, closedWindowPromise, personalPromise, boardPromise]);
+  const { closedTasks, closedCursors } = closedWindow;
   const coreRows = [
     ...enrichDomainTaskRows(activeTasks, details),
     ...closedTasks,
   ];
 
   const todos = mergeDomainTodoRows(coreRows, personalRows);
-  const answer: TodosListAnswer = { todos, ...(board ? { board } : {}) };
+  const answer: TodosListAnswer = {
+    todos,
+    ...(Object.keys(closedCursors).length ? { closed_cursors: closedCursors } : {}),
+    ...(board ? { board } : {}),
+  };
   // The lazy board-read chunk still powers scoped per-manager board refresh.
   const boardReady = !board
     || !!(todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined));
