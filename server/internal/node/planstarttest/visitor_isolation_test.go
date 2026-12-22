@@ -331,6 +331,8 @@ func (h *visitorNodeHarness) invocations() []claudeInvocation {
 func (h *visitorNodeHarness) waitInvocations(wantAtLeast int) []claudeInvocation {
 	h.t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
+	tick := time.NewTicker(25 * time.Millisecond)
+	defer tick.Stop()
 	for {
 		invs := h.invocations()
 		if len(invs) >= wantAtLeast {
@@ -348,7 +350,7 @@ func (h *visitorNodeHarness) waitInvocations(wantAtLeast int) []claudeInvocation
 		if time.Now().After(deadline) {
 			h.t.Fatalf("timed out waiting for %d claude invocations (have %d)", wantAtLeast, len(invs))
 		}
-		time.Sleep(25 * time.Millisecond)
+		<-tick.C
 	}
 }
 
@@ -702,7 +704,6 @@ func TestVisitorRefusesCompanionRuntimeAndMemoryTools(t *testing.T) {
 			{"session_id": ownerSess, "cwd": assistantCwd, "agent": "pac", "status": "idle"},
 		},
 	})
-	time.Sleep(50 * time.Millisecond)
 
 	// 1. Visitor assistant.send and session.start targeting the companion runtime must be refused.
 	if _, err := h.call("assistant.send", map[string]any{
@@ -717,24 +718,34 @@ func TestVisitorRefusesCompanionRuntimeAndMemoryTools(t *testing.T) {
 	}
 
 	// 2. Memory tools (memory_read / memory_write) are hidden & refused for visitor sessions,
-	// while remaining exposed & working for owner sessions.
+	// while remaining exposed & working for owner sessions. Wait until runtime.sessions has been processed.
 	hasTool := func(tools []proto.Tool, name string) bool {
 		return slices.ContainsFunc(tools, func(tool proto.Tool) bool { return tool.Name == name })
 	}
 	var visTools, ownerTools struct {
 		Tools []proto.Tool `json:"tools"`
 	}
+	deadline := time.Now().Add(5 * time.Second)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		ownerTools.Tools = nil
+		if err := rtPeer.Call(rtCtx, "mcp.tools", map[string]any{"assistant": true, "session_id": ownerSess}, &ownerTools); err != nil {
+			t.Fatalf("mcp.tools(owner): %v", err)
+		}
+		if hasTool(ownerTools.Tools, "memory_read") && hasTool(ownerTools.Tools, "memory_write") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("owner parity broken: mcp.tools missing memory tools: %+v", ownerTools.Tools)
+		}
+		<-tick.C
+	}
 	if err := rtPeer.Call(rtCtx, "mcp.tools", map[string]any{"assistant": true, "session_id": visSess}, &visTools); err != nil {
 		t.Fatalf("mcp.tools(visitor): %v", err)
 	}
 	if hasTool(visTools.Tools, "memory_read") || hasTool(visTools.Tools, "memory_write") {
 		t.Fatalf("visitor mcp.tools exposed memory tools: %+v", visTools.Tools)
-	}
-	if err := rtPeer.Call(rtCtx, "mcp.tools", map[string]any{"assistant": true, "session_id": ownerSess}, &ownerTools); err != nil {
-		t.Fatalf("mcp.tools(owner): %v", err)
-	}
-	if !hasTool(ownerTools.Tools, "memory_read") || !hasTool(ownerTools.Tools, "memory_write") {
-		t.Fatalf("owner parity broken: mcp.tools missing memory tools: %+v", ownerTools.Tools)
 	}
 
 	for _, tool := range []struct {
