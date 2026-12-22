@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentexec"
-	"github.com/nwverse/persona/server/internal/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/assistantskills"
@@ -30,22 +29,24 @@ import (
 	"github.com/nwverse/persona/server/internal/dialogwire"
 	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/errreport/nodeerrors"
-	"github.com/nwverse/persona/server/internal/node/hooks"
-	"github.com/nwverse/persona/server/internal/node/hooks/hookreceipt"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/localpath"
-	"github.com/nwverse/persona/server/internal/machineops"
-	filelocal "github.com/nwverse/persona/server/internal/machineops/local"
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/node/actionbatchgate"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookreceipt"
 	"github.com/nwverse/persona/server/internal/node/hubwatch"
+	"github.com/nwverse/persona/server/internal/node/machineops"
+	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -54,6 +55,8 @@ import (
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -66,8 +69,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/quota"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/sessionexec"
-	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/streams"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
@@ -456,9 +457,9 @@ type Node struct {
 	// permission_mode is passed (node.configure cursor_default_permission_mode); defaults to bypassPermissions.
 	cursorDefaultMode atomic.Pointer[string]
 	// cursorPanes: which conversation each Cursor pane runs and its turn (cursor_pane.go)
-	cursorPanes cursorPanes
+	cursorPanes cursor.PaneStore
 	// cursorAsk: when each open Cursor approval card was first seen (cursorask.go)
-	cursorAsk cursorAsks
+	cursorAsk cursor.AskTracker
 
 	// usageRetried: when a conversation's message was last sent again after its transcript's usage was repaired
 	// (assistant_usage.go): once in a while at most. Under mu; nil until the first.
@@ -1159,6 +1160,8 @@ func (n *Node) fetchState(ctx context.Context) bool {
 		}
 	}
 	n.mu.Unlock()
+	n.cursor.roots.SetAuthorityReady(true)
+	n.cursor.roots.Restore(n.cursorBridgeHost())
 	return true
 }
 
@@ -1190,7 +1193,7 @@ func (n *Node) recoverAssistantTasksAfterConfig(ctx context.Context, send func(i
 // Inbox session would be indistinguishable from an ordinary one and could recover with ordinary built-in tools.
 // Keep its lost tasks for the next connection instead. A known ordinary record retains the older-hub fallback.
 func (n *Node) recoverAssistantSend(ctx context.Context, id, text string) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 150*time.Second) // covers the Persona tools wait (65s) and one reload (45s)
 	defer cancel()
 	if err := n.stopLoss.WaitReady(ctx); err != nil {
 		return err
@@ -2246,6 +2249,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// CursorDefaultPermissionMode: default permission mode for new Cursor sessions when no explicit
 			// permission_mode is passed (cursoracp_route.go, cursoracp_bridge.go). Defaults to bypassPermissions.
 			CursorDefaultPermissionMode *string `json:"cursor_default_permission_mode"`
+			// LegacyCursorAssistant: ignored compatibility field so partial {"cursor_assistant": bool}
+			// updates from older hubs do not wipe claude_dirs.
+			LegacyCursorAssistant json.RawMessage `json:"cursor_assistant"`
 		}
 		if err := json.Unmarshal(params, &c); err != nil {
 			return nil, err
@@ -2298,7 +2304,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
 			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
 			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil &&
-			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil) { // partial updates leave the directories
+			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil && len(c.LegacyCursorAssistant) == 0) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.CodexDirsBlocked != nil {
@@ -2468,7 +2474,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		shell, rcFile := launcherShell()
-		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(n.withManagedCodexReadonly(ls))), "shell": shell, "rc_file": rcFile}
+		out := map[string]any{"launchers": typedLaunchers(launcherQuotaScopes(cursor.WithAssistantCap(n.withManagedCodexReadonly(ls), n.cursorAssistantCapable()))), "shell": shell, "rc_file": rcFile}
 		if p.Host != "" {
 			out["host"] = p.Host // answered for that host: a terminal's (or an engine away), whose launchers these are
 		}
@@ -4447,6 +4453,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if n.runtimeAssistant(p.SessionID) { // the runtime keeps the conversation; a running turn stops, as a process would
 			n.runtimes.revokeOriginStartsForSession(nil, p.SessionID)
 			n.runtimes.revokeGuestStartsForSession(nil, p.SessionID)
+			if h, _, _ := n.runtimes.belongs(p.SessionID); h != nil && h.id() == cursor.ECursorACPRuntimeID {
+				return ok(n.closeCursorACPAssistantSession(ctx, h, p.SessionID))
+			} else if n.isCursorACPSession(p.SessionID) {
+				if ch := n.cursorACPRuntime(); ch != nil {
+					return ok(n.closeCursorACPAssistantSession(ctx, ch, p.SessionID))
+				}
+			}
 			if s, _, listed := n.runtimes.rowOf(p.SessionID); listed && s.Status == proto.StatusWorking {
 				_ = n.assistantInterruptRuntime(ctx, p.SessionID)
 			}

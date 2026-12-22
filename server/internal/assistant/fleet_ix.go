@@ -1895,6 +1895,14 @@ func (s *Service) finished(p *pending) {
 	s.publishSessions(ix.MachineID)
 	s.cardStateChanged(ix)
 	if resyncScreen {
+		s.fleet.mu.Lock() // the owner had it: so has its terminal dialog's card (#38697)
+		if c, ok := s.askUp.escalated[ix.ID]; ok && time.Since(c.at) <= escalatedKeep {
+			if s.askUp.fingerprints == nil { // an escalation recorded in the app only (card_wake.go) made none yet
+				s.askUp.fingerprints = map[string]time.Time{}
+			}
+			s.askUp.fingerprints[hookOwnerKey(ix.MachineID, ix.SessionID)] = time.Now()
+		}
+		s.fleet.mu.Unlock()
 		s.syncScreenAfterHookExpiry(ix.MachineID, ix.SessionID)
 	}
 }
@@ -2894,14 +2902,7 @@ func (s *Service) restoreRoute(ctx context.Context, ix proto.Interaction) bool {
 		// Detaching ended the earlier instance of this dialog. The first
 		// explicit escalation after reconnect must still be able to post it.
 		s.chans.mu.Lock()
-		if endedAt, ok := s.chans.endedOccurrence[ix.ID]; ok {
-			if !endedAt.Equal(ix.CreatedAt) {
-				delete(s.chans.ended, ix.ID)
-				delete(s.chans.endedOccurrence, ix.ID)
-			}
-		} else if ended, ok := s.chans.ended[ix.ID]; ok && ended.Before(ix.CreatedAt) {
-			delete(s.chans.ended, ix.ID)
-		}
+		s.chans.mem.ReopenScreenEnd(ix)
 		s.chans.mu.Unlock()
 	}
 	s.show(shown)
