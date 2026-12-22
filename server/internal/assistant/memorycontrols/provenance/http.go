@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -19,7 +21,9 @@ import (
 )
 
 type okResponse struct {
-	OK bool `json:"ok"`
+	OK         bool                     `json:"ok"`
+	PurgeID    assistantwire.PurgeID    `json:"purge_id,omitempty"`
+	PurgePhase assistantwire.PurgePhase `json:"purge_phase,omitempty"`
 }
 
 // Serve mounts the owner-only memory write/delete wrappers and the 6 provenance HTTP routes.
@@ -80,6 +84,10 @@ func (s *Service) handleMemoryPut(w http.ResponseWriter, r *http.Request) {
 	unlock := s.lockArtifact(artID)
 	defer unlock()
 
+	if err := checkArtifactFence(r.Context(), s.host.Store(), artID, false); err != nil {
+		writeError(w, err)
+		return
+	}
 	op := map[string]any{"op": "write", "name": name, "content": in.Content, "space": space}
 	if machine != "" {
 		op["machine_id"] = machine
@@ -145,6 +153,9 @@ func (s *Service) EditMemory(ctx context.Context, space, name string, edit assis
 	}
 	unlock := s.lockArtifact(artID)
 	defer unlock()
+	if err := checkArtifactFence(ctx, s.host.Store(), artID, false); err != nil {
+		return nil, err
+	}
 
 	var out json.RawMessage
 	op := map[string]any{"op": "edit", "name": name, "edit": edit, "space": space}
@@ -213,9 +224,40 @@ func (s *Service) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := s.deleteMemory(r.Context(), machine, space, name, "", scope, artID); err != nil {
+	unlock := s.lockArtifact(artID)
+	defer unlock()
+
+	if _, ok := s.store().(eraseHistoryStore); ok && memorypurge.StoreOf(s.host.Store()) != nil {
+		if !memoryPurgeName.MatchString(name) || name == "MEMORY.md" {
+			apierr.Write(w, http.StatusBadRequest, ErrInvalidRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Minute)
+		defer cancel()
+		i, err := s.forgetArtifact(ctx, assistantwire.PurgeID(r.Header.Get("Idempotency-Key")), assistantwire.PurgeArtifact{
+			ID: artID, Machine: machine, Scope: scope, Name: name,
+		})
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		apierr.WriteJSON(w, okResponse{OK: true, PurgeID: i.Tombstone.ID, PurgePhase: i.Phase})
+		return
+	}
+	op := map[string]any{"op": "delete", "name": name, "space": space}
+	if machine != "" {
+		op["machine_id"] = machine
+	}
+	if err := s.host.MemoryOp(r.Context(), op, nil); err != nil {
 		apierr.Call(w, err)
 		return
+	}
+	if st := s.store(); st != nil {
+		req := NewWriteRequest(assistantwire.ArtifactKindMemoryFile, scope, name, assistantwire.ProvenanceSourceOwnerManual, "").
+			WithAuthor("owner").WithMachine(wireids.MachineID(machine)).WithDeleteTombstone("")
+		if _, err := RecordVersionLocked(r.Context(), st, req); err != nil {
+			s.host.Logf("provenance: record memory delete %s: %v", req.ArtifactID(), err)
+		}
 	}
 	apierr.WriteJSON(w, okResponse{OK: true})
 }
@@ -242,7 +284,9 @@ func (s *Service) ForgetMemory(ctx context.Context, space, name, revision string
 func (s *Service) deleteMemory(ctx context.Context, machine, space, name, revision, scope string, artID assistantwire.ProvenanceArtifactID) error {
 	unlock := s.lockArtifact(artID)
 	defer unlock()
-
+	if err := checkArtifactFence(ctx, s.host.Store(), artID, false); err != nil {
+		return err
+	}
 	op := map[string]any{"op": "delete", "name": name, "space": space}
 	if revision != "" {
 		op["op"], op["revision"] = "delete-card", revision

@@ -43,7 +43,7 @@ func (e *Engine) recordChatSource(id string, sc SourceChat) error {
 	stateChanged, urlChanged := noteChatSource(c, sc, time.Now())
 	var err error
 	if stateChanged || urlChanged {
-		err = e.Store.PutChat(c)
+		err = e.Store.putArchivedChat(c)
 	}
 	e.Store.chatMu.Unlock()
 	if err != nil {
