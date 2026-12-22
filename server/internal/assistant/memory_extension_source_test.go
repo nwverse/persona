@@ -37,7 +37,8 @@ func (f *fakeMemoryReader) MemorySourceReads(_ context.Context, b extmgr.MemoryR
 	if onRead != nil {
 		onRead(n)
 	}
-	if b != extmgr.DefaultMemoryReadBounds() {
+	if b.PageLimit != memoryExtensionPageLimit || b.MaxPages != memoryExtensionMaxPages || b.ReadTimeout != memoryExtensionReadTimeout || b.TotalMost != memoryExtensionTotalMost ||
+		b.CallTimeout != memoryExtensionCallTimeout || b.AnswerMost != memoryExtensionAnswerMost {
 		return []extmgr.MemorySourceRead{{Err: errors.New("unexpected bounds")}}
 	}
 	return out
@@ -803,12 +804,9 @@ func TestDecisionsQuerySensitivePortraits(t *testing.T) {
 
 type sceneMemoryReader struct {
 	fakeMemoryReader
-	configured bool
-	asked      []wire.MemoryEntriesParams
-	scene      []extmgr.MemorySourceRead
+	asked []wire.MemoryEntriesParams
+	scene []extmgr.MemorySourceRead
 }
-
-func (r *sceneMemoryReader) MemorySceneConfigured() bool { return r.configured }
 
 func (r *sceneMemoryReader) MemorySceneReads(_ context.Context, _ extmgr.MemoryReadBounds, p wire.MemoryEntriesParams) []extmgr.MemorySourceRead {
 	r.asked = append(r.asked, p)
@@ -826,11 +824,8 @@ func (r *sceneMemoryReader) MemorySceneReads(_ context.Context, _ extmgr.MemoryR
 func TestMemorySceneProviderAndTool(t *testing.T) {
 	s, _, st, _ := memoryAssembleService(t)
 	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
-	r := &sceneMemoryReader{configured: true}
+	r := &sceneMemoryReader{}
 	s.setMemorySources(r)
-	if !memoryapp.SceneConfigured(s.memoryExtension) {
-		t.Fatal("configured scene capability was lost at the memory source")
-	}
 	p := ContextParams{MachineID: "qa-machine", SessionID: "qa-plain-1", Query: "checkpoint"}
 	text := s.Context(t.Context(), p).Text
 	if !strings.Contains(text, "verify assumptions") || strings.Contains(text, "private example") || strings.Contains(text, "outside project") {
@@ -848,6 +843,22 @@ func TestMemorySceneProviderAndTool(t *testing.T) {
 	}
 	if len(r.asked) != 2 || !slices.Equal(r.asked[1].Projects, []string{"demo"}) || !slices.Equal(r.asked[1].Layers, []string{"stance"}) {
 		t.Fatal(r.asked)
+	}
+}
+
+func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
+	s, src := memoryExtensionService(t, false)
+	pool := src.batch
+	pool.Names, pool.StandingBytes, pool.Drops = []string{"pool"}, 4096, map[string]int{"old": 2}
+	r := &sceneMemoryReader{scene: []extmgr.MemorySourceRead{{Err: context.DeadlineExceeded}}}
+	s.setMemorySources(r)
+	read := func() memoryExtensionBatch { return s.sceneBatch(t.Context(), memoryapp.Scene{}, true, pool) }
+	if b := read(); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, pool.Names) || b.Drops["old"] != 2 || len(b.Entries) != len(pool.Entries) {
+		t.Fatal(b)
+	}
+	r.scene = append(r.scene, extmgr.MemorySourceRead{Name: "new", Extension: "sample", Pages: qaMemoryPage(wire.MemoryEntry{ID: "added", Text: "sample", Status: "active"}), Drops: map[string]int{"where": 1}})
+	if b := read(); b.Tagged || b.StandingBytes != 4096 || !slices.Equal(b.Names, []string{"new", "pool"}) || b.Drops["old"] != 2 || b.Drops["sample/where"] != 1 || len(pool.Drops) != 1 {
+		t.Fatal(b)
 	}
 }
 

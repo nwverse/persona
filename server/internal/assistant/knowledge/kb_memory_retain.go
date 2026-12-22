@@ -25,8 +25,12 @@ type MemoryRetainer interface {
 	RetainMemorySource(context.Context, kbwire.EventConsumer, kbwire.DurableEvent, kbwire.RetainMaterial) error
 }
 
-func (c *Component) BindMemoryRetainer(retainer MemoryRetainer) {
-	c.memoryRetainer = retainer
+// BindExtensions attaches the archive history provider and optional primary
+// writer before the component's background loops start.
+func (c *Component) BindExtensions(host any) {
+	history, _ := host.(HistoryProvider)
+	c.BindHistory(history)
+	c.memoryRetainer, _ = host.(MemoryRetainer)
 }
 
 type retainCheckpointStore interface {

@@ -40,11 +40,6 @@ func (m Merged) Drops() map[string]int         { return m.drops }
 func (m Merged) SemanticDrops() map[string]int { return m.semantic }
 func (m Merged) Failed() bool                  { return m.failed }
 
-// CachedPool restores the entries and diagnostics retained by the host's cache.
-func CachedPool(entries []Entry, tagged bool, names []string, budget int, drops map[string]int) Merged {
-	return Merged{entries: entries, tagged: tagged, names: names, standingBytes: budget, drops: drops}
-}
-
 // MergeSources preserves the first occurrence of each validated id and keeps failed sources out of the pool.
 func MergeSources(reads []SourceRead) Merged {
 	if slices.ContainsFunc(reads, func(r SourceRead) bool { return r.namespace != "" }) {
@@ -85,31 +80,4 @@ func MergeSources(reads []SourceRead) Merged {
 	}
 	out.failed, out.semantic = failed, semantic
 	return out
-}
-
-// MergeScene uses the completed scene reads and, for legacy readers, their
-// cached pool. An explicitly configured scene is authoritative even on failure.
-// The second result reports whether usable scene pages arrived.
-func (pool Merged) MergeScene(reads []SourceRead, configured bool) (Merged, bool) {
-	if configured {
-		pool = Merged{}
-	}
-	if !slices.ContainsFunc(reads, func(r SourceRead) bool { return !r.failed && len(r.pages) > 0 }) {
-		return pool, false
-	}
-	out := MergeSources(reads)
-	// A cold cache has no trust decision yet.
-	if pool.entries == nil && pool.names == nil && pool.drops == nil && pool.standingBytes == 0 {
-		return out, true
-	}
-	out.tagged = out.tagged && pool.tagged
-	out.entries = Combine(out.entries, pool.entries)
-	out.standingBytes = max(out.standingBytes, pool.standingBytes)
-	out.drops = MergeDrops(out.drops, pool.drops)
-	for _, name := range pool.names {
-		if !slices.Contains(out.names, name) {
-			out.names = append(out.names, name)
-		}
-	}
-	return out, true
 }

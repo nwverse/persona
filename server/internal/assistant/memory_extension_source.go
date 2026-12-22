@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,19 @@ const (
 	// memoryRecallMax is the most bytes of the memory extension's entries one recall returns, the most important first; memoryInboxMax the most the Inbox's helper is given, as much as an extension's Inbox context was.
 	memoryRecallMax = 3072
 	memoryInboxMax  = 1 << 10
+)
+
+// Bounds of reading one complete memory_sources contribution into the shared cache. Entry validation,
+// applicability and ordering live in memoryapp; these are this manager's read limits for extmgr.
+const (
+	memoryExtensionPageLimit = 200
+	memoryExtensionMaxPages  = 250
+	// Time and byte limits fail the read rather than caching a prefix that hides later targeted-recall entries.
+	memoryExtensionReadTimeout = 2 * time.Minute
+	memoryExtensionTotalMost   = 128 << 20
+	memoryExtensionCallTimeout = 10 * time.Second
+	// Answer bytes; limit only caps entries, and the extension ends a page early to stay within it.
+	memoryExtensionAnswerMost = 1 << 20
 )
 
 // memoryExtensionCache is the memoryExtensionSource of the extensions' manager, delegating stale-while-revalidate caching and bounded retry backoff (10s -> 20s -> 30s, 15m stale cap) to memrecall.BatchCache.
@@ -66,7 +80,7 @@ func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatc
 		c.bc = memrecall.NewBatchCache(
 			func(ctx context.Context) (memoryExtensionBatch, bool) {
 				generation := c.r.MemorySourcesGeneration()
-				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, extmgr.DefaultMemoryReadBounds()))
+				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, memoryReadBounds()))
 				if generation != c.r.MemorySourcesGeneration() {
 					return memoryExtensionBatch{}, true
 				}
@@ -99,6 +113,13 @@ func (c *memoryExtensionCache) MemorySceneConfigured() bool {
 	return ok && reader.MemorySceneConfigured()
 }
 
+// memoryReadBounds gives the extensions' manager this manager's limits for one memory_sources read.
+func memoryReadBounds() extmgr.MemoryReadBounds {
+	return extmgr.MemoryReadBounds{PageLimit: memoryExtensionPageLimit, MaxPages: memoryExtensionMaxPages,
+		ReadTimeout: memoryExtensionReadTimeout, TotalMost: memoryExtensionTotalMost,
+		CallTimeout: memoryExtensionCallTimeout, AnswerMost: memoryExtensionAnswerMost}
+}
+
 // memoryExtensionMerge merges sources' reads, dropping duplicate ids (the first wins). A failed source contributes no entries and marks failed; an untagged source's entries move to entryTrackUnknown.
 func memoryExtensionMerge(reads []extmgr.MemorySourceRead) (memoryExtensionBatch, bool) {
 	b, failed, _ := memoryExtensionMergeReported(reads)
@@ -107,20 +128,12 @@ func memoryExtensionMerge(reads []extmgr.MemorySourceRead) (memoryExtensionBatch
 
 // memoryExtensionMergeReported also returns source-prefixed semantic drops for the summary log; wire JSON drops were logged by extmgr.
 func memoryExtensionMergeReported(reads []extmgr.MemorySourceRead) (memoryExtensionBatch, bool, map[string]int) {
-	merged := memoryapp.MergeSources(memorySourceReads(reads))
-	return memoryExtensionBatchFromMerged(merged), merged.Failed(), merged.SemanticDrops()
-}
-
-func memorySourceReads(reads []extmgr.MemorySourceRead) []memoryapp.SourceRead {
 	sources := make([]memoryapp.SourceRead, 0, len(reads))
 	for _, r := range reads {
 		sources = append(sources, memoryapp.ReadSource(r.Extension, r.Contribution, r.Dataset, r.Name, r.Pages, r.Drops, r.SceneMatched, r.Err != nil))
 	}
-	return sources
-}
-
-func memoryExtensionBatchFromMerged(merged memoryapp.Merged) memoryExtensionBatch {
-	return memoryExtensionBatch{Entries: merged.Entries(), Tagged: merged.Tagged(), Names: merged.Names(), StandingBytes: merged.Budget(), Drops: merged.Drops()}
+	merged := memoryapp.MergeSources(sources)
+	return memoryExtensionBatch{Entries: merged.Entries(), Tagged: merged.Tagged(), Names: merged.Names(), StandingBytes: merged.Budget(), Drops: merged.Drops()}, merged.Failed(), merged.SemanticDrops()
 }
 
 // standingOnly is b with its standing entries only: only those are meant for a standing channel; the others come in by relevance in a recall, a hand-off or the Inbox.
@@ -185,16 +198,30 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 		pool = memoryExtensionBatch{}
 	}
 	configured := memoryapp.SceneConfigured(c)
-	reads := reader.MemorySceneReads(ctx, extmgr.DefaultMemoryReadBounds(), scene.Request(auto))
+	reads := reader.MemorySceneReads(ctx, memoryReadBounds(), scene.Request(auto))
 	if gen != c.r.MemorySourcesGeneration() {
 		return memoryExtensionBatch{}
 	}
-	merged, received := memoryapp.CachedPool(pool.Entries, pool.Tagged, pool.Names, pool.StandingBytes, pool.Drops).MergeScene(memorySourceReads(reads), configured)
-	b := memoryExtensionBatchFromMerged(merged)
-	if received {
-		b.sourceGeneration = &gen
-	} else if !configured {
-		b.sourceGeneration = pool.sourceGeneration
+	if configured {
+		pool = memoryExtensionBatch{}
+	}
+	if !slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool { return r.Err == nil && len(r.Pages) > 0 }) {
+		return pool
+	}
+	b, _ := memoryExtensionMerge(reads)
+	b.sourceGeneration = &gen
+	// A cold cache has no trust decision yet.
+	if pool.Entries == nil && pool.Names == nil && pool.Drops == nil && pool.StandingBytes == 0 {
+		return b
+	}
+	b.Tagged = b.Tagged && pool.Tagged
+	b.Entries = memoryapp.Combine(b.Entries, pool.Entries)
+	b.StandingBytes = max(b.StandingBytes, pool.StandingBytes)
+	b.Drops = memoryapp.MergeDrops(b.Drops, pool.Drops)
+	for _, name := range pool.Names {
+		if !slices.Contains(b.Names, name) {
+			b.Names = append(b.Names, name)
+		}
 	}
 	return b
 }

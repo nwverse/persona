@@ -46,13 +46,29 @@ func consumeRetainTest(t *testing.T, c *Component, e *kb.Engine, store *sourceEv
 	})
 }
 
+func TestMemoryRetainBindsOptionalProviders(t *testing.T) {
+	c := &Component{}
+	host := &struct {
+		HistoryProvider
+		MemoryRetainer
+	}{}
+	c.BindExtensions(host)
+	if !c.historyBound || c.historyHost != host || c.memoryRetainer != host {
+		t.Fatal("extension binding lost a provider")
+	}
+	c.BindExtensions(nil)
+	if !c.historyBound || c.historyHost != nil || c.memoryRetainer != nil {
+		t.Fatal("extension removal left a provider bound")
+	}
+}
+
 func TestMemoryRetainDisabledHasNoLaneOrCheckpoint(t *testing.T) {
 	c, e, store, _ := newSourceEventHarness(t)
 	p := &retainTestProvider{consumer: "writer", write: func(kbwire.DurableEvent, kbwire.RetainMaterial) error {
 		t.Fatal("disabled writer called")
 		return nil
 	}}
-	c.BindMemoryRetainer(p)
+	c.BindExtensions(p)
 	if slices.ContainsFunc(c.LaneSet(&Rounds{}).lanes, func(l *Lane) bool { return l.name == "memory-retain" }) {
 		t.Fatal("disabled retain scheduled a lane")
 	}
@@ -77,7 +93,7 @@ func TestMemoryRetainRetrySurvivesRestartAndNewArchiveRevision(t *testing.T) {
 		}
 		return nil
 	}}
-	c.BindMemoryRetainer(p)
+	c.BindExtensions(p)
 	if n, err := e.Ingest(t.Context(), kbSentSource{}, kb.SourceChat{ID: "thread", Kind: "dm"}, []kb.SourceMessage{
 		{ID: "one", Text: "first synthetic message", SenderName: "Example", At: now.Add(-2 * time.Second)},
 		{ID: "three", Text: "third synthetic message", SenderName: "Example", At: now},
@@ -150,7 +166,7 @@ func TestMemoryRetainLaneRejectsUnauthorizedSourceAndClearsPurgedPending(t *test
 		delivered = append(delivered, material)
 		return context.DeadlineExceeded
 	}}
-	c.BindMemoryRetainer(p)
+	c.BindExtensions(p)
 	retainTestIngest(t, e, "sensitive", "one", "synthetic restricted message", now)
 	if _, err := e.ApplyUser(kb.KindChat, kb.ChatID("example", "sensitive"), kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
 		t.Fatal(err)

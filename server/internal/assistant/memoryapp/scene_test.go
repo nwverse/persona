@@ -1,7 +1,6 @@
 package memoryapp
 
 import (
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -10,38 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func TestMemoryScenePreservesPoolMetadata(t *testing.T) {
-	entries, _, _, _ := BatchOf([]wire.MemoryEntriesResult{{Entries: []wire.MemoryEntry{{ID: "cached", Text: "cached entry", Status: "active"}}}})
-	pool := CachedPool(entries, false, []string{"pool"}, 4096, map[string]int{"old": 2})
-	reads := []SourceRead{{failed: true}}
-	b, received := pool.MergeScene(reads, false)
-	if received || b.Tagged() || b.Budget() != 4096 || !slices.Equal(b.Names(), pool.Names()) || b.Drops()["old"] != 2 || !slices.Equal(memoryWireIDs(b.Entries()), []string{"cached"}) {
-		t.Fatal(b)
-	}
-	reads = append(reads, ReadSource("sample", "", "", "new", []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "added", Text: "sample", Status: "active"}}}}, map[string]int{"where": 1}, false, false))
-	b, received = pool.MergeScene(reads, false)
-	if !received || b.Tagged() || b.Budget() != 4096 || !slices.Equal(b.Names(), []string{"new", "pool"}) || b.Drops()["old"] != 2 || b.Drops()["sample/where"] != 1 || len(pool.Drops()) != 1 {
-		t.Fatal(b)
-	}
-	if ids := memoryWireIDs(b.Entries()); len(ids) != 2 || !slices.Contains(ids, "cached") || !slices.Contains(ids, "added") {
-		t.Fatal(ids)
-	}
-}
-
-func TestMemorySceneConfiguredDiscardsPool(t *testing.T) {
-	entries, _, _, _ := BatchOf([]wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "cached", Text: "cached entry", Status: "active"}}}})
-	pool := CachedPool(entries, true, []string{"pool"}, 4096, map[string]int{"old": 2})
-	b, received := pool.MergeScene([]SourceRead{{failed: true}}, true)
-	if received || len(b.Entries()) != 0 || len(b.Names()) != 0 || len(b.Drops()) != 0 || b.Budget() != 0 {
-		t.Fatal("failed configured scene read reused the pool", b)
-	}
-	reads := []SourceRead{ReadSource("sample", "", "", "scene", []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "scene-entry", Text: "sample", Status: "active"}}}}, nil, true, false)}
-	b, received = pool.MergeScene(reads, true)
-	if !received || !slices.Equal(memoryWireIDs(b.Entries()), []string{"scene-entry"}) || !slices.Equal(b.Names(), []string{"scene"}) || b.Budget() != 0 || len(b.Drops()) != 0 {
-		t.Fatal("configured scene read included the pool", b)
-	}
-}
 
 func TestMemorySceneIsolation(t *testing.T) {
 	s := NewScene("team", "work", []string{"one", "two"}, "")
