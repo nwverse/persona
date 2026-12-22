@@ -239,7 +239,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		b.mu.Unlock()
 		return "", nil, nil, false, false, nil, err
 	}
-	review := it.ExternalReview
+	review, generation := it.ExternalReview, it.ExternalReviewGen
 	if review != nil && item == "" {
 		b.mu.Unlock()
 		return "", nil, nil, false, false, nil, errSuggestion{"use the item and processing_turn from the Inbox review"}
@@ -617,11 +617,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		return it.ID, nil, nil, false, false, linkRes, errStaleInboxTurn
 	}
 	now := time.Now().UTC()
-	if it.ExternalReview != review || review != nil && (b.items[item] != it || b.filing[it.ID] != nil) {
-		b.mu.Unlock()
-		return "", nil, nil, false, false, nil, errStaleInboxTurn
-	}
-	if review == nil && from != nil && (b.items[item] != it || !it.open() || it.hasExternalReviewHistory()) {
+	if it.ExternalReview != review || from != nil && (b.items[item] != it || !it.open() || b.filing[it.ID] != nil || it.ExternalReviewGen != generation) {
 		b.mu.Unlock()
 		return "", nil, nil, false, false, nil, errStaleInboxTurn
 	}
@@ -724,7 +720,7 @@ func (s *Service) suggestFromWithLink(ctx context.Context, sessionID string, in 
 		}
 		snapshotReplyPolicy(g, it, replyPolicy)
 		if in.Kind == SuggestReply && !in.Handback {
-			g.MailTarget = mailTarget(*it)
+			g.MailTarget = mailTargetOf(it.Mail)
 			g.LintReport, g.TelemetryLintReport = outboundvoice.LintInboxReplyReports(outboundVoiceGateMode(s, ctx), g.Text, it.Context, "")
 			if composeMode == outboundcompose.ModeEnforce && inboxComposed.PendingActionID() != "" {
 				missingDec, dialectRes := inboxComposed.EffectiveAnnotations(inboxComposeApplied)
