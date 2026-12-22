@@ -5,7 +5,7 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import { useHubGrouping } from "./agents-display";
 import { onCredentialChange } from "./api";
 import { storedValue } from "./compatibility";
-import { GROUPING_KEY, onGrouping, onWorkspaceTree, PREVIOUS_GROUPING_KEY, shownGrouping, workspaceTreeShown, type ShownGrouping } from "./sidebar-api";
+import { GROUPING_KEY, onGrouping, onWorkspaceTree, PREVIOUS_GROUPING_KEY, setWorkspaceTree, shownGrouping, workspaceTreeShown, type ShownGrouping } from "./sidebar-api";
 import { getState, useStore } from "./store";
 
 // ── whether Highlights is offered ────────────────────────
@@ -22,7 +22,7 @@ function setUnsupported(next: boolean) {
 
 /** The hub answered 404 for Highlights: not offered again until the page reloads or signs in elsewhere. */
 export const markHighlightsUnsupported = () => setUnsupported(true);
-onCredentialChange(() => setUnsupported(false));
+onCredentialChange(() => { setUnsupported(false); setWorkspaceTree(false); });
 /** Tests: forget a 404. */
 export const resetHighlightsUnsupportedForTest = () => setUnsupported(false);
 

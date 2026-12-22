@@ -5,7 +5,6 @@ import { browserStorage, storedValue, storeValue } from "./compatibility";
 // so they only gain the few lines that listen.
 import { AGENT_GROUPINGS, agentGrouping, HIGHLIGHTS_GROUPING, type AgentGrouping, type OrdinaryAgentGrouping } from "./agent-groups";
 import { currentHubGrouping, shareGrouping } from "./agents-display";
-import { onCredentialChange } from "./api";
 import { noteFoldAll } from "./fold-all";
 import { noteSidebarWalk } from "./sidebar-engaged";
 
@@ -116,7 +115,7 @@ export function nextGrouping(current: AgentGrouping, offered: readonly AgentGrou
 
 // "Open parent worktree" is navigation, not a choice of grouping (#39064): the tree it opens is kept in this page's
 // memory only, over the hub's grouping and this browser's, which both stay as they are. A grouping chosen, a reload or
-// another sign-in ends it. Apart from `onGrouping`, on which the sidebar leaves Code projects: that view draws the same
+// another sign-in (agents-grouping.ts) ends it. Apart from `onGrouping`, on which the sidebar leaves Code projects: that view draws the same
 // tree, so a workspace opened there is shown where it is.
 let workspaceTree = false;
 const workspaceTreeListeners = new Set<() => void>();
@@ -131,7 +130,6 @@ export function setWorkspaceTree(shown: boolean): void {
   workspaceTree = shown;
   workspaceTreeListeners.forEach((listener) => listener());
 }
-onCredentialChange(() => setWorkspaceTree(false));
 
 /** Sets this browser's grouping alone, keeping its mounted lists in sync. */
 export function setAgentGrouping(grouping: AgentGrouping): void {

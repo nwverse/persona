@@ -224,6 +224,17 @@ describe("Open parent worktree", () => {
     expect(saves).toEqual([{ grouping: "space" }]);
   });
 
+  it("ends on another sign-in", async () => {
+    await start();
+    await openParent();
+    expect(parentRows()).toEqual(OPENED);
+    setToken("another-sign-in");
+    await act(async () => { await refresh(); await refreshAgentsDisplay(); });
+    await settle();
+    expect(parentRows()).toEqual(NONE);
+    expect(await marked()).toBe(t("lib-agent-groups.by_machine"));
+  });
+
   // Code projects draws the same tree with the chats in it, and is where the menu can be opened under another grouping
   it("shows it in Code projects without leaving that view", async () => {
     writeCodeProjectsEnabled(true);
