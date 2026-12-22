@@ -9,7 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func testCatalog() []ToolSpec {
@@ -399,8 +398,31 @@ func TestPerResultInputBudget(t *testing.T) {
 func TestBatchConcurrencyBudgetAndRace(t *testing.T) {
 	var inFlight atomic.Int64
 	var maxInFlight atomic.Int64
+	var gateMu sync.Mutex
+	gate := make(chan struct{})
+	gateClosed := false
+	releaseGate := func() {
+		gateMu.Lock()
+		if !gateClosed {
+			gateClosed = true
+			close(gate)
+		}
+		gateMu.Unlock()
+	}
+	resetGate := func() {
+		gateMu.Lock()
+		gate = make(chan struct{})
+		gateClosed = false
+		gateMu.Unlock()
+	}
+	currentGate := func() <-chan struct{} {
+		gateMu.Lock()
+		g := gate
+		gateMu.Unlock()
+		return g
+	}
 
-	caller := CallerFunc(func(_ context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+	caller := CallerFunc(func(callCtx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
 		cur := inFlight.Add(1)
 		for {
 			prev := maxInFlight.Load()
@@ -408,7 +430,15 @@ func TestBatchConcurrencyBudgetAndRace(t *testing.T) {
 				break
 			}
 		}
-		time.Sleep(15 * time.Millisecond)
+		if cur >= 2 {
+			releaseGate()
+		}
+		select {
+		case <-currentGate():
+		case <-callCtx.Done():
+			inFlight.Add(-1)
+			return nil, callCtx.Err()
+		}
 		inFlight.Add(-1)
 		return json.RawMessage(`{"tool":"` + name + `","args":` + string(args) + `}`), nil
 	})
@@ -442,6 +472,7 @@ func TestBatchConcurrencyBudgetAndRace(t *testing.T) {
 
 	// Single execution cap test: 18 tasks, max concurrency must stay <= 6.
 	maxInFlight.Store(0)
+	resetGate()
 	code := `
 		const tasks = [];
 		for (let i = 0; i < 18; i++) {
@@ -568,13 +599,21 @@ func TestTimeoutAndCancellation(t *testing.T) {
 		t.Fatalf("expected execution timed out, got ok=%v err=%q", out.OK(), out.Error())
 	}
 
-	// External context cancellation.
+	// External context cancellation synchronized via a deterministic channel barrier.
+	started := make(chan struct{})
+	var startOnce sync.Once
+	cancelCaller := CallerFunc(func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+		startOnce.Do(func() { close(started) })
+		return json.RawMessage(`{"ok":true}`), nil
+	})
+	cancelExec := NewExecutor(cancelCaller, testCatalog())
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	go func() {
-		time.Sleep(60 * time.Millisecond)
+		<-started
 		cancel()
 	}()
-	outCancel, err := exec.Execute(ctx, NewRequest(`while (true) {}`).WithTimeoutMS(5000))
+	outCancel, err := cancelExec.Execute(ctx, NewRequest(`tools.kb_search({}); while (true) {}`).WithTimeoutMS(5000))
 	if err != nil {
 		t.Fatalf("Execute error: %v", err)
 	}
