@@ -22,7 +22,7 @@ func (s *Service) topics() *topics.Component {
 	if c := s.topicsComponent.Load(); c != nil {
 		return c
 	}
-	s.topicsComponent.CompareAndSwap(nil, topics.New(topicsHost{s, s, s}))
+	s.topicsComponent.CompareAndSwap(nil, topics.New(topicsHost{s, s, s}, topics.WithExtensionSource(func() any { return s.ext }), topics.WithSpaceHidden(s.extensionHides)))
 	return s.topicsComponent.Load()
 }
 

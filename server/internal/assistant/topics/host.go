@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/memorybridge"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -127,7 +128,8 @@ type LogicalStore interface {
 // Component is the topics on a Host, with the state the Service held before the move: the change events waiting to
 // be told, the organization's workers, and the model a test may supply.
 type Component struct {
-	host Host
+	host   Host
+	bridge *memorybridge.Service
 
 	// conversationTopicEvents are the boards' change events, coalesced per conversation (conversation_topics_routes.go).
 	conversationTopicEvents conversationTopicNotifications
@@ -138,4 +140,12 @@ type Component struct {
 }
 
 // New is the topics on h, with no job running and no change waiting to be told, as the Service's fields were.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host, opts ...BridgeOption) *Component {
+	cfg := bridgeConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return &Component{host: h, bridge: newMemoryBridge(h, cfg)}
+}
