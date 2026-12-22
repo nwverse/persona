@@ -88,6 +88,7 @@ function readResource(locale, file) {
 test('Wave43D Area 1: Live ConversationTray wiring in AssistantFeed, AssistantCards & ClientModel (#26059 + Wave 42A)', async () => {
   const { AssistantFeedModel } = await import('../entry/src/main/ets/models/AssistantFeed.ets');
   const feed = new AssistantFeedModel();
+  const feedRepository = { call: async () => ({ items: [], has_more: false }) };
   let mirroredConv = '';
   let mirroredTray = null;
   const mockModel = {
@@ -103,9 +104,7 @@ test('Wave43D Area 1: Live ConversationTray wiring in AssistantFeed, AssistantCa
       mirroredTray = rawTray;
       return rawTray && rawTray.epoch ? { tray: rawTray } : undefined;
     },
-    repo: () => ({
-      call: async () => ({ items: [], has_more: false })
-    })
+    repo: () => feedRepository
   };
   await feed.open(mockModel, { kind: 'conversation', id: 'main', manager: 'work', machine: 'm1' }, false);
 
@@ -369,7 +368,7 @@ test('Wave43D Area 2: Tab order #26012, Peer pan sign guard, Narrow fullscreen #
   assert.match(indexSrc, /environment\.setComputerImmersive\(/);
   assert.match(indexSrc, /spaces\.narrow_fullscreen/);
   assert.match(indexSrc, /filterSidebarConversationRows\(/);
-  assert.match(indexSrc, /resolveSettingsRouteTarget\(/);
+  assert.match(readEts('models/ShellRoutes.ets'), /resolveSettingsRouteTarget\(/);
   assert.match(readEts('models/ShellWorkstation.ets'), /if \(plan\.clearNarrowFullscreen\)[^]*?this\.host\.clearNarrowFullscreen\(\)/);
   assert.match(indexSrc, /clearNarrowFullscreen: \(\): void => \{ this\.narrowFullscreen = false; this\.environment\.setComputerImmersive\(false\)/);
   assert.match(readEts('core/TriFoldCockpit.ts'), /clearNarrowFullscreen:\s*input\.nextWide\s*&&\s*input\.narrowFullscreen/);
@@ -530,15 +529,17 @@ test('Wave43D Area 4: BotMux timestamp wiring + remaining 5.8 TimeRule call site
   const convSrc = readEts('components/Conversation.ets');
   const convLines = convSrc.split('\n').length;
   assert.ok(convLines < 7050, `Conversation.ets line count ${convLines} must stay < 7050`);
-  const botmuxCalls = convSrc.match(/BotmuxMessagesView\(\{[\s\S]*?\}\)/g) || [];
-  assert.equal(botmuxCalls.length, 2, 'Expected exactly 2 BotmuxMessagesView callsites in Conversation.ets');
+  const rowSrc = readEts('components/ConversationMessageRow.ets');
+  assert.doesNotMatch(convSrc, /BotmuxMessagesView\(/);
+  const botmuxCalls = rowSrc.match(/BotmuxMessagesView\(\{[\s\S]*?\}\)/g) || [];
+  assert.equal(botmuxCalls.length, 2, 'Expected exactly 2 BotmuxMessagesView callsites in ConversationMessageRow.ets');
   for (const call of botmuxCalls) {
     assert.match(call, /\bat:/);
     assert.match(call, /\blocale:/);
   }
   const convWorkSrc = readEts('components/ConversationWork.ets');
   assert.equal(convWorkSrc.includes("id('chat.provider.retry')"), true);
-  assert.equal(convSrc.includes("id('chat.provider.retry')"), false);
+  assert.equal((convSrc + rowSrc).includes("id('chat.provider.retry')"), false);
 
   const ownedTimeFiles = [
     'components/AssistantBriefCard.ets',
@@ -560,6 +561,9 @@ test('Wave43D Area 4: BotMux timestamp wiring + remaining 5.8 TimeRule call site
   // Zero hex literals & zero JSON.stringify ForEach keys across owned touched files
   const ownedUiFiles = [
     'models/AssistantFeed.ets',
+    'models/AssistantFeedActions.ets',
+    'models/AssistantPlanController.ets',
+    'models/AssistantTodoController.ets',
     'components/AssistantCards.ets',
     'components/AssistantApprovalCard.ets',
     'components/AssistantPlanCard.ets',
@@ -568,6 +572,9 @@ test('Wave43D Area 4: BotMux timestamp wiring + remaining 5.8 TimeRule call site
     'models/ClientModel.ets',
     'models/SessionArchive.ets',
     'components/Conversation.ets',
+    'components/ConversationMessageRow.ets',
+    'components/ConversationStreamOverlay.ets',
+    'models/ConversationMessages.ets',
     'pages/Index.ets',
     'models/TodoWorkspace.ets',
     'components/TodoWorkspacePage.ets',

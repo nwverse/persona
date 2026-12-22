@@ -375,8 +375,9 @@ test('Wave 29A UI components wire dual shadows, smoothstep EdgeFade, skeletons, 
   assert.doesNotMatch(conv, /this\.model\.style !== 'beautiful' \? BlurStyle\.COMPONENT_THICK/);
   const transcript = readEts('components/ConversationTranscriptList.ets');
   assert.match(transcript, /BeautifulSendStatusAccessory\(/);
-  assert.match(conv, /PixelLoader\(/);
-  assert.match(conv, /beautifulStyle:\s*this\.model\.style === 'beautiful'/);
+  const row = readEts('components/ConversationMessageRow.ets');
+  assert.match(row, /PixelLoader\(/);
+  assert.match(row, /beautifulStyle:\s*this\.messages\.model\.style === 'beautiful'/);
 
   const work = readEts('components/ConversationWork.ets');
   assert.match(work, /BeautifulThinkingRail\(/);
@@ -602,7 +603,7 @@ test('PR #22380 review regressions (#1–#8) and polish invariants stay enforced
   assert.match(settingsDir, /else if \(action === 'first_chat'\) this\.onStartFirstChat\(\);/);
   assert.match(settingsDir, /refreshRevision:\s*this\.checklistRefreshRev/);
   assert.match(index, /onStartFirstChat:\s*\(\)\s*=>\s*\{\s*this\.phoneSettingsShown = false;\s*this\.openSpace\('persona'\);\s*\}/);
-  assert.match(index, /else if \(kind === 'notification_settings'\) \{\s*this\.openSettings\('notifications'\);\s*\}/);
+  assert.match(readEts('models/ShellRoutes.ets'), /else if \(kind === 'notification_settings'\) \{\s*this\.openSettings\('notifications'\);\s*\}/);
 
   const needsYou = readEts('components/ShellNeedsYou.ets');
   assert.match(needsYou, /Wire\.bool\(data,\s*'archived'\)\s*\|\|\s*Wire\.bool\(data,\s*'deleted'\)\s*\|\|\s*Wire\.bool\(data,\s*'assistant'\)/);
@@ -624,10 +625,10 @@ test('PR #22380 review regressions (#1–#8) and polish invariants stay enforced
 
   // Polish checks: no duplicate timer/loader in Conversation, PhoneStyle padding rim, AssistantWelcome notification_settings & focus fallback
   const conv = readEts('components/Conversation.ets');
-  assert.match(conv, /onFocusComposer:\s*\(\): void\s*=>\s*this\.requestFocusSafely\('chat\.input'\)/);
+  assert.match(conv, /onFocusComposer:\s*\(\): void\s*=>\s*this\.dock\.requestFocusSafely\('chat\.input'\)/);
   const transcript = readEts('components/ConversationTranscriptList.ets');
   assert.match(transcript, /startedAt:\s*this\.model\.sendFeedbackStartedAt\(\)/);
-  for (const source of [conv, transcript]) assert.doesNotMatch(source, /PixelLoader\([\s\S]{0,160}RunningTurnLabel/);
+  for (const source of [conv, transcript, readEts('components/ConversationMessageRow.ets')]) assert.doesNotMatch(source, /PixelLoader\([\s\S]{0,160}RunningTurnLabel/);
 
   const phoneStyle = readEts('design/PhoneStyle.ets');
   assert.match(phoneStyle, /\.padding\(\{\s*left:\s*Math\.min\(this\.radius \* 0\.4,\s*10\),\s*right:\s*Math\.min\(this\.radius \* 0\.4,\s*10\)\s*\}\)/);
