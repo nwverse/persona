@@ -266,6 +266,54 @@ func TestAcknowledgementDoesNotWaitForClassification(t *testing.T) {
 	}
 }
 
+func TestClassificationFailureWaitsForRecoveryPoll(t *testing.T) {
+	store := newFixtureStore()
+	var calls atomic.Int32
+	classifier := classifierFunc(func(_ context.Context, _ Capture) (Classification, error) {
+		calls.Add(1)
+		return Classification{}, errors.New("transient model failure")
+	})
+	service := newTestService(t, store, WithClassifier(classifier), WithPollInterval(time.Hour))
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan struct{})
+	go func() {
+		service.Run(ctx)
+		close(runDone)
+	}()
+	receipt, err := service.Create(context.Background(), validCreate("operation-retry-backoff", "try later"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForAttempts(t, store, receipt.ID, 1)
+	time.Sleep(100 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("classifier ran %d times without a recovery poll; failed row was retried in a tight loop", got)
+	}
+	row, _ := store.get(testScope, receipt.ID)
+	if row.Status != StatusNew || row.Attempts != 1 {
+		t.Fatalf("row=%+v, want one attempt and still new", row)
+	}
+	cancel()
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+}
+
+func waitForAttempts(t *testing.T, store *fixtureStore, id CaptureID, attempts int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if row, ok := store.get(testScope, id); ok && row.Attempts >= attempts {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	row, _ := store.get(testScope, id)
+	t.Fatalf("capture %s has %d attempts, want %d", id, row.Attempts, attempts)
+}
+
 func waitForStatus(t *testing.T, store *fixtureStore, id CaptureID, status Status) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)

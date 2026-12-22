@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -18,6 +19,10 @@ const (
 	ActiveCard = "active"
 
 	actionSave = "save"
+
+	// view.schema.json caps one field value at 2,000 characters. Capture notes may be larger, so a legacy full
+	// re-render must omit an oversized draft rather than return a view the hub rejects.
+	fieldValueMost = 2000
 )
 
 type pageState struct {
@@ -74,6 +79,12 @@ func (p *page) actionInbox(ctx context.Context, request *ext.UIRequest) (*wire.A
 		if errors.Is(createErr, ErrInvalidCapture) {
 			problem = "invalid"
 		}
+		if request.UIVersion >= 5 {
+			// Update only the error row. The existing fields stay exactly as the client has them, including drafts
+			// longer than the field-value limit; a full view would have to omit or truncate them.
+			words := wordsFor(request.Locale)
+			return &wire.ActionResult{Items: []wire.Component{problemComponent(words.text(problem))}}, nil
+		}
 		view, err := p.inboxView(ctx, request.Locale, state, note, link, problem)
 		return &wire.ActionResult{View: view}, err
 	}
@@ -120,19 +131,35 @@ func (p *page) inboxView(ctx context.Context, locale string, state pageState, no
 	formItems := []wire.Component{
 		{
 			Type: wire.ComponentField, Kind: wire.FieldKindMultiline, Key: "capture-note", Name: "note",
-			Label: words.text("form_note"), Value: note, Placeholder: words.text("form_note_placeholder"),
+			Label: words.text("form_note"), Value: boundedFieldValue(note), Placeholder: words.text("form_note_placeholder"),
 		},
 		{
 			Type: wire.ComponentField, Kind: wire.FieldKindText, Key: "capture-link", Name: "link",
-			Label: words.text("form_link"), Value: link, Placeholder: words.text("form_link_placeholder"),
+			Label: words.text("form_link"), Value: boundedFieldValue(link), Placeholder: words.text("form_link_placeholder"),
 		},
 		{
 			Type: wire.ComponentButton, Key: "capture-save", Title: words.text("save"),
 			Action: &wire.Action{ID: actionSave, Submit: true},
 		},
 	}
+	problemText := ""
 	if problem != "" {
-		formItems = append(formItems, wire.Component{Type: wire.ComponentText, Key: "capture-problem", Text: words.text(problem)})
+		problemText = words.text(problem)
+	}
+	if draftOversized(note, link) {
+		warning := words.text("draft_too_large")
+		if problemText == "" {
+			problemText = warning
+		} else if problem != "draft_too_large" {
+			problemText += " " + warning
+		}
+	}
+	if problemText == "" {
+		// Keep a stable key so UI version 5+ can replace this row in place after a failed action. A blank paragraph
+		// is valid in every protocol version and avoids relying on the newer Visible binding.
+		formItems = append(formItems, wire.Component{Type: wire.ComponentText, Key: "capture-problem", Text: " "})
+	} else {
+		formItems = append(formItems, problemComponent(problemText))
 	}
 	view.Sections = append(view.Sections, wire.Section{Key: "capture-compose", Items: formItems})
 
@@ -145,6 +172,21 @@ func (p *page) inboxView(ctx context.Context, locale string, state pageState, no
 	}
 	view.Sections = append(view.Sections, activeSection(words, active))
 	return view, nil
+}
+
+func draftOversized(note, link string) bool {
+	return utf8.RuneCountInString(note) > fieldValueMost || utf8.RuneCountInString(link) > fieldValueMost
+}
+
+func boundedFieldValue(value string) string {
+	if utf8.RuneCountInString(value) > fieldValueMost {
+		return ""
+	}
+	return value
+}
+
+func problemComponent(text string) wire.Component {
+	return wire.Component{Type: wire.ComponentText, Key: "capture-problem", Text: text}
 }
 
 func activeSection(words messages, active ActiveList) wire.Section {

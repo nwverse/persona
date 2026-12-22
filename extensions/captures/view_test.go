@@ -190,6 +190,100 @@ func TestInvalidInputDoesNotCreateOrAdvanceOperation(t *testing.T) {
 	}
 }
 
+func fieldValue(view *wire.View, name string) (string, bool) {
+	for _, section := range view.Sections {
+		for _, item := range section.Items {
+			if item.Type == wire.ComponentField && item.Name == name {
+				return item.Value, true
+			}
+		}
+	}
+	return "", false
+}
+
+func TestOversizedFailedDraftIsOmittedFromLegacyView(t *testing.T) {
+	linkBase := "https://example.com/"
+	tests := []struct {
+		name      string
+		field     string
+		note      string
+		link      string
+		oversized string
+	}{
+		{
+			name: "note", field: "note",
+			note:      strings.Repeat("長", fieldValueMost+1),
+			oversized: strings.Repeat("長", fieldValueMost+1),
+		},
+		{
+			name: "link", field: "link",
+			link:      linkBase + strings.Repeat("a", fieldValueMost+1-len(linkBase)),
+			oversized: linkBase + strings.Repeat("a", fieldValueMost+1-len(linkBase)),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			store := newFixtureStore()
+			store.insertErr = errFixtureUnavailable
+			service := newTestService(t, store)
+			program := programWithService(service)
+			initial := renderPage(t, program, InboxPage, "en", "")
+			result, err := program.UI[InboxPage].Action(context.Background(), &ext.UIRequest{UIParams: wire.UIParams{
+				Contribution: InboxPage, Action: actionSave, Locale: "en", State: initial.State, UIVersion: 3,
+				Values: map[string]string{"note": test.note, "link": test.link},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.View == nil {
+				t.Fatal("legacy client did not receive a full view")
+			}
+			assertValidView(t, result.View)
+			value, found := fieldValue(result.View, test.field)
+			if !found || value != "" {
+				t.Fatalf("oversized %s value was restored: found=%v value bytes=%d", test.field, found, len(value))
+			}
+			raw, _ := json.Marshal(result.View)
+			if strings.Contains(string(raw), test.oversized) {
+				t.Fatalf("oversized draft leaked into the rejected field value: %s", raw)
+			}
+			if !strings.Contains(string(raw), wordsFor("en").text("draft_too_large")) {
+				t.Fatalf("missing draft-size explanation: %s", raw)
+			}
+		})
+	}
+}
+
+func TestOversizedFailedDraftUsesPartialErrorUpdate(t *testing.T) {
+	store := newFixtureStore()
+	store.insertErr = errFixtureUnavailable
+	service := newTestService(t, store)
+	program := programWithService(service)
+	initial := renderPage(t, program, InboxPage, "en", "")
+	note := strings.Repeat("a", fieldValueMost+1)
+	result, err := program.UI[InboxPage].Action(context.Background(), &ext.UIRequest{UIParams: wire.UIParams{
+		Contribution: InboxPage, Action: actionSave, Locale: "en", State: initial.State, UIVersion: 5,
+		Values: map[string]string{"note": note},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.View != nil || len(result.Items) != 1 || result.Items[0].Key != "capture-problem" {
+		t.Fatalf("expected only the error row to update: %+v", result)
+	}
+	raw, _ := json.Marshal(result)
+	if err := wire.ValidateJSON("ActionResult", raw); err != nil {
+		var validation *wire.ValidationError
+		if errors.As(err, &validation) {
+			t.Fatalf("invalid partial action result: %v\n%s", validation.Errors, raw)
+		}
+		t.Fatalf("invalid partial action result: %v\n%s", err, raw)
+	}
+	if strings.Contains(string(raw), note) {
+		t.Fatalf("partial update echoed the oversized draft: %s", raw)
+	}
+}
+
 func TestServiceReturnsStoreErrorsAsValues(t *testing.T) {
 	service := newTestService(t, newFixtureStore())
 	if _, err := service.Active(context.Background()); err != nil {

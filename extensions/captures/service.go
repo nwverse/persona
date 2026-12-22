@@ -174,49 +174,66 @@ func (s *Service) Run(ctx context.Context) {
 		case <-ticker.C:
 		}
 		for {
-			processed, err := s.ClassifyPending(ctx, sortBatchMost)
-			if err != nil || processed == 0 || ctx.Err() != nil {
+			batch, err := s.ClassifyPending(ctx, sortBatchMost)
+			if err != nil || batch.Taken == 0 || batch.Failed > 0 || batch.Classified == 0 || ctx.Err() != nil {
+				// A failed row stays new below the attempt cap. Stop the immediate drain after any failure so the
+				// next recovery poll (or a later explicit wake) retries it instead of burning all attempts in a
+				// tight loop. No successful state change also means there is nothing to drain immediately.
 				break
 			}
 		}
 	}
 }
 
-// ClassifyPending runs at most limit pending rows and returns how many were taken. It is separate from Create so a
-// worker, test or future scheduler can own execution without changing the acknowledgement contract.
-func (s *Service) ClassifyPending(ctx context.Context, limit int) (int, error) {
+// ClassificationBatch describes one worker round. Taken counts rows claimed from the pending queue, Classified
+// counts successful durable transitions, and Failed counts classifier errors recorded for a later retry.
+type ClassificationBatch struct {
+	Taken      int
+	Classified int
+	Failed     int
+}
+
+// ClassifyPending runs at most limit pending rows. It is separate from Create so a worker, test or future scheduler
+// can own execution without changing the acknowledgement contract.
+func (s *Service) ClassifyPending(ctx context.Context, limit int) (ClassificationBatch, error) {
 	if !s.Available() || s.classifier == nil || limit <= 0 {
-		return 0, nil
+		return ClassificationBatch{}, nil
 	}
 	if limit > sortBatchMost {
 		limit = sortBatchMost
 	}
 	rows, err := s.store.Pending(ctx, s.scope, limit)
 	if err != nil {
-		return 0, err
+		return ClassificationBatch{}, err
 	}
+	batch := ClassificationBatch{Taken: len(rows)}
 	for _, row := range rows {
 		if ctx.Err() != nil {
-			return len(rows), ctx.Err()
+			return batch, ctx.Err()
 		}
 		result, classifyErr := s.classifier.Classify(ctx, row)
 		if classifyErr != nil {
 			if ctx.Err() != nil {
-				return len(rows), ctx.Err()
+				return batch, ctx.Err()
 			}
 			if err := s.store.FailClassification(ctx, s.scope, row.ID, s.now().UTC()); err != nil {
-				return len(rows), err
+				return batch, err
 			}
+			batch.Failed++
 			continue
 		}
 		result.Tagged = true
 		result.Categories = normalizeCategories(result.Categories)
 		result.Title = clipRunes(oneLine(result.Title), 200)
-		if _, err := s.store.SaveClassification(ctx, s.scope, row.ID, result, s.now().UTC()); err != nil {
-			return len(rows), err
+		changed, err := s.store.SaveClassification(ctx, s.scope, row.ID, result, s.now().UTC())
+		if err != nil {
+			return batch, err
+		}
+		if changed {
+			batch.Classified++
 		}
 	}
-	return len(rows), nil
+	return batch, nil
 }
 
 func normalizeCategories(input []Category) []Category {
