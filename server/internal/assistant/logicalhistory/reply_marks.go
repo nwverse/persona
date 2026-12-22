@@ -61,6 +61,7 @@ func (b *replyMarkBook) take(key [2]string, history string, floor json.RawMessag
 	r.floor = floor
 	pushed := make(map[string]bool, len(items))
 	at := make(map[string]int, len(r.items))
+	fresh := map[string]bool{}
 	for i, it := range r.items {
 		at[it.ID] = i
 	}
@@ -71,12 +72,16 @@ func (b *replyMarkBook) take(key [2]string, history string, floor json.RawMessag
 			r.items[i] = replyMarkItem(it)
 			continue
 		}
-		at[it.ID] = len(r.items)
+		at[it.ID], fresh[it.ID] = len(r.items), true
 		r.items = append(r.items, replyMarkItem(it))
 	}
 	slices.SortStableFunc(r.items, func(a, b proto.Item) int { return a.Seq - b.Seq })
+	start := transcript.LastRoundStart(r.items)
+	if start < len(r.items) && fresh[r.items[start].ID] {
+		r.idle = false // the row still tells of the turn before this round's
+	}
 	out := r.settled(pushed)
-	r.items = slices.Clone(r.items[transcript.LastRoundStart(r.items):])
+	r.items = slices.Clone(r.items[start:])
 	if len(r.items) > replyMarkItems {
 		r.items = nil
 	}

@@ -221,6 +221,16 @@ func TestSessionAtRestSettlesTheLastReply(t *testing.T) {
 	}
 }
 
+// The row can lag behind the push that opens the next round, whose first words may be progress of a silent round.
+func TestARestingRowDoesNotSettleTheNextRound(t *testing.T) {
+	lab := newMarkLab(t, true)
+	lab.push(markInput("u1", proto.SourceConversation), markText("a1", "First reply."), markClose("d1"))
+	lab.c.settleReplyMarks("server", []proto.Session{{SessionID: "main", Status: proto.StatusIdle}})
+	lab.push(markInput("u2", proto.SourceSupervision))
+	lab.push(markText("a2", "Checking the task."))
+	lab.wantMarks()
+}
+
 func TestLivePushMarksTheOwnersReplyAfterAMidTurnNotice(t *testing.T) {
 	lab := newMarkLab(t, true)
 	lab.push(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Compare the two samples."},

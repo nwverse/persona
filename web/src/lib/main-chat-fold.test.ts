@@ -1461,7 +1461,7 @@ describe("shared main-chat-background fixture parity (#24004)", () => {
     // 39. P2-11: default-off splitBackgroundActivity preserves exact millisecond boundary parity.
     const subMsDefaultLines = projectChatLines([
       { ...relayed(1, "Routine"), ts: "2026-12-19T10:00:00.000500Z" },
-      { ...answer(2, "Done."), ts: "2026-12-19T10:00:01.000000Z" },
+      { ...progress(2, "Done."), ts: "2026-12-19T10:00:01.000000Z" },
     ], defaultOpts).lines;
     const subMsFeed: FeedItem[] = [
       { id: "same-ms-earlier-ns", conversation: "main", kind: "routed", at: "2026-12-19T10:00:00.000100Z", body: { from: "assistant", summary: "Same ms" } },
