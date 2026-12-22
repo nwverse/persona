@@ -814,7 +814,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
         {(chats || showWorkTabs) && (
           <div data-sidebar-workspace className="mt-2 border-t border-line pt-2">
             {chats && (
-              <div className="mb-1.5 flex items-start gap-0.5">
+              <div data-conv-variant={convPlacement.variant} className="mb-1.5 flex items-start gap-1">
                 <div className="min-w-0 flex-1">
                   {narrow ? (
                     <PersonaRow {...mainChat} row />
@@ -822,12 +822,16 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                     <SidebarMainChatTasks node={secretary} isHiddenFiledSession={isHiddenFiledSession} row={(leading) => <PersonaRow {...mainChat} row leading={leading} />} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
                   )}
                 </div>
-                {convPlacement.actions.map((id) =>
-                  id === NAV_CONVERSATION_DISPLAY ? (
-                    <SidebarRowDisplayButton key={id} placementId={id} />
-                  ) : (
-                    <SectionAdd key={id} placementId={id} label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} className="[@media(pointer:coarse)]:size-11" />
-                  ),
+                {convPlacement.actions.length > 0 && (
+                  <div data-conv-actions="" className="sidebar-row flex shrink-0 items-center gap-1 [@media(pointer:coarse)]:h-11">
+                    {convPlacement.actions.map((id) =>
+                      id === NAV_CONVERSATION_DISPLAY ? (
+                        <SidebarRowDisplayButton key={id} placementId={id} />
+                      ) : (
+                        <SectionAdd key={id} placementId={id} label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} className="[@media(pointer:coarse)]:size-11" />
+                      ),
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -848,7 +852,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
             )}
 
             {chats && primaryTab === "chats" && (
-              <div data-sidebar-chats-panel className="flex flex-col gap-1.5">
+              <div data-sidebar-chats-panel data-conv-variant={convPlacement.variant} className="flex flex-col gap-1.5">
                 <SidebarFilterSegments
                   label={t("sidebar.camp_chats")}
                   value={effectiveChatSubTab}
@@ -1004,23 +1008,30 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                 )}
 
                 {convPlacement.showViewAll && (
-                  <SidebarFooterLink
-                    ref={historyRef}
-                    data-ui-placement={NAV_CONVERSATION_VIEW_ALL}
-                    label={t("sidebar.view_all_chats")}
-                    href={href(historyRoute)}
-                    onClick={openAllChats(historyRoute)}
-                    onMouseEnter={() => hover("history")}
-                    onFocus={() => hover("history")}
-                    onBlur={() => hover(null)}
-                    aria-current={activeKey === "history" || footerAllChatsOpen ? "page" : undefined}
-                    aria-haspopup={narrow ? undefined : "dialog"}
-                    aria-expanded={narrow ? undefined : footerAllChatsOpen}
+                  <div
+                    data-conv-indent={useConvIndent ? convIndent.anchor : undefined}
+                    style={convIndentStyle}
                   >
-                    {(unarchived > 0 || assistant?.sidebar?.unarchived_chat_count === 0) && (
-                      <GroupCount n={unarchived} label={t("sidebar.unarchived_chat_count", { count: unarchived })} className="ml-auto shrink-0" />
-                    )}
-                  </SidebarFooterLink>
+                    <div data-conv-rows="">
+                      <SidebarFooterLink
+                        ref={historyRef}
+                        data-ui-placement={NAV_CONVERSATION_VIEW_ALL}
+                        label={t("sidebar.view_all_chats")}
+                        href={href(historyRoute)}
+                        onClick={openAllChats(historyRoute)}
+                        onMouseEnter={() => hover("history")}
+                        onFocus={() => hover("history")}
+                        onBlur={() => hover(null)}
+                        aria-current={activeKey === "history" || footerAllChatsOpen ? "page" : undefined}
+                        aria-haspopup={narrow ? undefined : "dialog"}
+                        aria-expanded={narrow ? undefined : footerAllChatsOpen}
+                      >
+                        {(unarchived > 0 || assistant?.sidebar?.unarchived_chat_count === 0) && (
+                          <GroupCount n={unarchived} label={t("sidebar.unarchived_chat_count", { count: unarchived })} className="ml-auto shrink-0" />
+                        )}
+                      </SidebarFooterLink>
+                    </div>
+                  </div>
                 )}
               </div>
             )}

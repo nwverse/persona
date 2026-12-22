@@ -206,7 +206,7 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     expect(recent.querySelectorAll("[data-arrange-row]")).toHaveLength(1);
   });
 
-  it("defaults to off and toggles cleanly between classic Sidebar and 3-tab SidebarDerived", async () => {
+  it("preserves classic when unset and toggles cleanly between classic Sidebar and 3-tab SidebarDerived", async () => {
     await refreshAssistant();
     expect(sidebarDerivedNav()).toBe(false);
 
@@ -222,10 +222,9 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     });
     await flush();
 
-    const tabs = [...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) =>
-      el.getAttribute("data-primary-tab"),
-    );
-    expect(tabs).toEqual(["chats", "dispatched", "local"]);
+    expect([...host.querySelectorAll<HTMLElement>("[data-primary-tab]")].map((el) => el.getAttribute("data-primary-tab"))).toEqual([
+      "chats", "dispatched", "local",
+    ]);
 
     await act(async () => {
       writeSidebarDerivedNav(false);
@@ -278,6 +277,15 @@ describe("Sidebar Labs gating (sidebar-derived-nav)", () => {
     expect(newChat.getAttribute("href")).toBe("/persona/new");
     expect(newChat.getAttribute("aria-label")).toBe(t("sidebar.new_chat"));
     expect(newChat.className).toContain("[@media(pointer:coarse)]:size-11");
+
+    // Trailing actions beside Main Chat sit in a row-height centered slot rather than sticking to the top edge.
+    const actionsSlot = host.querySelector<HTMLElement>("[data-conv-actions]")!;
+    expect(actionsSlot).not.toBeNull();
+    expect(actionsSlot.className).toContain("sidebar-row");
+    expect(actionsSlot.className).toContain("items-center");
+    expect(actionsSlot.className).toContain("[@media(pointer:coarse)]:h-11");
+    expect(actionsSlot.contains(newChat)).toBe(true);
+    expect(actionsSlot.querySelector("[data-sidebar-row-display-btn]")).not.toBeNull();
 
     const refBox = document.createElement("div");
     const refRoot = createRoot(refBox);
@@ -483,7 +491,7 @@ describe("SidebarDerived pinned directions and expansion", () => {
     await settle();
 
     expect(expandBtn.getAttribute("aria-expanded")).toBe("true");
-    expect(dir.querySelector('a[href="/todos?id=todo-1"]')).not.toBeNull();
+    expect(dir.querySelector('a[href^="/todos?id=todo-1"]')?.getAttribute("href")).toBe("/todos?id=todo-1&standalone=1");
     expect(document.body.querySelector('[aria-haspopup="dialog"][aria-expanded="true"]')).toBeNull();
 
     const taskExpandBtn = dir.querySelector<HTMLButtonElement>(`button[aria-label="${t("sidebar.task_agents", { name: "Rebalance ETFs" })}"]`)!;

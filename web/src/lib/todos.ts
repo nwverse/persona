@@ -20,6 +20,7 @@ import { getState, acceptTodoWrite } from "./store";
 import { normalizeTaskWriteReply } from "./task-write-ack";
 import { apiTaskTwin, taskOwnerHeaders } from "./task-twin";
 import { taskDomainBackboneEnabled, personalItemToTodo, type PersonalItemLike, splitTodoPatchByDomain, isPersonalDomainRow } from "./todo-domain-wire";
+import { invalidateDomainDetailCache } from "./domain-detail-cache";
 import { parseAPIError, retryable, unrecoverableError } from "./api-errors";
 import { activityOf, stateOf } from "./format";
 import { foldedState } from "./child-sessions";
@@ -1265,6 +1266,33 @@ export async function confirmTodoCreate(
   return todo;
 }
 
+/**
+ * Confirm a Core `POST /tasks` create whose receipt is the narrow scalar `{ task: TaskWritten }`. The receipt carries
+ * no `images` field even when the server persisted them, so before the image-match rollback check the authoritative
+ * detail row is read once through the same `/tasks` → `/todos` twin negotiation (same manager/auth scope) and its
+ * image metadata merged onto the receipt. A task whose detail genuinely carries none still fails the match and runs
+ * the domain compensation DELETE; a detail read that rejects propagates without deleting the task. A rich legacy
+ * `{ todo }` reply that already carries images skips the extra read.
+ */
+export async function confirmCoreTaskCreate(
+  result: TodoCreateResponse,
+  images: TodoCreateOptions["images"],
+  request: Parameters<typeof api>[1],
+): Promise<Todo> {
+  let todo = result.todo;
+  if (images?.length && todo?.id && !todo.images?.length) {
+    const encoded = enc(todo.id);
+    const detail = await apiTaskTwin<{ task?: { images?: TodoImage[] }; todo?: { images?: TodoImage[] } }>(
+      `/tasks/${encoded}`,
+      `/todos/${encoded}`,
+      { ...request },
+    );
+    const detailImages = detail.task?.images ?? detail.todo?.images;
+    if (Array.isArray(detailImages)) todo = { ...todo, images: detailImages };
+  }
+  return confirmTodoCreate({ todo }, images, request, "task");
+}
+
 /** Whether the strict domain backbone should create through Core `/tasks` (advertised contract or kernel). */
 function taskCreateDomainEnabled(): boolean {
   return taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel);
@@ -1311,7 +1339,8 @@ export async function createTodo(title: string, notes?: string, due?: { due_at?:
     // handler refusal is never replayed.
     const raw = await apiTaskTwin<unknown>("/tasks", "/todos", { method: "POST", headers, json: body });
     const todo = createdTodoFromReply(raw);
-    return confirmTodoCreate({ todo }, options?.images, { headers }, "task");
+    // A narrow Core receipt lacks images; re-read the authoritative detail before the image rollback check.
+    return confirmCoreTaskCreate({ todo }, options?.images, { headers });
   }
 
   // Legacy merged transport for pre-contract hubs.
@@ -1411,6 +1440,8 @@ export async function updateTodoReply(id: string, patch: TodoPatch, manager?: st
   const r = normalizeTaskWriteReply(raw, known, corePatch.done === undefined ? undefined : { done: corePatch.done });
   // A successful PATCH always commits a row: the scalar receipt folds one and the legacy reply carries `todo`.
   const todo = confirmedTodoWrite(r, owner, manager);
+  // The write may change projections that do not move `updated_at`; drop the enriched detail before the next read.
+  invalidateDomainDetailCache(id);
   return { todo: todo as Todo, stillRunning: r?.still_running };
 }
 
@@ -1419,7 +1450,9 @@ export async function unseeTodo(id: string, manager?: string): Promise<Todo | un
   const owner = credentialOwner();
   const raw = await taskWriteTwin<unknown>(id, manager, "/seen", "DELETE");
   const r = normalizeTaskWriteReply(raw, currentTodoForAck(id, manager));
-  return confirmedTodoWrite(r, owner, manager);
+  const todo = confirmedTodoWrite(r, owner, manager);
+  invalidateDomainDetailCache(id);
+  return todo;
 }
 
 export async function deleteTodo(id: string, manager?: string): Promise<void> {
@@ -1427,6 +1460,7 @@ export async function deleteTodo(id: string, manager?: string): Promise<void> {
   const reply = await taskWriteTwin<TodoWriteDelta & { ok: boolean }>(id, manager, "", "DELETE");
   if (owner !== credentialOwner()) return;
   if (reply) acceptTodoWrite(reply, manager);
+  invalidateDomainDetailCache(id);
   noteItemManager(`/todos/${encodeURIComponent(id)}`, undefined);
 }
 
@@ -1492,8 +1526,9 @@ export function openTodoFromTag(
   todoId: string,
   nav: (to: Route) => void,
   onNavigate?: () => void,
+  standalone?: boolean,
 ) {
-  nav({ name: "todos", id: todoId });
+  nav(standalone ? { name: "todos", id: todoId, standalone: true } : { name: "todos", id: todoId });
   onNavigate?.();
 }
 
