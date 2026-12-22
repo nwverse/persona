@@ -11,7 +11,7 @@ import { AGENT_TEXT } from "../../lib/agent-settings";
 import { ApiError, errorText } from "../../lib/api";
 import { setAgentDetails, useAgentDetails } from "../../lib/context-usage";
 import { useScopedMachines } from "../../lib/current-assistant";
-import { showTurnedOnPage } from "../../lib/sidebar-pages";
+import { showTurnedOnPage } from "../../lib/sidebar-page-more";
 import { setSidebarTerminals, useSidebarTerminals } from "../../lib/sidebar-terminals";
 import { setShellEntry, useHomeShells, useShellEntrySetting } from "../../lib/shell-entry";
 import { setPutInTerminal, usePutInTerminalSetting } from "../../lib/put-in-terminal-pref";
@@ -48,7 +48,7 @@ export function AgentsPage({ section, manager }: AgentsPageProps) {
       <DefaultLauncherHealthBanner />
       <AgentPreferencesCard />
 
-      <Group title={t("settings-v2.section_list_display")} anchor="agents-display">
+      <Group title={t("settings-v2.section_list_display")} anchor="agents-display" collapsible>
         <AgentsDisplayRow />
         <SettledFeatureSetting target="agents.highlights" manager={manager} />
       </Group>
@@ -167,7 +167,7 @@ function AgentEnginesCard({ section }: { section: SettingsSection | null }) {
   }, [section]);
 
   return (
-    <Group title={t("settings-v2.section_cli_engines")} anchor="agent-engines">
+    <Group title={t("settings-v2.section_cli_engines")} anchor="agent-engines" collapsible reveal={isAgentTab(section)}>
       <div className="sv2-engine-bar">
         {/* the engines' settings, one panel at a time; the tabs keep their ids, which Settings search and links go to */}
         <Tabs

@@ -38,7 +38,7 @@ unix socket.
 
 | Point | Use it when… | Runtime |
 | --- | --- | --- |
-| `mcp_tools` | The assistant needs callable tools with JSON schema, `read`/`write`/`mixed` access and sensitivity. Methods `mcp_tools.*` | RPC |
+| `mcp_tools` | The assistant needs callable tools with JSON schema, `read`/`write`/`mixed` access and sensitivity; a `human_external` write takes the owner's own answer, and an `external_data` read taints its turn. Methods `mcp_tools.*` | RPC |
 | `mcp_servers` | Ship a declarative MCP server command installed on the assistant computer; tools appear as `mcp__<id>__*` | D |
 | `assistant` | Add skills directories (`SKILL.md`), an instructions `.md`, or one command gate | D / RPC for credentials |
 | `skills` | Deliver `SKILL.md` folders, optionally `programs` per OS and `agents: true` to reach every computer's Agents | D |
@@ -87,7 +87,7 @@ unix socket.
 
 | Point | Use it when… | Runtime |
 | --- | --- | --- |
-| `ui` | Pages, cards, sections, widgets and watch faces. Placements: `extension_page`, `nav_page`, `launcher_section`, `overview_card`, `capsule_card`, `machine_section`, `inbox_item`, `widget`, `side_panel` (UI v18) | RPC (or static web bundle) |
+| `ui` | Pages, cards, sections, widgets and watch faces. Placements: `extension_page`, `nav_page`, `launcher_section`, `overview_card`, `capsule_card`, `machine_section`, `inbox_item`, `widget`, `side_panel`, `meetings_section` (UI v18) | RPC (or static web bundle) |
 | `themes` | Ship light/dark role colors and optional Settings v2 tokens | D |
 | `looks` | Add a Persona avatar/identity package (images, colors, dot, app icon) | D |
 | `web_shells` | Provide a custom full web/desktop shell as a bounded static `index.html` bundle | D |

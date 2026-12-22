@@ -13,14 +13,6 @@ import (
 // Process/node/backup topology discovery now lives in hub/updateprogram/topology.go. The root keeps the
 // *updater-bound adapter and the lowercase names the end-to-end tests use.
 
-const requiredCutoverProto = updateprogram.RequiredCutoverProto
-
-type topologyProbes = updateprogram.TopologyProbes
-
-func checkControlledTopology(matches bool, p topologyProbes) string {
-	return updateprogram.CheckControlledTopology(matches, p)
-}
-
 func topologyFinding(reason string) proto.HubUpgradeCheck {
 	return updateprogram.TopologyFinding(reason)
 }
@@ -56,8 +48,4 @@ func controlledDatabaseTarget(cfg *Config, part string) (backup.Target, error) {
 
 func exclusiveHubProgram(ctx context.Context, services serviceFinder, target string) bool {
 	return updateprogram.ExclusiveHubProgram(ctx, services, target)
-}
-
-func noDarwinNodeShares(target, processes string) bool {
-	return updateprogram.NoDarwinNodeShares(target, processes)
 }

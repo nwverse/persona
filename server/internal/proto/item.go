@@ -99,6 +99,14 @@ type Fold struct {
 	LatestThinking *Item `json:"latest_thinking,omitempty"`
 	// SupervisionUser preserves an explicit user-visible action hidden inside this work range.
 	SupervisionUser bool `json:"supervision_user,omitempty"`
+	// OwnerAlert records whether this fold contained an attempted owner-facing alert/question/review/escalation call
+	// (including failed calls). New nodes emit FoldOwnerAlertNone or FoldOwnerAlertAttempt; empty indicates an older
+	// node without this evidence so strict detachment fails visible on potentially owner-facing tool_names.
+	OwnerAlert FoldOwnerAlert `json:"owner_alert,omitempty"`
+	// UnrecoveredError records whether any failed tool call inside this fold remained unrecovered by a later
+	// matching tool success in the same turn. New nodes emit FoldErrorNone or FoldErrorUnrecovered; empty indicates
+	// an older node without this evidence (strict detachment treats Errors > 0 as unrecovered).
+	UnrecoveredError FoldErrorState `json:"unrecovered_error,omitempty"`
 	// Changes: the files the run's successful edits changed, in the order first edited (FoldChange), so a chat shows its
 	// turn's changed-files card without opening the run. Always a list, empty when the run edited nothing: a fold
 	// without it (an older node) leaves the edits unknown.
@@ -112,6 +120,46 @@ type Fold struct {
 	// ToolViews: the out-of-band declarative views returned by the run's connector tool calls (FoldToolView), rendered
 	// beside Images under the assistant's reply without opening the fold.
 	ToolViews []FoldToolView `json:"tool_views,omitempty"`
+}
+
+// FoldOwnerAlert records whether a folded run attempted an owner-facing alert, question, review, or escalation call
+// (including failed calls). Empty means an older node omitted this field.
+type FoldOwnerAlert string
+
+const (
+	FoldOwnerAlertUnknown FoldOwnerAlert = ""
+	FoldOwnerAlertNone    FoldOwnerAlert = "none"
+	FoldOwnerAlertAttempt FoldOwnerAlert = "attempt"
+)
+
+// Valid reports whether a is an explicit known FoldOwnerAlert state.
+func (a FoldOwnerAlert) Valid() bool {
+	return a == FoldOwnerAlertNone || a == FoldOwnerAlertAttempt
+}
+
+// IsAlert reports whether a indicates an owner-facing alert attempt (or an unrecognized future non-none value).
+func (a FoldOwnerAlert) IsAlert() bool {
+	return a != FoldOwnerAlertUnknown && a != FoldOwnerAlertNone
+}
+
+// FoldErrorState records whether any tool error inside a folded run remained unrecovered in its turn.
+// Empty means an older node omitted this field.
+type FoldErrorState string
+
+const (
+	FoldErrorUnknown     FoldErrorState = ""
+	FoldErrorNone        FoldErrorState = "none"
+	FoldErrorUnrecovered FoldErrorState = "unrecovered"
+)
+
+// Valid reports whether s is an explicit known FoldErrorState.
+func (s FoldErrorState) Valid() bool {
+	return s == FoldErrorNone || s == FoldErrorUnrecovered
+}
+
+// IsUnrecovered reports whether s indicates an unrecovered tool error (or an unrecognized future non-none value).
+func (s FoldErrorState) IsUnrecovered() bool {
+	return s != FoldErrorUnknown && s != FoldErrorNone
 }
 
 // FoldSourcesMax bounds Fold.Sources.
@@ -278,6 +326,9 @@ type NativeLoopID string
 
 // Item is one content block of a Claude Code transcript.
 type Item struct {
+	// AssistantRound binds blocks emitted by one native assistant message.
+	// Absent when the source cannot prove the boundary. Never a tool-call id.
+	AssistantRound string `json:"assistant_round,omitempty"`
 	// Stored identifies an incomplete durable copy. Its source can be requested from
 	// the existing full-item/image routes; availability still depends on the runtime.
 	Stored    *StoredItem     `json:"stored,omitempty"`
@@ -394,6 +445,9 @@ type Item struct {
 	// TTFTMS is the observed time-to-first-token in milliseconds from turn send/request start to the first
 	// assistant token/chunk during live streaming execution. Nil when not observed (such as historical replays).
 	TTFTMS *int64 `json:"ttft_ms,omitempty"`
+	// StreamTextSpanMS sums first-to-last text chunk intervals within uninterrupted
+	// runs on a live item. This includes transport delays, not provider decode time.
+	StreamTextSpanMS *int64 `json:"stream_text_span_ms,omitempty"`
 	// ToolViews are out-of-band declarative views attached to a tool_result by the node when recording the turn,
 	// rendered inline in conversation UIs and never included in model context.
 	ToolViews []wire.View `json:"tool_views,omitempty"`
@@ -631,7 +685,7 @@ const (
 	SourceConversation  = "conversation"
 	SourcePatrol        = "patrol"
 	SourceFollowup      = "followup"
-	SourceAutoContinue  = "auto-continue" // a hub-generated continuation after a transient error or usage-limit reset
+	SourceAutoContinue  = "auto-continue" // an automatic continuation of existing work, including after a non-owner refusal
 	SourceSupervision   = "supervision"
 	SourceNotice        = "notice"         // a notice relayed by Persona
 	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat

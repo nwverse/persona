@@ -11,7 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/telemetry"
+	"github.com/nwverse/persona/server/internal/hubhealth"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 // trafficLog keeps bounded minute totals keyed by route templates and opaque identity hashes.
@@ -171,7 +172,8 @@ func (h *Hub) observeClientRequest(next http.Handler, w http.ResponseWriter, r *
 	}
 	h.recordTraffic(key, 0, 0)
 	writer := &trafficWriter{ResponseWriter: w}
-	r, traced := telemetry.Request(r, ownDevice(r, p), pattern)
+	own := ownDevice(r, p)
+	r, traced := hubhealth.TraceRequest(w, r, own, pattern)
 	next.ServeHTTP(writer, r)
 	key.minute = time.Now()
 	key.action = "completed"
@@ -220,12 +222,31 @@ type socketFrameBucket struct {
 	total trafficCount
 }
 
-func (c *client) startSocketTraffic() {
+// startSocketTraffic starts counting a socket's frames, and counts the socket once by whether its upgrade negotiated
+// per-message deflate (event=websocket_compression action=deflate|none): frame bytes are counted before it.
+func (c *client) startSocketTraffic(deflate bool) {
 	if c.device != "" && c.hub != nil && c.hub.logger != nil {
 		c.meter = &socketTraffic{identity: trafficIdentity(c.device)}
 		c.meter.read.client, c.meter.written.client = c, c
 		c.rotateSocketTraffic(time.Now(), false)
+		compression := "none"
+		if deflate {
+			compression = "deflate"
+		}
+		c.recordSocketTraffic("websocket_compression", compression, 0, 0)
 	}
+}
+
+// noteWritten counts a frame the app was sent. A machine's whole session list also counts on its own
+// (event=websocket_list action=sessions, with its bytes), and a big frame is logged with what makes it big.
+func (c *client) noteWritten(b []byte) {
+	if c.meter != nil {
+		c.meter.written.add(int64(len(b)))
+		if sessionlist.WholeList(b) {
+			c.recordSocketTraffic("websocket_list", "sessions", int64(len(b)), 0)
+		}
+	}
+	c.warnOversizedFrame(b)
 }
 
 func (c *client) rotateSocketTraffic(now time.Time, closing bool) {

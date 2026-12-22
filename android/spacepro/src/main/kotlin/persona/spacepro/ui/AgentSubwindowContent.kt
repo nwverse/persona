@@ -61,6 +61,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
@@ -77,6 +78,7 @@ import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.Machine
 import persona.core.contracts.SessionKey
+import persona.core.domain.sort.canSend
 import persona.core.contracts.SessionReviewRequest
 import persona.core.contracts.api.TerminalSize
 import persona.core.contracts.api.isPaneAddress
@@ -132,13 +134,13 @@ fun CompanionSubwindowContent(
     onMarkPlanRead: (String) -> Unit,
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
     onRetryItems: ((SessionKey) -> Unit)? = null,
+    transcriptPagingActions: TranscriptPagingActions? = null,
     onLoadChatImage: (suspend (SessionKey, String) -> ByteArray?)? = null,
     onToggleSessionReviewPicker: ((SessionKey) -> Unit)? = null,
     onRefreshSessionReview: ((SessionKey) -> Unit)? = null,
     onStartSessionReview: ((SessionKey, SessionReviewRequest) -> Unit)? = null,
     onCloseSessionReviewPicker: ((SessionKey) -> Unit)? = null,
-    onRefreshSessionFiles: ((SessionKey) -> Unit)? = null,
-    onToggleSessionFileDiff: ((SessionKey, String, Boolean) -> Unit)? = null,
+    sessionFilesActions: SessionFilesActions? = null,
     agentLifecycleActions: AgentLifecycleActions? = null,
     agentModeActions: AgentModeActions? = null,
     terminalPaneCallbacks: TerminalPaneCallbacks? = null,
@@ -288,12 +290,12 @@ fun CompanionSubwindowContent(
                 onMarkPlanRead = onMarkPlanRead,
                 onResolveInteraction = onResolveInteraction,
                 onRetryItems = onRetryItems,
+                transcriptPagingActions = transcriptPagingActions,
                 onLoadChatImage = onLoadChatImage,
                 onRefreshSessionReview = onRefreshSessionReview,
                 onStartSessionReview = onStartSessionReview,
                 onCloseSessionReviewPicker = onCloseSessionReviewPicker,
-                onRefreshSessionFiles = onRefreshSessionFiles,
-                onToggleSessionFileDiff = onToggleSessionFileDiff,
+                sessionFilesActions = sessionFilesActions,
                 agentLifecycleActions = agentLifecycleActions,
                 lifecycleTrayOpen = lifecycleTrayOpen,
                 swarmBoardActions = swarmBoardActions,
@@ -353,12 +355,12 @@ private fun ColumnScope.AgentInspectorSubwindow(
     onMarkPlanRead: (String) -> Unit,
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
     onRetryItems: ((SessionKey) -> Unit)? = null,
+    transcriptPagingActions: TranscriptPagingActions? = null,
     onLoadChatImage: (suspend (SessionKey, String) -> ByteArray?)? = null,
     onRefreshSessionReview: ((SessionKey) -> Unit)? = null,
     onStartSessionReview: ((SessionKey, SessionReviewRequest) -> Unit)? = null,
     onCloseSessionReviewPicker: ((SessionKey) -> Unit)? = null,
-    onRefreshSessionFiles: ((SessionKey) -> Unit)? = null,
-    onToggleSessionFileDiff: ((SessionKey, String, Boolean) -> Unit)? = null,
+    sessionFilesActions: SessionFilesActions? = null,
     agentLifecycleActions: AgentLifecycleActions? = null,
     lifecycleTrayOpen: Boolean = false,
     swarmBoardActions: SwarmBoardActions? = null,
@@ -440,6 +442,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
                         onSendQuickPrompt = onSendQuickPrompt,
                         onToggleToolGroup = onToggleToolGroup,
                         onRetryItems = onRetryItems,
+                        transcriptPagingActions = transcriptPagingActions,
                         onLoadChatImage = onLoadChatImage,
                         photoActions = photoActions,
                         starredActions = starredActions,
@@ -470,11 +473,30 @@ private fun ColumnScope.AgentInspectorSubwindow(
                     )
                 }
                 SubwindowTab.Changes -> {
+                    val inspectorSpeaker = session?.let { active ->
+                        if (active.assistant) stringResource(R.string.spacepro_app_name)
+                        else active.agentLabel.takeIf(String::isNotBlank) ?: active.displayTitle
+                    }.orEmpty()
+                    val inspectorOptimistic = state.optimisticMessages[mode.sessionKey].orEmpty()
                     SpatialSessionFilesPane(
                         sessionKey = mode.sessionKey,
                         filesState = state.sessionFilesBySession[mode.sessionKey],
-                        onRefresh = { onRefreshSessionFiles?.invoke(mode.sessionKey) },
-                        onToggleDiff = { path, staged -> onToggleSessionFileDiff?.invoke(mode.sessionKey, path, staged) },
+                        actions = sessionFilesActions,
+                        hubGeneration = state.machineTelemetry.hubGeneration,
+                        session = session,
+                        transcriptTitle = session?.displayTitle.orEmpty(),
+                        transcriptSpeaker = inspectorSpeaker,
+                        transcriptComputerName = state.machines.firstOrNull { it.id == mode.sessionKey.machineId }?.displayName,
+                        transcriptCanSend = session?.canSend == true,
+                        transcriptItems = state.itemsBySession[mode.sessionKey].orEmpty(),
+                        transcriptItemsLoad = state.itemsLoadBySession[mode.sessionKey],
+                        transcriptLocalSending = inspectorOptimistic.any {
+                            it.status == persona.spacepro.state.OptimisticStatus.Processing
+                        },
+                        transcriptLocalQueued = inspectorOptimistic.any {
+                            it.status == persona.spacepro.state.OptimisticStatus.Held
+                        },
+                        transcriptMutationState = state.transcriptMutationsBySession[mode.sessionKey],
                     )
                 }
             }
@@ -522,8 +544,27 @@ fun LiveTerminalPanel(
     var cmdInput by remember(sessionKey) { mutableStateOf("") }
     var copied by remember(sessionKey) { mutableStateOf(false) }
     val density = LocalDensity.current
+    val typographyScale = LocalSpatialTypographyScale.current
+    val terminalFontSp = SpatialTypographyMetrics.metaFontSp(typographyScale)
     val focusRequester = remember(sessionKey) { FocusRequester() }
-    var fitted by remember(sessionKey) { mutableStateOf<TerminalSize?>(null) }
+    var containerSizePx by remember(sessionKey) { mutableStateOf(IntSize.Zero) }
+    val fitted = remember(containerSizePx, terminalFontSp, density.density, density.fontScale) {
+        if (containerSizePx.width <= 0 || containerSizePx.height <= 0) {
+            null
+        } else {
+            val inner = TerminalPanelPadding.value * 2
+            val cell = TerminalGeometry.estimateCell(
+                fontSp = terminalFontSp,
+                lineSpacingDp = TerminalLineSpacing.value,
+                fontScale = density.fontScale,
+            )
+            TerminalGeometry.fit(
+                widthDp = containerSizePx.width / density.density - inner,
+                heightDp = containerSizePx.height / density.density - inner,
+                cell = cell,
+            )
+        }
+    }
     val listState = rememberLazyListState()
     val styledLines = remember(snapshot) {
         snapshot?.styledLines?.takeIf { it.isNotEmpty() }
@@ -663,17 +704,7 @@ fun LiveTerminalPanel(
                 .readingSurface(fill = palette.terminalSurface)
                 .spatialControlFocus()
                 .onSizeChanged { px ->
-                    val inner = TerminalPanelPadding.value * 2
-                    val cell = TerminalGeometry.estimateCell(
-                        fontSp = SpatialTokens.MetaFontSize.value,
-                        lineSpacingDp = TerminalLineSpacing.value,
-                        fontScale = density.fontScale,
-                    )
-                    fitted = TerminalGeometry.fit(
-                        widthDp = px.width / density.density - inner,
-                        heightDp = px.height / density.density - inner,
-                        cell = cell,
-                    )
+                    containerSizePx = px
                 }
                 .focusRequester(focusRequester)
                 .onPreviewKeyEvent { event ->

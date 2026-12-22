@@ -2,6 +2,7 @@ package autopull
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -149,24 +150,20 @@ func (r BoundRepos) Count() int {
 
 // HasReachableHeadroom checks whether at least one unpinned target or pinned-machine directory has headroom.
 func (r BoundRepos) HasReachableHeadroom(canonical func(string) string, headroomByMachine map[string]bool) bool {
-	if len(r.targets) == 0 {
-		return false
-	}
-	hasPinnedDir := false
-	for _, t := range r.targets {
+	return r.firstReachable(canonical, headroomByMachine) >= 0
+}
+
+func (r BoundRepos) firstReachable(canonical func(string) string, headroomByMachine map[string]bool) int {
+	return slices.IndexFunc(r.targets, func(t boundTarget) bool {
 		if !t.isDir || t.machine == "" {
 			return true
 		}
-		hasPinnedDir = true
 		m := t.machine
 		if canonical != nil {
 			m = canonical(m)
 		}
-		if headroomByMachine[m] {
-			return true
-		}
-	}
-	return !hasPinnedDir
+		return headroomByMachine[m]
+	})
 }
 
 // sort deterministically orders code directories before catalog URLs, then lexicographically by label.
@@ -818,4 +815,31 @@ func NextLocalHourBoundary(cur time.Time, loc *time.Location) time.Time {
 		}
 	}
 	return next
+}
+
+// RepositoryRows preserves stable task order and bounds the legacy fallback.
+func RepositoryRows(ctx context.Context, todoIDs []string, batchStore interface {
+	ListTodoRepositories(context.Context, []string) (map[string][]repository.TaskRepository, error)
+}, repoStore interface {
+	TodoRepositories(context.Context, string) (repository.TaskSet, error)
+}) []repository.TaskRepository {
+	var rows []repository.TaskRepository
+	if len(todoIDs) > 0 {
+		slices.Sort(todoIDs)
+		if batchStore != nil {
+			if byTodo, err := batchStore.ListTodoRepositories(ctx, todoIDs); err == nil {
+				for _, id := range todoIDs {
+					rows = append(rows, byTodo[id]...)
+				}
+			}
+		} else if repoStore != nil {
+			limit := min(len(todoIDs), 50)
+			for _, id := range todoIDs[:limit] {
+				if set, err := repoStore.TodoRepositories(ctx, id); err == nil {
+					rows = append(rows, set.Repositories...)
+				}
+			}
+		}
+	}
+	return rows
 }

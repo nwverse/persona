@@ -82,9 +82,9 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction, un
 		allow := true
 		r = proto.Resolution{Allow: &allow}
 	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
-		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, cardreceipt.ReadonlyPolicyText(s.lang(ctx), rule.Reason))
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPlan, rule.Reason)
 	case rule.Verdict == "deny":
-		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, cardreceipt.ReadonlyPolicyText(s.lang(ctx), rule.Reason))
+		r = cardreceipt.PolicyDenyResolution(s.lang(ctx), cardreceipt.KindPermission, rule.Reason)
 	default:
 		return proto.Resolution{}, false, nil
 	}
@@ -519,7 +519,7 @@ func (s *Service) ownersOwnCard(ctx context.Context, ix proto.Interaction) bool 
 	case proto.IxPermission:
 		return devicecontrol.OwnerRefusalRequired(ix, userApproval(ix)) != ""
 	case proto.IxScreen:
-		return userScreen(ix) != ""
+		return s.userScreenFor(ctx, ix) != ""
 	}
 	return false
 }

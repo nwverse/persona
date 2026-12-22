@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -25,7 +26,7 @@ const purposeTriageRecheck, purposeTriageTitle = assistantwire.PurposeInboxTriag
 // inboxModelJSON asks purpose's model (the assistant's model configuration, models.go) for a JSON object into out;
 // maxTokens is the room the answer needs (0: the model's default). ctx's deadline bounds the call.
 func (s *Service) inboxModelJSON(ctx context.Context, purpose, system, input string, maxTokens int, out any) error {
-	ctx = withInboxTriageCall(ctx)
+	ctx = models.WithInboxTriageCall(ctx)
 	if maxTokens > 0 {
 		return s.models().PurposeModel(purpose).JSONMax(ctx, system, input, maxTokens, out)
 	}
@@ -34,20 +35,14 @@ func (s *Service) inboxModelJSON(ctx context.Context, purpose, system, input str
 
 // inboxModelComplete asks purpose's model for text (ctx with a deadline, like inboxModelJSON).
 func (s *Service) inboxModelComplete(ctx context.Context, purpose, system, input string, maxTokens int) (string, error) {
-	ctx = withInboxTriageCall(ctx)
+	ctx = models.WithInboxTriageCall(ctx)
 	return s.models().PurposeModel(purpose).Complete(ctx, system, input, maxTokens)
 }
 
 func modelUnconfigured(err error) bool { return ai.IsNotConfigured(err) }
 
 // modelPaused: the model's connection is held; quota: its quota is used up (rather than busy).
-func modelPaused(err error) (paused, quota bool) {
-	var p *ai.PausedError
-	if !errors.As(err, &p) {
-		return false, false
-	}
-	return true, p.Reason == ai.ReasonQuota
-}
+func modelPaused(err error) (paused, quota bool) { return models.ModelPaused(err) }
 
 // The hub's inbox methods (the sources'), by their wire names.
 const (

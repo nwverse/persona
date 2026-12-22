@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -200,6 +202,7 @@ type runtimeStartParams struct {
 	Model, PermissionMode, Effort string
 	PlanThen                      string // mode after approval for a Claude Desktop plan start
 	Orchestrator                  *proto.OrchestratorConfig
+	ModelSource                   modelhttp.Source
 	ClientMsgID                   string
 	Images                        []proto.Image
 	WorkspaceID                   string // a space of the runtime's to start in (one of its sessions' space_id)
@@ -416,7 +419,7 @@ func (n *Node) continueInRuntime(ctx context.Context, id, text string, images []
 		n.invalidateRuntimeReadFlights(id)
 		defer n.invalidateRuntimeReadFlights(id)
 	}
-	err = h.peer.Call(cctx, "session.send", sendParams, nil)
+	err = h.peer.Call(runtimeextras.PropagateRuntimeTrace(cctx), "session.send", sendParams, nil)
 	if err != nil {
 		if !isRPCError(err) {
 			err = fmt.Errorf("%s: %w", h.label(), err)
@@ -440,7 +443,7 @@ func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeConn, name, requ
 	}
 	params := map[string]any{"launcher": name, "refresh": refresh}
 	if h.agent() == agyAgent {
-		ch, err := n.agyChannelForRuntime(ctx, h, cmp.Or(requestedLauncher, name))
+		ch, err := n.agyChannelForRuntime(withAgyModelSource(ctx, modelRunSource("models.discover")), h, cmp.Or(requestedLauncher, name))
 		if err != nil {
 			return proto.LauncherModels{}, err
 		}
@@ -451,7 +454,7 @@ func (n *Node) liveRuntimeModels(ctx context.Context, h *runtimeConn, name, requ
 	ctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
 	defer cancel()
 	var out proto.LauncherModels
-	if err := h.peer.Call(ctx, "launchers.models", params, &out); err != nil {
+	if err := h.peer.Call(runtimeextras.PropagateRuntimeTrace(ctx), "launchers.models", params, &out); err != nil {
 		return proto.LauncherModels{}, err
 	}
 	// Apply the same bounds as runtime.launchers before exposing a native response.
@@ -488,7 +491,7 @@ func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, c
 		params["model"] = model
 	}
 	if h.agent() == agyAgent {
-		ch, err := n.agyChannelForRuntime(ctx, h, name)
+		ch, err := n.agyChannelForRuntime(withAgyModelSource(ctx, modelRunSource("launcher.check")), h, name)
 		if err != nil {
 			result = proto.LauncherCheck{Agent: agyAgent, Error: textfmt.LauncherErrorSummary(err.Error(), 400), Millis: int(time.Since(start).Milliseconds())}
 			return result, true
@@ -497,7 +500,7 @@ func (n *Node) runtimeLauncherCheck(ctx context.Context, h *runtimeConn, name, c
 			params["channel"] = ch
 		}
 	}
-	if err := h.peer.Call(ctx, "launchers.check", params, &result); err != nil {
+	if err := h.peer.Call(runtimeextras.PropagateRuntimeTrace(ctx), "launchers.check", params, &result); err != nil {
 		result = proto.LauncherCheck{Error: err.Error()}
 	}
 	// The runtime's CLI may print colour and shell integration like any other: the record and the apps read it clean.

@@ -122,6 +122,10 @@ internal class SpatialSessionStreamCoordinator(
     private var focusExclusionEpoch: Long = 0L
     private val itemsAutoRetryJobs = mutableMapOf<SessionKey, Job>()
     private val itemsAutoRetryAttempts = mutableMapOf<SessionKey, Int>()
+    private val olderLoadJobs = HashMap<SessionKey, Job>()
+    private val olderLoadSeqs = HashMap<SessionKey, Long>()
+    private val fullItemJobs = HashMap<Pair<SessionKey, String>, Job>()
+    private val fullItemSeqs = HashMap<Pair<SessionKey, String>, Long>()
     internal val eventDispatcher: SpatialServerEventDispatcher = SpatialServerEventDispatcher(
         runtime = runtime,
         state = state,
@@ -147,6 +151,7 @@ internal class SpatialSessionStreamCoordinator(
             itemsAutoRetryJobs.remove(key)?.cancel()
             itemsAutoRetryAttempts.remove(key)
         },
+        onCancelPagingForSessionLocked = ::cancelPagingForSessionLocked,
         onReconcileEchoedItemsLocked = ::reconcileEchoedItemsLocked,
         onUpdatePendingInteraction = { interactionId, replacement, expectedHubGen, expectedHubScope, chatTransport, childScope, reloadResolvedSession ->
             updatePendingInteraction(
@@ -882,9 +887,12 @@ internal class SpatialSessionStreamCoordinator(
             val closingKey = subwindowSessionKey(state.value)
             departedKey = ownedCockpitSubwindowDictationKeyLocked(state.value)
             state.update {
+                val layoutChanged = it.primaryDestination != PrimaryDestination.Agents ||
+                    it.selectedMachineFilterId != machineId
                 it.copy(
                     primaryDestination = PrimaryDestination.Agents,
                     selectedMachineFilterId = machineId,
+                    activeCustomDeskPresetId = if (layoutChanged) null else it.activeCustomDeskPresetId,
                     settingsOpen = false,
                     activeWebDestination = null,
                     forceWebParity = false,
@@ -1012,6 +1020,9 @@ internal class SpatialSessionStreamCoordinator(
             // close guard running during launch cannot close the freshly launched shared tag.
             if (!isUnpaired) {
                 recordPendingDetachedLaunchLocked(sessionKey, launchOwner)
+                if (expectedLayoutVersion == null && state.value.activeCustomDeskPresetId != null) {
+                    state.update { it.copy(activeCustomDeskPresetId = null) }
+                }
             }
         }
         val launched = PicoOsHooks.openDetachedAgentWindow(
@@ -1208,6 +1219,7 @@ internal class SpatialSessionStreamCoordinator(
             }
             val minEpoch = focusExclusionEpoch
             var noCurrentEpochAttachmentsLeft = false
+            var removedCurrentEpochAttachment = false
             synchronized(runtime.terminalGridsLock) {
                 val attachments = detachedAgentWindowEpochs[sessionKey]
                 if (attachments != null && attachments.isNotEmpty()) {
@@ -1218,6 +1230,9 @@ internal class SpatialSessionStreamCoordinator(
                         attachments.removeAt(attachments.lastIndex)
                     }
                     if (removed != null) {
+                        if (removed.focusEpoch >= minEpoch) {
+                            removedCurrentEpochAttachment = true
+                        }
                         if (attachments.isEmpty()) {
                             detachedAgentWindowEpochs.remove(sessionKey)
                             noCurrentEpochAttachmentsLeft = true
@@ -1234,7 +1249,20 @@ internal class SpatialSessionStreamCoordinator(
                 relocalizedMountedDetachedAgents.none { it.sessionKey == sessionKey }
             ) {
                 state.update { current ->
-                    if (current.poppedAgentWindowKey == sessionKey) current.copy(poppedAgentWindowKey = null) else current
+                    val activePresetMatchesKey = removedCurrentEpochAttachment &&
+                        current.activeCustomDeskPresetId?.let { activeId ->
+                            current.customDeskPresets.firstOrNull { it.id == activeId }
+                                ?.snapshot?.normalizedDetachedKeys?.contains(sessionKey) == true
+                        } == true
+                    val clearPopped = current.poppedAgentWindowKey == sessionKey
+                    if (!clearPopped && !activePresetMatchesKey) {
+                        current
+                    } else {
+                        current.copy(
+                            poppedAgentWindowKey = if (clearPopped) null else current.poppedAgentWindowKey,
+                            activeCustomDeskPresetId = if (activePresetMatchesKey) null else current.activeCustomDeskPresetId,
+                        )
+                    }
                 }
             }
             buildCleanupDeltaLocked(listOf(sessionKey))
@@ -1278,6 +1306,32 @@ internal class SpatialSessionStreamCoordinator(
         }
         eventDispatcher.cancelForTeardownLocked()
         clearAutoRetryLocked()
+        clearPagingJobsLocked()
+    }
+
+    /** Caller MUST hold `runtime.hubStorageLock`. */
+    private fun clearPagingJobsLocked() {
+        olderLoadJobs.values.forEach { it.cancel() }
+        olderLoadJobs.clear()
+        olderLoadSeqs.clear()
+        fullItemJobs.values.forEach { it.cancel() }
+        fullItemJobs.clear()
+        fullItemSeqs.clear()
+    }
+
+    /** Caller MUST hold `runtime.hubStorageLock`. */
+    private fun cancelPagingForSessionLocked(sessionKey: SessionKey) {
+        olderLoadJobs.remove(sessionKey)?.cancel()
+        olderLoadSeqs[sessionKey] = (olderLoadSeqs[sessionKey] ?: 0L) + 1L
+        val iter = fullItemJobs.entries.iterator()
+        while (iter.hasNext()) {
+            val (keyPair, job) = iter.next()
+            if (keyPair.first == sessionKey) {
+                job.cancel()
+                iter.remove()
+                fullItemSeqs[keyPair] = (fullItemSeqs[keyPair] ?: 0L) + 1L
+            }
+        }
     }
 
     /** Caller MUST hold `runtime.hubStorageLock`. */
@@ -1389,24 +1443,22 @@ internal class SpatialSessionStreamCoordinator(
                         if (response.fallback) itemsAutoRetryJobs.remove(sessionKey)?.cancel()
                         false
                     }
+                    var epochChanged = false
                     state.update { current ->
-                        val merged = SpatialParityCodecs.mergeSessionItems(current.itemsBySession[sessionKey].orEmpty(), response.items)
-                        val nextLoad = if (response.fallback) {
-                            prevLoad.copy(partial = true, retrying = false, autoRetryPending = fallbackRetryArmed)
-                        } else {
-                            SessionItemsLoadState(
-                                anchored = true,
-                                partial = false,
-                                errorKind = null,
-                                errorMessage = null,
-                                retrying = false,
-                                autoRetryPending = false,
-                            )
-                        }
-                        current.copy(
-                            itemsBySession = current.itemsBySession + (sessionKey to merged),
-                            itemsLoadBySession = current.itemsLoadBySession + (sessionKey to nextLoad),
+                        val mergedResult = SpatialTranscriptPagingModel.mergeTailLoadState(
+                            prev = current.itemsLoadBySession[sessionKey],
+                            existingItems = current.itemsBySession[sessionKey].orEmpty(),
+                            response = response,
+                            fallbackRetryArmed = fallbackRetryArmed,
                         )
+                        epochChanged = mergedResult.historyEpochChanged
+                        current.copy(
+                            itemsBySession = current.itemsBySession + (sessionKey to mergedResult.items),
+                            itemsLoadBySession = current.itemsLoadBySession + (sessionKey to mergedResult.loadState),
+                        )
+                    }
+                    if (epochChanged) {
+                        cancelPagingForSessionLocked(sessionKey)
                     }
                     reconcileEchoedItemsLocked(sessionKey, response.items)
                 }
@@ -1453,6 +1505,287 @@ internal class SpatialSessionStreamCoordinator(
                         current.copy(itemsLoadBySession = current.itemsLoadBySession + (sessionKey to nextLoad))
                     }
                 }
+            }
+        }
+    }
+
+    /** Loads the next older page of transcript items (`beforeSeq`) for [sessionKey] (Wave 37). */
+    fun loadOlderSessionItems(sessionKey: SessionKey, expectedHubGen: Long? = null) {
+        val hubGen: Long
+        val seq: Long
+        val beforeSeq: Int
+        val expectedHistory: String?
+        val transport: ChatTransport
+        val hubScope: HubScope
+        val activeScope: CoroutineScope
+        synchronized(runtime.hubStorageLock) {
+            if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) return
+            val prevLoad = state.value.itemsLoadBySession[sessionKey] ?: return
+            if (!prevLoad.hasOlder) {
+                if (prevLoad.olderError != null) {
+                    state.update { current ->
+                        val cur = current.itemsLoadBySession[sessionKey] ?: return@update current
+                        current.copy(itemsLoadBySession = current.itemsLoadBySession + (sessionKey to cur.copy(olderError = null)))
+                    }
+                }
+                return
+            }
+            if (prevLoad.loadingOlder || olderLoadJobs[sessionKey]?.isActive == true) return
+            val candidateBefore = prevLoad.oldestSeq ?: state.value.itemsBySession[sessionKey]?.minOfOrNull { it.seq }
+            if (candidateBefore == null || candidateBefore <= 0) return
+            transport = runtime.activeChatTransport ?: return
+            hubScope = runtime.activeHubScope ?: return
+            activeScope = runtime.hubCoroutineScope ?: defaultScope
+            hubGen = runtime.lifecycleGen
+            beforeSeq = candidateBefore
+            expectedHistory = prevLoad.historyToken
+            seq = (olderLoadSeqs[sessionKey] ?: 0L) + 1L
+            olderLoadSeqs[sessionKey] = seq
+            state.update { current ->
+                val cur = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                current.copy(
+                    itemsLoadBySession = current.itemsLoadBySession + (
+                        sessionKey to cur.copy(loadingOlder = true, olderError = null)
+                    ),
+                )
+            }
+        }
+
+        val job = activeScope.launch {
+            var reloadTailForEpoch = false
+            try {
+                val response = transport.items(sessionKey, ItemsQuery(beforeSeq = beforeSeq))
+                synchronized(runtime.hubStorageLock) {
+                    if (runtime.lifecycleGen != hubGen ||
+                        runtime.activeHubScope !== hubScope ||
+                        olderLoadSeqs[sessionKey] != seq
+                    ) {
+                        return@launch
+                    }
+                    olderLoadJobs.remove(sessionKey)
+                    val prevLoad = state.value.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                    val existing = state.value.itemsBySession[sessionKey].orEmpty()
+                    when (val merged = SpatialTranscriptPagingModel.mergeOlderPageState(prevLoad, existing, response, expectedHistory)) {
+                        SpatialOlderPageMergeResult.EpochChanged -> {
+                            reloadTailForEpoch = true
+                            state.update { current ->
+                                val cur = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                                current.copy(
+                                    itemsLoadBySession = current.itemsLoadBySession + (
+                                        sessionKey to cur.copy(loadingOlder = false, olderError = null)
+                                    ),
+                                )
+                            }
+                        }
+                        is SpatialOlderPageMergeResult.Applied -> {
+                            state.update { current ->
+                                current.copy(
+                                    itemsBySession = current.itemsBySession + (sessionKey to merged.items),
+                                    itemsLoadBySession = current.itemsLoadBySession + (sessionKey to merged.loadState),
+                                )
+                            }
+                            reconcileEchoedItemsLocked(sessionKey, response.items)
+                        }
+                    }
+                }
+                if (reloadTailForEpoch) {
+                    loadSessionItemsFor(
+                        sessionKey = sessionKey,
+                        hubGen = hubGen,
+                        transport = transport,
+                        hubScope = hubScope,
+                        activeScope = activeScope,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                synchronized(runtime.hubStorageLock) {
+                    if (runtime.lifecycleGen != hubGen ||
+                        runtime.activeHubScope !== hubScope ||
+                        olderLoadSeqs[sessionKey] != seq
+                    ) {
+                        return@launch
+                    }
+                    olderLoadJobs.remove(sessionKey)
+                    val msg = SpatialTranscriptPagingModel.redactError(err, state.value.selectedLanguageTag)
+                    state.update { current ->
+                        val cur = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                        current.copy(
+                            itemsLoadBySession = current.itemsLoadBySession + (
+                                sessionKey to cur.copy(loadingOlder = false, olderError = msg)
+                            ),
+                        )
+                    }
+                }
+            } finally {
+                synchronized(runtime.hubStorageLock) {
+                    if (runtime.lifecycleGen == hubGen &&
+                        runtime.activeHubScope === hubScope &&
+                        olderLoadSeqs[sessionKey] == seq
+                    ) {
+                        olderLoadJobs.remove(sessionKey)
+                        val cur = state.value.itemsLoadBySession[sessionKey]
+                        if (cur != null && cur.loadingOlder) {
+                            state.update { current ->
+                                val latest = current.itemsLoadBySession[sessionKey] ?: return@update current
+                                current.copy(
+                                    itemsLoadBySession = current.itemsLoadBySession + (
+                                        sessionKey to latest.copy(loadingOlder = false)
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        synchronized(runtime.hubStorageLock) {
+            if (runtime.lifecycleGen == hubGen &&
+                runtime.activeHubScope === hubScope &&
+                olderLoadSeqs[sessionKey] == seq
+            ) {
+                if (job.isActive) olderLoadJobs[sessionKey] = job
+            } else {
+                job.cancel()
+            }
+        }
+    }
+
+    /** Fetches the full uncut item text via `ChatTransport.fullItem` for a truncated row (Wave 37). */
+    fun expandFullItem(sessionKey: SessionKey, itemId: String, expectedHubGen: Long? = null) {
+        val cleanId = itemId.trim()
+        if (cleanId.isEmpty()) return
+        val keyPair = sessionKey to cleanId
+        val hubGen: Long
+        val seq: Long
+        val transport: ChatTransport
+        val hubScope: HubScope
+        val activeScope: CoroutineScope
+        synchronized(runtime.hubStorageLock) {
+            if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) return
+            val prevLoad = state.value.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+            if (cleanId in prevLoad.expandingItemIds || fullItemJobs[keyPair]?.isActive == true) return
+            transport = runtime.activeChatTransport ?: return
+            hubScope = runtime.activeHubScope ?: return
+            activeScope = runtime.hubCoroutineScope ?: defaultScope
+            hubGen = runtime.lifecycleGen
+            seq = (fullItemSeqs[keyPair] ?: 0L) + 1L
+            fullItemSeqs[keyPair] = seq
+            state.update { current ->
+                val cur = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                current.copy(
+                    itemsLoadBySession = current.itemsLoadBySession + (
+                        sessionKey to cur.copy(
+                            expandingItemIds = cur.expandingItemIds + cleanId,
+                            itemExpandErrorsById = cur.itemExpandErrorsById - cleanId,
+                        )
+                    ),
+                )
+            }
+        }
+
+        val job = activeScope.launch {
+            try {
+                val rawFetched = transport.fullItem(sessionKey, cleanId)
+                synchronized(runtime.hubStorageLock) {
+                    if (runtime.lifecycleGen != hubGen ||
+                        runtime.activeHubScope !== hubScope ||
+                        fullItemSeqs[keyPair] != seq
+                    ) {
+                        return@launch
+                    }
+                    fullItemJobs.remove(keyPair)
+                    val existingItems = state.value.itemsBySession[sessionKey].orEmpty()
+                    val existingRow = existingItems.firstOrNull { it.id == cleanId }
+                    val resolved = SpatialTranscriptPagingModel.resolveExpandedItem(existingRow, rawFetched)
+                    if (resolved != null) {
+                        state.update { current ->
+                            val existing = current.itemsBySession[sessionKey].orEmpty()
+                            val merged = SpatialParityCodecs.mergeSessionItems(existing, listOf(resolved))
+                            val cur = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                            current.copy(
+                                itemsBySession = current.itemsBySession + (sessionKey to merged),
+                                itemsLoadBySession = current.itemsLoadBySession + (
+                                    sessionKey to cur.copy(
+                                        expandingItemIds = cur.expandingItemIds - cleanId,
+                                        itemExpandErrorsById = cur.itemExpandErrorsById - cleanId,
+                                    )
+                                ),
+                            )
+                        }
+                        reconcileEchoedItemsLocked(sessionKey, listOf(resolved))
+                    } else {
+                        val unavailableMsg = SpatialTranscriptPagingModel.fullItemUnavailableMessage(
+                            state.value.selectedLanguageTag,
+                        )
+                        state.update { current ->
+                            val cur = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                            current.copy(
+                                itemsLoadBySession = current.itemsLoadBySession + (
+                                    sessionKey to cur.copy(
+                                        expandingItemIds = cur.expandingItemIds - cleanId,
+                                        itemExpandErrorsById = cur.itemExpandErrorsById + (cleanId to unavailableMsg),
+                                    )
+                                ),
+                            )
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Exception) {
+                synchronized(runtime.hubStorageLock) {
+                    if (runtime.lifecycleGen != hubGen ||
+                        runtime.activeHubScope !== hubScope ||
+                        fullItemSeqs[keyPair] != seq
+                    ) {
+                        return@launch
+                    }
+                    fullItemJobs.remove(keyPair)
+                    val msg = SpatialTranscriptPagingModel.redactError(err, state.value.selectedLanguageTag)
+                    state.update { current ->
+                        val cur = current.itemsLoadBySession[sessionKey] ?: SessionItemsLoadState()
+                        current.copy(
+                            itemsLoadBySession = current.itemsLoadBySession + (
+                                sessionKey to cur.copy(
+                                    expandingItemIds = cur.expandingItemIds - cleanId,
+                                    itemExpandErrorsById = cur.itemExpandErrorsById + (cleanId to msg),
+                                )
+                            ),
+                        )
+                    }
+                }
+            } finally {
+                synchronized(runtime.hubStorageLock) {
+                    if (runtime.lifecycleGen == hubGen &&
+                        runtime.activeHubScope === hubScope &&
+                        fullItemSeqs[keyPair] == seq
+                    ) {
+                        fullItemJobs.remove(keyPair)
+                        val cur = state.value.itemsLoadBySession[sessionKey]
+                        if (cur != null && cleanId in cur.expandingItemIds) {
+                            state.update { current ->
+                                val latest = current.itemsLoadBySession[sessionKey] ?: return@update current
+                                current.copy(
+                                    itemsLoadBySession = current.itemsLoadBySession + (
+                                        sessionKey to latest.copy(expandingItemIds = latest.expandingItemIds - cleanId)
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        synchronized(runtime.hubStorageLock) {
+            if (runtime.lifecycleGen == hubGen &&
+                runtime.activeHubScope === hubScope &&
+                fullItemSeqs[keyPair] == seq
+            ) {
+                if (job.isActive) fullItemJobs[keyPair] = job
+            } else {
+                job.cancel()
             }
         }
     }

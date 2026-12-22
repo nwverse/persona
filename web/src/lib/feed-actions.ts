@@ -7,7 +7,7 @@ import {
   currentCard, draftHeaders, field, getFeedState, markDraftSent, receiveFeedItems, recordPlanDecision,
   routeTodoId, setFeedActionBusy, setRoute, type FeedItem, type PlanPermissionPreview, type PlanStartOptions, type PlanTask, type TaskPlan,
 } from "./feed";
-import { getInbox, itemPath, loadRoutedItem } from "./inbox";
+import { getInbox, itemPath, loadRoutedItem } from "./inbox-more";
 import { MANAGER_HEADER, managerHeaderFor, sameManager, stampedHeaders } from "./manager-choice";
 import { closePanel, getPanel } from "./panel";
 import { apiTaskTwin } from "./task-twin";
@@ -41,6 +41,7 @@ export async function startPlan(plan: TaskPlan, remember: boolean, edits?: Parti
       ...(scheduleGrant ? { schedule_grant: true } : {}),
       ...(options?.permissions ? { permissions: options.permissions } : {}),
       ...(options?.startReadyOnly ? { start_ready_only: true } : {}),
+      ...(options?.confirmUnverified?.length ? { confirm_unverified: options.confirmUnverified } : {}),
     };
     const path = `/task-plans/${enc(plan.id)}`;
     const headers = plan.manager ? stampedHeaders(plan.manager) : conversationHeaders(plan.conversation);

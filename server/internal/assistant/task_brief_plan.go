@@ -17,12 +17,8 @@ import (
 
 // ---- the brief of a task_plan task (#3822) ----
 
-// briefRequired refuses a plan's task without done_when (writable) or goal (read-only); continuations keep their brief.
-func briefRequired(t *PlanTask) error {
-	_, err := briefRequiredForPolicy(t, false)
-	return err
-}
-
+// briefRequiredForPolicy refuses a plan's task without done_when (writable) or goal (read-only); continuations keep
+// their brief.
 func briefRequiredForPolicy(t *PlanTask, modelLed bool) (string, error) {
 	return taskapp.CheckPlanBrief(t.Title, &t.Goal, &t.ContinuesWhy, t.Continues != "", t.DoneWhen, t.Readonly, modelLed)
 }
@@ -51,14 +47,8 @@ func (s *Service) readonlyWriteApproval(ctx context.Context, id string) (time.Ti
 			}
 		}
 	}
-	if readonlyAt.IsZero() {
-		if todo, ok := s.todoNow(id); ok {
-			for _, agent := range todo.Agents {
-				if agent.LinkedAt.After(readonlyAt) {
-					readonlyAt = agent.LinkedAt
-				}
-			}
-		}
+	if todo, ok := s.todoNow(id); ok && readonlyAt.IsZero() {
+		readonlyAt = taskapp.ReadonlyAgentsFallback(len(todo.Agents), func(i int) (string, time.Time) { return todo.Agents[i].Source, todo.Agents[i].LinkedAt })
 	}
 	return taskapp.OwnerReadonlyApproval(rows, readonlyAt)
 }
@@ -178,11 +168,20 @@ func (s *Service) takeOver(ctx context.Context, conversation string, t *PlanTask
 		} else if !planning {
 			t.ReadonlyOwnerApproved = s.freshReadonlyContinuation(ctx, taskapp.AuditedStartMachine(ctx), conversation, todo, t)
 			if !t.ReadonlyOwnerApproved {
+				s.observeReadonlyGuard(todo, conversation)
 				return i18n.Err(dispatchmatch.ReadonlyScopeOwnerErrorKey(todo.closedForGood()), i18n.Args{"todo": id})
 			}
 		}
+	} else if err != nil {
+		s.observeReadonlyGuard(todo, conversation)
 	}
 	return err
+}
+
+func (s *Service) observeReadonlyGuard(todo Todo, caller string) {
+	if caller == cmp.Or(supervisorOf(todo), todo.DirectionID) {
+		s.autopull.ObserveGuard(todo.ID, caller, false)
+	}
 }
 
 func (s *Service) freshReadonlyContinuation(ctx context.Context, machine, conversation string, todo Todo, t *PlanTask) bool {
@@ -211,7 +210,10 @@ func (s *Service) planBriefsFromOrigin(ctx context.Context, machine, conversatio
 			contract = contracts[i]
 		}
 		if t.Continues != "" {
-			prev, ok := s.todoNow(t.Continues)
+			prev, ok, err := s.todo(ctx, t.Continues)
+			if err != nil {
+				return fmt.Errorf("task %d: continues: %w", i+1, err)
+			}
 			if !ok {
 				return fmt.Errorf("task %d: continues: no task %q", i+1, t.Continues)
 			}
@@ -316,15 +318,18 @@ func (s *Service) briefStarted(ctx context.Context, p *TaskPlan, t *PlanTask, to
 	if current, ok := s.briefOfTodo(todo.ID); ok {
 		briefID = current.ID // a reused to-do keeps its brief and gains a new dispatch round below
 	} else if t.Continues != "" {
-		prev, ok := s.todoNow(t.Continues)
-		if ok {
-			if brief, err := s.ensureTaskBrief(ctx, prev); err == nil {
-				if err := s.linkTaskBrief(ctx, brief.ID, todo.ID, prev.ID, t.ContinuesWhy); err != nil {
-					s.logf("task %s: brief of %s: %v", todo.ID, prev.ID, err)
-					return
-				}
+		prev, ok, err := s.todo(ctx, t.Continues)
+		if err == nil && ok {
+			var brief TaskBrief
+			brief, err = s.ensureTaskBrief(ctx, prev)
+			if err == nil {
+				err = s.linkTaskBrief(ctx, brief.ID, todo.ID, prev.ID, t.ContinuesWhy)
 				briefID = brief.ID
 			}
+		}
+		if err != nil {
+			s.logf("task %s: brief of %s: %v", todo.ID, t.Continues, err)
+			return
 		}
 		if briefID == "" {
 			s.logf("task %s: the task it continues (%s) is gone: it gets a brief of its own", todo.ID, t.Continues)

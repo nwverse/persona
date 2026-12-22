@@ -1,12 +1,13 @@
 /**
  * Read-only Live Swarm Board view (`#34448`, `#34453`).
- * Intentionally contains zero interactive Button / onClick elements to keep Core UI Governance clean.
+ * Roster links use the shared native navigation row; nothing here can change the board.
  */
 import { LengthMetrics } from '@kit.ArkUI';
 import {
   formatSwarmMessageTime,
   selectVisibleSwarmMessages,
   summarizeSwarmBoard,
+  swarmWorkerTarget,
   type SwarmBoardView,
   type SwarmMemberView,
   type SwarmMessageView,
@@ -14,7 +15,10 @@ import {
 } from '../core/SwarmBoard';
 import { swarmMemberBreakdownText } from '../core/SwarmFoldInspector';
 import { Colors } from '../design/Colors';
-import { PhoneStyle } from '../design/PhoneStyle';
+import { PhoneSettingsRow, PhoneStyle } from '../design/PhoneStyle';
+import { Symbols } from '../design/Symbols';
+import type { ClientModel } from '../models/ClientModel';
+import type { ResourceRow } from '../models/Wire';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { SwarmBoardModel } from '../models/SwarmBoardModel';
@@ -23,6 +27,8 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 @ComponentV2
 export struct SwarmBoardPanel {
   @Require @Param swarmModel: SwarmBoardModel;
+  @Require @Param owner: ClientModel;
+  @Event onOpenSession: (row: ResourceRow) => void = () => {};
   @Param compact: boolean = false;
   @Param triFoldExpanded: boolean = false;
   @Local private environment: NativeEnvironment = nativeEnvironment;
@@ -61,6 +67,27 @@ export struct SwarmBoardPanel {
     });
   }
 
+  private canOpen(member: SwarmMemberView): boolean {
+    const row = this.owner.selected;
+    return !!this.swarmModel.board && !!swarmWorkerTarget(this.swarmModel.board, member, {
+      mid: row.machine.trim(), sid: row.session.trim() || row.id.trim(), assistant: row.kind === 'conversation'
+    });
+  }
+
+  @Builder workerLink(member: SwarmMemberView, revision: number) {
+    PhoneSettingsRow({
+      label: member.name,
+      detail: [member.appliedModel || member.model, this.memberStateLabel(member.state)]
+        .filter((value: string): boolean => !!value).join(' · '),
+      symbol: Symbols.agents, tint: this.memberStateColor(member.state),
+      identity: 'swarm.worker.' + member.machineId + '.' + member.sessionId,
+      action: (): void => {
+        const row = this.swarmModel.workerRow(this.owner, member, revision);
+        if (row) this.onOpenSession(row);
+      }
+    })
+  }
+
   build() {
     if (!this.swarmModel.unavailable && !this.swarmModel.forbidden &&
       ((this.swarmModel.board && this.swarmModel.board.present) || this.swarmModel.errorCode !== '')) {
@@ -71,7 +98,7 @@ export struct SwarmBoardPanel {
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.danger)
-            .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
             .borderRadius(Tokens.radiusControl)
             .backgroundColor(Colors.dangerWash)
             .width('100%')
@@ -100,7 +127,7 @@ export struct SwarmBoardPanel {
               .maxFontScale(Tokens.typeMaxScale('label'))
               .fontFeature(Tokens.tabularNumerals)
               .fontColor(Colors.link)
-              .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+              .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
               .borderRadius(Tokens.radiusCapsule)
               .backgroundColor(Colors.accentWell)
           }.width('100%')
@@ -152,7 +179,7 @@ export struct SwarmBoardPanel {
               }
               .width('100%')
               .alignItems(HorizontalAlign.Start)
-              .padding(10)
+              .padding(Tokens.spaceM)
               .borderRadius(Tokens.radiusControl)
               .backgroundColor(Colors.v35Wash)
             }, (thread: SwarmPlanThreadView, index: number) => (thread.id || 'thread') + ':' + String(index) + ':' + String(this.swarmModel.revision))
@@ -167,41 +194,45 @@ export struct SwarmBoardPanel {
               .fontColor(Colors.secondary)
               .width('100%')
             ForEach(this.swarmModel.board.members.slice(), (member: SwarmMemberView, index: number) => {
-              Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(4) } }) {
-                Row({ space: 8 }) {
-                  Circle({ width: 7, height: 7 }).fill(this.memberStateColor(member.state))
-                  Text(member.name)
-                    .fontSize(Tokens.typeSize('secondary', this.compact))
-                    .minFontScale(Tokens.typeMinScale('secondary'))
-                    .maxFontScale(Tokens.typeMaxScale('secondary'))
-                    .fontWeight(FontWeight.Medium)
-                    .fontColor(Colors.ink)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }.flexBasis(120).flexGrow(1).alignItems(VerticalAlign.Center)
-                if (member.role === 'coordinator') {
-                  Text(tr('swarm_role_coordinator'))
-                    .fontSize(Tokens.typeSize('label', this.compact))
-                    .minFontScale(Tokens.typeMinScale('label'))
-                    .maxFontScale(Tokens.typeMaxScale('label'))
-                    .fontColor(Colors.link)
-                    .maxLines(1)
-                }
-                if (member.appliedModel || member.model) {
-                  Text(member.appliedModel || member.model)
+              if (this.canOpen(member)) {
+                this.workerLink(member, this.swarmModel.revision)
+              } else {
+                Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(4) } }) {
+                  Row({ space: 8 }) {
+                    Circle({ width: 7, height: 7 }).fill(this.memberStateColor(member.state))
+                    Text(member.name)
+                      .fontSize(Tokens.typeSize('secondary', this.compact))
+                      .minFontScale(Tokens.typeMinScale('secondary'))
+                      .maxFontScale(Tokens.typeMaxScale('secondary'))
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor(Colors.ink)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }.flexBasis(120).flexGrow(1).alignItems(VerticalAlign.Center)
+                  if (member.role === 'coordinator') {
+                    Text(tr('swarm_role_coordinator'))
+                      .fontSize(Tokens.typeSize('label', this.compact))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontColor(Colors.link)
+                      .maxLines(1)
+                  }
+                  if (member.appliedModel || member.model) {
+                    Text(member.appliedModel || member.model)
+                      .fontSize(Tokens.typeSize('label', this.compact))
+                      .minFontScale(Tokens.typeMinScale('label'))
+                      .maxFontScale(Tokens.typeMaxScale('label'))
+                      .fontColor(Colors.secondary)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  Text(this.memberStateLabel(member.state))
                     .fontSize(Tokens.typeSize('label', this.compact))
                     .minFontScale(Tokens.typeMinScale('label'))
                     .maxFontScale(Tokens.typeMaxScale('label'))
                     .fontColor(Colors.secondary)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                }
-                Text(this.memberStateLabel(member.state))
-                  .fontSize(Tokens.typeSize('label', this.compact))
-                  .minFontScale(Tokens.typeMinScale('label'))
-                  .maxFontScale(Tokens.typeMaxScale('label'))
-                  .fontColor(Colors.secondary)
-              }.width('100%').accessibilityGroup(true)
+                }.width('100%').accessibilityGroup(true)
+              }
             }, (member: SwarmMemberView, index: number) => (member.sessionId || member.conversationId || member.name) + ':' + member.role + ':' + String(index) + ':' + String(this.swarmModel.revision))
           }
 
@@ -231,7 +262,7 @@ export struct SwarmBoardPanel {
               }
               .width('100%')
               .alignItems(HorizontalAlign.Start)
-              .padding(10)
+              .padding(Tokens.spaceM)
               .borderRadius(Tokens.radiusControl)
               .backgroundColor(Colors.v35Wash)
             }, (msg: SwarmMessageView, index: number) => (msg.seq > 0 ? String(msg.seq) : 'msg-' + String(index)) + ':' + String(this.swarmModel.revision))
@@ -243,7 +274,7 @@ export struct SwarmBoardPanel {
               .minFontScale(Tokens.typeMinScale('label'))
               .maxFontScale(Tokens.typeMaxScale('label'))
               .fontColor(Colors.secondary)
-              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
               .borderRadius(Tokens.radiusCapsule)
               .backgroundColor(Colors.control)
               .id('swarm.board.truncated')
@@ -251,7 +282,7 @@ export struct SwarmBoardPanel {
         }
       }
       .width('100%')
-      .padding(14)
+      .padding(this.environment.morphMetrics.cardPaddingVp)
       .borderRadius(PhoneStyle.cardRadius)
       .backgroundColor(Colors.surface)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })

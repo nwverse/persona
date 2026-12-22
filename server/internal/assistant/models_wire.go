@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/workflowbudget"
 )
 
 // New sets up models. A Service built as a literal in tests gets the same empty component on first use (#23574).
@@ -75,7 +76,7 @@ func (h modelsHost) AssistantID() string { return h.s.id }
 // purposes, including manual translation and draft replies, are unaffected.
 func (h modelsHost) ModelPurposeAllowed(ctx context.Context, purpose string) bool {
 	v, _ := h.s.settingsLastGood(ctx)
-	return inboxTriageModelAllowed(ctx, v, purpose)
+	return models.InboxTriageModelAllowed(ctx, inboxTriageEnabledOf(v), purpose)
 }
 
 func (h modelsHost) BotmuxOwnerNodeCall(ctx context.Context, machine string) (devicewire.NodeCall, bool) {
@@ -244,4 +245,8 @@ func (h modelsHost) WithRequestDevices(ctx context.Context, devs ...Device) cont
 
 func (h modelsHost) InRequestDeviceMemo(ctx context.Context) bool {
 	return requestDevicesMemo(ctx) != nil
+}
+func (h modelsHost) WorkflowBudgetController() *workflowbudget.Controller { return budgetCtrl(h.s) }
+func (h modelsHost) OnWorkflowBudgetResumed(ctx context.Context, wf assistantwire.WorkflowID) {
+	wakeBudgetPausedTasks(h.s, ctx, wf)
 }

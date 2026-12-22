@@ -17,9 +17,13 @@ var reportRefused = nodeclient.ReportRefused
 // submitWorkerReport handles only a worker's report. A pane or thread supplied
 // by the client must agree with the caller identified from the socket peer.
 func (n *Node) submitWorkerReport(ctx context.Context, c net.Conn, req sockRequest) proto.ToolResult {
-	if req.Name != "report_to_supervisor" || req.Assistant || req.Guest || req.ToolSet != "" ||
-		req.MCPScope != "" || req.A2AToken != "" || req.SessionID != "" || !peerSameUser(c) ||
-		n.awaitStateLoaded(ctx) != nil || n.closedRuntimeWorkerCaller(c) || n.guestCaller(c) {
+	if !nodeclient.ValidReportSubmitRequest(req) || n.awaitStateLoaded(ctx) != nil || n.closedRuntimeWorkerCaller(c) || n.guestCaller(c) {
+		return reportRefused()
+	}
+	if res, handled := n.submitPlatformWorkerReport(ctx, c, req); handled {
+		return res
+	}
+	if !peerSameUser(c) {
 		return reportRefused()
 	}
 	session := n.cliAgentCaller(req)
@@ -133,10 +137,11 @@ func (n *Node) forwardBoundReport(ctx context.Context, raw any) ([]byte, error) 
 	if session != r.SessionID || !n.workerReportAllowed(session) {
 		return json.Marshal(reportRefused())
 	}
+	tvOwner := n.captureToolViewOwner(session)
 	result, err := nodeclient.CallBoundReport(ctx, r, session, n.peer.Call)
 	if err != nil {
 		return nil, err
 	}
-	n.toolViews.stripResult(session, r.Name, &result)
+	n.stripToolViewsForOwner(tvOwner, r.Name, &result)
 	return json.Marshal(result)
 }

@@ -15,11 +15,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/ports"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -141,12 +143,12 @@ func (c *Component) RefreshLogicalIndex() {
 // DeviceSummaryNoDB reads a machine's live online summary strictly from memory, consulting the
 // cached logical index instead of querying Postgres when s.devs is a *logicalDevices wrapper.
 func (c *Component) DeviceSummaryNoDB(machine string) (devices.Summary, bool) {
-	if c.w.Devices() == nil {
+	if c.w.DeviceLayer() == nil {
 		return devices.Summary{}, false
 	}
-	ld, ok := c.w.Devices().(*LogicalDevices)
+	ld, ok := c.w.DeviceLayer().(*LogicalDevices)
 	if !ok {
-		return c.w.Devices().Summary(machine)
+		return c.w.DeviceLayer().Summary(machine)
 	}
 	if m, found := fleetinventory.ResolvePhysicalSummary(machine, ld.Canonical, ld.Devices.Summary, ld.liveTarget); found {
 		return m, true
@@ -158,12 +160,12 @@ func (c *Component) DeviceSummaryNoDB(machine string) (devices.Summary, bool) {
 // NodeSessionNoDB reads a session's live state strictly from memory, consulting the cached
 // logical index instead of querying Postgres when s.devs is a *logicalDevices wrapper.
 func (s *Component) NodeSessionNoDB(machine, session string) (proto.Session, bool) {
-	if s.w.Devices() == nil {
+	if s.w.DeviceLayer() == nil {
 		return proto.Session{}, false
 	}
-	ld, ok := s.w.Devices().(*LogicalDevices)
+	ld, ok := s.w.DeviceLayer().(*LogicalDevices)
 	if !ok {
-		return s.w.Devices().Session(machine, session)
+		return s.w.DeviceLayer().Session(machine, session)
 	}
 	_, index := s.LogicalIndexCached()
 	if index != nil {
@@ -195,10 +197,10 @@ func NewLogicalDevices(devices ports.Devices, c *Component) *LogicalDevices {
 }
 
 func (c *Component) PhysicalDevices() ports.Devices {
-	if d, ok := c.w.Devices().(*LogicalDevices); ok {
+	if d, ok := c.w.DeviceLayer().(*LogicalDevices); ok {
 		return d.Devices
 	}
-	return c.w.Devices()
+	return c.w.DeviceLayer()
 }
 
 func (d *logicalDevices) Has(machine string) bool {
@@ -266,6 +268,21 @@ func CurrentConnectionFresh(devs ports.Devices, machine string) bool {
 		return ld.CurrentConnectionListed(machine)
 	}
 	return fleetinventory.CurrentConnectionFresh(devs, machine)
+}
+
+// PublicationGeneration follows the physical source used by projectSessions.
+// Shown on a logical device can instead follow a different online segment
+// while the root is away, even though the root connection has not changed.
+func PublicationGeneration(devs ports.Devices, machine string) *byte {
+	if devs == nil {
+		return nil
+	}
+	if ld, ok := devs.(*LogicalDevices); ok {
+		devs = ld.Devices
+		machine = devs.Canonical(machine)
+	}
+	shown, _ := devs.Shown(machine)
+	return shown.Generation
 }
 
 func (d *logicalDevices) Shown(machine string) (devices.Shown, bool) {
@@ -471,21 +488,23 @@ func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
 }
 
 func (d *logicalDevices) readSessions(dst []proto.Session, machine string, useLastGood bool) ([]proto.Session, bool, error) {
-	list, found, _, err := d.ReadSessionsSnapshot(dst, machine, useLastGood)
+	list, found, _, _, err := d.ReadSessionsSnapshot(dst, machine, useLastGood, nil)
 	return list, found, err
 }
 
-// ReadSessionsSnapshot distinguishes an index read error from a successful projection and returns list completeness atomically with the physical snapshot.
-func (d *logicalDevices) ReadSessionsSnapshot(dst []proto.Session, machine string, useLastGood bool) ([]proto.Session, bool, bool, error) {
+// ReadSessionsSnapshot returns both projection and source completeness from
+// one read. An unavailable segment on another machine must prevent pruning,
+// but must not suppress a complete report from this machine after reconnect.
+func (d *logicalDevices) ReadSessionsSnapshot(dst []proto.Session, machine string, useLastGood bool, segments SegmentGenerations) (list []proto.Session, found, complete, sourceComplete bool, err error) {
 	rows, index, err := d.s.ReadLogicalIndex(useLastGood, useLastGood)
 	if err != nil {
-		return nil, false, false, err
+		return nil, false, false, false, err
 	}
-	list, known, complete := d.projectSessions(dst, machine, rows, index)
-	return list, known, complete, nil
+	list, found, complete, sourceComplete = d.projectSessions(dst, machine, rows, index, segments)
+	return list, found, complete, sourceComplete, nil
 }
 
-func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation) ([]proto.Session, bool, bool) {
+func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, rows []db.LogicalConversation, index map[[2]string]*db.LogicalConversation, segments SegmentGenerations) ([]proto.Session, bool, bool, bool) {
 	out, known, complete := dst, false, true
 	// The canonical machine already lists the ordinary physical sessions of its aliases.
 	if d.Devices.Canonical(machine) == machine {
@@ -496,18 +515,43 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 		aliases := d.s.w.PhysicalAliases(machine)
 		lookup := conversationhistory.IndexLookup(index, func(string) []string { return aliases })
 		for i := len(dst); i < len(physical); i++ {
-			if c, err := lookup(machine, physical[i].SessionID); err == nil && c == nil {
+			if c, err := lookup(machine, physical[i].SessionID); err != nil {
+				complete = false
+			} else if c == nil {
 				out = append(out, physical[i])
 			}
 		}
 		clear(physical[len(out):])
 	} else if d.Devices.Has(machine) {
 		known = true
+		if _, _, ok := fleetinventory.SnapshotDeviceSessions(d.Devices, nil, d.Devices.Canonical(machine)); !ok {
+			complete = false
+		}
 	}
+	sourceComplete := complete
 	start := len(out)
+	checkedMachines := map[string]bool{machine: true}
 	for i := range rows {
 		c := &rows[i]
 		if c.MachineID == machine {
+			if a, ok := c.Active(); ok && (complete || segments != nil) {
+				am := d.Devices.Canonical(a.MachineID)
+				if am != "" && !checkedMachines[am] {
+					checkedMachines[am] = true
+					// Even when this root cannot prune, a newly complete active
+					// segment can restore the Hub's unknown rows. Keep only
+					// evidence read on the connection that produced the rows.
+					var generation *byte
+					if segments != nil {
+						generation = PublicationGeneration(d.Devices, am)
+					}
+					if _, found, ready := fleetinventory.SnapshotDeviceSessions(d.Devices, nil, am); !ready {
+						complete = false
+					} else if segments != nil && found {
+						segments[am] = generation
+					}
+				}
+			}
 			if row, ok := d.logicalRow(c, false); ok {
 				out = append(out, row)
 				known = true
@@ -515,7 +559,7 @@ func (d *logicalDevices) projectSessions(dst []proto.Session, machine string, ro
 		}
 	}
 	d.s.FillPlaceholderSpaces(machine, out[start:], index)
-	return out, known, complete
+	return out, known, complete, sourceComplete
 }
 
 func (d *logicalDevices) AppendSessions(dst []proto.Session, machine string) ([]proto.Session, bool) {
@@ -554,12 +598,15 @@ func (d *logicalDevices) CallNode(ctx context.Context, machine, method string, r
 }
 
 func (d *logicalDevices) Request(ctx context.Context, method string, raw json.RawMessage) (any, bool, error) {
-	if method == devicewire.MethodCall && ctx.Value(histguard.LogicalSourceKey{}) == nil {
+	if (method == devicewire.MethodCall || method == devicewire.MethodRetireCall) && ctx.Value(histguard.LogicalSourceKey{}) == nil {
 		var p devicewire.NodeCall
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, true, err
 		}
-		if out, handled, err := d.s.w.LogicalCall(context.WithValue(ctx, LogicalTransportKey{}, p), p.MachineID, p.Method, p.Params); handled {
+		if method == devicewire.MethodRetireCall && !nodeproto.SupportsRetireCancel(p.Method) {
+			return nil, true, &rpc.Error{Code: bus.CodeInvalidParams, Message: "devices.retire_call requires a cancellable retirement method"}
+		}
+		if out, handled, err := d.s.w.LogicalCall(WithLogicalTransport(ctx, method, p), p.MachineID, p.Method, p.Params); handled {
 			return out, true, err
 		}
 	}
@@ -829,7 +876,7 @@ func (s *Component) IsZeroTurnPlaceholderConversation(ctx context.Context, machi
 // LogicalLiveTarget is the machine a logical machine id's live segment runs on now (liveTarget), with its canonical id;
 // false when the assistant's devices are not the logical layer or machine is not redirected.
 func (c *Component) LogicalLiveTarget(machine string) (target, canonical string, ok bool) {
-	ld, logical := c.w.Devices().(*LogicalDevices)
+	ld, logical := c.w.DeviceLayer().(*LogicalDevices)
 	if !logical {
 		return "", "", false
 	}

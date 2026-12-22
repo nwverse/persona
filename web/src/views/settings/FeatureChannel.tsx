@@ -6,7 +6,6 @@ import { useEffect, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { api, ApiError } from "../../lib/api";
 import { ConfigurationError } from "../../lib/configuration/contract";
-import { CHANNEL_LATER } from "../../lib/labs-catalog";
 import { devModeSince } from "../../lib/dev-probe";
 import { MANAGER_HEADER, sameManager } from "../../lib/manager-choice";
 import { resolveFeaturePlacement } from "../../lib/settings/feature-targets";
@@ -44,10 +43,8 @@ export const WEB_FEATURES: Readonly<Record<string, { title: string; field: strin
   intelligent_ui_v1: { title: "settings-labs.intelligent_ui_v1_title", field: "assistant-visual-answers/intelligent_ui_v1" },
   visual_answers_lane2b: { title: "settings-labs.visual_answers_lane2b_title", field: "assistant-visual-answers/visual_answers_lane2b" },
   main_context_menu: { title: "settings-labs.main_context_menu_title", field: "assistant-main-context-menu/main_context_menu" },
-  hide_leader_view_bar: { title: "settings-labs.hide_leader_view_bar_title", field: "hide-leader-view-bar/hide_leader_view_bar" },
   readable_work_rows: { title: "settings-labs.readable_work_rows_title", field: "assistant-readable-work-rows/readable_work_rows" },
   health_strength_atlas: { title: "settings-labs.health_strength_atlas_title", field: "assistant-health-strength-atlas/health_strength_atlas" },
-  todo_detail_layout: { title: "settings-labs.todo_detail_title", field: "todo-detail-layout/layout" },
   health_main_chat: { title: "settings-labs.health_main_chat_title", field: "health-main-chat/health_main_chat" },
   sidebar_keep_place: { title: "settings-labs.sidebar_keep_place_title", field: "sidebar-keep-place/keep_place" },
   code_projects: { title: "settings-labs.code_projects_title", field: "code-projects/enabled" },
@@ -59,7 +56,6 @@ export const WEB_FEATURES: Readonly<Record<string, { title: string; field: strin
   side_workspace: { title: "settings-labs.side_workspace_title", field: "side-workspace/enabled" },
   session_insights: { title: "settings-labs.session_insights_title", field: "session-insights/session_insights" },
   selection_menu: { title: "settings-labs.selection_menu_title", field: "selection-menu/enabled" },
-  terminal_webgl: { title: "settings-labs.terminal_renderer", field: "terminal/renderer" },
   terminal_local_output: { title: "settings-labs.terminal_local_output_title", field: "terminal-local-output/local_output" },
   health_workspace: { title: "settings-labs.health_workspace_title", field: "health-workspace/layout" },
   health_dashboard: { title: "settings-labs.health_dashboard_title", field: "health-dashboard/health-dashboard" },
@@ -68,13 +64,13 @@ export const WEB_FEATURES: Readonly<Record<string, { title: string; field: strin
 const BY_FIELD = new Map(Object.entries(WEB_FEATURES).map(([id, f]) => [f.field, id]));
 
 /** Whether the channel turning `id` on or off changes it in this browser. */
-const follows = (id: string) => Boolean(WEB_FEATURES[id]) && !BROWSER_FEATURES.has(id) && id !== CHANNEL_LATER;
+const follows = (id: string) => Boolean(WEB_FEATURES[id]) && !BROWSER_FEATURES.has(id);
 
 /** The labs a browser keeps on its own (spec/features.yaml `scope: device`). The browser still reads only its own choice
  *  for them ("Not yet" in the doc's status), so the confirmation and the count leave them out; their cards show the
  *  stage alone. */
 export const BROWSER_FEATURES: ReadonlySet<string> = new Set([
-  "graph_narrow", "kb_topic_tree", "side_workspace", "session_insights", "selection_menu", "terminal_webgl",
+  "graph_narrow", "kb_topic_tree", "side_workspace", "session_insights", "selection_menu",
   "terminal_local_output", "health_workspace", "health_dashboard",
 ]);
 

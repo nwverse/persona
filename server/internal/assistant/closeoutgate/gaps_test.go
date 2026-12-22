@@ -7,7 +7,6 @@ import (
 )
 
 func TestAggregateReturnsEveryGapWithCopyableFix(t *testing.T) {
-	review := ReviewRequired(NewReviewFacts(true, false, false, "Main chat"))
 	f1 := ForFinding(NewFacts("f1", "First issue", "do action one").Build())
 	f2 := ForFinding(NewFacts("f2", "Second issue", "do action two").
 		FollowUp("todo_x", true, false, true, false, false, false).Build())
@@ -15,12 +14,11 @@ func TestAggregateReturnsEveryGapWithCopyableFix(t *testing.T) {
 		Done("observed").Build())
 	accept := []AcceptanceGap{NewAcceptanceGap("unmet criterion", "criterion A", "mark it met with evidence")}
 
-	text := Aggregate(review, append(append(f1, f2...), f3...), accept)
-	// 1 review + 1 f1 + 1 f2 (unsupervised closed target) + 1 f3 + 1 acceptance = 5.
+	text := Aggregate(Gap{}, append(append(f1, f2...), f3...), accept)
+	// 1 f1 + 1 f2 (unsupervised closed target) + 1 f3 + 1 acceptance = 4.
 	for _, want := range []string{
-		"5 unresolved item(s)",
-		"5. [acceptance:unmet criterion]",
-		"[findings_review_required]",
+		"4 unresolved item(s)",
+		"4. [acceptance:unmet criterion]",
 		"[finding:f1]",
 		"[finding:f2]",
 		"[finding:f3]",
@@ -34,9 +32,6 @@ func TestAggregateReturnsEveryGapWithCopyableFix(t *testing.T) {
 		}
 	}
 	// Numbering must be complete and ordered.
-	if strings.Index(text, "[findings_review_required]") > strings.Index(text, "[finding:f1]") {
-		t.Fatal("review gate must be listed before findings")
-	}
 	if strings.Index(text, "[finding:f1]") > strings.Index(text, "[acceptance:") {
 		t.Fatal("findings must be listed before ordinary acceptance gaps")
 	}
@@ -102,21 +97,6 @@ func TestForFindingHealthyFollowUpHasNoGap(t *testing.T) {
 		FollowUp("todo_ok", true, true, true, true, true, false).Build())
 	if len(got) != 0 {
 		t.Fatalf("healthy bound open supervised follow-up should pass, got %+v", got)
-	}
-}
-
-func TestReviewRequiredStates(t *testing.T) {
-	if g := ReviewRequired(NewReviewFacts(false, false, false, "")); g.Kind() != "" {
-		t.Fatalf("no report must not gate: %+v", g)
-	}
-	if g := ReviewRequired(NewReviewFacts(true, true, true, "")); g.Kind() != "" {
-		t.Fatalf("confirmed current report must pass")
-	}
-	if g := ReviewRequired(NewReviewFacts(true, false, false, "")); g.Kind() != KindFindingsReviewRequired {
-		t.Fatalf("stale report must gate")
-	}
-	if g := ReviewRequired(NewReviewFacts(true, true, false, "Main chat")); !strings.Contains(g.Fix(), "Main chat") {
-		t.Fatalf("review fix should name supervisor: %s", g.Fix())
 	}
 }
 
@@ -248,5 +228,41 @@ func TestClosedParentDoneScopeAndRefusalCopyNeverSuggestTaskScope(t *testing.T) 
 	}
 	if got := FindingsReviewReply(3, false); !strings.Contains(got, "stays open") {
 		t.Fatalf("open FindingsReviewReply = %q", got)
+	}
+}
+
+func TestUnreportedInvestigation(t *testing.T) {
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name          string
+		version       uint64
+		confirmed     uint64
+		round         int
+		stale         bool
+		required      bool
+		reportedAt    time.Time
+		workerMachine string
+		workerSession string
+		itemCount     int
+		want          bool
+	}{
+		{"all_zero", 0, 0, 0, false, false, time.Time{}, "", "", 0, true},
+		{"version_nonzero", 1, 0, 0, false, false, time.Time{}, "", "", 0, false},
+		{"confirmed_nonzero", 0, 1, 0, false, false, time.Time{}, "", "", 0, false},
+		{"round_nonzero", 0, 0, 1, false, false, time.Time{}, "", "", 0, false},
+		{"stale_true", 0, 0, 0, true, false, time.Time{}, "", "", 0, false},
+		{"required_true", 0, 0, 0, false, true, time.Time{}, "", "", 0, false},
+		{"reported_at_nonzero", 0, 0, 0, false, false, now, "", "", 0, false},
+		{"worker_machine_set", 0, 0, 0, false, false, time.Time{}, "box", "", 0, false},
+		{"worker_session_set", 0, 0, 0, false, false, time.Time{}, "", "s1", 0, false},
+		{"items_present", 0, 0, 0, false, false, time.Time{}, "", "", 1, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := UnreportedInvestigation(tc.version, tc.confirmed, tc.round, tc.stale, tc.required, tc.reportedAt, tc.workerMachine, tc.workerSession, tc.itemCount)
+			if got != tc.want {
+				t.Fatalf("UnreportedInvestigation(%s) = %t, want %t", tc.name, got, tc.want)
+			}
+		})
 	}
 }

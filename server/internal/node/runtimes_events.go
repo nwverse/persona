@@ -14,13 +14,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -108,7 +109,11 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 			FromSeq   *int         `json:"from_seq"`
 			History   string       `json:"history"`
 		}
-		if json.Unmarshal(params, &p) != nil || !n.runtimes.owns(h, p.SessionID) {
+		if json.Unmarshal(params, &p) != nil {
+			return
+		}
+		pushGen, ownsPush := n.runtimes.ownsGen(h, p.SessionID)
+		if !ownsPush {
 			return
 		}
 		if n.runtimeTranscript(p.SessionID) != "" {
@@ -124,10 +129,15 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 		n.runtimes.pushed(p.SessionID, last, p.History, p.FromSeq != nil && *p.FromSeq == 0)
 		n.runtimeUserInputsFlights.invalidate(p.SessionID)
 		if n.peer != nil {
-			raw := n.echoedRaw(p.SessionID, params, "items") // echo.go
-			raw = n.toolViews.attachRaw(p.SessionID, raw, "items", true)
-			raw = n.ttft.annotateRaw(p.SessionID, raw, "items", true)
+			scopeKey := n.runtimeTrackKey(h, pushGen, p.SessionID)
+			allow := func() bool { return n.runtimes.ownsAtGen(h, p.SessionID, pushGen) }
+			raw := n.echoedRawOwned(scopeKey, h.serial, pushGen, params, "items", allow) // echo.go
+			raw = n.toolViews.attachRawOwnedChecked(scopeKey, h.serial, pushGen, raw, "items", true, allow)
+			raw = n.ttft.annotateRawOwnedChecked(scopeKey, h.serial, pushGen, raw, "items", true, allow)
 			raw = markTextLangRaw(raw, "items")
+			if !allow() {
+				return
+			}
 			_ = n.peer.Notify("session.items", raw)
 		}
 	case "session.delta":
@@ -135,13 +145,17 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 			SessionID string `json:"session_id"`
 			Text      string `json:"text"`
 		}
-		if json.Unmarshal(params, &p) != nil || !n.runtimes.owns(h, p.SessionID) {
+		if json.Unmarshal(params, &p) != nil {
+			return
+		}
+		deltaGen, ownsDelta := n.runtimes.ownsGen(h, p.SessionID)
+		if !ownsDelta {
 			return
 		}
 		n.runtimes.agyWorkDelta(h, p.SessionID)
 		// TTFT is turn telemetry, not live-reply fan-out: record it even when the hub is absent or the delta is suppressed.
 		if p.Text != "" {
-			n.ttft.firstToken(p.SessionID, time.Now(), "")
+			n.ttft.firstTokenOwned(n.runtimeTrackKey(h, deltaGen, p.SessionID), h.serial, deltaGen, time.Now(), "")
 		}
 		if n.peer == nil {
 			return
@@ -155,7 +169,9 @@ func (n *Node) runtimeEvent(h *runtimeConn, event string, params json.RawMessage
 			return
 		}
 		n.deltaMu.Lock()
-		_ = n.peer.Notify("session.delta", params)
+		if n.runtimes.ownsAtGen(h, p.SessionID, deltaGen) {
+			_ = n.peer.Notify("session.delta", params)
+		}
 		n.deltaMu.Unlock()
 	case "session.live":
 		n.runtimeLiveEvent(h, params)
@@ -245,8 +261,11 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 		seen[s.SessionID] = true
 		// Preserve a runtime's wait as a blocked turn before clearing the
 		// manager-owned state and count. A follow-up must not cancel its card.
-		if s.Status == proto.StatusWorking && (s.State == proto.StateNeedsYou || s.PendingInteractions > 0) {
+		if (s.Status == proto.StatusWorking || s.Status == proto.StatusIdle || s.Status == proto.StatusDone) &&
+			(s.State == proto.StateNeedsYou || s.PendingInteractions > 0) {
 			s.Status = proto.StatusBlocked
+		} else if (s.Status == proto.StatusIdle || s.Status == proto.StatusDone) && s.State == proto.StateWorking {
+			s.Status = proto.StatusWorking
 		}
 		s.MachineID, s.State, s.PendingInteractions = "", "", 0 // the hub's to fill
 		// Started from Persona is the runtime's word for a session the hub started through it (Paseo keeps it on the
@@ -342,13 +361,16 @@ func (n *Node) normalizeRuntimeRowsWithForkDenied(h *runtimeConn, list []proto.S
 		if !modes || (claudeModes && s.Agent != agyAgent && agent != agyAgent && s.Agent != cursorAgent && agent != cursorAgent) {
 			permissionModes = 0
 		}
+		model := caps.Modes && caps.Model && keeps(own.Model) && !strings.Contains(s.SessionID, subagentSep)
 		rowCaps := proto.SessionCapabilities{Read: true, Send: canSend, Interrupt: caps.Interrupt, Approve: true,
 			A2AWakeOnSend:     canSend && own.A2AWakeOnSend && !sub && !s.Archived,
 			SupervisionPolicy: caps.Assistant && caps.SupervisionPolicy && !sub,
-			Close:             capBool(caps.Close), Rename: capBool(caps.Rename && !sub), Modes: capBool(claudeModes),
+			Close:             capBool(caps.Close), ReversibleClose: caps.Close && caps.ReversibleClose, Rename: capBool(caps.Rename && !sub), Modes: capBool(claudeModes),
 			Rewind: capBool(rewind), RewindCode: capBool(rewindCode), EditInPlace: rewind, Fork: caps.Fork && !sub && forkTarget(s) && !forkDenied[s.SessionID],
 			QueueEdit: capBool(caps.QueueEdit && !sub), QueueSendNow: capBool(caps.QueueSendNow && !sub),
-			Model:           capBool(caps.Modes && caps.Model && keeps(own.Model) && !strings.Contains(s.SessionID, subagentSep)),
+			Model: capBool(model),
+			// A runtime that queues a model change during a turn says so on the row (Antigravity, #38181).
+			ModelQueue:      model && own.ModelQueue,
 			PermissionModes: permissionModes,
 			StopCause:       own.StopCause}
 		if own.StopCause != "" {
@@ -607,10 +629,13 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	ownID := ix.ID != "" && runtimeIDRe.MatchString(ix.ID)
 	if !ownID {
 		key := ix.ToolUseID
-		if key == "" {
+		var sum [32]byte
+		if key != "" {
+			sum = sha256.Sum256([]byte(rt + "\x00" + h.agyDataDir() + "\x00" + ix.SessionID + "\x00" + ix.Kind + "\x00" + key))
+		} else {
 			key = newUUID()
+			sum = sha256.Sum256([]byte(rt + "\x00" + h.agyDataDir() + "\x00" + ix.SessionID + "\x00" + ix.Kind + "\x00" + ix.ToolName + "\x00" + string(ix.ToolInput) + "\x00" + key))
 		}
-		sum := sha256.Sum256([]byte(rt + "\x00" + ix.SessionID + "\x00" + ix.Kind + "\x00" + key))
 		ix.ID = "ix_" + hex.EncodeToString(sum[:])[:16]
 	}
 	// Who asks, as on a Codex card (proto.Interaction.Agent): the apps draw a runtime's card as its own agent's
@@ -682,10 +707,10 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	ix.Resumable = ownID || ix.ToolUseID != ""
 	if h.agent() == agyAgent && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
 		(ixMeta.EnforceReadonly || n.isDispatchReadonly(ix.SessionID) || (assistantSid != "" && n.isDispatchReadonly(assistantSid))) {
-		return n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, st.Cwd), st.Cwd)
+		return n.runtimeDispatchReadonlyDecision(ctx, ix, cmp.Or(assistantSid, ix.SessionID), cmp.Or(execCwd, st.Cwd), st.Cwd, n.runtimeSupportsEnforcedReadonly(h))
 	}
-	if h.assistantEnvironment() && isAsstSession && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
-		writeboundary.ToolKind(ix.ToolName) == "file" {
+	if kind := writeboundary.ToolKind(ix.ToolName); h.assistantEnvironment() && isAsstSession && (ix.Kind == proto.IxPermission || ix.Kind == proto.IxPlan) &&
+		(kind == "file" || (kind == "shell" && !strings.EqualFold(ix.ToolName, "Bash"))) {
 		decision := n.fileBoundaryDecision(ctx, assistantSid, execCwd, ix.ToolName, ix.ToolInput, nil)
 		if decision.Action() == writeboundary.Confirm && ix.Kind == proto.IxPlan {
 			ix.AlwaysKeys, ix.AlwaysLabel = nil, "" // the plan confirmation covers its artifact write
@@ -821,12 +846,23 @@ func (n *Node) applyAgyPlanApprovedMode(h *runtimeConn, id string, pending pendi
 
 var truncatedCommandNoteRe = lazyre.New(`\n…（已截断，共 [0-9]+ 字节）$`)
 
-func (n *Node) runtimeDispatchReadonlyDecision(ctx context.Context, ix proto.Interaction, sid, cwd, stCwd string) (proto.Resolution, error) {
+func (n *Node) runtimeDispatchReadonlyDecision(ctx context.Context, ix proto.Interaction, sid, cwd, stCwd string, osSandboxed bool) (proto.Resolution, error) {
 	if ix.Kind == proto.IxPlan {
 		return proto.Resolution{
 			Allow:   proto.Bool(false),
 			Reason:  "gate_rule",
 			Message: i18n.T(i18n.From(ctx), "node-dispatch-readonly.deny_plan_mode", i18n.Args{"subject": "ExitPlanMode"}),
+		}, nil
+	}
+	if osSandboxed {
+		v := secgate.EvaluateWithOSSandbox(ix.ToolName, ix.MCPServerName, ix.ToolInput, cwd, n.dir, identity.DataDir(n.home))
+		if v.Allowed {
+			return proto.Resolution{Allow: proto.Bool(true)}, nil
+		}
+		return proto.Resolution{
+			Allow:   proto.Bool(false),
+			Reason:  "gate_rule",
+			Message: i18n.T(i18n.From(ctx), "node-dispatch-readonly."+v.Code, i18n.Args{"subject": v.Subject}),
 		}, nil
 	}
 	classify := n.dispatchReadonlyClassifier(ctx, sid, func() string { return stCwd })
@@ -1039,7 +1075,7 @@ func (n *Node) scopedRuntimeAlwaysKeys(toolName string, toolInput json.RawMessag
 		// Unmapped raw file/shell tool names must never fall through to unscoped tool:<name>.
 		return nil
 	}
-	if !isKnownUnscopedAlwaysTool(toolName) && hasPathOrCommandInput(toolInput) {
+	if !isKnownUnscopedAlwaysTool(toolName) && runtimeextras.HasPathOrCommandInput(toolInput) {
 		return nil
 	}
 	return []string{"tool:" + toolName}
@@ -1048,50 +1084,6 @@ func (n *Node) scopedRuntimeAlwaysKeys(toolName string, toolInput json.RawMessag
 func isKnownUnscopedAlwaysTool(toolName string) bool {
 	return runtimereg.IsKnownUnscopedAlwaysTool(toolName)
 }
-
-// hasPathOrCommandInput reports whether raw tool input is malformed or carries
-// any path-like or command-like field, checked case-insensitively across nested
-// JSON objects, causing unrecognized tools to fail closed.
-func hasPathOrCommandInput(raw json.RawMessage) bool {
-	trimmed := strings.TrimSpace(string(raw))
-	if trimmed == "" || trimmed == "null" {
-		return false
-	}
-	var v any
-	if json.Unmarshal(raw, &v) != nil {
-		return true
-	}
-	return valueHasPathOrCommandKey(v, 0)
-}
-
-func valueHasPathOrCommandKey(v any, depth int) bool {
-	if depth > 8 {
-		return true
-	}
-	switch x := v.(type) {
-	case map[string]any:
-		for k, val := range x {
-			switch strings.ReplaceAll(strings.ToLower(k), "_", "") {
-			case "filepath", "path", "targetfile", "absolutepath", "directorypath", "searchpath",
-				"notebookpath", "source", "destination", "target",
-				"command", "commandline", "cmd", "script":
-				return true
-			}
-			if valueHasPathOrCommandKey(val, depth+1) {
-				return true
-			}
-		}
-	case []any:
-		for _, item := range x {
-			if valueHasPathOrCommandKey(item, depth+1) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isWindowsDriveOrUNC(p string) bool { return runtimereg.IsWindowsDriveOrUNC(p) }
 
 // runtimeFileRuleScope extracts the directory rule for a runtime file tool call.
 func runtimeFileRuleScope(input json.RawMessage, home string) string {

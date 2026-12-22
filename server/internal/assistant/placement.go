@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/loadadmit"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -55,6 +56,8 @@ type placement struct {
 	SchedulerReason      string                                  `json:"scheduler_reason,omitempty"`
 	SchedulerForceReason string                                  `json:"scheduler_force_reason,omitempty"`
 	SchedulerAt          time.Time                               `json:"scheduler_at,omitzero"`
+	startable            func(machine string) bool               // the computers the owner's Start card may place on (reviewPlanPermissions); nil: any
+	considered           []string                                // the reachable computers recommendPlanMachine's rules allowed, whatever their state
 }
 
 type placementCandidate struct {
@@ -460,6 +463,14 @@ const (
 	placementPlan
 )
 
+// notePlacedPoolTask records that a pool task admitted just now owns its to-do: the pool's cap counts it from its claim
+// until the agent links, then through its to-do, and never counts it against another pool on the same launcher.
+func (s *Service) notePlacedPoolTask(ctx context.Context, t *PlanTask) {
+	if t.Pool != "" && t.TodoID != "" {
+		s.notePoolTodo(ctx, t.TodoID, t.Pool)
+	}
+}
+
 // placeStart applies the built-in group, machine and direction lines. Only a flexible
 // plan may score alternatives. Reports and approval previews never acquire a claim.
 func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementStage) (func(), error) {
@@ -491,12 +502,13 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 	// Keep the decision and reservation atomic, including for an alternative selected by the read-only ranking.
 	release, violation := s.claimIfAllowed(ctx, t.Machine, direction, lim)
 	if violation == nil {
+		s.notePlacedPoolTask(ctx, t)
 		return release, nil
 	}
 	if stage == placementPlan && movable && !admissionline.SharedLimit(violation) {
 		if from, ok := s.machineByName(ctx, t.Machine); ok {
 			firstBlocked := ""
-			for _, ranked := range s.rankedAdmissionCandidates(ctx, from.ID, nil, lim.Workload) {
+			for _, ranked := range s.rankedAdmissionCandidates(placementrank.WithManifestConstraints(ctx, t.PlacementConstraints), from.ID, nil, lim.Workload) {
 				alt := ranked.d
 				if !t.canReroute() && s.isHubDevice(ctx, alt) {
 					continue // spill-only movement keeps the hub excluded; ordinary flexible fallback is unchanged
@@ -519,6 +531,7 @@ func (s *Service) placeStart(ctx context.Context, t *PlanTask, stage placementSt
 					release, refused = s.claimIfAllowed(ctx, alt.ID, direction, altLimits)
 					if refused == nil {
 						s.reroutePlanTask(ctx, t, from, alt, violation.Text(s.lang(ctx)))
+						s.notePlacedPoolTask(ctx, t)
 						return release, nil
 					}
 				}

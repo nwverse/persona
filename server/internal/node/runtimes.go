@@ -88,23 +88,27 @@ type runtimeHello struct {
 		Hash string `json:"hash"`
 	} `json:"package,omitempty"`
 	Caps struct {
-		Start bool `json:"start"`
-		Send  bool `json:"send"`
+		CheckIdle bool `json:"check_idle"`
+		Start     bool `json:"start"`
+		Send      bool `json:"send"`
 		// Steer: session.send accepts steer: true to steer a running turn mid-turn instead of queueing.
-		Steer        bool `json:"steer"`
-		Interrupt    bool `json:"interrupt"`
-		Rename       bool `json:"rename"`
-		Close        bool `json:"close"`
-		Rewind       bool `json:"rewind"`
-		Fork         bool `json:"fork"`
-		Input        bool `json:"input"` // session.input types one line into a particular waiting command
-		QueueEdit    bool `json:"queue_edit"`
-		QueueSendNow bool `json:"queue_send_now"`
+		Steer           bool `json:"steer"`
+		Interrupt       bool `json:"interrupt"`
+		Rename          bool `json:"rename"`
+		Close           bool `json:"close"`
+		ReversibleClose bool `json:"reversible_close,omitempty"`
+		Rewind          bool `json:"rewind"`
+		Fork            bool `json:"fork"`
+		Input           bool `json:"input"` // session.input types one line into a particular waiting command
+		QueueEdit       bool `json:"queue_edit"`
+		QueueSendNow    bool `json:"queue_send_now"`
 		// Assistant: its launcher may run the Persona assistant (assistant_runtime.go; docs/integrations/runtimes.md "Assistant").
 		Assistant bool `json:"assistant"`
 		// RemoteAgent: the assistant runtime runs remotely (cloud API / extension backend) without local filesystem
 		// tools; node exposes memory_read/memory_write MCP tools and enforces confirm-writes posture.
 		RemoteAgent bool `json:"remote_agent"`
+		// StandingMemory: local runtime reads MEMORY.md into its per-session system layer.
+		StandingMemory bool `json:"standing_memory,omitempty"`
 		// SupervisionPolicy: manager-owned supervision_instructions on its own policy channel (separate from user
 		// messages) on start/send; a nonempty policy it cannot apply fails closed (#11173).
 		SupervisionPolicy bool `json:"supervision_policy"`
@@ -123,6 +127,8 @@ type runtimeHello struct {
 		AssistantWriteProfiles bool `json:"assistant_write_profiles,omitempty"`
 		// EnforceReadonly reports whether a local Antigravity runtime enforces OS-sandboxed read-only sessions.
 		EnforceReadonly bool `json:"enforce_readonly,omitempty"`
+		// ChannelScope reports whether the runtime isolates ACP pools by channel.scope without superseding peers.
+		ChannelScope bool `json:"channel_scope,omitempty"`
 		// Execution reports the actual per-session execution environment via session.execution.
 		Execution bool `json:"execution"`
 		// Modes: the phone's permission mode and effort for its sessions go to it (session.modes).
@@ -155,6 +161,7 @@ type runtimeHello struct {
 		BinaryUpdate bool `json:"binary_update,omitempty"`
 		// VerifySession: session.verify checks on demand whether a session is active, closing the Turn-1 polling gap and revoking archived/deleted sessions immediately.
 		VerifySession bool `json:"verify_session,omitempty"`
+		ProbeOwner    bool `json:"probe_owner,omitempty"`
 		// ResolveCall: session.resolve_call correlates an active tool call to one live session when MCP _meta/OS env is unavailable; fails closed on zero/multiple matches.
 		ResolveCall bool `json:"resolve_call,omitempty"`
 		DriverSPI   bool `json:"driver_spi,omitempty"` // W7 driver.* namespace (invoke/usage/checkpoint/restore)
@@ -214,7 +221,8 @@ type runtimeConn struct {
 	stopCauses map[string]proto.StopCause
 	// closed tracks sessions whose session.close RPC already succeeded on this connection until a post-close
 	// runtime.sessions snapshot removes or marks them offline/archived (bridging debounced or in-flight pre-close lists).
-	closed map[string]bool
+	closed   map[string]bool
+	closeGen map[string]uint64
 	// pendingPlanModes records approved plan target modes awaiting post-apply mode.set confirmation from the runtime.
 	pendingPlanModes map[string]pendingPlanMode
 	codexThreads     map[string]string
@@ -246,9 +254,10 @@ type runtimeConn struct {
 	localAgy bool
 	// updateOnly is true when an outdated external agy companion advertising a self-updatable package completed an
 	// update-only hello without registering: it may fetch updatePackage via runtime.package while events are ignored and other RPCs refused.
-	updateOnly    bool
-	updatePackage string
-	updateRuntime string
+	updateOnly     bool
+	updatePackage  string
+	updateRuntime  string
+	writeSandboxed sync.Map
 	// pid is the process at the other end of the socket; 0 when unknown (daemon link, Orca bridge, non-disclosing system).
 	// An assistant runtime vouches for descendants' MCP servers (mcpAssistantOf); hostPIDs records verified sibling desktop PIDs.
 	pid            int
@@ -260,6 +269,8 @@ type runtimeConn struct {
 	sessionProcIDs map[int]osproc.ProcIdentity // OS start identity per session worker PID (anti-reuse)
 	// superseded is true once a newer runtime.hello of the same runtime replaced this conn as stale (guarded by runtimeRegistry.mu).
 	superseded bool
+	acceptedAt time.Time
+	profileGen uint64
 	// Per-connection ordered runtime.hub delivery state (guarded by h.mu). hubHolders counts in-flight hellos gating
 	// notifications between registerRuntime and the hello-reply write (rpc.AfterReply), so hub events never precede the reply.
 	hubHolders       int
@@ -357,6 +368,24 @@ func (h *runtimeConn) supportsVerifySession() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.ready && h.daemon == "" && h.hello.Caps.VerifySession
+}
+
+func (h *runtimeConn) supportsProbeOwner() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.ready && h.daemon == "" && h.hello.Caps.VerifySession && h.hello.Caps.ProbeOwner
+}
+
+func (h *runtimeConn) profileGeneration() uint64 {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.profileGen
 }
 
 // supportsResolveCall reports whether the runtime answers session.resolve_call for live-step attribution.
@@ -462,6 +491,12 @@ func (n *Node) isRemoteRuntimeSession(session string) bool {
 		return true
 	}
 	return false
+}
+
+func (h *runtimeConn) standingMemory() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.Assistant && h.hello.Caps.StandingMemory && !h.hello.Caps.RemoteAgent
 }
 
 // supervisionPolicy: the runtime runs assistant conversations and accepts supervision_instructions on its own policy
@@ -592,6 +627,15 @@ func (n *Node) runtimeSupportsEnforcedReadonly(h *runtimeConn) bool {
 	return h.supportsEnforcedReadonlyLocked()
 }
 
+func (h *runtimeConn) supportsChannelScope() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.ChannelScope
+}
+
 func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, launcher string, params map[string]any, forceRO, setChannel bool) error {
 	if h == nil || h.agent() != agyAgent {
 		return nil
@@ -600,6 +644,7 @@ func (n *Node) applyAgySessionParams(ctx context.Context, h *runtimeConn, sid, l
 	if enforceRO && !n.runtimeSupportsEnforcedReadonly(h) {
 		return readonlyStartUnsupported()
 	}
+	ctx = n.withSessionAgySource(ctx, sid)
 	var ch *agyChannelSpec
 	if launcher != "" && (setChannel || enforceRO) {
 		var err error
@@ -821,15 +866,6 @@ func (h *runtimeConn) isClosed(id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.closed[id]
-}
-
-func (h *runtimeConn) clearClosed(id string) {
-	if h == nil || id == "" {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	delete(h.closed, id)
 }
 
 type pendingPlanMode struct {

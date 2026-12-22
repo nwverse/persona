@@ -136,6 +136,12 @@ type LauncherHealth struct {
 	// MissingFails: of those, the latest ones in a row that found no claude command ("command not found: claude"); any
 	// other outcome resets it. Readiness tells one such miss, which a Claude Code self-update can cause, from a removal.
 	MissingFails int `json:"missing_fails,omitempty"`
+	// RouteModel: Kind is model_route and this one model could not be routed (launcher_model_route.go, #35897): a
+	// start that asks for another model still finds the launcher usable. "": the failure holds against every model.
+	RouteModel string `json:"route_model,omitempty"`
+	// RouteWide: Kind is model_route and the failures in a row no longer stand against one model (two different ones
+	// failed, or one named none): the whole launcher is blocked, and a later failure naming one model does not narrow it.
+	RouteWide bool `json:"route_wide,omitempty"`
 	// Repairs are this run of failures' repair rounds; BlockedReason says why it was given up on.
 	Repairs       int            `json:"repairs,omitempty"`
 	Repair        *launcherFixed `json:"repair,omitempty"`
@@ -151,6 +157,16 @@ type LauncherHealth struct {
 	// ModelCooldowns keeps each AGY model's retry independent of other models and estimated resets.
 	ModelCooldowns   map[string]modelQuotaCooldown `json:"model_cooldowns,omitempty"`
 	ModelSucceededAt map[string]time.Time          `json:"model_succeeded_at,omitempty"`
+	// AccountScope, AccountSeenAt and AccountSince (native Antigravity, #36260). AccountScope is the signed-in account's
+	// scope as the computer last listed it (forgetPreviousAgyAccountQuota) or, before any listing, as the record's
+	// first evidence carried it. Evidence never moves it: the node labels a republished old turn with the scope in
+	// force when it publishes it. AccountSeenAt is the latest moment the hub knows that account was signed in: when it
+	// asked for a listing that named it, or the time of a turn it read under that label. AccountSince is that moment
+	// of the account before, taken over when a listing names another account: a turn no newer met an earlier
+	// account's quota, and a newer one is the current account's own even though the hub saw the switch only later.
+	AccountScope  string    `json:"account_scope,omitempty"`
+	AccountSeenAt time.Time `json:"account_seen_at,omitzero"`
+	AccountSince  time.Time `json:"account_since,omitempty"`
 	// LimitResets: when each of LimitModels resets, for those whose reset is known. Without it a known ResetsAt is every
 	// family's reset (limitResets: records from before it).
 	LimitResets map[string]time.Time `json:"limit_resets,omitempty"`
@@ -531,6 +547,7 @@ func sanitizeLauncherHealth(r LauncherHealth) (LauncherHealth, bool) {
 		return c
 	}
 	r.QuotaScope = clean(r.QuotaScope)
+	r.AccountScope = clean(r.AccountScope)
 	r.Machine = clean(r.Machine)
 	r.Launcher = clean(r.Launcher)
 	r.Channel = clean(r.Channel)
@@ -540,6 +557,7 @@ func sanitizeLauncherHealth(r LauncherHealth) (LauncherHealth, bool) {
 	r.Kind = clean(r.Kind)
 	r.Error = clean(r.Error)
 	r.Model = clean(r.Model)
+	r.RouteModel = clean(r.RouteModel)
 	r.Source = clean(r.Source)
 	r.BlockedReason = clean(r.BlockedReason)
 
@@ -989,7 +1007,7 @@ func (c *Component) pruneRemovedMachinesLocked(ctx context.Context, inv healthDe
 		}
 		delete(b.Recs, key)
 		delete(b.RecheckAt, key)
-		delete(b.RecheckAt, HealthKey(r.Machine, r.Launcher))
+		b.deleteRecheckAtLocked(r.Machine, r.Launcher)
 		delete(b.online, r.Machine)
 		delete(b.reconnectPending, r.Machine)
 		removed++

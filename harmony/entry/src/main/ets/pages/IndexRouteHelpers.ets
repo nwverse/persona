@@ -21,9 +21,10 @@ import { nativeVoipCall } from '../platform/NativeVoipCall';
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { tr, trError } from '../design/Strings';
-import { decodeContinuationState } from '../core/ContinuationState';
+import { CONTINUATION_STATE_VERSION, decodeContinuationState, restoreContinuationScroll } from '../core/ContinuationState';
 import { formatSharedDraftText } from '../core/XiaoYiRoutes';
-import type { ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
+import type { ShareHandoffClaim, ShareHandoffEnvelope } from '../core/ShareExtensionFlow';
+import { formatSharedMediaUrisSummary } from '../core/ShareExtensionFlow';
 import type { StarredSnapshot } from '../core/StarredMessages';
 import type { ExtensionUINavigationEffect } from '../models/ExtensionUI';
 import type { ExtensionOpenTarget } from '../core/ExtensionLinks';
@@ -222,6 +223,18 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (!dest) { model.pendingXiaoYiRoute = ''; return; }
   if (dest !== 'settings_xiaoyi' && (!model.profile.id || host.navigationRestoredScope !== model.scope())) return;
   model.pendingXiaoYiRoute = '';
+  // Session and meetings resolve the addressed owner below. Other destinations operate on
+  // the current model only: neither a delayed XiaoYi receipt nor an old widget card may open
+  // another workspace or manager.
+  const card = Wire.bool(parsed, 'cardRoute');
+  const profile = Wire.text(parsed, 'profile');
+  const manager = Wire.text(parsed, 'manager');
+  if (card && (profile || manager) && !profile) return;
+  if (dest !== 'session' && dest !== 'meetings') {
+    if ((profile && profile !== model.profile.id) ||
+      (manager && (!profile || manager !== (model.profile.manager || '')))) return;
+    if (card && profile && (model.profile.manager || '') !== manager) return;
+  }
   host.closeOverlays();
   if (dest === 'usage') { host.openTokenUsage(); return; }
   if (dest === 'search') { host.openFullSearch(); return; }
@@ -231,10 +244,10 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
   if (dest === 'agents') { host.openSpace('agents'); return; }
   if (dest === 'session') {
     const machine = Wire.text(parsed, 'machine'), session = Wire.text(parsed, 'session');
-    const profile = Wire.text(parsed, 'profile') || model.profile.id;
-    const manager = Wire.text(parsed, 'manager') || model.profile.manager;
-    if (profile && machine && session) {
-      model.openNotification(Wire.payload(['profile', 'manager', 'machine', 'session'], [profile, manager, machine, session])).catch(() => {});
+    const targetProfile = profile || (card ? '' : model.profile.id);
+    const targetManager = manager || (!card && targetProfile === model.profile.id ? model.profile.manager : '');
+    if (targetProfile && machine && session) {
+      model.openNotification(Wire.payload(['profile', 'manager', 'machine', 'session'], [targetProfile, targetManager, machine, session])).catch(() => {});
     }
     return;
   }
@@ -246,6 +259,18 @@ export function dispatchXiaoYiRoute(host: IndexXiaoYiRouteHost): void {
     }
   }
   if (dest === 'todos') { host.openSpace(model.todosPageVisible() ? 'todo' : 'persona'); return; }
+  if (dest === 'meetings') {
+    if (manager && !profile) return;
+    if (profile && (model.profile.id !== profile || ((card || manager) && (model.profile.manager || '') !== manager))) {
+      model.prepareShareHandoffTarget(profile, manager).then((ok: boolean) => {
+        // The generic handoff treats an absent manager as the saved default, but a scoped card does not.
+        if (ok && (!card || (model.profile.id === profile && (model.profile.manager || '') === manager))) host.openSpace('recordings');
+      }).catch(() => {});
+      return;
+    }
+    host.openSpace('recordings');
+    return;
+  }
   if (dest === 'knowledge') { host.openSpace(model.knowledgePageVisible() ? 'knowledge' : 'persona'); return; }
   if (dest === 'health') { host.openSpace('health'); return; }
   if (dest === 'voice' || dest === 'call') {
@@ -298,69 +323,103 @@ export interface IndexContinuationHost {
   openPickedChat: (row: ResourceRow) => void;
   openSpace: (space: string) => void;
   switchFoldWorkbenchTab: (tab: number) => void;
+  setFoldInspectorOpen?: (open: boolean) => void;
+  setFoldWorkbenchTab?: (tab: number) => void;
 }
 
 export function dispatchPendingContinuation(host: IndexContinuationHost): void {
   const model = host.model;
   if (!model.pendingContinuation || !model.ready) return;
+  restoreContinuationScroll();
   const state = decodeContinuationState(model.pendingContinuation);
-  if (!state) {
+  if (!state || state.version !== CONTINUATION_STATE_VERSION || (state.demoMode !== model.demo && (model.demo || !!model.profile.id))) {
     model.pendingContinuation = '';
     model.clearPendingContinuationDraft();
     return;
   }
-  const isDemo = model.demo;
-  if (state.demoMode) {
-    if (!isDemo && !!model.profile.id) {
-      model.pendingContinuation = '';
-      model.clearPendingContinuationDraft();
-      return;
-    }
-    if (!isDemo && !model.profile.id) model.useDemo();
-  } else {
-    if (isDemo || (!!state.profileScope && !!model.profile.id && model.profile.id !== state.profileScope)) {
-      model.pendingContinuation = '';
-      model.clearPendingContinuationDraft();
-      return;
-    }
+  if (state.demoMode && !model.demo) {
+    const pending = model.pendingContinuation;
+    model.useDemo(true).then((): void => {
+      // If navigation is still restoring, ShellRoutes consumes the pending state when ready.
+      if (host.model === model && model.demo && model.pendingContinuation === pending) dispatchPendingContinuation(host);
+    });
+    return;
+  }
+  const currentScope = model.demo ? 'demo' : model.profile.id;
+  const currentManager = model.demo ? '' : model.profile.manager;
+  if (model.profile.id && (state.demoMode !== model.demo || state.profileScope !== currentScope || state.managerId !== currentManager)) {
+    model.pendingContinuation = '';
+    model.clearPendingContinuationDraft();
+    return;
   }
   if (!model.profile.id || host.navigationRestoredScope !== model.scope()) return;
-  const currentScope = model.demo ? 'demo' : model.profile.id;
-  if (!state.demoMode && state.profileScope && currentScope !== state.profileScope) {
-    model.pendingContinuation = '';
-    model.clearPendingContinuationDraft();
-    return;
-  }
   model.pendingContinuation = '';
   host.closeOverlays();
   const sectionSpaces: readonly string[] = ['persona', 'agents', 'inbox', 'settings', 'projects', 'todo', 'knowledge', 'health', 'devices', 'schedules', 'recordings', 'applications', 'overview', 'resources'];
+  const guardHiddenSpace = (space: string): string => {
+    if (space === 'inbox' && !model.inboxPageVisible()) return 'persona';
+    if (space === 'todo' && !model.todosPageVisible()) return 'persona';
+    if (space === 'knowledge' && !model.knowledgePageVisible()) return 'persona';
+    return space;
+  };
+  const explicitChatTarget = state.routeKind === 'session' ||
+    state.routeKind === 'conversation' ||
+    state.machineId.length > 0 ||
+    state.sessionId.length > 0;
   let matchedTarget: ResourceRow | undefined = undefined;
   if ((state.routeKind === 'session' || state.routeKind === 'conversation') && state.machineId && state.sessionId) {
     const pool = state.routeKind === 'session' ? model.sessions : model.conversations;
     matchedTarget = pool.find((item: ResourceRow) => item.machine === state.machineId && (item.session || item.id) === state.sessionId);
   }
   if (matchedTarget) {
+    restoreContinuationScroll(state);
     const targetSid = matchedTarget.session || matchedTarget.id;
     const alreadySelected = model.selected.machine === matchedTarget.machine &&
       (model.selected.session || model.selected.id) === targetSid;
     if (alreadySelected && !model.draftLoading) {
       if (state.draftPreview && !model.draft.trim()) model.updateDraft(state.draftPreview);
     } else {
-      if (state.draftPreview) model.setPendingContinuationDraft(currentScope, matchedTarget.machine, targetSid, state.draftPreview);
+      if (state.draftPreview) model.setPendingContinuationDraft(currentScope, matchedTarget.machine, targetSid, state.draftPreview, currentManager);
       host.openPickedChat(matchedTarget);
     }
+  } else if (state.routeKind === 'meetings') {
+    host.openSpace('recordings');
+  } else if (state.routeKind === 'swarm') {
+    host.openSpace('agents');
+  } else if (state.routeKind === 'overview') {
+    host.openSpace('overview');
+  } else if (state.routeKind === 'resources') {
+    host.openSpace('resources');
+  } else if (explicitChatTarget) {
+    // Never fall back an unresolved session/conversation draft into the main conversation.
+    model.clearPendingContinuationDraft();
+    const fallbackSpace = state.routeKind === 'session' ? 'agents' :
+      state.routeKind === 'conversation' ? 'persona' :
+        (state.section >= 0 && state.section < sectionSpaces.length ? guardHiddenSpace(sectionSpaces[state.section]) : 'persona');
+    host.openSpace(fallbackSpace);
   } else if (state.section >= 0 && state.section < sectionSpaces.length) {
-    if (state.draftPreview && state.section === 0) {
-      if (model.selected.id && model.selected.id === model.mainId && !model.draftLoading) {
+    const targetSpace = guardHiddenSpace(sectionSpaces[state.section]);
+    if (state.draftPreview && state.section === 0 && targetSpace === 'persona') {
+      if (model.mainId && model.selected.id && model.selected.id === model.mainId && !model.draftLoading) {
         if (!model.draft.trim()) model.updateDraft(state.draftPreview);
       } else if (model.mainId) {
-        model.setPendingContinuationDraft(currentScope, model.mainMachineId, model.mainId, state.draftPreview);
+        model.setPendingContinuationDraft(currentScope, model.mainMachineId, model.mainId, state.draftPreview, currentManager);
       }
     }
-    host.openSpace(sectionSpaces[state.section]);
+    host.openSpace(targetSpace);
   }
-  if (state.workbenchTab > 0 && host.supportsFoldInspector) {
-    host.switchFoldWorkbenchTab(state.workbenchTab);
+  if (host.supportsFoldInspector) {
+    if (state.version >= 2) {
+      const shouldOpen = state.inspectorOpen || state.routeKind === 'swarm';
+      if (host.setFoldWorkbenchTab && host.setFoldInspectorOpen) {
+        host.setFoldWorkbenchTab(state.workbenchTab);
+        host.setFoldInspectorOpen(shouldOpen);
+      } else if (shouldOpen) {
+        host.switchFoldWorkbenchTab(state.workbenchTab);
+      }
+    } else if (state.workbenchTab > 0) {
+      host.switchFoldWorkbenchTab(state.workbenchTab);
+    }
   }
 }
 
@@ -742,37 +801,50 @@ export interface IndexShareHandoffHost {
 
 export async function runIndexApplyShareHandoff(
   host: IndexShareHandoffHost,
-  handoff: ShareHandoffEnvelope
+  claim: ShareHandoffClaim
 ): Promise<void> {
-  const initialOwner = host.currentModel();
-  if (handoff.targetProfileId) {
-    const switched = await initialOwner.prepareShareHandoffTarget(handoff.targetProfileId, handoff.targetManagerId).catch(() => false);
-    if (!switched) return;
+  const handoff = claim.envelope;
+  let transferred = false;
+  try {
+    if (handoff.autoSend !== false || handoff.mode !== 'draft' || claim.until <= Date.now()) return;
+    if (!handoff.targetProfileId) return;
+    const initialOwner = host.currentModel();
+    if (!await initialOwner.prepareShareHandoffTarget(
+      handoff.targetProfileId, handoff.targetManagerId).catch(() => false)) return;
+    const targetOwner = host.currentModel();
+    if (claim.until <= Date.now() || targetOwner !== initialOwner) return;
+    if (targetOwner.demo || targetOwner.profile.id !== handoff.targetProfileId) return;
+    if (targetOwner.profile.manager !== handoff.targetManagerId) return;
+    const stagedText = handoff.draftText ||
+      formatSharedDraftText(handoff.title, handoff.text, handoff.url) ||
+      formatSharedMediaUrisSummary(handoff.mediaUris);
+    if (!stagedText) return;
+    const result = await targetOwner.setPendingShareDraft(claim, stagedText);
+    if (result === 'delivered') {
+      transferred = true;
+      await claim.acknowledge();
+      return;
+    }
+    if (result !== 'staged') return;
+    transferred = true;
+    if (host.currentModel() !== targetOwner || targetOwner.profile.id !== handoff.targetProfileId ||
+      targetOwner.profile.manager !== handoff.targetManagerId || targetOwner.demo) {
+      targetOwner.clearPendingShareDraft();
+      return;
+    }
+    host.closeDrawerOverlays();
+    await openShareDestination(host, targetOwner, handoff);
+  } catch (_) {
+    host.currentModel().error = transferred ? 'request_updated' : 'cache_unavailable';
+  } finally {
+    // Once staged, the model owns the claim until the matching chat saves the draft.
+    if (!transferred) await claim.release();
   }
-  const targetOwner = host.currentModel();
+}
+
+async function openShareDestination(host: IndexShareHandoffHost, targetOwner: ClientModel, handoff: ShareHandoffEnvelope): Promise<void> {
   const scope = targetOwner.scope();
   const generation = targetOwner.connectionGeneration();
-  const profileScope = targetOwner.demo ? 'demo' : targetOwner.profile.id;
-  host.closeDrawerOverlays();
-  if (handoff.mode === 'todo' && (handoff.todoTitle || handoff.draftText)) {
-    if (targetOwner.connected || targetOwner.demo) {
-      await targetOwner.createTodoFromText(
-        handoff.todoTitle || handoff.draftText,
-        handoff.title,
-        handoff.todoDueDate,
-        handoff.todoDueAt,
-        handoff.todoLocation,
-        tr('nlp_detected_location')
-      ).catch(() => {});
-    } else {
-      targetOwner.setPendingShareTodo(handoff, tr('nlp_detected_location'));
-    }
-    host.openSpace(targetOwner.todosPageVisible() ? 'todo' : 'persona');
-    return;
-  }
-  const stagedText = handoff.draftText || formatSharedDraftText(handoff.title, handoff.text, handoff.url);
-  if (!stagedText) return;
-  targetOwner.setPendingShareDraft(profileScope, handoff.targetMachineId, handoff.targetSessionId, stagedText);
   if (handoff.targetMachineId && handoff.targetSessionId) {
     const targetProfile = handoff.targetProfileId || targetOwner.profile.id;
     const targetManager = handoff.targetManagerId || targetOwner.profile.manager;

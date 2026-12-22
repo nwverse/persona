@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
@@ -13,7 +14,33 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/breakerreg"
+	"github.com/nwverse/persona/server/internal/spendcap"
 )
+
+var (
+	workflowBudgetProbe atomic.Pointer[breakerreg.Probe]
+	stopLossProbe       atomic.Pointer[breakerreg.Probe]
+)
+
+// SetWorkflowBudgetProbe registers (or clears when nil) the Manager workflow budget breaker probe
+// reported under "workflow.budget" by ManagerBreakerProbe.
+func SetWorkflowBudgetProbe(p breakerreg.Probe) {
+	if p == nil {
+		workflowBudgetProbe.Store(nil)
+		return
+	}
+	workflowBudgetProbe.Store(&p)
+}
+
+// SetStopLossProbe registers (or clears when nil) the Manager stop-loss breaker probe
+// reported under "stoploss.directives" by ManagerBreakerProbe.
+func SetStopLossProbe(p breakerreg.Probe) {
+	if p == nil {
+		stopLossProbe.Store(nil)
+		return
+	}
+	stopLossProbe.Store(&p)
+}
 
 type extensionBreakersReader interface {
 	ExtensionBreakers(time.Time) []breakerreg.Snapshot
@@ -32,7 +59,20 @@ func ManagerBreakerProbe(_ context.Context, m *models.Component, cards *cardburs
 	})
 	reg.Register(func(now time.Time) []breakerreg.Snapshot { return channelPaceSnapshots(m, now) })
 	reg.Register(func(time.Time) []breakerreg.Snapshot { return launcherHealthSnapshots(m) })
+	reg.Register(func(now time.Time) []breakerreg.Snapshot {
+		if m == nil {
+			return breakerreg.SummarizeClosed("models.canary", nil, breakerreg.DefaultMaxActive)
+		}
+		return m.CanaryBreakerSnapshots(now)
+	})
 	reg.Register(cards.BreakerSnapshots)
+	reg.Register(func(now time.Time) []breakerreg.Snapshot { return spendcap.Default().BreakerSnapshots(now) })
+	reg.Register(func(now time.Time) []breakerreg.Snapshot {
+		if p := workflowBudgetProbe.Load(); p != nil && *p != nil {
+			return (*p)(now)
+		}
+		return nil
+	})
 	reg.Register(func(now time.Time) []breakerreg.Snapshot {
 		if r, ok := ext.(extensionBreakersReader); ok {
 			return r.ExtensionBreakers(now)
@@ -42,7 +82,18 @@ func ManagerBreakerProbe(_ context.Context, m *models.Component, cards *cardburs
 	for _, p := range extra {
 		reg.Register(p)
 	}
-	return reg.Snapshots
+	return func(now time.Time) []breakerreg.Snapshot {
+		snaps := reg.Snapshots(now)
+		for _, s := range snaps {
+			if s.Name() == "stoploss.directives" {
+				return snaps
+			}
+		}
+		if p := stopLossProbe.Load(); p != nil && *p != nil {
+			return append(snaps, (*p)(now)...)
+		}
+		return append(snaps, breakerreg.SummarizeClosed("stoploss.directives", nil, breakerreg.DefaultMaxActive)...)
+	}
 }
 
 func purposeCircuitSnapshots(m *models.Component, now time.Time) []breakerreg.Snapshot {

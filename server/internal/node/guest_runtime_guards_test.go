@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -48,7 +50,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		})
 		const sid = "agy-guest-guard-1"
 		const recID = "11111111-2222-3333-4444-555555555555"
-		cwd := n.assistantDirOf(guestMeetingDir + "/" + recID)
+		cwd := n.assistantDirOf(testLegacyGuestMeetingDir + "/" + recID)
 		if err := os.MkdirAll(cwd, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -445,7 +447,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		if err := n.setModes(context.Background(), claudeGuestID, proto.ModeBypass, ""); err == nil || !strings.Contains(strings.ToLower(err.Error()), "guest") {
 			t.Fatalf("setModes(bypassPermissions) on stopped Claude guest err = %v, want guest refusal", err)
 		}
-		if saved, _, err := n.saveStoppedClaudeMode(context.Background(), claudeGuestID, proto.ModeBypass); err != nil || saved {
+		if saved, _, err := n.saveStoppedClaudeSettings(context.Background(), claudeGuestID, "", proto.ModeBypass, ""); err != nil || saved {
 			t.Fatalf("saveStoppedClaudeMode persisted escalation on stopped Claude guest: saved=%v err=%v", saved, err)
 		}
 		if _, _, _, err := n.setModelAndModes(context.Background(), claudeGuestID, "claude-opus-4-6", "", "", false, nil); err == nil || !strings.Contains(strings.ToLower(err.Error()), "guest") {
@@ -461,7 +463,7 @@ func TestGuestRuntimeGuardsOnModesDirectSendAndFork(t *testing.T) {
 		n, _, _, _, _ := setupGuest(t, true)
 		const claudeRoomID = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
 		const recID = "22222222-3333-4444-5555-666666666666"
-		roomCwd := n.assistantDirOf(guestMeetingDir + "/" + recID)
+		roomCwd := n.assistantDirOf(testLegacyGuestMeetingDir + "/" + recID)
 		if err := os.MkdirAll(roomCwd, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1103,7 +1105,7 @@ func TestGuestRuntimeGuardsRound7Regressions(t *testing.T) {
 		t.Fatalf("a2aMCPToken with nil node = nil, want error")
 	}
 	// saveStoppedClaudeMode blocks while state is loading and re-checks guestSessionInfo AFTER state.loaded(ctx).
-	if _, _, err := n.saveStoppedClaudeMode(shortCtx, loadingClaudeID, proto.ModeBypass); !errors.Is(err, context.DeadlineExceeded) {
+	if _, _, err := n.saveStoppedClaudeSettings(shortCtx, loadingClaudeID, "", proto.ModeBypass, ""); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("saveStoppedClaudeMode during state.isLoading() = %v, want DeadlineExceeded", err)
 	}
 	type saveRes struct {
@@ -1112,7 +1114,7 @@ func TestGuestRuntimeGuardsRound7Regressions(t *testing.T) {
 	}
 	saveDone := make(chan saveRes, 1)
 	go func() {
-		saved, _, err := n.saveStoppedClaudeMode(context.Background(), loadingClaudeID, proto.ModeBypass)
+		saved, _, err := n.saveStoppedClaudeSettings(context.Background(), loadingClaudeID, "", proto.ModeBypass, "")
 		saveDone <- saveRes{saved: saved, err: err}
 	}()
 	n.state.put(loadingClaudeID, sessionState{
@@ -1278,11 +1280,7 @@ func TestGuestRuntimeGuardsRound8Regressions(t *testing.T) {
 	}
 
 	// P1-2: runtimeWorkerBoundToSession + runtimeWorkerSessionInLine keep revoked guest workers PID-bound.
-	h := &runtimeConn{
-		ready:         true,
-		pid:           4200,
-		assistantPIDs: map[string]int{extID: 4242},
-	}
+	h := &runtimeConn{serial: 1, ready: true, pid: 4200, assistantPIDs: map[string]int{extID: 4242}}
 	h.hello.Runtime = agyRuntimeID
 	h.hello.Caps.Assistant = true
 	n.runtimes.mu.Lock()
@@ -1669,7 +1667,7 @@ func TestGuestRuntimeGuardsRound10Regressions(t *testing.T) {
 	if _, _, err := missedNode.launcherModes(context.Background(), "11111111-1111-1111-1111-111111111111", "claude", "", "", "plan", ""); err == nil {
 		t.Fatal("launcherModes succeeded when stateMissed is closed")
 	}
-	if _, _, err := missedNode.saveStoppedClaudeMode(context.Background(), "11111111-1111-1111-1111-111111111111", "plan"); err == nil {
+	if _, _, err := missedNode.saveStoppedClaudeSettings(context.Background(), "11111111-1111-1111-1111-111111111111", "", "plan", ""); err == nil {
 		t.Fatal("saveStoppedClaudeMode succeeded when stateMissed is closed")
 	}
 
@@ -2235,7 +2233,7 @@ func TestGuestRuntimeGuardsRound12Regressions(t *testing.T) {
 			"notify",
 			"direction.create",
 			"direction.progress",
-			"conversation.quiet_send",
+			"conversation.quiet_send", "conversation.daemon_alert",
 			"direction.file",
 			"direction.filing",
 			"decision.raise",

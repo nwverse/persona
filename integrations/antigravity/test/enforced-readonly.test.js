@@ -9,6 +9,7 @@ import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { buildReadonlyAgyArgs, isReadonlyDeniedTool } from '../lib/inbox-policy.js'
 import { toPersonaId } from '../lib/map.js'
 import { createAgyRuntime } from '../lib/runtime.js'
+import { createSessionStateStore } from '../lib/session-state.js'
 
 const FAKE = fileURLToPath(new URL('./fake-acp-cancel.mjs', import.meta.url))
 const SESSION = '0c7d2c4e-5b1a-4f3e-9a6d-2f8b1c3d4e5f'
@@ -267,6 +268,27 @@ test('enforced readonly session forces default mode, isolates ACP worker pool, b
   assert.equal(persisted.enforce_readonly, true)
 })
 
+test('enforced read-only denies a write and sends one tagged follow-up', async (t) => {
+  const { work, n, rt, record, effectiveSandbox } = await setupRoRuntime(t)
+  const request = {
+    toolCall: { name: 'write_to_file', rawInput: { TargetFile: join(work, 'notes.txt') } },
+    endOnAnswer: true,
+    followUps: [{ reply: 'I can inspect the file instead.' }],
+  }
+  await n.peer.call('session.start', {
+    cwd: work, prompt: `ask-full ${JSON.stringify(request)}`,
+    enforce_readonly: true, readonly_sandbox: effectiveSandbox,
+  })
+  await until('the denial and the follow-up complete', () => received(record).filter(m => m.ended === SESSION).length === 2 && rt.idle(), SLOW)
+  assert.deepEqual(permissionAnswers(record).map(m => m.result), [{ outcome: { outcome: 'selected', optionId: 'reject' } }])
+  assert.equal(n.asked.length, 0)
+  const prompts = received(record).filter(m => m.method === 'session/prompt')
+  assert.equal(prompts.length, 2)
+  const followUp = prompts[1].params.prompt[0].text
+  assert.ok(followUp.startsWith('<persona-context kind="message-source" title="">\n{"kind":"auto-continue"}\n</persona-context>\n'))
+  assert.match(followUp, /Tool "write_to_file" is not allowed in enforced read-only mode\./)
+})
+
 test('darwin sandbox-exec enforces read-only on workspace while permitting agy state and TMPDIR writes', { skip: process.platform !== 'darwin' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-ro-sb-'))
   try {
@@ -298,5 +320,43 @@ test('darwin sandbox-exec enforces read-only on workspace while permitting agy s
     assert.equal(existsSync(allowedTarget), true)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('listing a restored read-only session without its worker preserves the entire list', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'agy-ro-list-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const ordinary = '22222222-3333-4444-8555-666666666666'
+  const store = createSessionStateStore(dir, { runtime: 'agy', launcher: 'agy', prefix: 'agy-' })
+  for (const raw of [ordinary, SESSION]) {
+    store.write(raw, {
+      created_at: Date.now(), cwd: dir, assistant: false, awaiting_first_message: false,
+      deferred: false, enforce_readonly: raw === SESSION,
+    })
+    const logs = join(dir, 'brain', raw, '.system_generated', 'logs')
+    mkdirSync(logs, { recursive: true })
+    writeFileSync(join(logs, 'transcript.jsonl'), JSON.stringify({
+      step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', source: 'MODEL',
+      created_at: new Date().toISOString(), content: 'Done.',
+    }) + '\n')
+  }
+  const node = await startFakeNode(t, { features: ['input', 'enforce_readonly'] })
+  const errors = []
+  const runtime = createAgyRuntime({
+    home: dir, agyDir: dir, socketPath: node.path, agyBin: join(dir, 'no-worker'),
+    catalogEveryMs: 0, usageWindowsEveryMs: 0, refreshMs: 0,
+    log: (line) => { if (line.includes('list sessions:')) errors.push(line) },
+  })
+  try {
+    await runtime.start()
+    await node.ready
+    const sessions = () => node.last('runtime.sessions')?.sessions ?? []
+    await until('restored session list', () => errors.length || sessions().length === 2, SLOW)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(sessions().map((row) => row.session_id).sort(), [SESSION, ordinary].map(toPersonaId).sort())
+    assert.equal(sessions().find((row) => row.session_id === toPersonaId(SESSION)).agy_acp_active, false)
+    assert.equal(store.read(SESSION).enforce_readonly, true)
+  } finally {
+    await runtime.stop()
   }
 })

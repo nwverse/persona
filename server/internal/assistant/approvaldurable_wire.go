@@ -122,21 +122,22 @@ func buildRepositoryAddDurable(machine, session, tool string, in repositorySaveR
 }
 
 type messageSendInput struct {
-	Channel        string                 `json:"channel"`
-	Target         string                 `json:"target"`
-	Text           string                 `json:"text"`
-	Mentions       []outboundtext.Mention `json:"mentions,omitempty"`
-	ReplyTo        string                 `json:"reply_to,omitempty"`
-	ReplyInThread  bool                   `json:"reply_in_thread,omitempty"`
-	SourceAccount  string                 `json:"source_account,omitempty"`
-	Key            string                 `json:"idempotency_key"`
-	MsgType        string                 `json:"msg_type,omitempty"`
-	SingleAsk      string                 `json:"single_ask,omitempty"`
-	SourceFacts    []string               `json:"source_facts,omitempty"`
-	PriorThreadRef string                 `json:"prior_thread_ref,omitempty"`
-	AllowLong      bool                   `json:"allow_long,omitempty"`
-	Purpose        string                 `json:"purpose,omitempty"`
-	Verbatim       bool                   `json:"verbatim,omitempty"`
+	Channel           string                 `json:"channel"`
+	Target            string                 `json:"target"`
+	Text              string                 `json:"text"`
+	Mentions          []outboundtext.Mention `json:"mentions,omitempty"`
+	ReplyTo           string                 `json:"reply_to,omitempty"`
+	ReplyInThread     bool                   `json:"reply_in_thread,omitempty"`
+	SourceAccount     string                 `json:"source_account,omitempty"`
+	Key               string                 `json:"idempotency_key"`
+	MsgType           string                 `json:"msg_type,omitempty"`
+	SingleAsk         string                 `json:"single_ask,omitempty"`
+	SourceFacts       []string               `json:"source_facts,omitempty"`
+	PriorThreadRef    string                 `json:"prior_thread_ref,omitempty"`
+	AllowLong         bool                   `json:"allow_long,omitempty"`
+	AllowTruncatedURL bool                   `json:"allow_truncated_url,omitempty"`
+	Purpose           string                 `json:"purpose,omitempty"`
+	Verbatim          bool                   `json:"verbatim,omitempty"`
 }
 
 type messageSendDurableMeta struct {
@@ -410,7 +411,7 @@ func (s *Service) applyPreparedMessageSend(
 	}
 	if res.UserAllowed() && meta.PlainBotGroupRequest && !meta.PrepErr && !meta.NeedsPrivacyReview && !edited && res.EditedText == "" &&
 		actualChannel == "larkcli" && actualIdentity == "bot" && actualTarget == in.Target &&
-		((!meta.PrepHasCapOutbound && chosen == nil) || (chosen != nil && chosen.ChatScope == connectorwire.OutboundChatScopeGroup)) {
+		((!meta.PrepHasCapOutbound && chosen == nil) || (chosen != nil && !outboundvoice.IsBotInviteOption(*chosen) && chosen.ChatScope == connectorwire.OutboundChatScopeGroup)) {
 		s.ownerMessageSendDecided(applyCtx, machine, session, actualChannel, actualTarget, meta.Scenario, actualIdentity, true, cardID)
 	}
 	if edited {
@@ -580,9 +581,11 @@ func journalPort(s *Service) approvaldurable.JournalPort {
 	return journalFlowPort{Base: s, s: s}
 }
 
-func (p journalFlowPort) DeliverResult(entry approvaldurable.JournalEntry) error {
-	return p.s.deliverApprovalResult(entry)
+func (p journalFlowPort) DeliverResult(ctx context.Context, entry approvaldurable.JournalEntry) error {
+	return p.s.deliverApprovalResult(ctx, entry)
 }
+
+func (p journalFlowPort) LeaseContext() context.Context { return p.s.writerLease.Held() }
 
 func (p journalFlowPort) FinishRecovered(entry approvaldurable.JournalEntry) error {
 	return p.s.finishRecoveredApproval(entry)

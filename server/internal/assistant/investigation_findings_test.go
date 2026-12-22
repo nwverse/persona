@@ -53,7 +53,7 @@ func optIntoFindingReports(t *testing.T, s *Service, id string) {
 		if v.Investigation != nil {
 			return false
 		}
-		v.Investigation = &investigationFindings{}
+		v.Investigation = &investigationFindings{Required: true}
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -237,8 +237,12 @@ func TestInvestigationFindingsParkAndAcceptRequireEveryDisposition(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", FollowUp: follow.ID}); err == nil {
-		t.Fatal("unrelated follow-up was accepted")
+	after := []string{todo.ID}
+	if _, err := s.editTodo(ctx, follow.ID, db.TodoEdit{After: &after}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := confirmTestFindings(s, todo.ID, r.Version, findingDisposition{ID: "logs", FollowUp: follow.ID}); err == nil || !strings.Contains(err.Error(), `verdict="findings"`) || strings.Contains(err.Error(), `verdict="accepted"`) {
+		t.Fatalf("expected a findings retry for an unsupervised successor: %v", err)
 	}
 	if err := s.superviseTodo(ctx, follow.ID, "conv1", []string{investigateLogs.Next}, 0); err != nil {
 		t.Fatal(err)

@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
@@ -231,9 +232,11 @@ type Hub struct {
 
 	apiMux *http.ServeMux // the API's routes: the one a request goes to decides what an extension's token may do
 
-	mesh   meshState       // the other hubs of the mesh group (mesh.go)
-	tunnel linkTunnelState // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
-	fleet  fleet           // guards machines and byID (machines.go)
+	mesh        meshState        // the other hubs of the mesh group (mesh.go)
+	tunnel      linkTunnelState  // raw-TLS Persona Link tunnels over the mesh (peer_tunnel.go)
+	peerFed     *federation.Peer // converged peer dial/link/pair/tunnel/auth core (hub/federation)
+	peerFedOnce sync.Once        // guards one-time federation component construction
+	fleet       fleet            // guards machines and byID (machines.go)
 	// historyReads are the history rows an extension's or scoped token was given lately, which it may read though
 	// the live list does not have them (sessions_history.go).
 	historyReads sessioncache.HistoryReads
@@ -348,7 +351,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 
 	h := &Hub{
 		deployCtx: ctx,
-		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slotLogger(slot),
+		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slot.Logger(),
 		byID: map[string]*Machine{}, clients: map[*client]struct{}{}, calls: map[string]chan proto.ToolResult{},
 		slot: slot,
 	}
@@ -382,11 +385,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		}
 	}
 	// Reserve a tiny control-plane bulkhead for auth token lookups so primary-pool traffic spikes never fail auth with 503.
-	const hubControlConns = 2
 	database, err := db.Open(
 		ctx, cfg.DatabaseURL, db.HubSet,
 		db.WithMigrationCompatibility(db.CurrentCompatibility(db.HubMigrationTrack())),
-		db.WithRolePool(db.PoolControl, hubControlConns),
+		db.WithHubPoolLimitsFromEnv(),
 		db.WithLogf(h.logf),
 	)
 	if err != nil {
@@ -402,6 +404,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 		}
 	}()
 	h.store = database
+	h.loadDRStartup(ctx) // fail-closed DR quarantine & instance ID before writers, phone queue, pushes, mesh, or assistant start
+	if err := h.loadMachineRevocations(ctx); err != nil {
+		return fmt.Errorf("load machine revocations: %w", err)
+	}
 	if err := h.validateDevicesOwner(ctx); err != nil {
 		return err
 	}
@@ -441,6 +447,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
 	h.push.web.quiesce = &h.quiesce
 	h.push.web.revoked = h.isDeviceRevoked
+	h.push.web.drQuarantined = h.drQuarantined
 	h.push.traffic = h.recordTraffic
 	h.push.desktopOnline = h.desktopOnline
 	h.push.desktopOpen = h.desktopOpen
@@ -451,6 +458,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
 	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)
 	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
+	h.push.drQuarantined = h.drQuarantined
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
 	h.loadArtifactPause(ctx)
@@ -470,6 +478,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	startResidentHandoverWatch(ctx, h.version, h.build.Number, h.logf)
 	h.sayMovedSections()
 	h.sayRetiredKeys()
+	h.slot.ExpectManager(h.cfg.Assistant.StartsBuiltin()) // before serveHTTP listens: clients' first requests wait for it
 	// The assistant, its own process on the bus (assistant_process.go); it carries the machines, so the hub's stop
 	// waits for it as it waited for the node connections.
 	h.nodeWorkers.Add(1)

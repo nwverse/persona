@@ -5,7 +5,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 )
 
 // A headless `claude -p` probe answers with first-run setup unfinished, but an interactive start stops on those
@@ -53,10 +53,6 @@ var shellClaudeConfigDir = func(ctx context.Context) string {
 	}
 	return claude.LastShellLine(string(out))
 }
-
-var modernClaudeConfig = claude.ModernClaudeConfig
-
-var claudeOnboardingVerdict = claude.OnboardingVerdict
 
 // onboardingBlockHint turns the interactive start's generic readiness timeout into the unfinished-setup error.
 func (n *Node) onboardingBlockHint(ctx context.Context) string {

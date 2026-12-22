@@ -41,7 +41,7 @@ import (
 //
 // Only text goes over: a message with photos is refused (switch_unsupported) and the switch waits, rather than the
 // photos being lost on the way. Effort is the one picked only (the engines' levels differ); the permission mode goes
-// where the other engine has it (plan, and bypassPermissions to Codex).
+// where the other engine has it (plan, and bypassPermissions between Claude Code and Codex).
 
 // engineSwitchBudget bounds a switch to the other engine from the first Ctrl+C on: up to three starts where the
 // launcher switch has two (the parked session, a fresh one, the agent back on its own launcher), each within
@@ -327,6 +327,7 @@ func (n *Node) carryOutEngine(ctx context.Context, c *engineCarry) (string, erro
 		}
 	}
 	c.legs = append(slices.Clone(p.legs), proto.EngineLeg{SessionID: legID, Agent: p.from, Until: time.Now().UTC()})
+	n.switches().carrying(c.id, legID)
 	n.logf("session %s: switching from %s (launcher %s) to %s (launcher %s, model %q) in %s", c.id, engineName(p.from), p.own,
 		engineName(p.to), c.ps.Launcher, p.model, a.PaneID)
 	if quit, err := n.quitAgent(ctx, c.id, a.PaneID); err != nil || !quit {
@@ -509,7 +510,7 @@ func (n *Node) parkedEngine(ctx context.Context, plan *enginePlan, id string, ps
 // parkedNow says why the parked session of plan is no longer to be resumed by the switch to ps ("" when it is): it
 // runs again, or its checks no longer pass (claudeParked, codexParked).
 func (n *Node) parkedNow(ctx context.Context, plan *enginePlan, ps proto.PendingSwitch) string {
-	pp := &modelswitch.EnginePlan{Parked: plan.parked}
+	pp := &modelswitch.EnginePlan{To: plan.to, Cwd: plan.cwd, Fresh: plan.fresh.Execution, Parked: plan.parked}
 	return modelswitch.ParkedNow(ctx, planHost(n), pp, ps)
 }
 
@@ -561,12 +562,16 @@ func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	n.mu.Lock()
 	if n.panes[pane] == c.id {
 		delete(n.panes, pane)
+		n.readonlyRegistryLocked().RevokePane(pane)
 	}
 	if n.codexStarting == nil {
 		n.codexStarting = map[string]bool{}
 	}
 	n.codexStarting[pane] = true
 	n.mu.Unlock()
+	// The switch is dropped (applyEngineSwitch), yet a thread may still come: listed as waiting, a row of its own if need be.
+	looked := n.switches().looking(proto.Session{SessionID: c.id, Cwd: p.cwd, Launcher: p.own, Agent: p.from, Status: proto.StatusOffline,
+		StartedByPersona: c.had, UpdatedAt: time.Now().UTC(), WorkspaceID: p.a.WorkspaceID, SessionPending: &proto.SessionPending{PendingSwitch: new(c.ps)}}, c.legs[len(c.legs)-1].SessionID)
 	n.state.update(c.id, func(v *sessionState) bool {
 		if v.Pane != pane {
 			return false
@@ -577,12 +582,7 @@ func (n *Node) watchLateCodex(c *engineCarry, prompt string) {
 	n.firstWait.Add(1)
 	go func() {
 		defer n.firstWait.Done()
-		defer func() {
-			n.mu.Lock()
-			delete(n.codexStarting, pane)
-			n.mu.Unlock()
-			n.notifySessions()
-		}()
+		defer func() { n.mu.Lock(); delete(n.codexStarting, pane); n.mu.Unlock(); looked(); n.notifySessions() }()
 		ctx, cancel := context.WithTimeout(context.Background(), lateCodexWait)
 		defer cancel()
 		for ctx.Err() == nil && !n.paneAtShell(ctx, pane) {
@@ -632,7 +632,7 @@ func (n *Node) resumeParkedCodex(ctx context.Context, c *engineCarry, prompt str
 	if had && !prev.StartedAt.IsZero() {
 		st.StartedAt = prev.StartedAt
 	}
-	if c.mode == "plan" {
+	if c.mode == proto.ModePlan || c.mode == proto.ModeBypass {
 		st.AppMode = c.mode
 	}
 	n.state.put(id, st)
@@ -739,7 +739,7 @@ func (n *Node) engineSwitchedTo(ctx context.Context, c *engineCarry, newID strin
 		}
 		if p.to == "codex" {
 			st.Model, st.ModelEffort = c.ps.Model, p.fresh.Effort
-			if c.mode == "plan" {
+			if c.mode == proto.ModePlan || c.mode == proto.ModeBypass {
 				st.AppMode = c.mode
 			}
 		}

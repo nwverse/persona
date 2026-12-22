@@ -72,12 +72,7 @@ func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op
 	if out, ok, err := s.tryAutonomousPreparedCard(ctx, &ix, &op); ok {
 		return out, err
 	}
-	if !s.preparedCardHasLiveOrigin(ctx, ix.MachineID, ix.SessionID) {
-		approvaldurable.NotifyOnRegistered(ctx)
-		return s.waitOneShotPreparedCard(ctx, ix, op)
-	}
-	state := &approvaldurable.Prepared{Op: op, Caller: ctx, Release: make(chan struct{}), Deliveries: map[string]approvaldurable.ClarifyDelivery{}}
-	ix.CanClarify = true
+	state := &approvaldurable.Prepared{Op: op, Caller: ctx, Release: make(chan struct{}), Deliveries: map[string]approvaldurable.ClarifyDelivery{}, OneShot: !s.preparedCardHasLiveOrigin(ctx, ix.MachineID, ix.SessionID)}
 	_, err := s.waitInteractionPrepared(ctx, s.ownCard(ctx, ix), state)
 	if errors.Is(err, errApprovalClarifying) {
 		s.fleet.mu.Lock()
@@ -258,10 +253,6 @@ func (s *Service) expirePreparedGen(p *pending, gen uint64) {
 	clarifyFlow.ExpirePreparedGen(clarifyPortFor(s), p, gen)
 }
 
-func (s *Service) detachPreparedGen(p *pending, gen uint64, expireOnError bool) bool {
-	return clarifyFlow.DetachPreparedGen(clarifyPortFor(s), p, gen, expireOnError)
-}
-
 func stopPreparedTimersLocked(a *approvaldurable.Prepared) {
 	a.StopTimersLocked()
 }
@@ -307,12 +298,6 @@ func (s *Service) withPreparedStaleness(ix proto.Interaction) proto.Interaction 
 		}
 	}
 	return approvaldurable.ApplyStalenessNotice(ix, lang, time.Now())
-}
-
-// Both new questions and decisions claim this window under fleet.mu. A late
-// timer cannot extend a released card's deadline by accepting either one.
-func detachedWaitElapsedLocked(p *pending) bool {
-	return p.prepared.DetachedWaitElapsedLocked(persistentOwnerProposal(p.ix), time.Now())
 }
 
 type clarifyingCardKey struct{}

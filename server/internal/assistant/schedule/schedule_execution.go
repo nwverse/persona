@@ -388,7 +388,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 			return nil, nil
 		}
 		t.StartGrant = nil // a conversation-backed task cannot use a schedule start grant
-		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b}, nil
+		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b, Fallbacks: old.Fallbacks}, nil
 	}
 	p := models.TaskModelPurpose(t.ID, c.TaskMachine(ctx, *t))
 	base, _, err := c.host.Models().ModelBaseline(ctx, p)
@@ -459,7 +459,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 			t.StartGrant = nil
 		}
 	}
-	return &models.ModelRecord{Revision: old.Revision + 1, Binding: b}, nil
+	return &models.ModelRecord{Revision: old.Revision + 1, Binding: b, Fallbacks: old.Fallbacks}, nil
 }
 
 func (c *Component) validateTaskExecutionModel(ctx context.Context, p models.ModelPurpose, b assistantwire.ModelBinding, catalogKnown bool) error {
@@ -528,6 +528,7 @@ func taskEditConfig(t Task) Task {
 	t.LastPhase, t.LastPhaseAt = "", time.Time{}
 	t.LastSessionID, t.LastStatus, t.LastError = "", "", ""
 	t.TodoProgress, t.StateNote = nil, nil
+	t.RadarFailureAck, t.RadarMissedAck = nil, nil // acknowledgement is runtime state, not edit configuration
 	// A run recorded while the edit is validated may extend the empty-answer streak; MergeTaskEditRuntime keeps it.
 	t.EmptyAnswerFails, t.EmptyAnswerUntil, t.EmptyAnswerInput = 0, time.Time{}, ""
 	t.clearSkip() // a skip can be armed or consumed while a configuration edit is being validated
@@ -577,6 +578,7 @@ func MergeTaskEditRuntime(task *Task, before, current Task) error {
 	task.LastPhase, task.LastPhaseAt = current.LastPhase, time.Time{}
 	task.LastSessionID, task.LastStatus, task.LastError = current.LastSessionID, current.LastStatus, current.LastError
 	task.TodoProgress = current.TodoProgress
+	task.RadarFailureAck, task.RadarMissedAck = current.RadarFailureAck, current.RadarMissedAck
 	if task.EmptyAnswerFails == before.EmptyAnswerFails && task.EmptyAnswerUntil.Equal(before.EmptyAnswerUntil) {
 		// Runs recorded while the edit was validated keep their empty-answer streak; an edit that reset it (switched
 		// back on) keeps the reset (#26235).

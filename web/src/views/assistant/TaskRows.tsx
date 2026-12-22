@@ -29,7 +29,8 @@ import type { Interaction, Session } from "../../lib/types";
 import { Button, cx, Menu, Pill, toast, useNow } from "../../ui/atoms";
 import { StatusMark } from "../../ui/StatusMark";
 import { Icon } from "../../ui/icons";
-import { acceptanceStands, checkCount, latestReview, parkedLine, progressLine, reviewState } from "../../lib/supervision";
+import { acceptanceStands, latestReview, reviewState } from "../../lib/supervision";
+import { checkCount, parkedLine, progressLine } from "../../lib/supervision-more";
 import { isLegacyCodexRouteNotice } from "../../lib/compatibility";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { AnsweredSummary, InteractionCard } from "../chat/Interactions";
@@ -39,7 +40,8 @@ import { lazyPage } from "../../lib/lazy-page";
 import { byTime } from "../../lib/times";
 import { useStoreRows } from "../../lib/store-rows";
 import { SOURCE_INLINE, SOURCE_NARROW, taskSourceId } from "../../lib/task-source";
-import { stateName, waitSummary, type WaitReason } from "../../lib/state-labels";
+import { stateName, type WaitReason } from "../../lib/state-labels";
+import { waitSummary } from "../../lib/state-label-more";
 import { statusWord, todoLook, waitOf } from "../../lib/todo-wait-reason";
 import { TaskResultStatus } from "./TaskResultStatus";
 import { DOCK_CAPSULE, MessageCard, NeedsYouPart, PlanCard, progressOf, statusOf, TaskMark, taskAsk, taskInteraction, useTaskNow, useTodo, type TaskNow } from "./Tasks";
@@ -327,10 +329,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
         <Suspense fallback={null}><TaskSourceLabel todo={sourceTodo} conversation={conversation} className={SOURCE_NARROW} /></Suspense>
         <div className="min-w-0 flex-1">{subtitle}</div>
       </div> : subtitle}
-      below={<>
-        {shownMeter && meterLabel && <TaskProgressMeter meter={shownMeter} label={meterLabel} blocked={blocked} title={title} labelled={!subtitle} />}
-        {rolesOn && todo?.role_pipeline && <Suspense fallback={null}><RolePipelineMiniRail todo={todo} /></Suspense>}
-      </>}
+      below={shownMeter && meterLabel && <TaskProgressMeter meter={shownMeter} label={meterLabel} blocked={blocked} title={title} labelled={!subtitle} />}
       stateAttrs={{ "data-task-status": isNew ? "just_finished" : rowIsFinished ? "done" : reviewing ? "review" : agentKey, "data-task-wait": !isNew && agentKey === "waiting" ? task?.wait ?? "unknown" : undefined }}
       stateClass={isNew ? "text-green" : rowIsFinished || reviewing ? "text-ink-2" : agentRowTone(agentKey, task?.wait)}
       state={stateLabel}
@@ -348,10 +347,22 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
       {!reporting && (todo.wait != null || todo.supervision?.state === "parked") && <Suspense fallback={null}><TaskWaitInfo todo={todo} /></Suspense>}
     </div>
   ) : null;
-  if (!waitInfo && !opens) return row;
+  // The rail carries its own swap control, so it sits beside the row button rather than inside it.
+  const pipelineRail = rolesOn && todo?.role_pipeline && (
+    <div className="px-3 pb-2.5 pl-10">
+      <Suspense fallback={null}><RolePipelineMiniRail todo={todo} className="mt-0" /></Suspense>
+    </div>
+  );
+  if (!waitInfo && !opens) return pipelineRail ? (
+    <div ref={opened} className="scroll-m-2">
+      {row}
+      {pipelineRail}
+    </div>
+  ) : row;
   return (
     <div ref={opened} className="scroll-m-2">
       {row}
+      {pipelineRail}
       {waitInfo}
       {opens && todo && (
         <DisclosureBody open={open} lazy id={stepsId}>

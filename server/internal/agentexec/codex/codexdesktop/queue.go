@@ -138,24 +138,30 @@ func CheckSettings(found bool, model, effort, savedModel, savedEffort string) er
 type queueInputItem struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
+	Path string `json:"path"`
 }
 
 // QueueEntry is one entry of a Codex app-server thread's persistent queue (`thread/queue/list`).
 type QueueEntry struct {
-	id    string
-	input []queueInputItem
+	id                  string
+	clientUserMessageID string
+	clientID            string
+	input               []queueInputItem
 }
 
 // UnmarshalJSON decodes a single `thread/queue/list` entry.
 func (e *QueueEntry) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		ID    string           `json:"id"`
-		Input []queueInputItem `json:"input"`
+		ID                  string           `json:"id"`
+		ClientUserMessageID string           `json:"clientUserMessageId"`
+		ClientID            string           `json:"client_id"`
+		Input               []queueInputItem `json:"input"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
 	e.id, e.input = raw.ID, raw.Input
+	e.clientUserMessageID, e.clientID = raw.ClientUserMessageID, raw.ClientID
 	return nil
 }
 
@@ -164,6 +170,11 @@ func (e QueueEntry) ID() string { return e.id }
 
 // HasID reports whether the entry carries a submission ID.
 func (e QueueEntry) HasID() bool { return e.id != "" }
+
+// ClientMsgID returns the trimmed Persona client message id carried by the entry.
+func (e QueueEntry) ClientMsgID() string {
+	return FirstTrimmedNonEmpty(e.clientUserMessageID, e.clientID)
+}
 
 // Text returns the concatenated text inputs of the entry.
 func (e QueueEntry) Text() string {
@@ -194,12 +205,7 @@ func (e QueueEntry) TextOnly() bool {
 
 // QueueEntryTexts extracts non-empty text projections from queue entries.
 func QueueEntryTexts(entries []QueueEntry) []string {
-	texts := make([]string, 0, len(entries))
-	for _, e := range entries {
-		if tx := e.Text(); tx != "" {
-			texts = append(texts, tx)
-		}
-	}
+	texts, _ := ExtractSnapshot(entries)
 	return texts
 }
 
@@ -249,27 +255,51 @@ type queueListParams struct {
 	ThreadID string `json:"threadId"`
 }
 
-// SubmissionPending searches all pages for an earlier submission with this ID.
+// ErrQueuePaginationIncomplete reports that thread/queue/list stopped before
+// reaching the end of the queue (repeated cursor, page cap, or list failure),
+// so an existing submission matching the target client ID cannot be ruled out.
+var ErrQueuePaginationIncomplete = errors.New("Codex queue pagination incomplete")
+
+// SubmissionPending searches up to codexQueueMaxPages pages for an earlier
+// submission matching id (accepting both clientUserMessageId and client_id).
+// An empty id still probes the first page to verify queue RPC support without
+// matching entries that carry no client ID.
 func SubmissionPending(ctx context.Context, call codex.ModelCall, thread, id string) (bool, error) {
+	target := strings.TrimSpace(id)
 	params := queueListParams{ThreadID: thread}
-	for {
+	seen := map[string]bool{}
+	for pageNum := range codexQueueMaxPages {
 		var page struct {
-			Data []struct {
-				ClientID string `json:"clientUserMessageId"`
-			} `json:"data"`
-			Next string `json:"nextCursor"`
+			Data []QueueEntry `json:"data"`
+			Next string       `json:"nextCursor"`
 		}
 		if err := call(ctx, "thread/queue/list", params, &page); err != nil {
+			var rejected *codexError
+			methodMissing := errors.As(err, &rejected) && rejected.Code == -32601
+			if pageNum == 0 && strings.Contains(strings.ToLower(err.Error()), "method not found") {
+				methodMissing = true
+			}
+			if pageNum > 0 || !methodMissing {
+				return false, fmt.Errorf("%w: %w", ErrQueuePaginationIncomplete, err)
+			}
 			return false, err
 		}
-		for _, message := range page.Data {
-			if message.ClientID == id {
+		if target == "" {
+			return false, nil
+		}
+		for _, entry := range page.Data {
+			if cid := entry.ClientMsgID(); cid != "" && strings.EqualFold(cid, target) {
 				return true, nil
 			}
 		}
 		if page.Next == "" {
 			return false, nil
 		}
+		if seen[page.Next] {
+			return false, fmt.Errorf("%w: cursor did not advance", ErrQueuePaginationIncomplete)
+		}
+		seen[page.Next] = true
 		params.Cursor = page.Next
 	}
+	return false, fmt.Errorf("%w: exceeded pagination limit", ErrQueuePaginationIncomplete)
 }

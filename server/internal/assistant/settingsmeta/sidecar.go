@@ -73,6 +73,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 		settings.PromptRuntimeSlimKey, settings.PromptDirectKey, settings.PromptWorkerSlimKey,
 		modapi.OwnerWordsTriageEnabledKey, settings.PromptContextDedupKey,
 		settings.ScheduleConclusionRelayKey, settings.ScheduleLauncherFallbackKey,
+		settings.ExternalDeployVerifiersKey,
 	)
 	assistant(advanced, high, off, "agent_communication", "agent_cards_to_owner", "inbox_signals")
 	add(account, advanced, high, off,
@@ -101,7 +102,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	)
 	assistant(experimental, high, off,
 		"space_local_review_enabled", "approval_plain_explain", "autopull_idle_directions",
-		"autopull_replenish_idle_directions", "claude_interactive", "memory_dreaming", "chat_reply_relay",
+		"autopull_replenish_idle_directions", "claude_interactive", "memory_dreaming", "memory_dreaming_leaders", "chat_reply_relay",
 		"memory_entity_non_main", "memory_applicability", "memory_handoff_standing",
 	)
 	add(account, experimental, high, off, "inbox.todo_forward.enabled")
@@ -124,8 +125,9 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 		"promise_check", "idle_auto_compact", "agy_idle_auto_compact", "kb_topics", "tool_folding",
 		"auto_supervision_messages", "stale_todo_enabled",
 	)
+	assistant(advanced, medium, off, "idle_auto_compact_main_leads_only")
 	assistant(advanced, high, on, "start_requested_tasks")
-	assistant(basic, medium, off, "supervised_tasks_quiet_unread", "fold_routine_relay_replies", "interject_background")
+	assistant(basic, medium, off, "supervised_tasks_quiet_unread", "fold_routine_relay_replies", "main_background_to_notifications", "interject_background")
 	add(account, experimental, medium, "policy:disabled_segment_rotation", settings.AutoFreshSegmentKey)
 	assistant(advanced, medium, "int:30", "idle_auto_compact_minutes")
 	assistant(advanced, medium, "int:300000", "idle_auto_compact_tokens")
@@ -154,7 +156,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(basic, low, on, "main_background_folded", "todos_v2_fold_children")
 	assistant(advanced, medium, "int:400000", "main_compact_window")
 	assistant(basic, low, off, "recent_task_chats")
-	assistant(experimental, low, off, "sidebar_derived_nav")
+	assistant(experimental, low, on, "sidebar_derived_nav")
 	assistant(basic, medium, "choice:off", "meeting_attendance_default")
 	assistant(basic, high, "choice:device", "meeting_transcription_default")
 	add(account, advanced, high, "choice:merged", settings.DeliveryGateKey)

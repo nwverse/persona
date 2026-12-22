@@ -1,5 +1,34 @@
 # Lessons: hub / node and networking
 
+## Metered totals and confirmed attribution need separate checkpoints (#38369)
+
+A provenance lookup failure is missing evidence, not proof of an unknown or manual owner. Advancing persisted
+session counters while leaving old owner allocations behind makes the next replay see zero growth and can lock
+an otherwise recoverable balance. Save the metered total but retain both confirmed allocation and session-counter
+checkpoints; resume from their matching token vectors after lookup recovery. Exercise repeated lookup failures,
+an unchanged successful replay and overlapping writers against Postgres. Scope provenance queries by the batch's
+machines and session IDs, use the background pool, and inspect both custom and generic query plans.
+
+A Go method value captures its receiver immediately. When wiring a callback before assigning a service pointer,
+pass the pointer slot and a method expression to a deferred binder, or close over the pointer variable. Return a
+recoverable error if invoked before initialization. Test callback construction before assignment, an early call,
+and a later call after assignment; tests that assemble only an already initialized service miss this defect.
+
+## A lease renewed on the run's context lapses during the stop (#35996)
+
+The manager renewed its writer lease on its run context and released the lease at the end of its stop. A stop began
+by cancelling that context, so renewal ended first and the lease expired one TTL later, while the process still
+drained work and held machine connections; a waiting manager took the lease and delivered an approval result the old
+process was still sending. Renewing longer only narrows that window: no bound on the renewal covers every stop (the
+stop waits for background jobs without a deadline; a standalone manager's systemd unit allows 90 s; the hub edge never
+kills an old manager that outlives its hub), and a renewal can fail during the stop, when `onLost` has nothing left to
+stop. Fence the side effects instead: end a context the sends run in the moment renewal ends or stops succeeding, a
+third of the TTL before a successor can acquire the lease, and never deliver from memory a result the store refused
+to save because the lease was lost. Bind every send to that context, queued ones too, and do not queue what it
+refused. Measure its stretches from a renewal it timed itself, not from an answer that may have come late, and check
+them on each call. Test it by holding a send open while the lease lapses, is taken over, or its renewal fails. A save
+that fails for any other reason must still deliver: dropping that result reports a false failure after a restart.
+
 ## A live node.configure sent on the raw connection loses the node's Claude directories (#35540)
 
 The node takes a `node.configure` without `claude_dirs` as a full configuration unless it carries one of its partial
@@ -1608,6 +1637,9 @@ Splitting a registry at its first colon reads `[::1]:5000` as `[`, selecting HTT
 The Hub traffic report kept only hourly totals, but capturing and splitting the complete journal still made peak
 memory grow with every record. Feed the binary pipe to the same line reader as an export. Keep the deadline active
 during reads and check the producer's exit status before publishing totals, even when the last line looks complete.
+
+Creating the final report before writing JSON can leave a truncated file that blocks retries. Close the private
+staged file first, then hard-link it to the requested path so concurrent exports cannot replace each other (#36512).
 
 ## Database-move diagnostic timestamps (#6212)
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 // ErrTodoRepositoryRevision means delivery must be checked against the current repository links.
@@ -161,6 +162,9 @@ type TodoSupervisionGuard struct {
 	DirectionID      *string
 	DirectionIfEmpty bool
 	ExternalRun      *TodoExternalRunReview
+	// Pipeline writes the collaboration pipeline row in the same transaction as the ledger change. A conflict rolls
+	// back the whole commit, so the caller can retry from a fresh document without a half-recorded review.
+	Pipeline *TodoRolePipelineWrite
 }
 
 func (e todoStateEdit) checkSupervision(prior *time.Time) error {
@@ -177,6 +181,11 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 		if err != nil {
 			return err
 		}
+		if w, ok := ctx.Value(dispatchWriter{}).(dispatchWriter); ok && w.todo == r.TodoID {
+			if err := checkDispatchWriter(ctx, tx, w.todo, w.machine, w.session); err != nil {
+				return err
+			}
+		}
 		if err := edit.checkRun(r.StateGuard.Run); err != nil {
 			return err
 		}
@@ -184,6 +193,9 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 			return err
 		}
 		if delivery := r.StateGuard.Delivery; delivery != nil {
+			if err := checkProjectionWriter(ctx, tx); err != nil {
+				return err
+			}
 			if delivery.RepoRevision != nil && edit.record.RepoRevision != *delivery.RepoRevision {
 				return ErrTodoRepositoryRevision
 			}
@@ -214,6 +226,9 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 			}
 		}
 		if err := edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r}); err != nil {
+			return err
+		}
+		if err := putTodoRolePipelineTx(ctx, tx, r.TodoID, r.StateGuard.Pipeline); err != nil {
 			return err
 		}
 		if run := r.StateGuard.ExternalRun; run != nil {
@@ -308,6 +323,9 @@ type TodoReviewGuard struct {
 	PriorSupervisionAt *time.Time
 	Stage              *TodoReviewStage
 	CheckCompletion    func(TaskBriefRow, json.RawMessage) error
+	// Pipeline writes the collaboration pipeline row in the same transaction as the task closure and ledger, so a
+	// conflict rolls the whole review back for a retryable result.
+	Pipeline *TodoRolePipelineWrite
 }
 
 func (g TodoReviewGuard) checkDelivery(ctx context.Context, tx pgx.Tx, id string) error {
@@ -317,7 +335,7 @@ func (g TodoReviewGuard) checkDelivery(ctx context.Context, tx pgx.Tx, id string
 			return err
 		}
 		var stage TodoReviewStage
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(value->$2::text, '{}'::jsonb) FROM settings WHERE key = $1 FOR SHARE`, TodoStagesKey, id).Scan(&stage); err != nil {
+		if err := settingmap.LockedEntry(ctx, tx, TodoStagesKey, id, true, &stage); err != nil {
 			return err
 		}
 		if stage.PR != g.Stage.PR || !slices.Equal(stage.PRs, g.Stage.PRs) {
@@ -381,6 +399,9 @@ func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, a
 }
 
 func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, expected TodoReviewGuard, machine TodoStateMachine) (*TodoRow, bool, error) {
+	if err := checkProjectionWriter(ctx, tx); err != nil {
+		return nil, false, err
+	}
 	cur, edit, err := lockTodoStateEdit(ctx, tx, id, machine)
 	if err != nil {
 		return nil, false, err
@@ -401,6 +422,9 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 		if ledger != nil {
 			err = edit.write(ctx, tx, TodoStateRecord{}, "", TodoStateProjection{Todo: legacyTodo(cur), Supervision: ledger})
 		}
+		if err == nil {
+			err = putTodoRolePipelineTx(ctx, tx, id, expected.Pipeline)
+		}
 		return nil, false, err
 	}
 	if expected.OwnerPassAt != nil {
@@ -410,8 +434,7 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 			return nil, false, ErrTodoStateConflict
 		}
 		var raw json.RawMessage
-		if err := tx.QueryRow(ctx, `SELECT value->$1::text FROM settings
-			WHERE key = 'assistant.acceptance' FOR UPDATE`, id).Scan(&raw); err != nil {
+		if err := settingmap.LockedEntry(ctx, tx, "assistant.acceptance", id, false, &raw); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, false, ErrTodoStateConflict
 			}
@@ -439,6 +462,9 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 		by = DoneByReview
 	}
 	if err := writeTodoCompletion(ctx, tx, cur, edit, by, reason, at, ledger); err != nil {
+		return nil, false, err
+	}
+	if err := putTodoRolePipelineTx(ctx, tx, id, expected.Pipeline); err != nil {
 		return nil, false, err
 	}
 	return cur, true, nil

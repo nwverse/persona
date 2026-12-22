@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/push/rules"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 )
 
@@ -50,7 +51,7 @@ type gradingLayerKey struct {
 }
 
 func normalizeGradingManager(manager string) string {
-	return cmp.Or(strings.TrimSpace(manager), assistantwire.AssistantID)
+	return rules.NormalizeManager(manager)
 }
 
 type pushGradingPreviewNotification struct {
@@ -133,15 +134,6 @@ func validPushGradingField(s string, maxRunes int) bool {
 		return false
 	}
 	return !strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
-}
-
-func normalizePushLevel(level string) string {
-	switch level {
-	case assistantwire.LevelP0, assistantwire.LevelP2:
-		return level
-	default:
-		return assistantwire.LevelP1
-	}
 }
 
 func (n pushGradingPreviewNotification) validate() error {

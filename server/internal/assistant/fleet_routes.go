@@ -29,17 +29,7 @@ import (
 // assistant_offline. The hub keeps checking what a device may do (an answer-only device's answers) before it relays,
 // and answers the lists itself from what the manager told it (GET /api/v1/interactions, GET /api/v1/sessions).
 
-// FleetRoutes are those routes.
-var FleetRoutes = []string{
-	"POST /api/v1/interactions/{id}/resolve",
-	"POST /api/v1/interactions/{id}/clarify",
-	"POST /api/v1/interactions/{id}/reanswer",
-	"POST /api/v1/interactions/{id}/seen",
-	"GET /api/v1/interactions/history",
-	"POST /api/v1/sessions/{mid}/{sid}/seen",
-}
-
-// fleetHandler serves FleetRoutes, the rest going to next.
+// fleetHandler serves those routes, the rest going to next.
 func (s *Service) fleetHandler(next http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/v1/interactions/{id}/resolve", func(w http.ResponseWriter, r *http.Request) {
@@ -243,21 +233,34 @@ func (s *Service) writeEnded(ctx context.Context, w http.ResponseWriter, id stri
 // The rows share their slices and pointers with the devices' list, as every decorated row does: read, never written
 // in place (proto.Session). false when the fleet is not this process's (the hub answers then).
 func (s *Service) localSessions(machine string) (list []proto.Session, muted map[string]bool, ok bool, err error) {
+	list, muted, _, ok, err = s.localSessionsComplete(machine)
+	return list, muted, ok, err
+}
+
+func (s *Service) localSessionsComplete(machine string) (list []proto.Session, muted map[string]bool, complete, ok bool, err error) {
 	if !s.fleetOn() || machine == DeviceAll {
-		return nil, nil, false, nil
+		return nil, nil, false, false, nil
 	}
 	m, found := s.fleetMachine(machine)
 	if !found {
-		return nil, map[string]bool{}, true, ErrNoDevice
+		return nil, map[string]bool{}, false, true, ErrNoDevice
 	}
-	list = s.decorated(m.ID)
+	mark := s.archiveMark()
+	raw, known, complete := s.decoratedUnarchivedSnapshot(m.ID, false)
+	if known {
+		var aerr error
+		if list, _, aerr = s.archiveInventory(context.Background(), m.ID, raw, mark); aerr != nil {
+			s.logf("load agent archives: %v", aerr)
+		}
+		list = s.withoutHubDeleted(m.ID, list)
+	}
 	muted = map[string]bool{}
 	for i := range list {
 		if s.mutedAs(m.ID, list[i].SessionID, list[i].SpaceName) { // mutedSessions, as a set
 			muted[list[i].SessionID] = true
 		}
 	}
-	return list, muted, true, nil
+	return list, muted, complete, true, nil
 }
 
 // localFleetDeviceCall answers the device methods the hub answered from what was its (the pending interactions, the

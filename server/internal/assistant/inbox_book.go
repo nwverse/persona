@@ -21,6 +21,7 @@ import (
 
 // inboxBook is the inbox's state.
 type inboxBook struct {
+	timings               inboxreconcile.Sessions
 	lang                  func() i18n.Lang // the user's language, for the reasons it writes on items (nil: the default)
 	larkAccount           int              // lark.account (InboxConfig.LarkAccount); zero is primary account 1
 	mu                    sync.Mutex
@@ -41,7 +42,7 @@ type inboxBook struct {
 	titling               sync.WaitGroup      // merged rows' titles being written (inbox_merge_title.go; tests wait for it)
 	handing               sync.Mutex          // one judge / agent pass at a time (inbox_agent.go)
 	handAgain             atomic.Bool         // a pass is asked for: the goroutine holding handing runs it (handInbox)
-	passHook              func()              // tests: runs as each pass starts
+	passHook, trHook      func()              // tests: pass start; translation pause before commit
 	waitHook              func()              // tests: replaces the poll sleep while suggestFrom waits for startup
 	workbenchDraftHook    func()              // tests: runs after Workbench generation and before its card item is reloaded
 	onDemandDraftSaveHook func()              // tests: runs after an on-demand draft save attempt, before its failure tombstone

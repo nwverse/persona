@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -14,12 +13,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -160,7 +161,12 @@ func logicalSwitchingRefusal(ctx context.Context, c *db.LogicalConversation) err
 
 // logicalTransportKey is the logicalhistory transport marker, aliased so the root dispatch and the component's
 // LogicalCall port share one context-key identity.
-type logicalTransportKey = logicalhistory.LogicalTransportKey
+type (
+	logicalTransportKey  = logicalhistory.LogicalTransportKey
+	logicalRetireLaneKey = logicalhistory.LogicalRetireLaneKey
+)
+
+var withLogicalTransport = logicalhistory.WithLogicalTransport
 
 // This is the single raw source boundary. Its callers have already resolved and
 // fenced public identity; it never re-applies a physical session's model or role.
@@ -190,14 +196,24 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 	if err := s.checkRoutedWake(ctx, method); err != nil {
 		return nil, err
 	}
+	ctx, unfence, err := roundbind.FenceSend(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unfence()
 	if logicalSendMethod(method) || method == "assistant.segment.prepare" {
 		defer func() { err = callerror.WithStartupDelivery(err) }()
 	}
+	defer larkxComponent(s).Starting(machine, method)(&result, &err) // a segment's: under way until it answers (larkxdm/visitor_starts.go)
 	if d := s.logicalHistory().PhysicalDevices(); d != nil {
 		if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
 			original.MachineID, original.Method, original.Params = machine, method, raw
 			request, _ := json.Marshal(original)
-			out, handled, err := d.Request(ctx, devicewire.MethodCall, request)
+			wireMethod := devicewire.MethodCall
+			if ctx.Value(logicalRetireLaneKey{}) != nil && nodeproto.SupportsRetireCancel(method) {
+				wireMethod = devicewire.MethodRetireCall
+			}
+			out, handled, err := d.Request(ctx, wireMethod, request)
 			if handled {
 				if err != nil {
 					return nil, err
@@ -436,17 +452,21 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 					return e
 				}
 				seen, e := st.ConversationInputReceipt(ctx, machine, id, client, body)
-				if e != nil {
+				if e = logicalhistory.InputReceiptError(seen, e); e != nil {
 					return e
 				}
 				if seen != "" || needsQueue {
 					if seen == "" {
-						if e = st.EnqueueConversationInput(ctx, machine, id, client, current.Epoch, body); e != nil {
+						payload, e := marshalQueuedInput(ctx, method, logicalhistory.QueuedInputParams(p), false)
+						if e != nil {
 							return e
+						}
+						if e = st.EnqueueConversationInput(db.WithConversationInputIdentity(ctx, body), machine, id, client, current.Epoch, payload); e != nil {
+							return logicalhistory.InputReceiptError("", e)
 						}
 					}
 					s.notesSendOutcome(ctx, activeCarry, false)
-					reply := logicalhistory.LogicalQueuedReply{OK: true, Queued: seen != "accepted" && seen != "rejected" && seen != db.ConversationInputDismissed, Duplicate: seen != "", SessionID: wireids.SessionID(id), ClientMsgID: wireids.ClientMsgID(client)}
+					reply := logicalhistory.LogicalQueuedReply{OK: true, Queued: seen != "accepted" && seen != "rejected", Duplicate: seen != "", SessionID: wireids.SessionID(id), ClientMsgID: wireids.ClientMsgID(client)}
 					if reply.Queued {
 						reply.QueuedDurable = true // EnqueueConversationInput succeeded or the store found the pending receipt.
 						// Not gone in yet: the sender sees its bubble with why at once (logical_undelivered.go), and so does
@@ -641,20 +661,15 @@ func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logic
 // Automatic role context is resolved again at delivery and must not change a
 // client's idempotency identity or leave another copy in the durable queue.
 func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (json.RawMessage, error) {
-	params := maps.Clone(p)
-	delete(params, "supervision_instructions")
-	delete(params, "supervision_role")
-	delete(params, "direct_leader")
-	delete(params, "style_instructions")
+	return marshalQueuedInput(ctx, method, logicalhistory.CanonicalizeLogicalInputParams(p), true)
+}
+
+func marshalQueuedInput(ctx context.Context, method string, params map[string]any, forReceipt bool) (json.RawMessage, error) {
 	queued := logicalInput{Method: method, Params: params}
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake
 	}
-	if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
-		original.Params, original.Fallback = nil, nil
-		original.Request = ""
-		queued.Transport = &original
-	}
+	queued.Transport = logicalhistory.InputTransport(ctx, forReceipt)
 	return json.Marshal(queued)
 }
 
@@ -797,7 +812,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 			}
 			delete(p, "model")
 			purpose := s.conversationModelPurpose(ctx, machine, session)
-			if err := preservePermissionMode(p, func() error { return s.models().ApplyModel(ctx, purpose, p) }); err != nil {
+			if err := models.PreservePermissionMode(p, func() error { return s.models().ApplyModel(ctx, purpose, p) }); err != nil {
 				return true, err
 			}
 			if !inherited && askedLauncher != "" {
@@ -834,7 +849,7 @@ func (s *Service) sendOnLogicalPin(ctx context.Context, machine, sid string, p m
 	if mode, _ := p["permission_mode"].(string); mode == "" {
 		p["permission_mode"] = a.PermissionMode
 	}
-	return preservePermissionMode(p, func() error {
+	return models.PreservePermissionMode(p, func() error {
 		return s.models().ApplyAndCheckPickFor(ctx, pin.MachineID, s.conversationModelPurpose(ctx, machine, sid), p, pin)
 	})
 }
@@ -871,7 +886,7 @@ func (s *Service) fingerprintSegmentTurn(ctx context.Context, params map[string]
 	if strings.TrimSpace(model) == "" {
 		delete(params, "model")
 	}
-	err := preservePermissionMode(params, func() error { return s.models().ApplyPickedModel(ctx, params) })
+	err := models.PreservePermissionMode(params, func() error { return s.models().ApplyPickedModel(ctx, params) })
 	if _, set := params["model"]; had && !set {
 		params["model"] = "" // the launcher's own default, sent as before
 	}

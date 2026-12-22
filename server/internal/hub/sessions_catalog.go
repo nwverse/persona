@@ -102,12 +102,6 @@ func (h *Hub) sessionCatalogOf(ctx context.Context, index *sessionlist.Index, op
 	return out, nil
 }
 
-// repositoryOriginAsk adapts the Hub call to the OriginBook's asker signature.
-func (h *Hub) repositoryOriginAsk(ctx context.Context, p sessionlist.Place) (string, int) {
-	_ = ctx
-	return h.repositoryOrigin(p)
-}
-
 // spaceAttrs is the root machine-session scan that feeds the pure folder tally in sessioncache. It walks the
 // machines in the hub's current fleet and each machine's listed then archived rows.
 func (h *Hub) spaceAttrs(machines map[string]bool, counted map[sessionlist.Place]sessionlist.PlaceCount) map[sessionlist.Place]spaceAttr {
@@ -117,19 +111,15 @@ func (h *Hub) spaceAttrs(machines map[string]bool, counted map[sessionlist.Place
 			continue
 		}
 		list, archived := m.keptWhole()
-		for i := range list { // by index: a range value copies every (large) session it passes
-			s := &list[i]
-			rows = append(rows, sessioncache.SpaceRow{
-				MachineID: s.MachineID, SpaceID: s.SpaceID, WorkspaceID: s.WorkspaceID, SpaceName: s.SpaceName,
-				SpaceRole: s.SpaceRole, WorkspaceCwd: s.WorkspaceCwd, Cwd: s.Cwd,
-			})
-		}
-		for i := range archived {
-			s := &archived[i]
-			rows = append(rows, sessioncache.SpaceRow{
-				MachineID: s.MachineID, SpaceID: s.SpaceID, WorkspaceID: s.WorkspaceID, SpaceName: s.SpaceName,
-				SpaceRole: s.SpaceRole, WorkspaceCwd: s.WorkspaceCwd, Cwd: s.Cwd, Archived: true,
-			})
+		for kept, sessions := range [2][]proto.Session{list, archived} {
+			for i := range sessions { // by index: a range value copies every (large) session it passes
+				if s := &sessions[i]; s.SpaceID != "" || s.WorkspaceID != "" { // a row in no space says nothing of one
+					rows = append(rows, sessioncache.SpaceRow{ // its space is on the machine it is kept on
+						MachineID: m.cfg.ID, SpaceID: s.SpaceID, WorkspaceID: s.WorkspaceID, SpaceName: s.SpaceName,
+						SpaceRole: s.SpaceRole, WorkspaceCwd: s.WorkspaceCwd, Cwd: s.Cwd, Archived: kept == 1,
+					})
+				}
+			}
 		}
 	}
 	return sessioncache.CollectSpaceAttrs(rows, counted)

@@ -19,7 +19,7 @@ import { isHeldLevel } from "./attention-reads";
 import { sameValue } from "./stable-lines";
 import { withRuntimeConversations } from "./conversation-groups";
 import { SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_LIST_FEATURE, type ListCounts } from "./session-list";
-import { SESSIONS_CROSS_MACHINE_HIERARCHY_FEATURE, SESSIONS_HIERARCHY_FEATURE } from "./child-sessions";
+import { requestHome, requestHomeMachine, SESSIONS_CROSS_MACHINE_HIERARCHY_FEATURE, SESSIONS_HIERARCHY_FEATURE } from "./child-sessions";
 import { SESSIONS_SIDE_FOLD_FEATURE, setSideFold } from "./side-fold";
 import { applySessionDelta, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSnapshot } from "./sessions-delta";
 import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
@@ -36,22 +36,32 @@ import { timeMs, timeNs } from "./times";
 import { agentKey, NO_PINS, pinsOf, type AgentPins } from "./pins";
 import { holdNotedSeen, recordMarkedSeen, releaseOpenSeen, releaseSeen, resetSeenVisit } from "./seen-rows";
 import type { TodoBoardProjection, TodoBoardRead, TodoClosedCursor, TodoReadMetadata, TodoWriteDelta } from "./todo-board-wire";
-import type { AssistantInfo, Interaction, Item, Machine, MeshHub, Session } from "./types";
+import { isBlockingBackground, type AssistantInfo, type ConversationPin, type Interaction, type Item, type Machine, type MeshHub, type Session } from "./types";
 import type { Resolution } from "./answered";
 import type { DelegatedAnswer, Reanswer } from "./delegate";
 import { answersIn } from "./delegate-reads";
 import { nextLaunchExpiry, registerLaunchRowObserver, settledLaunches } from "./launch-handoff";
 import type { AgentLaunch } from "./new-agent";
 import { isClosedForHistory, isSpacesSupported, makeSessionLookup, TODO_LIST_CLOSED_LIMIT, type SessionLookup, type Todo } from "./todos";
+import {
+  mergeDomainTodoRows,
+  moduleFeatureEnabled,
+  personalItemToTodo,
+  taskDomainBackboneEnabled,
+  taskSummaryToTodo,
+  PERSONAL_TODOS_MODULE_FEATURE,
+  TASK_WORKSPACE_MODULE_FEATURE,
+} from "./todo-domain-wire";
+import { isPreHandlerRouteAbsent } from "./task-twin";
 import { HANDOFF_TODO_LEGACY_GRACE_MS } from "./handoff-todo-sync";
-import { releaseAttachments } from "./attachments";
+import { releaseAttachments } from "./attachment-reads";
 import { dropElicitationDraft } from "./elicitation-drafts";
 import type { OutboxEntry } from "./outbox";
 import { NO_LINK, RESTARTING_MS, type ConnLink } from "./connection";
 import { unreachable } from "./shell";
 import { setOfflineProbe } from "./feedback";
 import { isExternalDirection, readDirectionTree } from "./direction-names";
-import { heldChatCount, rowBelongsToAssistant, unlistedConversations } from "./conversation-origins";
+import { heldChatCount, rowBelongsToAssistant, unlistedConversations } from "./conversation-origin-reads";
 import { directionTreeAwaitsHello } from "./direction-tree";
 import { configureMessageFeedback, resetMessageFeedback } from "./message-send";
 import { afterEvent, afterHello, graceUntil, isResumed, NO_CURSOR, refusedDelay, RESTART_FAST_MS, retryDelay, shownConn, wsQuery, type Drop, type EventCursor } from "./reconnect";
@@ -163,6 +173,8 @@ export interface State {
   todoGone: Record<string, true>;
   todosError: string | null;
   spacesSupported: boolean;
+  /** Revision of card-only session hints that are not part of the immutable state snapshots. */
+  cardRowVersion: number;
 }
 
 function currentAssistantSnapshot(page: string) {
@@ -201,6 +213,7 @@ function emptyTodoRead(supported = true, loaded = false) {
     todoGone: {},
     todosError: null,
     spacesSupported: supported,
+  cardRowVersion: 0,
   };
 }
 
@@ -381,15 +394,43 @@ onRuntimeChanges((upsert, remove) => {
 });
 
 /** What a summary row (`waiting` present) says by leaving a field out: none (docs/protocol/protocol.md "Summary rows"). */
-const SUMMARY_FLAGS = ["unseen_result", "view", "locallySeen", "quiet", "awaits_reply", "starting", "awaiting_first_message", "start_error", "start_error_code",
-  "turn_error", "turn_error_kind", "turn_error_code", "turn_error_resets_at", "turn_error_resumes"] as const;
+const SUMMARY_FLAGS = [
+  "unseen_result", "view", "locallySeen", "quiet", "awaits_reply", "starting", "awaiting_first_message", "start_error", "start_error_code",
+  "turn_error", "turn_error_kind", "turn_error_code", "turn_error_resets_at", "turn_error_resumes",
+  "background_working", "background_waiting", "background_stalled_since",
+  "background_count", "running_subagents", "running_workflows", "background_tasks_count", "workflow_progress",
+] as const;
+
+/** Drops stale blocking entries from a retained `background` detail array when a summary row reports zero active
+ *  background tasks (#33727), keeping non-blocking daemons and preserving entries whose kind is still counted. */
+function pruneSummaryBackground(background: Session["background"], summary: Session): Session["background"] {
+  if (!background?.length) return background;
+  const noBlockingTasks = (summary.background_count ?? 0) === 0 && !summary.background_working && !summary.background_waiting;
+  if (summary.background_tasks_count === 0 && noBlockingTasks) {
+    const next = background.filter((b) => !isBlockingBackground(b));
+    return next.length ? next : undefined;
+  }
+  if (summary.background_tasks_count === 0) {
+    const next = background.filter((b) => !isBlockingBackground(b) || b.kind === "workflow" || b.kind === "agent");
+    return next.length ? next : undefined;
+  }
+  if (summary.background_count === 0 && noBlockingTasks) {
+    const next = background.filter((b) => !isBlockingBackground(b));
+    return next.length ? next : undefined;
+  }
+  return background;
+}
 
 /** `row` as a changed list row says it is now: a complete row is the row; a summary row goes over the fields it
- *  carries (state, last words, markers), and the details it never carries (items' arrays, queued) stay. */
+ *  carries (state, last words, markers) and drops stale blocking background tasks when its counts say none remain,
+ *  while details it never carries (queued) stay. */
 function listedOver(row: Session, listed: Session): Session {
   if (typeof listed.waiting !== "boolean") return sameValue(listed, row) ? row : listed;
-  const next: Session = { ...row, ...listed, background_working: listed.background_working, background_waiting: listed.background_waiting, background_stalled_since: listed.background_stalled_since };
-  for (const key of SUMMARY_FLAGS) if (!(key in listed)) delete next[key];
+  const next: Session = { ...row, ...listed };
+  for (const key of SUMMARY_FLAGS) if (listed[key] === undefined) delete next[key];
+  const background = pruneSummaryBackground(next.background, listed);
+  if (background === undefined) delete next.background;
+  else next.background = background;
   return sameValue(next, row) ? row : next;
 }
 
@@ -569,7 +610,10 @@ function cardRowsChanged(upsert: Session[], remove: string[]) {
     if (known?.fresh) cardRows.set(id, { ...known, fresh: false });
     if (known?.fresh || cardInFlight.has(id)) moved(id);
   }
-  if (changed) lookUpCardSessions(true);
+  if (changed) {
+    set({ cardRowVersion: state.cardRowVersion + 1 });
+    lookUpCardSessions(true);
+  }
 }
 
 function forgetCardRows(stale: boolean) {
@@ -595,7 +639,15 @@ function lookUpCardSessions(force = false) {
   const bounded = state.features.includes(SESSIONS_LIST_FEATURE);
   const listed = listedRows();
   const cards = new Map<string, [string, string]>();
-  for (const ix of state.interactions) if (ix.session_id) cards.set(cardIdentity(ix.machine_id, ix.session_id), [ix.machine_id, ix.session_id]);
+  for (const ix of state.interactions) {
+    if (!ix.session_id) continue;
+    cards.set(cardIdentity(ix.machine_id, ix.session_id), [ix.machine_id, ix.session_id]);
+    // The issuer controls privacy and capabilities. Its fold home independently controls routing.
+    if (bounded && ix.folded_under) {
+      const mid = requestHomeMachine(ix), sid = requestHome(ix);
+      cards.set(cardIdentity(mid, sid), [mid, sid]);
+    }
+  }
   // the answers for cards that are gone go with them
   for (const id of cardRows.keys()) if (!cards.has(id)) cardRows.delete(id);
   for (const id of cardRetries.keys()) if (!cards.has(id)) cardRetries.delete(id);
@@ -630,7 +682,6 @@ async function lookUpCardSession(id: string, mid: string, sid: string) {
     cardRetries.delete(id);
     if (row) {
       rememberSessionRow(row);
-      notify(); // what reads the card's row (can it be answered, is its folder hidden) reads it again
     }
   } catch {
     if (!current()) return;
@@ -657,6 +708,9 @@ export function rememberSessionRow(row: Session) {
   if (!availableConversation(row)) return;
   const id = runtimeIdentity(row);
   rememberLatest(rowHints, id, row, ROW_HINT_LIMIT);
+  // rowHints is mutable and may not change any State snapshot. Revise the selector so Overview
+  // privacy resolution can observe metadata that arrived through an exact or off-page lookup.
+  set({ cardRowVersion: state.cardRowVersion + 1 });
   if (!state.features.includes(SESSIONS_LOOKUP_FEATURE) && typeof row.waiting !== "boolean") applyCompleteSessions([row]);
 }
 
@@ -877,7 +931,7 @@ const hubListeners = new Map<string, Set<HubListener>>();
 // Private UI trees retain their original JSON for strict numeric/schema validation.
 const privateStreamListeners = new Set<(raw: string) => void>();
 const uiPlacementListeners = new Set<HubListener>();
-const socketListeners = new Set<(connected: boolean) => void>();
+const socketListeners = new Set<(connected: boolean, code?: number) => void>();
 export function onPrivateUIStream(listener: (raw: string) => void) {
   privateStreamListeners.add(listener);
   return () => { privateStreamListeners.delete(listener); };
@@ -887,14 +941,15 @@ export function onUIPlacementMessage(listener: HubListener) {
   uiPlacementListeners.add(listener);
   return () => { uiPlacementListeners.delete(listener); };
 }
-export function onAppSocket(listener: (connected: boolean) => void) {
+/** Called at each hello (true) and when the socket goes down (false, with its close event's code when it closed). */
+export function onAppSocket(listener: (connected: boolean, code?: number) => void) {
   socketListeners.add(listener);
   return () => { socketListeners.delete(listener); };
 }
 let receiptOwner: string | undefined;
-function socketChanged(connected: boolean) {
+function socketChanged(connected: boolean, code?: number) {
   if (!connected) { authenticatedSocket = null; receiptOwner = undefined; }
-  socketListeners.forEach((listener) => listener(connected));
+  socketListeners.forEach((listener) => listener(connected, code));
 }
 /** A WebSocket open event or cached features cannot substitute for this connection's authenticated hello. */
 export function appSocketReady() { return authenticatedSocket !== null && authenticatedSocket === ws && socketToken === getToken() && isOpen(); }
@@ -1097,7 +1152,7 @@ export function connect() {
     const wasLive = authenticatedSocket === sock;
     ws = null;
     setCompatibilityFeatures([]);
-    socketChanged(false);
+    socketChanged(false, ev.code);
     if (ev.code === 1008 && isCompatCode(ev.reason)) {
       noteClientCompatRefusal(ev.reason);
       return;
@@ -1282,7 +1337,7 @@ if (typeof document !== "undefined") {
     // A card may have ended while this tab was hidden (another device answered it, a review superseded it). The
     // websocket push can be missed while frozen; a cheap list reconciliation on return retires it before the owner
     // presses a button that can no longer work.
-    void refreshTodos({ coalesce: true });
+    if (!stopped) void refreshTodos({ coalesce: true });
     if (!pageInFront()) return;
     if (pushedHidden) todosPushed();
     if (!stopped && (!ws || Date.now() - lastMessage > 40_000)) connect();
@@ -1350,7 +1405,7 @@ export function onHello(f: () => void): () => void {
 }
 
 // The assistant's live updates about the page itself rather than one conversation: only the shown manager's count.
-const PAGE_EVENTS = new Set(["assistant_schedule", "assistant_saved_prompts", "assistant_starred"]);
+const PAGE_EVENTS = new Set(["assistant_schedule", "assistant_notifications", "assistant_saved_prompts", "assistant_starred"]);
 
 function applyCountsView(event: CountsViewEvent) {
   const countsViews = reduceCountsViews(state.countsViews, event);
@@ -1894,6 +1949,9 @@ export function upsertSession(s: Session, opts: { undelivered?: boolean } = {}) 
       merged.running_workflows = s.running_workflows ?? 0;
       merged.background_tasks_count = s.background_tasks_count;
       merged.workflow_progress = s.workflow_progress;
+      const background = pruneSummaryBackground(merged.background, s);
+      if (background === undefined) delete merged.background;
+      else merged.background = background;
     }
     return merged;
   });
@@ -1996,16 +2054,38 @@ function syncAssistant(mid: string, list: Session[]): Partial<State> {
     if (!s) return c;
     // a push carries its machine's whole list, parsed anew in a full snapshot: a conversation it leaves as it was keeps
     // its object (the sidebar's memoized rows compare by identity)
-    const next = { ...c, ...s };
-    if (typeof s.waiting !== "boolean") {
-      if (s.queued === undefined) delete next.queued;
-      else next.queued = s.queued;
-      if (s.queued_unconfirmed === undefined) delete next.queued_unconfirmed;
-      if (s.withdrawn_queued_ids === undefined) delete next.withdrawn_queued_ids;
-      else next.withdrawn_queued_ids = s.withdrawn_queued_ids;
-      if (s.queued_relayed === undefined) delete next.queued_relayed;
-      else next.queued_relayed = s.queued_relayed;
+    let next: Session;
+    if (typeof s.waiting === "boolean") {
+      next = listedOver(c, s);
+      if (next === c) return c;
+      changed = true;
+      return next;
     }
+    next = { ...c, ...s };
+    if (s.background_working === undefined) delete next.background_working;
+    if (s.background_waiting === undefined) delete next.background_waiting;
+    if (s.background_stalled_since === undefined) delete next.background_stalled_since;
+    delete next.waiting;
+    delete next.background_count;
+    delete next.running_subagents;
+    delete next.running_workflows;
+    delete next.background_tasks_count;
+    delete next.workflow_progress;
+    if (s.background === undefined) delete next.background;
+    else next.background = s.background;
+    if (s.background_ended === undefined) delete next.background_ended;
+    else next.background_ended = s.background_ended;
+    if (s.subagents === undefined) delete next.subagents;
+    else next.subagents = s.subagents;
+    if (s.workflows === undefined) delete next.workflows;
+    else next.workflows = s.workflows;
+    if (s.queued === undefined) delete next.queued;
+    else next.queued = s.queued;
+    if (s.queued_unconfirmed === undefined) delete next.queued_unconfirmed;
+    if (s.withdrawn_queued_ids === undefined) delete next.withdrawn_queued_ids;
+    else next.withdrawn_queued_ids = s.withdrawn_queued_ids;
+    if (s.queued_relayed === undefined) delete next.queued_relayed;
+    else next.queued_relayed = s.queued_relayed;
     if (sameValue(next, c)) return c;
     changed = true;
     return next;
@@ -2229,9 +2309,19 @@ type TodosListAnswer = TodoBoardRead & TodoReadMetadata & { todos: Todo[]; todo_
 let todoBoardReads: typeof import("../features/tasks/board-reads") | undefined;
 let keptTodos: { owner: string; etag: string; revision: string } | null = null;
 
-async function readTodos(dedupe = false) {
-  const owner = credentialOwner();
-  const kept = keptTodos?.owner === owner ? keptTodos : null;
+/** The normalized result every backbone reader returns; applyTodos consumes exactly this shape. */
+interface TodosRead {
+  answer: TodosListAnswer;
+  owner: string;
+  etag: string;
+  revision: string;
+  writeSeq: number;
+  notModified: boolean;
+  boardReady: boolean;
+}
+
+/** The legacy merged `/todos` backbone read, unchanged for N-1 hubs and as the single strict fallback. */
+async function readTodosLegacy(dedupe: boolean, kept: { etag: string } | null, owner: string): Promise<TodosRead> {
   let etag = "", revision = "", writeSeq = 0, notModified = false;
   const answer = await api<TodosListAnswer>("/todos", {
     query: { closed_limit: TODO_LIST_CLOSED_LIMIT, fields: "list" },
@@ -2251,11 +2341,131 @@ async function readTodos(dedupe = false) {
   return { answer, owner, etag, revision, writeSeq, notModified, boardReady };
 }
 
+interface DomainTasksPage {
+  tasks?: Parameters<typeof taskSummaryToTodo>[0][];
+  next_cursor?: string;
+}
+interface DomainPersonalPage {
+  items?: Parameters<typeof personalItemToTodo>[0][];
+}
+
+/**
+ * Strict domain backbone (#34745 / #34278, PR-W1): read the Core task domain, the Personal To-dos module and the
+ * Task Workspace board separately and fold them into the same whole-list answer `applyTodos` consumes.
+ *
+ * Module sources degrade independently: a switched-off/absent module (a non-JSON 404 or any module-route absence)
+ * simply contributes no rows/board. The Core `/tasks` read is the one load-bearing route: when it is provably absent
+ * *before a handler ran* (an N-1 hub), this makes exactly one legacy `/todos` request and returns its full envelope
+ * (board + metadata included). Any handler-level refusal or transport error is rethrown without a replay.
+ */
+async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | null, owner: string): Promise<TodosRead> {
+  let tasksRevision = "";
+  let tasksEtag = "";
+  // The Core `/tasks` validator lives in its own `tr-task-v1` ETag namespace; a legacy `t1-` tag from the merged
+  // `/todos` route must never be sent to it. Push-driven revision checks carry the current tasks revision instead.
+  const tasksHeaders: Record<string, string> = {};
+
+  const activeTasks: NonNullable<DomainTasksPage["tasks"]> = [];
+  let cursor: string | undefined;
+  // Page the active domain to the whole open list the legacy `/todos` backbone carried (the Core route caps one
+  // page at 200). A safety bound keeps a pathological cursor from looping; the closed window stays bounded below.
+  for (let page = 0; page < 10; page += 1) {
+    let pageBody: DomainTasksPage;
+    try {
+      pageBody = await api<DomainTasksPage>("/tasks", {
+        query: { filter: "active", limit: "200", ...(cursor ? { cursor } : {}) },
+        dedupe: page === 0 ? dedupe : false,
+        headers: tasksHeaders,
+        onResponse: (headers) => {
+          if (page === 0) {
+            tasksEtag = headers?.get("ETag") ?? "";
+            tasksRevision = headers?.get("X-Persona-Tasks-Revision") ?? "";
+          }
+        },
+      });
+    } catch (error) {
+      // Only the first request may trigger the single N-1 legacy fallback; a later page failure keeps the rows read.
+      if (page === 0 && isPreHandlerRouteAbsent(error)) return readTodosLegacy(dedupe, null, owner);
+      if (page === 0) throw error;
+      break;
+    }
+    if (Array.isArray(pageBody.tasks)) activeTasks.push(...pageBody.tasks);
+    cursor = pageBody.next_cursor;
+    if (!cursor) break;
+  }
+
+  // The bounded closed window mirrors legacy `closed_limit=20`; a failure here must not lose the open backbone.
+  let closedTasks: Todo[] = [];
+  try {
+    const closedPage = await api<DomainTasksPage>("/tasks", { query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT }, dedupe: false });
+    closedTasks = Array.isArray(closedPage.tasks) ? closedPage.tasks.map(taskSummaryToTodo) : [];
+  } catch {
+    closedTasks = [];
+  }
+
+  const coreRows = [
+    ...activeTasks.map(taskSummaryToTodo),
+    ...closedTasks,
+  ];
+
+  // Personal domain: only when the module is advertised. An absent module degrades to no personal rows.
+  let personalRows: Todo[] = [];
+  if (moduleFeatureEnabled(state.features, PERSONAL_TODOS_MODULE_FEATURE)) {
+    try {
+      const personal = await api<DomainPersonalPage>("/modules/personal-todos/items", { dedupe });
+      personalRows = (Array.isArray(personal.items) ? personal.items : [])
+        // schedule_only items are represented by their delegated Core task row; never double-count them.
+        .filter((item) => item?.schedule_only !== true)
+        .map((item) => personalItemToTodo(item));
+    } catch (error) {
+      if (isPreHandlerRouteAbsent(error)) personalRows = [];
+      else throw error;
+    }
+  }
+
+  // Workspace board projection is the exact TodoBoardProjection shape the legacy list carried.
+  let board: TodoBoardProjection | undefined;
+  if (moduleFeatureEnabled(state.features, TASK_WORKSPACE_MODULE_FEATURE)) {
+    try {
+      board = await api<TodoBoardProjection>("/modules/task-workspace/board", { dedupe });
+    } catch (error) {
+      if (isPreHandlerRouteAbsent(error)) board = undefined;
+      else throw error;
+    }
+  }
+
+  const todos = mergeDomainTodoRows(coreRows, personalRows);
+  const answer: TodosListAnswer = { todos, ...(board ? { board } : {}) };
+  // The lazy board-read chunk still powers scoped per-manager board refresh.
+  const boardReady = !board
+    || !!(todoBoardReads ??= await import("../features/tasks/board-reads").catch(() => undefined));
+  return {
+    answer,
+    owner,
+    etag: tasksEtag,
+    revision: tasksRevision,
+    writeSeq: 0,
+    notModified: false,
+    boardReady,
+  };
+}
+
+async function readTodos(dedupe = false) {
+  const owner = credentialOwner();
+  const kept = keptTodos?.owner === owner ? keptTodos : null;
+  // Capability-gated strict domain cutover: hubs that advertise the Core Task contract (or the kernel profile) read
+  // the split domains; an unadvertised/N-1 hub keeps the merged legacy transport. The domain reader itself performs
+  // the one strict pre-handler fallback when the `/tasks` route is missing despite the advertisement.
+  if (taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel)) {
+    return readTodosByDomains(dedupe, kept, owner);
+  }
+  return readTodosLegacy(dedupe, kept, owner);
+}
+
 export function applyScopedTodoBoard(scopedTodoBoard: NonNullable<State["scopedTodoBoard"]>, source: TodoBoardProjection) {
   if (!state.boardsByManager && state.todoBoard === source) publishTodoCache({ scopedTodoBoard });
 }
 
-type TodosRead = Awaited<ReturnType<typeof readTodos>>;
 const todosAsked = numbered("/todos");
 const assistantAsked = numbered("/assistant");
 
@@ -2373,7 +2583,7 @@ async function refreshState(readAssistant: () => Promise<unknown> = refreshAssis
 
 function applyTodos({ answer, owner, etag, revision, writeSeq, notModified, boardReady }: TodosRead) {
   if (notModified) {
-    if (revision && keptTodos?.etag === etag) keptTodos.revision = revision;
+    if (revision && keptTodos && keptTodos.etag === etag) keptTodos.revision = revision;
     set({ todosLoaded: true, todosSupported: true, todosError: null, ...(writeSeq ? { todoWriteSeq: writeSeq } : {}) });
     return;
   }
@@ -2548,12 +2758,21 @@ export function todosPushed() {
     }
     resetPushedTodos = m.reset;
     // Positional hooks keep their property names out of the first-screen chunk; the lazy module names the tuple.
+    // The revision token and endpoint follow the active backbone domain: the strict `/tasks` domain reuses only the
+    // Core snapshot (`X-Persona-Tasks-Revision`), while personal-side changes keep the coarse full-list refresh.
+    const domainBackbone = taskDomainBackboneEnabled(state.features, state.assistant?.tasks_kernel);
     m.push([
-      () => hubHas(state.features, "todo_revision") && keptTodos?.owner === credentialOwner() ? keptTodos.revision : "",
+      () => {
+        if (!keptTodos || keptTodos.owner !== credentialOwner()) return "";
+        if (domainBackbone) return keptTodos.revision;
+        return hubHas(state.features, "todo_revision") ? keptTodos.revision : "";
+      },
       refreshTodos,
       pageInFront,
       api,
       () => todoReadsChanged("detail"),
+      () => domainBackbone ? "/tasks/revision" : "/todos/revision",
+      () => !domainBackbone,
     ]);
   });
 }
@@ -2664,16 +2883,86 @@ export function patchAssistant(patch: Partial<Omit<AssistantInfo, "conversations
   }
   // A Labs receipt can be newer than the last profile response.
   const merged = { ...a, ...(state.labsSeen && { labs_seen: state.labsSeen }), ...patch };
+  const bgSeen = mergeBgSeen(merged.manager || shownManager(), merged.background_seen);
   const pinned_conversations = filterOrdinaryPins(normalizeConversationPins(merged.pinned_conversations), merged);
   const assistant = {
     ...merged,
+    ...(bgSeen ? { background_seen: bgSeen } : {}),
     ...(pinned_conversations !== undefined ? { pinned_conversations } : {}),
   };
   cacheAssistant(assistant.manager || cacheKey(), assistant);
   set({ assistant });
 }
 
+/** Optimistically updates `listed_in_agents` across assistant and session rows (#37843). */
+export function patchConversationPlacement(
+  machineId: string,
+  sessionId: string,
+  listedInAgents: boolean,
+  restorePin?: { pin: ConversationPin; index: number },
+) {
+  const patchRow = (row: Session): Session =>
+    row.session_id === sessionId && (!machineId || !row.machine_id || row.machine_id === machineId)
+      ? { ...row, listed_in_agents: listedInAgents || undefined }
+      : row;
+  const next: Parameters<typeof set>[0] = {};
+  const a = state.assistant;
+  if (a) {
+    const convs = a.conversations.map(patchRow);
+    let pins = listedInAgents && a.pinned_conversations
+      ? a.pinned_conversations.filter((p) => p.conversation_id !== sessionId)
+      : a.pinned_conversations;
+    if (!listedInAgents && restorePin) {
+      const cur = pins ?? [];
+      if (!cur.some((p) => p.conversation_id === restorePin.pin.conversation_id)) {
+        const idx = Math.max(0, Math.min(restorePin.index, cur.length));
+        pins = [...cur.slice(0, idx), restorePin.pin, ...cur.slice(idx)];
+      }
+    }
+    const assistant = { ...a, conversations: convs, ...(pins !== undefined ? { pinned_conversations: pins } : {}) };
+    cacheAssistant(assistant.manager || cacheKey(), assistant);
+    next.assistant = assistant;
+  }
+  const sessions = { ...state.sessions };
+  let sessionsChanged = false;
+  for (const [mid, rows] of Object.entries(sessions)) {
+    if (machineId && mid !== machineId) continue;
+    if (rows.some((r) => r.session_id === sessionId)) {
+      sessions[mid] = rows.map(patchRow);
+      sessionsChanged = true;
+    }
+  }
+  if (sessionsChanged) next.sessions = sessions;
+  if (state.sessionSummaries.some((r) => r.session_id === sessionId)) {
+    next.sessionSummaries = state.sessionSummaries.map(patchRow);
+  }
+  if (Object.keys(next).length > 0) set(next);
+}
+
 const labsSeenByManager = new Map<string, string[]>();
+type BgSeen = AssistantInfo["background_seen"];
+let bgSeenMerge: ((manager: string, next?: BgSeen) => BgSeen) | undefined;
+let bgSeenReset: (() => void) | undefined;
+const mergeBgSeen = (manager: string, next?: BgSeen): BgSeen => bgSeenMerge?.(manager, next) ?? next;
+
+export function setBackgroundSeenMerger(merge: (manager: string, next?: BgSeen) => BgSeen, clear: () => void) {
+  bgSeenMerge = merge;
+  bgSeenReset = clear;
+  for (const [k, info] of assistantByManager) if (info.background_seen) merge(info.manager || k, info.background_seen);
+  if (state.assistant?.background_seen) merge(state.assistant.manager || shownManager(), state.assistant.background_seen);
+}
+
+export function applyBackgroundSeen(manager: string, update: (current?: BgSeen) => BgSeen) {
+  const a = state.assistant, activeMgr = a?.manager || shownManager(), active = Boolean(a && (!manager || activeMgr === manager));
+  const key = manager || activeMgr, cached = assistantByManager.get(key);
+  const next = update(active ? a?.background_seen : cached?.background_seen);
+  if (!next) return;
+  if (cached && cached.background_seen !== next) assistantByManager.set(key, { ...cached, background_seen: next });
+  if (!active || !a || a.background_seen === next) return;
+  const assistant = { ...a, background_seen: next };
+  cacheAssistant(assistant.manager || cacheKey(), assistant);
+  set({ assistant });
+}
 
 // A GET started before a receipt or a replayed event can carry a smaller set.
 function keepLabsSeen(manager: string, ids: string[]): string[] {
@@ -2705,10 +2994,13 @@ function showAssistant(assistant: AssistantInfo | null, fetched = false, read?: 
   if (shownAssistantRead && shownAssistantRead !== read) shownAssistantRead.view = state.assistant ?? undefined;
   if (read) read.view = undefined;
   shownAssistantRead = read;
-  const labsSeen = assistant?.labs_seen
-    ? keepLabsSeen(assistant.manager || shownManager(), assistant.labs_seen)
+  const mgr = assistant?.manager || shownManager();
+  const bgSeen = assistant ? mergeBgSeen(mgr, assistant.background_seen) : undefined;
+  const shown = assistant && bgSeen && assistant.background_seen !== bgSeen ? { ...assistant, background_seen: bgSeen } : assistant;
+  const labsSeen = shown?.labs_seen
+    ? keepLabsSeen(mgr, shown.labs_seen)
     : fetched ? null : undefined;
-  set({ assistant, assistantError: null, labsSeen });
+  set({ assistant: shown, assistantError: null, labsSeen });
 }
 
 /** A different default owns every no-header answer still on its way. Retire those reads and ask once for the new one. */
@@ -2818,6 +3110,8 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
     // Older profiles can omit the owner. The response still belongs to the manager we requested.
     if (!assistant.manager && manager) assistant.manager = manager;
     if (assistant.labs_seen) assistant.labs_seen = keepLabsSeen(manager || shownManager(), assistant.labs_seen);
+    const bgSeen = mergeBgSeen(manager || shownManager(), assistant.background_seen);
+    if (bgSeen) assistant.background_seen = bgSeen;
     defaultAssistantRetry = "";
     const scope = feedCacheScope();
     const cached = readFeedCache(scope);
@@ -3106,6 +3400,7 @@ export function reset() {
   shownProfileOwner = undefined;
   assistantByManager.clear();
   labsSeenByManager.clear();
+  bgSeenReset?.();
   restoredAssistant = null;
   defaultAssistantRetry = "";
   // and so do the pins and mutes of a refresh() or a failed save still on its way
@@ -3160,6 +3455,7 @@ export function reset() {
     readOnlySession: isTemporaryViewSession(),
     readOnlyExpiresAt: "",
     sandboxOrigin: "",
+    cardRowVersion: 0,
     conn: "connecting",
     link: { ...NO_LINK, networkUp: networkUp() },
   });

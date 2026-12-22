@@ -2,6 +2,7 @@
 // The sidebar folds (#2524): to a rail of icons with its button or ⌘⌥B / Ctrl+Alt+B (kept across reloads), and each of
 // its blocks under its title: Pages, Agents, and the groups inside Agents, each fold kept in this browser.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 // the feature modules (the health page is one: docs/web/web.md "Modules")
@@ -14,7 +15,8 @@ vi.hoisted(() => {
 import { COLLAPSED_KEY, getLayout, setSidebarCollapsed, useLayout } from "../lib/layout";
 import { setAllFolded } from "../lib/sidebar-api";
 import { getHiddenNavPages, setNavPageHidden } from "../lib/sidebar-display";
-import { addPageGroup, adoptSidebarOmitted, getSidebarPrefs, setPageGroup, setPageShown } from "../lib/sidebar-pages";
+import { adoptSidebarOmitted, getSidebarPrefs, setPageGroup, setPageShown } from "../lib/sidebar-pages";
+import { addPageGroup } from "../lib/sidebar-page-more";
 import { startRoute } from "../lib/start-page";
 import { getState, refresh, reset } from "../lib/store";
 import type { AssistantInfo, Session } from "../lib/types";
@@ -62,6 +64,7 @@ const withAgent = async () => {
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   setSidebarCollapsed(false);
   vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } }))));
   history.replaceState(null, "", "/");
@@ -551,7 +554,7 @@ describe("the main conversation: Persona chats' first row, pinned (the owner, 20
     await flush();
     expect(newChats()).toEqual([]);
     await load();
-    // one entry: the compose icon at the end of the Persona chats title, as on the phone's sidebar, folded or not; not a row
+    // one entry: the "+" icon at the end of the Persona chats title, matching Agents' add button, folded or not; not a row
     expect(newChats()).toHaveLength(1);
     const icon = newChats()[0];
     expect(icon.textContent).toBe("");

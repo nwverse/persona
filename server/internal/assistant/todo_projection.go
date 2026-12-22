@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
@@ -109,12 +110,16 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		p.tasks[i].listed = assistantwire.ListedTaskRow(row.hasChildren,
 			workspaceHasTaskWork(row.Todo, len(reposByTodo[row.ID]) > 0), checklist, row.isConcern(), isAskTodo(row.ID), assistantwire.OwnerRowsEnabled(ctx))
 		var mode assistantwire.CompletionMode
-		if brief := b.briefs[b.links[f.ID].Brief]; brief != nil {
+		id := b.links[f.ID].Brief
+		if brief := b.briefs[id]; brief != nil {
 			contract := brief.contract()
 			f.WorkModeNow, mode = contract.WorkMode, contract.CompletionMode
 			if len(brief.rec.DoneWhen) > 0 {
 				p.tasks[i].listed = true
 			}
+		} else if head, ok := b.history.Header(id); ok {
+			f.WorkModeNow, mode = assistantwire.WorkMode(head.WorkMode), assistantwire.CompletionMode(head.CompletionMode)
+			p.tasks[i].listed = p.tasks[i].listed || head.HasCriteria
 		}
 		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(deliveryGateOf(cfg), mode) == deliveryGateLive
 	}
@@ -127,6 +132,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		p.tasks[i].summary, p.tasks[i].view, p.tasks[i].wait, p.tasks[i].nextChangeAt = task, view, wait, view.NextChangeAt
 	}
 	projection.VisitReadRows(facts, now, legacy, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, blocker assistantwire.TodoBlockerID) {
+		rolepipeline.ReconcileProjectedSummary(list[i].RolePipeline, view, wait)
 		p.views[i], p.waits[i], p.sections[i] = view, wait, section
 		if inputs != nil {
 			inputs.Deadline(view.NextChangeAt)

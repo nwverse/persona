@@ -5,15 +5,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/claudeplugin"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/sessionexec"
 )
 
-// Plugin question classification and orchestration live in agentexec/claude
+// Plugin question classification and orchestration live in node/agentexec/claude
 // (askflow_w9b.go); this file keeps the white-box-locked per-pane book and the
 // node process/keeper checks bound to the sink's tiny function seams.
 
@@ -123,7 +123,7 @@ func (n *Node) answerPluginAsk(id, pane, rev string, keys []string, k pluginAskK
 		n.pluginAskSession, n.dialogScreen, n.sendKeys, n.forgetDialog,
 		func() {
 			if n.events != nil {
-				n.events.poke(true)
+				n.events.Poke(true)
 			}
 		},
 		n.logf, n.pluginAsks.end)

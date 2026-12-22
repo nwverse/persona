@@ -64,7 +64,12 @@ type DB struct {
 	// pids are the server processes of this pool's connections (OtherManagers tells them from another process's).
 	pids *pidSet
 	// writerLease, when set on a manager pool, fences all setting writes against the active epoch (writer_lease.go).
-	writerLease atomic.Pointer[ManagerWriterLease]
+	writerLease      atomic.Pointer[ManagerWriterLease]
+	writerFence      writerFenceState
+	probationOverlay settingsOverlay
+	// Throttled timestamps (unix nanos) for piggybacked bounded expiry cleanup on write paths.
+	spoolDedupePruneAt atomic.Int64
+	poolResPruneAt     atomic.Int64
 	// modelUsage batches concurrent finished calls into one upsert (model_usage_batcher.go).
 	modelUsageMu       sync.Mutex
 	modelUsagePending  []modelUsageQueueBatch
@@ -190,7 +195,7 @@ func AttachReadOnly(ctx context.Context, raw string, sets Sets) (*DB, error) {
 	q := u.Query()
 	q.Set("default_transaction_read_only", "on")
 	u.RawQuery = q.Encode()
-	return attach(ctx, u.String(), sets, nil)
+	return attach(ctx, u.String(), sets, []OpenOption{WithMaxConns(1)})
 }
 
 func attach(ctx context.Context, url string, sets Sets, opts []OpenOption) (*DB, error) {
@@ -292,7 +297,7 @@ func connect(ctx context.Context, url, app string) (*pgxpool.Pool, error) {
 
 // connectTracked is connect, keeping the server process id of each connection in pids while it is open (nil: none).
 func connectTracked(ctx context.Context, url, app string, pids *pidSet) (*pgxpool.Pool, error) {
-	return connectPool(ctx, url, app, PoolPrimary, 8, pids, nil, nil)
+	return connectPool(ctx, url, app, PoolPrimary, 1, pids, nil, nil)
 }
 
 // connectPool connects one pool of maxConns connections named app with role's suffix (an application_name the
@@ -315,9 +320,8 @@ func connectPool(ctx context.Context, url, app string, role PoolRole, maxConns i
 	}
 	applySessionTimeouts(cfg.ConnConfig.RuntimeParams, role, openCfg)
 	cfg.MaxConns = maxConns
-	if rp != nil {
-		cfg.ConnConfig.Tracer = releaseTracer{rp: rp}
-	}
+	cfg.MaxConnIdleTime = 5 * time.Minute
+	cfg.ConnConfig.Tracer = poolTracer{rp: rp}
 	cfg.AfterConnect = func(_ context.Context, c *pgx.Conn) error {
 		utcTimes(c.TypeMap())
 		if pids != nil {

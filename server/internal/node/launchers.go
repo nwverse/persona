@@ -17,7 +17,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -56,6 +56,8 @@ var launcherCache struct {
 	scripts map[string]string
 	// agyEnvs: static literal env overrides of discovered Antigravity wrappers eligible for isolated ACP channels.
 	agyEnvs map[string]map[string]string
+	// agyBin: resolved canonical agy executable path from login-shell PATH discovery.
+	agyBin string
 }
 
 func discoveredAgyWrapperEnv(name string) (map[string]string, bool) {
@@ -226,6 +228,7 @@ func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Lau
 			launcherCache.codexAliases = aliases
 			launcherCache.scripts = scripts
 			launcherCache.agyEnvs = agyEnvs
+			launcherCache.agyBin = discoveredAgyBin(string(out))
 			launcherCache.generation++
 		}
 		current = discovery{list: list, generation: launcherCache.generation, invalidated: inv, published: published}
@@ -383,7 +386,7 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 		aliases = bashAliases(a)
 	}
 	codexPath, rest, _ := strings.Cut(rest, "\x1d")
-	traexPath, rest, _ := strings.Cut(rest, "\x1d")
+	_, rest, _ = strings.Cut(rest, "\x1d") // the retired traex probe slot stays positional for the shell protocol
 	ompPath, rest, _ := strings.Cut(rest, "\x1d")
 	piPath, rest, _ := strings.Cut(rest, "\x1d")
 	cursorPath, rest, _ := strings.Cut(rest, "\x1d")
@@ -460,9 +463,6 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 			codex[l.Name] = []string{scripts[l.Name]}
 		}
 	}
-	if _, listed := helperRows[traexAgent]; strings.TrimSpace(traexPath) != "" && !listed && codex[traexAgent] == nil {
-		list = append(list, proto.Launcher{Name: traexAgent, Agent: traexAgent, Source: "zshrc", DisplayName: "TRAE CLI", Assistant: true})
-	}
 	if _, listed := helperRows["omp"]; strings.TrimSpace(ompPath) != "" && !listed && codex["omp"] == nil {
 		list = append(list, proto.Launcher{Name: "omp", Agent: "omp", Source: "zshrc", DisplayName: "Oh My Pi"})
 	}
@@ -473,7 +473,7 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 	} {
 		if _, listed := helperRows[bin.name]; strings.TrimSpace(bin.path) != "" && !listed && codex[bin.name] == nil {
 			l := proto.Launcher{Name: bin.name, Agent: bin.agent, Source: "zshrc",
-				DisplayName: bin.displayName, RuntimeFallback: bin.agent == agyAgent && !taken[bin.name]}
+				DisplayName: bin.displayName, RuntimeFallback: bin.agent == agyAgent && !taken[bin.name], RunHere: bin.agent == agyAgent}
 			if bin.agent == cursorAgent {
 				l.PermissionModes = cursor.ECursorACPPermissionModes
 			}
@@ -503,9 +503,18 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codex map[stri
 		codex[agyRemoteCLILauncher] == nil &&
 		!slices.ContainsFunc(list, func(existing proto.Launcher) bool { return existing.Name == agyRemoteCLILauncher }) {
 		list = append(list, proto.Launcher{Name: agyRemoteCLILauncher, Agent: agyAgent, Source: "zshrc",
-			DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true})
+			DisplayName: agyRemoteCLIDisplayName, RemoteAgent: true, RunHere: true})
 	}
 	return list, codex, settings, scripts, agyEnvs
+}
+
+func discoveredAgyBin(out string) string {
+	body, _ := launcherOutput(out)
+	parts := strings.SplitN(body, "\x1d", 9)
+	if len(parts) < 8 {
+		return ""
+	}
+	return strings.TrimSpace(parts[7])
 }
 
 // codexAliasNames keeps the provenance mergeLaunchers' argv map alone cannot carry:
@@ -884,7 +893,7 @@ func parseAgyAliases(out string) ([]proto.Launcher, map[string]map[string]string
 		if ok {
 			w := wrapper{agent: agyAgent, env: env, args: args, envUnknown: envUnknown}
 			list = append(list, proto.Launcher{Name: name, Agent: agyAgent, Model: w.model(), Source: "zshrc",
-				RemoteAgent: slices.Contains(args, agyRemoteAgentFlag)})
+				RunHere: true, RemoteAgent: slices.Contains(args, agyRemoteAgentFlag)})
 			if chEnv, ok := agyWrapperChannelEnv(w); ok {
 				envs[name] = chEnv
 			}

@@ -21,6 +21,7 @@ func ProtectedUndoProjection(row storedLayout) *assistantwire.UIPlacementProtect
 	}
 	return &assistantwire.UIPlacementProtectedUndo{
 		Revision: marker.CommittedRevision,
+		PresetID: marker.PresetID,
 		Scopes:   slices.Clone(marker.Scopes),
 	}
 }
@@ -43,6 +44,20 @@ func OperationScopes(operations []assistantwire.UIPlacementOp) []assistantwire.U
 			}
 			continue
 		}
+		if op.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline {
+			// The recommendation baseline can name every inherited layer; invalidate all shared projections.
+			add("global")
+			add("compact")
+			add("regular")
+			continue
+		}
+		switch op.Op {
+		case assistantwire.UIPlacementOpSetTimelinePosition,
+			assistantwire.UIPlacementOpSetTimelineScene,
+			assistantwire.UIPlacementOpClearTimelineOverride:
+			add(op.Scope)
+			continue
+		}
 		if op.Target != nil {
 			add(op.Target.Scope)
 		}
@@ -50,10 +65,11 @@ func OperationScopes(operations []assistantwire.UIPlacementOp) []assistantwire.U
 	return scopes
 }
 
-// hasGroupedAdoption reports whether the batch carries an explicit adopt_recommendation operation.
+// hasGroupedAdoption reports whether the batch carries an explicit recommendation or timeline baseline adoption.
 func hasGroupedAdoption(operations []assistantwire.UIPlacementOp) bool {
 	return slices.ContainsFunc(operations, func(op assistantwire.UIPlacementOp) bool {
-		return op.Op == assistantwire.UIPlacementOpAdoptRecommendation
+		return op.Op == assistantwire.UIPlacementOpAdoptRecommendation ||
+			op.Op == assistantwire.UIPlacementOpAdoptTimelineBaseline
 	})
 }
 
@@ -92,6 +108,20 @@ func restoreProtectedImage(previous json.RawMessage, next assistantwire.UIPlacem
 	return rebindRow(previous, next, true)
 }
 
+// stripProtectedUndo removes only the top-level protected-undo member from a row image. When a new grouped adoption
+// captures the current row as its pre-image, that row already holds the marker for the previous adoption; storing it
+// verbatim would nest every earlier snapshot inside the next `previous` and grow the record recursively until it
+// breached the 256 KiB limit. The replaced marker is discarded from the image, while every other member (including
+// unknown fields and the full layout) survives untouched as its original JSON value.
+func stripProtectedUndo(previous json.RawMessage) (json.RawMessage, error) {
+	var row map[string]json.RawMessage
+	if err := json.Unmarshal(previous, &row); err != nil {
+		return nil, err
+	}
+	delete(row, protectedUndoKey)
+	return json.Marshal(row)
+}
+
 // patchProtectedUndo validates the revision-bound restore inside the caller's locked transaction. Every mismatch is a
 // reread conflict that changes nothing; only the exact matching commit restores the pre-image and consumes the record.
 func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout], request assistantwire.UIPlacementPatch, op assistantwire.UIPlacementOp, next assistantwire.UIPlacementRevision) (Record, error) {
@@ -106,6 +136,12 @@ func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout
 	}
 	marker := currentRow.ProtectedUndo
 	if marker == nil || len(marker.Previous) == 0 {
+		return conflict(), nil
+	}
+	// The patch top-level revision is the base revision the client read and is part of the batch contract; the
+	// singleton-undo branch bypasses decoder/Decide, so validate it here exactly as Decide does. It must be present and
+	// equal the current layout revision, or the request is stale and must reread without touching the record.
+	if request.Revision == "" || request.Revision != currentRow.Revision {
 		return conflict(), nil
 	}
 	// The op must carry the revision the client saw, and the row must still be the exact commit the marker binds.
@@ -126,10 +162,13 @@ func patchProtectedUndo(current Record, row settingshape.Preserving[storedLayout
 	if restoredRow.Value().Owner.Value() != currentRow.Owner.Value() {
 		return conflict(), nil
 	}
+	receipt := &assistantwire.UIPlacementReceipt{Layout: restoredRow.Value().receipt(current.EntryPresentation)}
+	projectTimelineMembership(&receipt.Layout, current.IncludeTimeline)
 	return Record{
 		EntryPresentation: current.EntryPresentation,
 		Stored:            restored,
-		Receipt:           &assistantwire.UIPlacementReceipt{Layout: restoredRow.Value().receipt(current.EntryPresentation)},
+		Receipt:           receipt,
 		Scopes:            slices.Clone(marker.Scopes),
+		TimelineOnly:      marker.TimelineOnly,
 	}, nil
 }

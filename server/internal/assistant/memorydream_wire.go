@@ -78,7 +78,7 @@ func (h memoryDreamHost) Binding(ctx context.Context) memorydream.Binding {
 	cfg := s.settings(ctx)
 	return memorydream.NewBinding(cfg.MachineID, cfg.Main, s.memoryDreamingOn(ctx, cfg), func(ctx context.Context) string {
 		return s.confirmedMainMachine(ctx, cfg)
-	})
+	}).WithLeaderSources(s.supervisors(ctx), s.directionMachineNow)
 }
 
 func (h memoryDreamHost) ConversationAvailable(ctx context.Context, machine, id string) error {
@@ -101,10 +101,7 @@ func (h memoryDreamHost) HistorySession(ctx context.Context, machine, sid string
 	return h.s.historySession(ctx, machine, sid)
 }
 
-func (h memoryDreamHost) HoldDeletes() func() {
-	h.s.conversationWrites.RLock()
-	return h.s.conversationWrites.RUnlock
-}
+func (h memoryDreamHost) HoldDeletes() func() { return h.s.conversationGuard.HoldRead() }
 
 func (h memoryDreamHost) InboxConfigFresh(ctx context.Context) (assistantwire.InboxConfig, error) {
 	return h.s.inboxConfigFresh(ctx)
@@ -353,7 +350,7 @@ func (s *Service) memoryDreamStyleKBWriteAllowed(ctx context.Context, text, sess
 	if strings.TrimSpace(text) == "" {
 		return false
 	}
-	if check := knowledge.KBWriteCheckOf(ctx); check != nil {
+	if check := kb.WriteCheckOf(ctx); check != nil {
 		if err := check(text); err != nil {
 			return false
 		}

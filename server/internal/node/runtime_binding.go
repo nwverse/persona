@@ -170,7 +170,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 		return nil, errUnsupportedForDaemons("non-A2A tools")
 	}
 	// As the assistant only for one of the assistant's conversations that this runtime runs.
-	owned := reg.owns(h, p.SessionID)
+	mcpGen, owned := reg.ownsGen(h, p.SessionID)
 	if (p.Name == assistantwire.ExpandEventTool || assistantwire.IsResourceLaneTool(p.Name)) && (!owned || p.SessionID == "") {
 		return proto.TextResult(verifiedSessionRequiredMsg(p.Name), true), nil
 	}
@@ -243,9 +243,13 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 			params["origin"] = origin
 		}
 	}
-	err := n.peer.Call(ctx, "mcp.call", params, &res)
+	err := n.resident.HandoverHold().CallAfterConnHold(ctx, &n.mgrEpoch, func() error { return n.peer.Call(ctx, "mcp.call", params, &res) })
 	if err == nil {
-		res = n.toolViews.stripRaw(p.SessionID, p.Name, res)
+		tvKey, serial, gen := "", 0, uint64(0)
+		if owned && reg.ownsAtGen(h, p.SessionID, mcpGen) {
+			tvKey, serial, gen = n.runtimeTrackKey(h, mcpGen, p.SessionID), h.serial, mcpGen
+		}
+		res = n.toolViews.stripRawOwned(tvKey, serial, gen, p.Name, res)
 	}
 	return res, err
 }
@@ -283,6 +287,8 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 		}
 	}
 	n.observeAgySessions(h, list)
+	n.agyResumeObserve(h, list)
+	n.noteAgyProfileTurns(h, list)
 	for _, id := range moved {
 		n.transcriptMoved(h, id)
 	}
@@ -628,3 +634,15 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 }
 
 // pkgHash is the start of a package hash for the log; "none" for a runtime that has no package hash.
+
+func (n *Node) agyResumeObserve(h *runtimeConn, l []proto.Session) {
+	if h.agent() != agyAgent || h.isDaemon() {
+		return
+	}
+	owned := slices.DeleteFunc(slices.Clone(l), func(s proto.Session) bool { return n.runtimes.ownerOf(s.SessionID) != h })
+	n.agyResume.Observe(h.serial, owned, n.stopCause, func(id string) error {
+		p, _ := json.Marshal(map[string]any{"session_id": id})
+		_, e, _ := n.runtimeHandle(context.Background(), h, "session.queue.send_now", p)
+		return e
+	})
+}

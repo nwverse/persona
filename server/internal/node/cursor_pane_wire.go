@@ -13,9 +13,9 @@ import (
 
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -103,7 +103,7 @@ func (n *Node) cursorHookKind(req sockRequest) map[string]any {
 	c.mu.Unlock()
 	if prev.Conversation() != next.Conversation() || prev.TurnAt().IsZero() != next.TurnAt().IsZero() || prev.Command() != next.Command() {
 		if sig, ok := n.watcherSignal(host.ParsePane(pane).Kind); ok {
-			sig.poke(false)
+			sig.Poke(false)
 		}
 		n.notifySessionsSoon()
 	}

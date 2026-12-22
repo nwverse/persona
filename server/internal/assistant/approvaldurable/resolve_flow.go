@@ -114,6 +114,7 @@ func (f ResolveFlow) ResolvePreparedAnswerAt(p ResolvePort, ctx context.Context,
 	}
 	r.Values = DeclaredValues(ix, r.Values)
 	r = cardanswer.Honest(ix, r)
+	drQuarantined := r.UserAllowed() && p.Hello(ctx).Assistant.DRQuarantine
 
 	p.FleetLock()
 	ix = *card.IxPtr()
@@ -159,13 +160,17 @@ func (f ResolveFlow) ResolvePreparedAnswerAt(p ResolvePort, ctx context.Context,
 		<-attempt.Done
 		return f.ResolvePreparedAnswerAt(p, ctx, card, r, remember, authorized, matches)
 	}
-	if a.DetachedWaitElapsedLocked(p.PersistentOwnerProposal(ix), time.Now()) {
+	if now, persistent := time.Now(), p.PersistentOwnerProposal(ix); a.DetachedWaitElapsedLocked(persistent, now) || a.OneShotElapsedLocked(ix.ExpiresAt, persistent, now) {
 		// The original deadline can elapse while a stored row is being read.
 		// A delayed timer must not extend the owner's execution authority.
 		gen := a.DecisionGen
 		p.FleetUnlock()
 		ClarifyFlow{}.ExpirePreparedGen(p, card, gen)
 		return fmt.Errorf("interaction %s is %w", ix.ID, ErrNotPending)
+	}
+	if drQuarantined {
+		p.FleetUnlock()
+		return ErrDRQuarantined
 	}
 	card.SetClaimed(true)
 	rCopy := r
