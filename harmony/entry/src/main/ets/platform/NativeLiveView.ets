@@ -292,7 +292,8 @@ export class NativeLiveView {
   private meetingRevokedSeqByKey: Map<string, number> = new Map<string, number>();
   private meetingRevocationEvictedWatermark: number = 0;
   private inFlightMeetingOwner: string = '';
-  private inFlightMeetingId: string = '';
+  private inFlightMeetingManager: string = '';
+  private inFlightMeetingState: MeetingLiveState | undefined;
   private publishedMeetingAtMs: number = 0;
   private publishedMeetingWallMs: number = 0;
   private meetingBoundaryTimer: number = -1;
@@ -1971,7 +1972,9 @@ export class NativeLiveView {
     if (!source.schedule) return;
     this.meetingRolloverOwner = owner;
     this.meetingRolloverManager = manager;
-    this.meetingRolloverSchedule = source.schedule;
+    // A non-winning cancelled occurrence must not reappear through a later timer rollover.
+    this.meetingRolloverSchedule = source.schedule.filter((item: MeetingLiveScheduleEntry): boolean =>
+      !this.meetingEvents.isEnded(source.scope, item.id, item.startMs || 0));
     this.meetingRolloverPrivacySeq = privacySeq;
     this.meetingRolloverAtMs = source.sampledAt;
     this.meetingRolloverWallMs = wallMs;
@@ -1989,12 +1992,21 @@ export class NativeLiveView {
       // An end may cancel a pending start without stopping a different still-visible occurrence.
       if (this.meetingActive && (this.meetingScope(this.publishedMeetingOwner, this.publishedMeetingManager) !== source.scope ||
         (state.meetingId && !sameMeetingOccurrence(this.meetingState, state)))) {
+        if (this.meetingEvents.cancelPending(source.scope, state.meetingId, state.startsAtMs, source.sampledAt, source.revision) &&
+          this.meetingScope(this.meetingRolloverOwner, this.meetingRolloverManager) === source.scope) {
+          this.meetingRolloverSchedule = this.meetingRolloverSchedule.filter((item: MeetingLiveScheduleEntry): boolean =>
+            item.id !== state.meetingId || item.startMs !== state.startsAtMs);
+        }
         if (seq === this.meetingIntentSeq) this.meetingIntentKind = 'none';
         this.ensureMeetingTimers();
         return false;
       }
       this.commitMeetingClear = (): void => {
-        this.meetingEvents.accept(source.scope, '', 0, true, source.sampledAt, source.revision);
+        if (!this.meetingActive && state.meetingId) {
+          this.meetingEvents.cancelPending(source.scope, state.meetingId, state.startsAtMs, source.sampledAt, source.revision);
+        } else {
+          this.meetingEvents.accept(source.scope, '', 0, true, source.sampledAt, source.revision);
+        }
         if (this.meetingIntentSource === source) this.installMeetingSchedule(source, owner, manager, privacySeq, wallMs);
         else this.clearMeetingRollover(owner);
       };
@@ -2031,7 +2043,7 @@ export class NativeLiveView {
           this.meetingIntentOwner === resolvedOwner &&
           this.meetingIntentState.meetingId === entry.id;
         const matchesInFlight = this.inFlightMeetingOwner === resolvedOwner &&
-          this.inFlightMeetingId === entry.id;
+          this.inFlightMeetingState?.meetingId === entry.id;
         const matchesRollover = this.meetingRolloverOwner === resolvedOwner &&
           this.meetingRolloverSchedule.some((item: MeetingLiveScheduleEntry): boolean => item.id === entry.id);
         if (matchesPublished || matchesPending || matchesInFlight || matchesRollover) {
@@ -2086,13 +2098,20 @@ export class NativeLiveView {
     const source: MeetingSourceEvent = {
       scope: scope, sampledAt: nowMs, revision: this.nextMeetingRevision(revision ?? state.revision), restoreOverlap: false
     };
-    // A stale callback cannot replace a newer meeting, but it can revoke disclosure of the visible one.
-    const revoke = !ended && (!state.lockDetails || !allowLiveDetails(state)) && this.meetingActive &&
+    // Privacy is independent of freshness. A submitted IPC may outlive its place in the intent slot.
+    const restrict = !ended && (!state.lockDetails || !allowLiveDetails(state));
+    const revokeVisible = restrict && this.meetingActive &&
       scope === this.meetingScope(this.publishedMeetingOwner, this.publishedMeetingManager) &&
       sameMeetingOccurrence(this.meetingState, state);
-    if (revoke) this.recordMeetingRevocation(resolvedOwner, state.meetingId);
+    const revokePending = restrict && this.meetingIntentKind === 'publish' &&
+      scope === this.meetingScope(this.meetingIntentOwner, this.meetingIntentManager) &&
+      sameMeetingOccurrence(this.meetingIntentState, state);
+    const revokeInFlight = restrict && this.inFlightMeetingState &&
+      scope === this.meetingScope(this.inFlightMeetingOwner, this.inFlightMeetingManager) &&
+      sameMeetingOccurrence(this.inFlightMeetingState, state);
+    if (revokeVisible || revokePending || revokeInFlight) this.recordMeetingRevocation(resolvedOwner, state.meetingId);
     if (!this.canSubmitMeeting(source, state, ended)) {
-      if (revoke) await this.enqueueMeetingVoid((): Promise<void> => this.reconcilePublishedMeetingRedaction());
+      if (revokeVisible) await this.enqueueMeetingVoid((): Promise<void> => this.reconcilePublishedMeetingRedaction());
       return false;
     }
     if (ended) return this.stopMeetingFromSource(source, resolvedOwner, resolvedManager, state);
@@ -2172,7 +2191,8 @@ export class NativeLiveView {
     const targetAtMs = this.meetingIntentAtMs;
     const targetWallMs = this.meetingIntentWallMs;
     this.inFlightMeetingOwner = targetOwner;
-    this.inFlightMeetingId = targetState.meetingId;
+    this.inFlightMeetingManager = targetManager;
+    this.inFlightMeetingState = targetState;
     try {
       const systemOn = await this.refreshSystemState();
       if (seq !== this.meetingIntentSeq || !this.enabled || this.meetingIntentKind !== 'publish') {
@@ -2314,6 +2334,20 @@ export class NativeLiveView {
         targetRawLock,
         targetPrivacySeq
       );
+      // A lock event can arrive after native submission. Correct the surface before committing;
+      // on failure keep tracking the raw submission so the fail-closed stop below owns it.
+      if (submission.state.lockDetails && !commitRawAllowed && seq === this.meetingIntentSeq && this.enabled) {
+        const redacted = this.prepareMeetingSubmission(targetState, false, targetPrivacySeq, targetOwner,
+          targetAtMs, targetWallMs, click);
+        if (redacted) {
+          try {
+            requireMeetingSuccess(await liveViewManager.updateLiveView(redacted.payload));
+            submission = redacted;
+          } catch (_) {
+            // The last confirmed native state is still the original submission.
+          }
+        }
+      }
       // The native view changed even if another intent arrived during IPC. Fence that actual result.
       this.commitMeetingClear = undefined;
       if (source) {
@@ -2368,7 +2402,8 @@ export class NativeLiveView {
       return false;
     } finally {
       this.inFlightMeetingOwner = '';
-      this.inFlightMeetingId = '';
+      this.inFlightMeetingManager = '';
+      this.inFlightMeetingState = undefined;
     }
   }
 

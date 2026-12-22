@@ -1,6 +1,6 @@
 /** Pure deep-link route parsing and building for XiaoYi, Intents Kit, A2A cards, and Share handoff. */
 
-import { parseCardUri } from './CardRoutes.ts';
+import { conflictingCardUris, isCardUri, parseCardUri } from './CardRoutes.ts';
 
 export type XiaoYiDestination =
   | 'assistant'
@@ -283,12 +283,9 @@ function readParamString(parameters: Record<string, Object> | undefined, key: st
   return typeof value === 'string' ? value : '';
 }
 
-function isCardUri(uri: string): boolean {
-  return /^persona:\/\/open\/+(widget|liveview)/i.test(uri.trim());
-}
-
 /** Parse a XiaoYi route from Want URI or explicit Want parameters. */
 export function parseXiaoYiWant(uri: string, parameters?: Record<string, Object>): XiaoYiRoute | undefined {
+  if (conflictingCardUris(uri, parameters)) return undefined;
   // Already handled or rejected by the dedicated FormKit/LiveViewKit Want decoders.
   if (parameters?.['personaCardUri'] !== undefined || parameters?.['personaWidgetDest'] !== undefined) return undefined;
   // Never reinterpret a rejected or conflicting card link as a generic personaDest.

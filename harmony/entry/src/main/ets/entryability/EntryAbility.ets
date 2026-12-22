@@ -290,7 +290,7 @@ export default class EntryAbility extends UIAbility {
       !this.pendingMeetingGuardEnd && !parseMeetingGuardOpenRequest(Wire.record(want.parameters))) {
       const wantParams = Wire.record(want.parameters);
       if (want.action === LIVE_VIEW_ACTION) {
-        const decision = parseLiveViewOpenRoute(wantParams);
+        const decision = parseLiveViewOpenRoute(wantParams, want.uri);
         if (decision.kind === 'route') {
           this.pendingNotification = undefined;
           this.pendingXiaoYiRoute = decision.routeJson;
@@ -421,7 +421,7 @@ export default class EntryAbility extends UIAbility {
         const gen = ++this.shareGeneration;
         nativeHomeShortcuts.loadRecentChats(this.context).then((loaded) => {
           if (gen !== this.shareGeneration || this.destroyed) return;
-          const resolved = parseHomeLaunchWant(want.action, params, loaded);
+          const resolved = parseHomeLaunchWant(want.action, params, loaded, undefined, uri);
           if (resolved) {
             this.pendingXiaoYiRoute = encodeHomeShortcutRoute(resolved);
             this.dispatchXiaoYiRoute();
@@ -430,7 +430,7 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       const homeRoute = parseHomeLaunchWant(want.action, params, cachedRecents,
-        (): boolean => nativeHomeShortcuts.verifiedQuickRecordLaunch(this.context, uri, params));
+        (): boolean => nativeHomeShortcuts.verifiedQuickRecordLaunch(this.context, uri, params), uri);
       if (homeRoute) {
         this.pendingXiaoYiRoute = encodeHomeShortcutRoute(homeRoute);
         return;
@@ -498,7 +498,7 @@ export default class EntryAbility extends UIAbility {
       !this.pendingMeetingGuardEnd && !parseMeetingGuardOpenRequest(Wire.record(want.parameters))) {
       const wantParams = Wire.record(want.parameters);
       if (want.action === LIVE_VIEW_ACTION) {
-        const decision = parseLiveViewOpenRoute(wantParams);
+        const decision = parseLiveViewOpenRoute(wantParams, want.uri);
         if (decision.kind === 'route') {
           this.pendingNotification = undefined;
           this.pendingXiaoYiRoute = decision.routeJson;

@@ -8,14 +8,23 @@ import { containsRootEscalationText, containsSecretOrCredentialText } from './Xi
 export type LockScreenPhase = 'needsYou' | 'working' | 'done' | 'none';
 export type LockScreenMeetingPhase = 'upcoming' | 'live' | 'none';
 
-/** Only the published occurrence belongs here. Queued native intents are speculative. */
+interface RetiredMeeting {
+  start: number;
+  displaced: boolean;
+}
+
+/** Track native commits and confirmed cancellations, never speculative publish intents. */
 export class MeetingEventFence {
   private revision: number = 0;
   private sampledAt: number = 0;
   private current: string = '';
   private currentOwner: string = '';
   private currentStart: number = 0;
-  private retired: Map<string, number> = new Map();
+  private retired: Map<string, RetiredMeeting> = new Map();
+
+  isEnded(owner: string, id: string, start: number): boolean {
+    return this.retired.get(JSON.stringify([owner, id, start]))?.displaced === false;
+  }
 
   isRetired(owner: string, id: string, start: number): boolean {
     return this.retired.has(JSON.stringify([owner, id, start]));
@@ -32,8 +41,19 @@ export class MeetingEventFence {
     if (ended) {
       return id ? JSON.stringify([owner, id, start]) === this.current : !this.current || owner === this.currentOwner;
     }
-    return !this.isRetired(owner, id, start) ||
-      (restoreOverlap && revision !== undefined && this.current !== '' && this.currentOwner === owner);
+    const prior = this.retired.get(JSON.stringify([owner, id, start]));
+    return !prior || (prior.displaced && restoreOverlap && revision !== undefined &&
+      (!this.current || this.currentOwner === owner));
+  }
+
+  /** A cancelled Want never owned the visible surface, so only retire its own identity. */
+  cancelPending(owner: string, id: string, start: number, sampledAt: number, revision: number): boolean {
+    const key = JSON.stringify([owner, id, start]);
+    if (!id || key === this.current || !Number.isFinite(start) || !this.isFresh(sampledAt, revision)) return false;
+    this.revision = revision;
+    this.sampledAt = Math.max(this.sampledAt, sampledAt);
+    this.retire(key, start, false);
+    return true;
   }
 
   /** Commit after the OS accepts the change, never while preparing a Want or awaiting IPC. */
@@ -57,25 +77,25 @@ export class MeetingEventFence {
     this.switchTo(owner, JSON.stringify([owner, id, start]), start);
   }
 
+  private retire(key: string, start: number, displaced: boolean): void {
+    this.retired.set(key, { start: start, displaced: displaced });
+    if (this.retired.size <= 128) return;
+    // Insertion order is not chronological: an upcoming occurrence can precede a live one.
+    let oldest = key;
+    let earliest = start;
+    this.retired.forEach((entry: RetiredMeeting, identity: string): void => {
+      if (entry.start < earliest) {
+        oldest = identity;
+        earliest = entry.start;
+      }
+    });
+    this.retired.delete(oldest);
+  }
+
   private switchTo(owner: string, key: string, start: number): void {
     if (this.current === key) return;
     this.retired.delete(key);
-    if (this.current) {
-      this.retired.set(this.current, this.currentStart);
-      if (this.retired.size > 128) {
-        // Insertion order is not chronological: an upcoming occurrence can precede a live one.
-        // Expire only the oldest identity, never a range of unrelated meetings or owners.
-        let oldest = this.current;
-        let earliest = this.currentStart;
-        this.retired.forEach((time: number, identity: string): void => {
-          if (time < earliest) {
-            oldest = identity;
-            earliest = time;
-          }
-        });
-        this.retired.delete(oldest);
-      }
-    }
+    if (this.current) this.retire(this.current, this.currentStart, key !== '' && this.currentOwner === owner);
     this.current = key;
     this.currentOwner = owner;
     this.currentStart = start;

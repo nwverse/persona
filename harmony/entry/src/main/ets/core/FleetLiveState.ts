@@ -4,7 +4,7 @@
  * Pure TypeScript so every state transition, privacy masking rule, and payload mapping
  * is verified in host unit tests.
  */
-import { parseCardUri, validCardId } from './CardRoutes.ts';
+import { conflictingCardUris, parseCardUri, validCardId } from './CardRoutes.ts';
 export { buildCardUri } from './CardRoutes.ts';
 import { countdownMs, elapsedSinceMs } from './WidgetSnapshot.ts';
 import { requiresLockRedaction } from './LockScreenLiveFormState.ts';
@@ -1555,9 +1555,10 @@ export function deriveSwarmLiveStateFromSessions(
 }
 
 export function parseLiveViewOpenRoute(
-  params: Record<string, Object> | undefined | null
+  params: Record<string, Object> | undefined | null,
+  wantUri: string = ''
 ): LiveViewOpenRouteDecision {
-  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+  if (!params || typeof params !== 'object' || Array.isArray(params) || conflictingCardUris(wantUri, params)) {
     return { kind: 'none', routeJson: '' };
   }
   const rejected: LiveViewOpenRouteDecision = { kind: 'none', routeJson: '' };

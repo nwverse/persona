@@ -75,6 +75,29 @@ export function buildCardUri(source: CardSource, params: Record<string, Object>)
   return 'persona://open/' + path + '?' + query.join('&');
 }
 
+export function isCardUri(uri: string): boolean {
+  return /^persona:\/\/open\/+(widget|liveview)/i.test(uri.trim());
+}
+
+/** All decoders must agree before any one of them can consume a reserved card path. */
+export function conflictingCardUris(uri: string, params?: Record<string, Object>): boolean {
+  let first = uri;
+  let card = isCardUri(uri) || params?.['personaCardUri'] !== undefined;
+  let conflict = false;
+  for (const key of ['uri', 'deep_link', 'personaCardUri', 'personaXiaoYiUri']) {
+    const alias = params?.[key];
+    if (alias === undefined) continue;
+    if (typeof alias !== 'string' || !alias) {
+      conflict = true;
+      continue;
+    }
+    if (isCardUri(alias)) card = true;
+    if (!first) first = alias;
+    else if (first !== alias) conflict = true;
+  }
+  return card && conflict;
+}
+
 export function parseCardUri(uri: string, channel: 'widget' | 'liveview'): CardRoute | undefined {
   if (typeof uri !== 'string' || uri.length > 4096 || /[\s#\\]/.test(uri)) return undefined;
   const match = /^persona:\/\/open\/(liveview|widget\/([A-Za-z]+))\?([^?]+)$/.exec(uri);

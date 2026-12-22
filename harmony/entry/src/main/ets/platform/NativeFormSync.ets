@@ -9,7 +9,6 @@ import {
   serializeWidgetSnapshot
 } from '../core/WidgetSnapshot';
 import {
-  WIDGET_FORM_LIMIT,
   WIDGET_STORE_CARDS_KEY,
   WIDGET_STORE_FORM_NAMES_KEY,
   WIDGET_STORE_PENDING_TOGGLES_KEY,
@@ -67,7 +66,8 @@ function parseRegistry(raw: Record<string, string>, rendered?: WidgetFormRegistr
   const names = parseFormNames(raw[WIDGET_STORE_FORM_NAMES_KEY] || '');
   if (rendered) {
     for (const id of rendered.formIds) {
-      if (!formIds.includes(id) && formIds.length < WIDGET_FORM_LIMIT) formIds.push(id);
+      // Clear the union of two independently bounded registries, even when the current one is full.
+      if (!formIds.includes(id)) formIds.push(id);
       if (!dims[id] && rendered.dims[id]) dims[id] = rendered.dims[id];
       if (!names[id] && rendered.names[id]) names[id] = rendered.names[id];
     }
@@ -75,9 +75,15 @@ function parseRegistry(raw: Record<string, string>, rendered?: WidgetFormRegistr
   return { formIds: formIds, dims: dims, names: names };
 }
 
+interface WidgetDelivery {
+  staleIds: string[];
+  retryIds: string[];
+}
+
 async function publishWidgetBindings(registry: WidgetFormRegistry, snapshot: WidgetSnapshot,
-  cards: WidgetCardsSnapshot, isCurrent: () => boolean): Promise<string[]> {
+  cards: WidgetCardsSnapshot, isCurrent: () => boolean): Promise<WidgetDelivery> {
   const staleIds: string[] = [];
+  const retryIds: string[] = [];
   for (const formId of registry.formIds) {
     if (!isCurrent()) break;
     try {
@@ -92,9 +98,10 @@ async function publishWidgetBindings(registry: WidgetFormRegistry, snapshot: Wid
     } catch (err) {
       // Prune ONLY permanent FormKit errors (16501001 non-existent, 16501003 not owned).
       if (isPermanentFormUpdateError(err as Object)) staleIds.push(formId);
+      else retryIds.push(formId);
     }
   }
-  return staleIds;
+  return { staleIds: staleIds, retryIds: retryIds };
 }
 
 interface ResolvedTodoToggle {
@@ -102,18 +109,18 @@ interface ResolvedTodoToggle {
   readonly queuedAt: number;
 }
 
-async function applyWidgetSnapshot(
+async function prepareWidgetBatch(
   context: common.Context,
   snapshot: WidgetSnapshot,
   cardsSnapshot: WidgetCardsSnapshot | undefined,
   isCurrent: () => boolean,
   persist: boolean,
-  remember: (registry: WidgetFormRegistry) => void
-): Promise<boolean> {
-  if (!isCurrent()) return false;
+  rendered?: WidgetFormRegistry
+): Promise<WidgetApplyBatch | undefined> {
+  if (!isCurrent()) return undefined;
   try {
     const serialized = serializeWidgetSnapshot(snapshot);
-    const batch = await widgetSharedStore.update<WidgetApplyBatch>(
+    return await widgetSharedStore.update<WidgetApplyBatch>(
       context,
       [
         WIDGET_STORE_CARDS_KEY,
@@ -141,7 +148,7 @@ async function applyWidgetSnapshot(
         return {
           writes: writes,
           result: {
-            registry: parseRegistry(current),
+            registry: parseRegistry(current, rendered),
             effectiveCards: effectiveCards,
             aborted: false
           }
@@ -152,13 +159,13 @@ async function applyWidgetSnapshot(
       false,
       isCurrent
     );
+  } catch (_) {
+    return undefined;
+  }
+}
 
-    if (batch.aborted || !isCurrent()) return false;
-
-    remember(batch.registry);
-    const staleIds = await publishWidgetBindings(batch.registry, snapshot, batch.effectiveCards, isCurrent);
-
-    if (!isCurrent()) return false;
+async function pruneStaleForms(context: common.Context, staleIds: string[], isCurrent: () => boolean): Promise<void> {
+  try {
     if (staleIds.length > 0) {
       await widgetSharedStore.update<void>(
         context,
@@ -187,9 +194,8 @@ async function applyWidgetSnapshot(
         isCurrent
       );
     }
-    return true;
   } catch (_) {
-    return false;
+    // Registry maintenance cannot undo a confirmed FormKit delivery or permanent removal.
   }
 }
 
@@ -207,19 +213,49 @@ class NativeFormSyncController {
     seq: number, mode: 'sync' | 'refresh' | 'clear' = 'sync'): Promise<boolean> {
     const current = (): boolean => seq === this.syncSeq;
     this.applying = this.applying.then(async (): Promise<boolean> => {
-      const ok = await applyWidgetSnapshot(context, legacy, cards, current, mode !== 'refresh',
-        (registry: WidgetFormRegistry): void => { this.rendered = registry; });
-      if (!ok && mode === 'clear' && current()) {
-        // Do not retry through the failed WAL or mark an uncommitted clear as persisted.
-        await widgetSharedStore.suppressSnapshots(context, current);
-        if (!current()) return false;
-        const mirror = await widgetSharedStore.readFormRegistryMirror(context);
-        await publishWidgetBindings(parseRegistry(mirror, this.rendered), defaultWidgetSnapshot(),
-          defaultWidgetCardsSnapshot(), current);
+      const batch = await prepareWidgetBatch(context, legacy, cards, current, mode !== 'refresh',
+        mode === 'clear' ? this.rendered : undefined);
+      if (!current() || batch?.aborted) return false;
+      if (batch) {
+        if (mode !== 'clear') this.rendered = batch.registry;
+        return this.deliver(context, batch.registry, legacy, batch.effectiveCards, current, mode === 'clear' ? 'clear' : 'sync');
       }
-      return ok;
+      if (mode !== 'clear') return false;
+      // Blank already rendered forms without treating the failed WAL clear as persisted.
+      await widgetSharedStore.suppressSnapshots(context, current);
+      if (!current()) return false;
+      const mirror = await widgetSharedStore.readFormRegistryMirror(context);
+      return this.deliver(context, parseRegistry(mirror, this.rendered), legacy, defaultWidgetCardsSnapshot(), current, 'suppressed');
     });
     return this.applying;
+  }
+
+  private async deliver(context: common.Context, registry: WidgetFormRegistry, snapshot: WidgetSnapshot,
+    cards: WidgetCardsSnapshot, current: () => boolean, mode: 'sync' | 'clear' | 'suppressed',
+    retryMs: number = 1000): Promise<boolean> {
+    const result = await publishWidgetBindings(registry, snapshot, cards, current);
+    if (!current()) return false;
+    if (result.staleIds.length > 0) {
+      if (this.rendered) {
+        this.rendered.formIds = this.rendered.formIds.filter((id: string): boolean => !result.staleIds.includes(id));
+      }
+      if (mode !== 'suppressed') await pruneStaleForms(context, result.staleIds, current);
+    }
+    if (!current()) return false;
+    if (result.retryIds.length > 0) {
+      if (mode !== 'sync') {
+        // Retry only missing empty bindings, never the WAL write or a completed form. Keep IPC serialized.
+        const pending: WidgetFormRegistry = { formIds: result.retryIds, dims: registry.dims, names: registry.names };
+        setTimeout((): void => {
+          if (!current()) return;
+          this.applying = this.applying.then((): Promise<boolean> =>
+            this.deliver(context, pending, snapshot, cards, current, mode, Math.min(30000, retryMs * 2)));
+        }, retryMs);
+      }
+      return false;
+    }
+    if (mode === 'clear') this.lastSerialized = serializeWidgetSnapshot(snapshot) + '|' + serializeWidgetCardsSnapshot(cards);
+    return mode !== 'suppressed';
   }
 
   currentSeq(): number {
@@ -309,10 +345,7 @@ class NativeFormSyncController {
       );
     } catch (_) {}
     if (seq !== this.syncSeq) return;
-    const ok = await this.apply(context, empty, emptyCards, seq, 'clear');
-    if (ok && seq === this.syncSeq) {
-      this.lastSerialized = serializeWidgetSnapshot(empty) + '|' + serializeWidgetCardsSnapshot(emptyCards);
-    }
+    await this.apply(context, empty, emptyCards, seq, 'clear');
   }
 }
 

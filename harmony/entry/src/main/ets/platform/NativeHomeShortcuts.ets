@@ -1,6 +1,4 @@
 import { common, shortcutManager } from '@kit.AbilityKit';
-import { formInfo } from '@kit.FormKit';
-import { parseFormIds, parseFormNames, validFormId, WIDGET_STORE_FORM_IDS_KEY, WIDGET_STORE_FORM_NAMES_KEY } from '../core/WidgetCards';
 import type { ClientModel } from '../models/ClientModel';
 import { Wire } from '../models/Wire';
 import {
@@ -40,18 +38,11 @@ export class NativeHomeShortcutsController {
   private lastPendingCount: number = 0;
   private stateSeq: number = 0;
 
-  /** Public Want fields are navigation only. Require a local caller or a registered Quick Record form. */
+  /** Only the OS-supplied caller identity authenticates a launch. Even a real form ID can be copied. */
   verifiedQuickRecordLaunch(context: common.Context, uri: string, params: Record<string, Object>): boolean {
     if (uri || params['uri'] !== undefined || params['deep_link'] !== undefined || params['personaXiaoYiUri'] !== undefined) return false;
     const caller = Wire.text(params, 'ohos.aafwk.param.callerBundleName');
-    if (caller && caller === context.applicationInfo.name) return true;
-    if (params['personaWidgetAction'] !== 'quick_record') return false;
-    const formId = Wire.text(params, formInfo.FormParam.IDENTITY_KEY);
-    if (!validFormId(formId) || !parseFormIds(widgetSharedStore.readSyncMirror(context, WIDGET_STORE_FORM_IDS_KEY)).includes(formId)) {
-      return false;
-    }
-    const names = parseFormNames(widgetSharedStore.readSyncMirror(context, WIDGET_STORE_FORM_NAMES_KEY));
-    return names[formId] === 'QuickRecordWidget';
+    return caller.length > 0 && caller === context.applicationInfo.name;
   }
 
   isSupported(): boolean {

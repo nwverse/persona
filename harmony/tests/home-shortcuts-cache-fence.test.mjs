@@ -237,7 +237,7 @@ test('clearOnForget during in-flight loadRecentChats prevents stale read from re
   );
 });
 
-test('Quick Record requires an internal caller or matching registered form and no public link', () => {
+test('Quick Record requires an internal caller even for a registered form and rejects public links', () => {
   globalThis.__hsTestHooks.reset();
   const ctrl = new NativeHomeShortcutsController();
   const context = { applicationInfo: { name: 'app' } };
@@ -250,7 +250,9 @@ test('Quick Record requires an internal caller or matching registered form and n
   assert.equal(ctrl.verifiedQuickRecordLaunch(context, '', registered), false, 'a stale name is not registration');
   state.storeData.set('form_ids', JSON.stringify(['f1', 'f2']));
   assert.equal(ctrl.verifiedQuickRecordLaunch(context, '', params), false);
-  assert.equal(ctrl.verifiedQuickRecordLaunch(context, '', registered), true);
+  assert.equal(ctrl.verifiedQuickRecordLaunch(context, '', registered), false);
+  assert.equal(ctrl.verifiedQuickRecordLaunch(context, '', { ...registered, 'ohos.aafwk.param.callerBundleName': 'other' }), false);
+  assert.equal(ctrl.verifiedQuickRecordLaunch(context, '', { ...registered, ...internal }), true);
   assert.equal(ctrl.verifiedQuickRecordLaunch(context, '', internal), true);
   const uri = 'persona://open?dest=recording&autoStart=1';
   for (const launch of [registered, internal]) {

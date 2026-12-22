@@ -5,7 +5,7 @@
  * Want routing for `EntryAbility.receiveWant()`.
  */
 
-import { parseCardUri, validCardId } from './CardRoutes.ts';
+import { conflictingCardUris, parseCardUri, validCardId } from './CardRoutes.ts';
 import { parseShortcutWant, resolveShortcutRoute } from './NativeShortcuts.ts';
 
 export const SHORTCUT_ACTION_OPEN_CHAT: string = 'persona.shortcut.OPEN_CHAT';
@@ -281,9 +281,11 @@ export function parseHomeLaunchWant(
   wantAction: string | undefined,
   parameters: Record<string, Object> | undefined,
   recentChats: readonly RecentChatShortcutItem[] = [],
-  verifyQuickRecord?: () => boolean
+  verifyQuickRecord?: () => boolean,
+  wantUri: string = ''
 ): HomeShortcutRoute | undefined {
   const params = parameters || {};
+  if (conflictingCardUris(wantUri, params)) return undefined;
 
   const cardUri = params['personaCardUri'] ?? params['uri'] ?? params['deep_link'];
   if (params['personaCardUri'] !== undefined || (typeof cardUri === 'string' && cardUri.startsWith('persona://open/widget'))) {
@@ -295,7 +297,7 @@ export function parseHomeLaunchWant(
     for (const key of ['profile', 'manager', 'meetingId', 'todoId', 'machine', 'session', 'autoStart', 'dest', 'personaTodoId']) {
       if (params[key] !== undefined) return undefined;
     }
-    // The separate FormKit action is never derived from a public URI. EntryAbility verifies the caller/form.
+    // The separate FormKit action is never derived from a public URI. EntryAbility verifies the caller.
     const autoStart = parsed.dest === 'recording' && cardUri.startsWith('persona://open/widget/QuickRecordWidget?') &&
       params['personaWidgetAction'] === 'quick_record' &&
       params['personaCardUri'] === cardUri && params['uri'] === undefined && params['deep_link'] === undefined &&
