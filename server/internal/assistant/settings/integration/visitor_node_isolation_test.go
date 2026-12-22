@@ -279,19 +279,17 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 }
 
 // ADV-8: while assistant.origins is unreadable, VisitorOf answers larkxdm.Unsure; the manager must
-// refuse retryably and never vouch visitor=true onto the owner's main conversation or owner's Agent.
+// never vouch visitor=true onto the owner's main conversation or owner's Agent (existing-session
+// SendParams strips and omits visitor; AgentStartParams resume refuses retryably without marking).
 func TestVisitorUnsureDoesNotMarkOwnerSessions(t *testing.T) {
 	w := newVisitorWorld(t)
 	w.restart(&platformtest.FailingSettings{DB: w.db, Unreadable: []string{"assistant.origins"}})
 
 	p, err := w.s.SendParams(context.Background(), assistant.SendParams{
-		MachineID: "server", SessionID: "owner-main", Params: map[string]any{"text": "hi"},
+		MachineID: "server", SessionID: "owner-main", Params: map[string]any{"text": "hi", "visitor": true},
 	})
-	if err == nil {
-		t.Fatalf("SendParams(owner-main) while origins unreadable unexpectedly succeeded: %+v", p)
-	}
-	if p != nil && p["visitor"] == true {
-		t.Fatalf("SendParams(owner-main) while origins unreadable vouched visitor=true: %+v", p)
+	if err == nil && p["visitor"] != nil {
+		t.Fatalf("SendParams(owner-main) while origins unreadable vouched visitor: %+v", p)
 	}
 
 	r, err := w.s.AgentStartParams(context.Background(), assistant.AgentStartParams{

@@ -51,21 +51,30 @@ func TestEndorseNodeCall(t *testing.T) {
 		}
 	})
 
-	t.Run("refuses retryably on Unsure or startedFrom without marking visitor", func(t *testing.T) {
-		p := map[string]any{"session_id": "unsure-1", "text": "owner msg"}
+	t.Run("refuses retryably on start or resume Unsure/startedFrom and omits mark on existing-session send Unsure", func(t *testing.T) {
+		p := map[string]any{"session_id": "unsure-1", "visitor": true, "text": "owner msg"}
 		got, err := svc.EndorseNodeCall(assistantwire.DeviceSessionSend, p, "", visitorOf, supports)
-		if !errors.Is(err, ErrOwnershipUnavailable) {
-			t.Fatalf("Unsure err = %v, want ErrOwnershipUnavailable", err)
+		if err != nil {
+			t.Fatalf("existing-session send Unsure err = %v, want nil (unmarked)", err)
 		}
 		if m, ok := got.(map[string]any); ok && m["visitor"] != nil {
 			t.Fatalf("Unsure send unexpectedly carried visitor: %+v", m)
+		}
+		pNew := map[string]any{"new_session_id": "unsure-1", "text": "new"}
+		if _, err := svc.EndorseNodeCall(assistantwire.DeviceAssistantSend, pNew, "", visitorOf, supports); !errors.Is(err, ErrOwnershipUnavailable) {
+			t.Fatalf("new assistant.send Unsure err = %v, want ErrOwnershipUnavailable", err)
 		}
 		p2 := map[string]any{"session_id": "new-2", "launcher": "claude"}
 		if _, err := svc.EndorseNodeCall("session.start", p2, startedFrom+"owner-main", visitorOf, supports); !errors.Is(err, ErrOwnershipUnavailable) {
 			t.Fatalf("startedFrom err = %v, want ErrOwnershipUnavailable", err)
 		}
-		if err := EndorseSendParams(map[string]any{"text": "hi"}, Unsure); !errors.Is(err, ErrOwnershipUnavailable) {
-			t.Fatalf("EndorseSendParams(Unsure) = %v, want ErrOwnershipUnavailable", err)
+		pResume := map[string]any{"resume_session_id": "unsure-1", "launcher": "claude"}
+		if _, err := svc.EndorseNodeCall("session.start", pResume, "", visitorOf, supports); !errors.Is(err, ErrOwnershipUnavailable) {
+			t.Fatalf("session.start resume Unsure err = %v, want ErrOwnershipUnavailable", err)
+		}
+		sendP := map[string]any{"text": "hi", "visitor": true}
+		if err := EndorseSendParams(sendP, Unsure); err != nil || sendP["visitor"] != nil {
+			t.Fatalf("EndorseSendParams(Unsure) = (%+v, %v), want unmarked nil err", sendP, err)
 		}
 		if err := EndorseAgentResume(map[string]any{"resume_session_id": "unsure-1"}, "unsure-1", visitorOf); !errors.Is(err, ErrOwnershipUnavailable) {
 			t.Fatalf("EndorseAgentResume(Unsure) = %v, want ErrOwnershipUnavailable", err)

@@ -494,8 +494,11 @@ var ErrNodeNeedsVisitorUpdate = &rpc.Error{
 
 // EndorseNodeCall strips any caller-supplied visitor mark and attaches "visitor": true on every node start, send,
 // resume, compact, or content-check RPC that is confirmed to belong to a private-DM visitor's tree (confirmed root
-// non-empty and not Unsure). If ownership cannot be verified (Unsure or a KeepStart kept only under startedFrom),
-// it refuses retryably with ErrOwnershipUnavailable rather than permanently marking an owner session as a visitor.
+// non-empty and not Unsure). On session-creating or resume-starting calls, if ownership cannot be verified (Unsure or
+// a KeepStart kept only under startedFrom), it refuses retryably with ErrOwnershipUnavailable rather than launching a
+// visitor unrestricted or permanently marking an owner session as a visitor. On sends to an existing session, when
+// ownership is Unsure it omits "visitor" (mirroring managerOriginDecision) so owner sends continue unmarked while
+// existing visitor sessions stay protected by the node's persisted sticky mark.
 // If the target computer does not support visitor isolation, it refuses with ErrNodeNeedsVisitorUpdate.
 // Narrow guest conversations keep their own guest params and are left untouched.
 func (s *Service) EndorseNodeCall(method string, params any, kept string, visitorOf func(id string) string, supportsVisitor func() bool) (any, error) {
@@ -523,6 +526,12 @@ func (s *Service) EndorseNodeCall(method string, params any, kept string, visito
 	if check == nil || check["guest"] != nil {
 		return params, nil
 	}
+	// Session-creating and resume-starting calls must refuse retryably on Unsure so a new visitor session never
+	// starts unrestricted and an owner session is never marked as visitor. Existing-session sends omit "visitor" on
+	// Unsure, relying on the node's persisted sticky Visitor mark for visitor sessions.
+	refuseUnsure := method == "session.start" || method == "session.start.work" ||
+		method == assistantwire.DeviceAssistantWarm || method == "assistant.segment.prepare" ||
+		(method == assistantwire.DeviceAssistantSend && (stringField(check, "new_session_id") != "" || stringField(check, "session_id") == ""))
 	visitor := false
 	if kept != "" {
 		if kept == Unsure || strings.HasPrefix(kept, startedFrom) {
@@ -534,7 +543,10 @@ func (s *Service) EndorseNodeCall(method string, params any, kept string, visito
 			if id, _ := check[key].(string); id != "" {
 				root := visitorOf(id)
 				if root == Unsure {
-					return params, ErrOwnershipUnavailable
+					if refuseUnsure {
+						return params, ErrOwnershipUnavailable
+					}
+					return params, nil
 				}
 				if root != "" {
 					visitor = true
@@ -553,14 +565,18 @@ func (s *Service) EndorseNodeCall(method string, params any, kept string, visito
 	return check, nil
 }
 
+func stringField(m map[string]any, key string) string {
+	s, _ := m[key].(string)
+	return strings.TrimSpace(s)
+}
+
 // EndorseSendParams strips any caller-supplied visitor mark and attaches "visitor": true (dropping agy_mode) only
-// when root is a confirmed visitor tree (non-empty and not Unsure). On Unsure it returns ErrOwnershipUnavailable.
+// when root is a confirmed visitor tree (non-empty and not Unsure). On Unsure it omits "visitor" (matching
+// managerOriginDecision and TestGuestRecordUnreadable) so owner sessions are never marked as visitor while existing
+// visitor sessions keep the node's persisted sticky isolation mark.
 func EndorseSendParams(params map[string]any, root string) error {
 	delete(params, "visitor")
-	if root == Unsure {
-		return ErrOwnershipUnavailable
-	}
-	if root != "" {
+	if root != "" && root != Unsure {
 		params["visitor"] = true
 		delete(params, "agy_mode")
 	}
@@ -645,20 +661,26 @@ const startedFrom = "from:"
 
 // VisitorKept is the root of the visitor's tree session is as larkx's books keep it (a full session: itself; one a
 // visitor's start made: its root; one made while that could not be told: startedFrom and where it came from; "" none),
-// or why they cannot be read.
+// or why they cannot be read. A confirmed entry already recorded in the visitor-starts book still holds even when the
+// full-session table cannot be read right now.
 func (s *Service) VisitorKept(ctx context.Context, session string) (string, error) {
-	if full, err := s.FullSession(ctx, session); err != nil || full {
-		return map[bool]string{true: session}[full && err == nil], err
-	} else if s.host == nil || s.host.Store() == nil { // no store, no book: nothing was kept (no visitor's start is made)
-		return "", nil
+	full, fullErr := s.FullSession(ctx, session)
+	if fullErr == nil && full {
+		return session, nil
+	}
+	if s.host == nil || s.host.Store() == nil { // no store, no book: nothing was kept (no visitor's start is made)
+		return "", fullErr
 	}
 	b := &s.starts
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if err := b.load(ctx, s.host); err != nil {
-		return "", err
+		return "", cmp.Or(fullErr, err)
 	}
-	return b.book[session], nil
+	if kept := b.book[session]; kept != "" {
+		return kept, nil
+	}
+	return "", fullErr
 }
 
 // keepStart keeps session as root's for good; what is saved is what holds.
