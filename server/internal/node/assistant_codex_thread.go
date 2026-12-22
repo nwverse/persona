@@ -26,6 +26,10 @@ type codexThreadOptions struct {
 	routine       string
 }
 
+func (e modelExecution) codexRoutineScope(mode string) string {
+	return nodekit.CodexRoutineScope(codexModeIsReadOnly(mode), e.Strict, e.Source.Role, e.Source.Routine)
+}
+
 func (n *Node) codexAssistantConfig(key string, servers []string, opts codexThreadOptions) map[string]any {
 	return nodekit.CodexAssistantConfig(nodekit.CodexThreadConfig(opts.compactLimit, opts.compactPrompt),
 		servers, n.bin, nodekit.AssistantMCPEnv(key, n.dir), codexToolTimeout, opts.routine)
@@ -316,7 +320,7 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 	waiting := len(c.asks) != 0
 	c.mu.Unlock()
 	mode := n.codexPermissionMode(sessionID)
-	if c.p.agent == "codex" && c.p.codexRoutine != nodekit.CodexRoutineScope(mode, execution.Execution) {
+	if c.p.agent == "codex" && c.p.codexRoutine != execution.codexRoutineScope(mode) {
 		return errAssistantOriginBusy
 	}
 	_, main := n.writeBoundaryMain(sessionID)

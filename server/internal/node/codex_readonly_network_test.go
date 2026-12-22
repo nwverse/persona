@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -127,7 +126,7 @@ func TestCodexReadOnlyThreadPayloadAndReporting(t *testing.T) {
 				p, c, f := newFakeCodex(t, n, cwd)
 				p.id = testThread
 				p.model.Strict, p.model.Source.Role, p.model.Source.Routine = true, "routine", "job"
-				p.codexRoutine = nodekit.CodexRoutineScope(tc.mode, p.model.Execution)
+				p.codexRoutine = p.model.codexRoutineScope(tc.mode)
 				c.memDir = filepath.Join(cwd, "memory")
 				f.results[method] = map[string]any{"thread": map[string]any{"id": testThread}}
 				if err := c.start(context.Background(), testThread, cwd, resume); err != nil {

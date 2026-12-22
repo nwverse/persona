@@ -7,8 +7,6 @@ import (
 	"strings"
 	"time"
 
-	codexexec "github.com/nwverse/persona/server/internal/agentexec/codex"
-	"github.com/nwverse/persona/server/internal/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 )
@@ -40,11 +38,11 @@ func AssistantMCPEnv(id, home string) map[string]string {
 
 // CodexRoutineScope identifies the read-only tool set. Thread config is fixed for the lifetime of the app-server. Changes of
 // scope use the same idle-only restart path as other tool-set changes.
-func CodexRoutineScope(mode string, execution modelswitch.Execution) string {
+func CodexRoutineScope(readOnly, strict bool, role, routine string) string {
 	// A manual follow-up can keep the routine's attribution. Only the
 	// scheduler's task_execution flag requests its execution privileges.
-	if execution.Strict && codexexec.ModeIsReadOnly(mode) && execution.Source.Role == "routine" {
-		return execution.Source.Routine
+	if strict && readOnly && role == "routine" {
+		return routine
 	}
 	return ""
 }

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -118,22 +117,17 @@ func TestPrepareScheduledCodex(t *testing.T) {
 
 func TestCodexRoutineScopeAndToolPolicy(t *testing.T) {
 	for _, tc := range []struct {
-		mode, role, id string
-		strict, want   bool
+		name, role, id         string
+		readOnly, strict, want bool
 	}{
-		{"readonly", "routine", "job", true, true},
-		{"read-only", "routine", "job", true, true},
-		{"plan", "routine", "job", true, true},
-		{"readonly", "routine", "", true, false},
-		{"readonly", "", "job", true, false},
-		{"workspace", "routine", "job", true, false},
-		{"full", "routine", "job", true, false},
-		{"readonly", "routine", "job", false, false},
+		{"scheduled", "routine", "job", true, true, true},
+		{"missing id", "routine", "", true, true, false},
+		{"not a routine", "", "job", true, true, false},
+		{"writable", "routine", "job", false, true, false},
+		{"manual follow-up", "routine", "job", true, false, false},
 	} {
-		t.Run(tc.mode+"/"+tc.role+"/"+tc.id, func(t *testing.T) {
-			var execution modelswitch.Execution
-			execution.Strict, execution.Source.Role, execution.Source.Routine = tc.strict, tc.role, tc.id
-			scope := CodexRoutineScope(tc.mode, execution)
+		t.Run(tc.name, func(t *testing.T) {
+			scope := CodexRoutineScope(tc.readOnly, tc.strict, tc.role, tc.id)
 			if (scope != "") != tc.want {
 				t.Fatalf("scope=%q", scope)
 			}
