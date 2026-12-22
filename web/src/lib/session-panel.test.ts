@@ -409,7 +409,16 @@ describe("a model picked while the Agent works (capabilities.model_queue, #38181
     expect(state.note).toBeUndefined();
     const failed = sessionPanel(working({ pending_model: { model: "haiku", error: "refused" } }), launchers, listOf).state;
     expect(failed.pending).toBeFalsy();
-    expect(failed.note).toBe(t("chat-modelpanel.queued_failed", { model: modelLabel("haiku"), current: modelLabel("claude-opus-5-5") }));
+    expect(failed.note).toBe(t("chat-modelpanel.queued_failed", { model: "Haiku 5.5", current: "Opus 5.5" }));
+    // an Antigravity variant: the model's name and the effort its id carries, as the pill says them
+    const levels = ["low", "high", "xhigh"];
+    const agyList = { list: { agent: "agy", models: [
+      { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)", efforts: levels, default_effort: "high", default: true },
+      { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)", efforts: levels, default_effort: "xhigh" },
+    ] } } as ModelList;
+    const agy = working({ agent: "agy", launcher: "agy", model: "gemini-4-neon-high", pending_model: { model: "gemini-4-neon-xhigh", error: "refused" } });
+    expect(sessionPanel(agy, launchers, (n) => (n === "agy" ? agyList : listOf(n))).state.note)
+      .toBe(t("chat-modelpanel.queued_failed", { model: "Gemini 4 Neon XHigh", current: "Gemini 4 Neon High" }));
   });
   it("the pill draws the pick that waits for the turn, not for the next message", () => {
     expect(pendingView(working({ pending_model: { model: "haiku", effort: "low" } }), listOf)).toMatchObject({ provider: "claude", model: "Haiku 5.5", effort: "low", queued: true });

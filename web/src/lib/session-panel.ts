@@ -19,7 +19,8 @@ import { cleanSetup, followDefaultRow, type PanelConfig, type PanelModel, type P
 import { canSwitchModel, isCurrentModel, modelBusy, modelQueuedNow, sessionLauncher, stoppedClaudeModes } from "./model-switch";
 import { launcherTitle } from "./provider-titles";
 import { modelQuotaReason } from "./quota";
-import { currentModelRow, defaultRunsName, modelLabel, pendingEngine, sessionDisplayModel, sessionEngine, sessionSwitches, type ModelList } from "./session-models";
+import { currentModelRow, defaultRunsName, modelLabel, pendingEngine, pillModel, sessionDisplayModel, sessionEngine, sessionSwitches, type ModelList } from "./session-models";
+import { effortTitle } from "./session-actions";
 import { engineSwitchable } from "./session-model-more";
 import { speedId, speedOptions, speedTier } from "./session-speed";
 import type { Launcher, Session } from "./types";
@@ -173,7 +174,12 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
   if (queued && !ps?.launcher) {
     // a model picked while it works (#38181): drawn as the pick that waits, its words on top; a failed one only says so
     if (!queued.error) state.pending = cleanSetup({ provider: own, model: queued.model, effort: queued.effort });
-    if (queued.error) state.note = t("chat-modelpanel.queued_failed", { model: modelLabel(queued.model), current: modelLabel(shownModel ?? "") });
+    // each model as the pill names it: its list's name, with the effort an Antigravity variant's id carries
+    const named = (id: string): string => {
+      const p = pillModel(currentModelRow(listOf(own).list?.models ?? [], id), id);
+      return [p.model ?? modelLabel(id), p.effort && effortTitle(p.effort)].filter(Boolean).join(" ");
+    };
+    if (queued.error) state.note = t("chat-modelpanel.queued_failed", { model: named(queued.model), current: named(shownModel ?? "") });
     else state.hint = t("chat-modelpanel.queued_note");
   } else if (ps?.launcher && ps.launcher !== own) {
     state.pending = cleanSetup({ provider: ps.launcher, model: ps.model || defaultModel(listOf(ps.launcher).list?.models ?? [])?.id || "", effort: ps.effort });
