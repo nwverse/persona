@@ -354,7 +354,7 @@ describe("a conversation's All tasks page (#32798)", () => {
   const unsupervisedFail = todo("lone", "Deploy the dashboard", { done_at: failedAt, start_error: "rpc: connection closed", agents: [],
     view: { phase: "needs_you", section: "needs_you", reason: "failed_start", rank: 0 } } as Partial<Todo>);
   const supervisedFail = todo("held", "Sync the calendar", { done_at: failedAt, start_error: "rpc: connection closed", agents: [],
-    supervision: { supervisor: conversation, state: "running" }, view: { phase: "working", section: "working", reason: "persona_working", rank: 0 } } as Partial<Todo>);
+    supervision: { supervisor: conversation }, view: { phase: "working", section: "working", reason: "persona_working", rank: 0 } } as Partial<Todo>);
   const failedSummaries = () => [
     summary("lone", "Deploy the dashboard", "needs_you", { done_at: failedAt, failed_start_superseded: false, needs: { kind: "retry" } } as Partial<TaskSummary>),
     summary("held", "Sync the calendar", "working", { done_at: failedAt, failed_start_superseded: false } as Partial<TaskSummary>),
