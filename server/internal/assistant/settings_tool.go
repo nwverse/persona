@@ -1543,13 +1543,7 @@ func sidebarDerivedNavSetting(s *Service, actions []string) ownSetting {
 			return out, err
 		}
 		if ch.reversible != nil {
-			origAfter := ch.reversible.afterSave
-			ch.reversible.afterSave = func(ctx context.Context) {
-				if origAfter != nil {
-					origAfter(ctx)
-				}
-				broadcastSettingsChanged(ctx, s)
-			}
+			ch.reversible.afterSave = func(ctx context.Context) { broadcastSettingsChanged(ctx, s) }
 		}
 		return ch, nil
 	}
@@ -1721,7 +1715,10 @@ func (s *Service) setExtensionInstructionsMode(ctx context.Context, raw json.Raw
 }
 
 func (s *Service) offByDefaultBoolSetting(key, changeKey string, actions []string, field func(*Settings) **bool) ownSetting {
-	return boolSettingWith(s, key, changeKey, actions, func(ctx context.Context) bool { v := s.settings(ctx); return autonomy.BoolSetting(v.OrchestrationPolicy, key, *field(&v)) }, field)
+	return boolSettingWith(s, key, changeKey, actions, func(ctx context.Context) bool {
+		v := s.settings(ctx)
+		return autonomy.BoolSetting(v.OrchestrationPolicy, key, *field(&v))
+	}, field)
 }
 
 func boolSettingWith(s *Service, key, changeKey string, actions []string, current func(context.Context) bool, field func(*Settings) **bool) ownSetting {
@@ -1732,7 +1729,9 @@ func boolSettingWith(s *Service, key, changeKey string, actions []string, curren
 			if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 				return nil, errors.New("value must be true or false")
 			}
-			return s.setBoolSetting(ctx, raw, current, key+" is unchanged", func(l i18n.Lang, before, after string) string { return i18n.T(l, changeKey, i18n.Args{"before": before, "after": after}) }, field, key+" is %v.")
+			return s.setBoolSetting(ctx, raw, current, key+" is unchanged", func(l i18n.Lang, before, after string) string {
+				return i18n.T(l, changeKey, i18n.Args{"before": before, "after": after})
+			}, field, key+" is %v.")
 		},
 	}
 }
