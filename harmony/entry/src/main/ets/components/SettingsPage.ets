@@ -1754,7 +1754,8 @@ export struct SettingsPage {
     if (projection.unseenAckableCount > 0) {
       return tr('background_activity_unseen_badge').replace('{count}', String(projection.unseenAckableCount));
     }
-    if (projection.failedCount === 0 && this.model.routinesBackgroundSeenAt(this.model.profile.manager)) {
+    if (projection.failedCount === 0 && !projection.partition.failOpenAllVisible &&
+      this.model.routinesBackgroundSeenAt(this.model.profile.manager)) {
       return tr('background_activity_all_seen');
     }
     return '';

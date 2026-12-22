@@ -113,6 +113,7 @@ test('Wave 120: Scheduled Tasks routine outcome projection and routines_seen_at 
   assert.match(settings, /ackableTimestampForRoutineRun\(/);
   assert.match(settings, /routinesBackgroundSeenAt\(/);
   assert.match(settings, /markBackgroundActivitySeen\('routines',\s*ackIso/);
+  assert.match(settings, /!projection\.partition\.failOpenAllVisible[\s\S]{0,120}background_activity_all_seen/);
 
   const client = read('harmony/entry/src/main/ets/models/ClientModel.ets');
   assert.match(client, /routinesBackgroundSeenAt\(managerId: string = ''\): string/);
