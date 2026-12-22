@@ -12,23 +12,17 @@ import (
 )
 
 func (s *Service) memoryRecordRoutes() {
-	memoryread.RegisterRecordRoutes(s.handle, memoryread.RecordBindings{
-		RecordLedger: s.entries(), RecordEditor: s.backgroundComponents.memoryProvenance, KB: s.knowledge,
-		ReadTracks:          s.memoryTracks,
-		CallMemory:          s.memory,
-		Session:             s.session,
-		ChangeProjectLesson: knowledge.ChangeProjectLesson,
-		CanonicalMachine:    s.canonical,
-		NotedRefSpaces:      s.notedRefSpaces,
-		VisibleTaskIDs:      s.visibleMemoryTaskIDs,
-	})
+	host := memoryread.NewRecordHost(s.entries(), s.backgroundComponents.memoryProvenance, s.knowledge,
+		s.memoryTracks, s.memory, s.session, knowledge.ChangeProjectLesson,
+		s.canonical, s.notedRefSpaces, s.visibleMemoryTaskIDs)
+	memoryread.RegisterRecordRoutes(s.handle, host)
 }
 
 func (s *Service) memoryTracks(ctx context.Context) []memoryread.Track {
 	tracks := s.tracks(ctx)
 	out := make([]memoryread.Track, 0, len(tracks))
 	for _, t := range tracks {
-		out = append(out, memoryread.Track{Slug: t.Slug, Title: t.Title, Archived: t.Archived})
+		out = append(out, memoryread.NewTrack(t.Slug, t.Title, t.Archived))
 	}
 	return out
 }

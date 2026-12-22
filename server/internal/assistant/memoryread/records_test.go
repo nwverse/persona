@@ -185,8 +185,8 @@ func TestLegacyMemoryListPreservesSpaceAndCards(t *testing.T) {
 	const body = `{"files":[{"name":"note.md"}]}`
 	var calls []map[string]any
 	mux := http.NewServeMux()
-	RegisterRecordRoutes(func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) }, RecordBindings{
-		CallMemory: func(_ context.Context, op map[string]any, out any) error {
+	RegisterRecordRoutes(func(pattern string, handler http.HandlerFunc) { mux.HandleFunc(pattern, handler) }, recordBindings{
+		callMemory: func(_ context.Context, op map[string]any, out any) error {
 			calls = append(calls, op)
 			return json.Unmarshal([]byte(body), out)
 		},
