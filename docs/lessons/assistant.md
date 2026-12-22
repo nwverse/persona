@@ -1,5 +1,10 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Test the Codex policy before the approval callback as well as the callback itself (#38497).
+  With a read-only sandbox and approvals disabled, Codex can reject an unannotated tool before the
+  node sees it. Exercise a real app-server with a local fixture and check both a permitted report and
+  an unrelated call. A grant on a dispatcher would cover every tool it can invoke.
+
 - An empty Codex start can have a thread ID before it has a rollout. Recording the owner after
   `assistant.send` returns can add `extension_discover` to the catalog. Check resumability before
   replacing that live process for a catalog change. Keep its original digest so an idle send after
@@ -1094,6 +1099,20 @@ only owner, as for Claude. The node words the refusal with the row's background 
 (`runtimeBackgroundRefusal`, `subagentlife.Blocking`), and Stop background tasks and send ends the held request
 through `session.queue.send_now` with `stop_background` (agy stops its background commands with it); the runtime's
 queue stays. A message already answered `queued` stays queued, and Send now asks before stopping anything.
+
+## A refusal that does not say "not delivered" is retried as if it might have gone in (#36759)
+
+After native Antigravity on a computer switched from OAuth to an API key, every conversation made under OAuth refused
+each message with `channel_required` (#36259), and relays to them were retried every 20 seconds for a day. The runtime
+raised the refusal without `delivered`. The node's send-once ledger (`sessionexec.Deliveries`) turns any error that
+does not say `delivered: "none"` into `delivered: "unknown"` and keeps that answer for the relay's `once_id` for
+30 minutes, so the manager read it as in doubt (`ReplyInDoubt`): it looked for the line three times, sent again, got
+the kept answer back in milliseconds, and started over. In-doubt tries tell nobody, the queue head never left, and the
+messages behind it waited. A runtime refusal raised before anything reached the model must say so
+(`delivered: "none"`), and `retryable: false` when sending again cannot help; such an input also leaves the runtime's
+own queue instead of being parked at its head. The manager then handles it once as a refusal for good: the head leaves
+and its sender is told. Refuse the whole backlog that would fail the same way at once, not one turn setup per input: a
+conversation with 103 queued inputs, worked through one setup each, ran the runtime out of heap three times (#37348).
 
 ## A failed input can leave an idle recipient waiting (#30212)
 

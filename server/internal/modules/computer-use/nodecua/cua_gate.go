@@ -12,11 +12,16 @@ package nodecua
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/protectedapps"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
@@ -37,14 +42,23 @@ func cuaToolOf(name string) string {
 
 // cuaRead is the gate's own read of the Mac through Cua Driver (list_apps, list_windows, and get_window_state to trace
 // an element token, protectedapps.Look), a variable so tests can say what is on the screen.
-var cuaRead = func(ctx context.Context, tool string, args map[string]any) (json.RawMessage, bool) {
+var cuaRead = func(ctx context.Context, tool string, args map[string]any) (json.RawMessage, error) {
 	params, _ := json.Marshal(map[string]any{"tool": tool, "args": args, "session": "persona-gate"})
 	res, err := computerCall(ctx, params)
-	if err != nil || res == nil || len(res.Output) == 0 {
-		return nil, false
+	if err != nil {
+		return nil, err
 	}
-	return res.Output, true
+	if why := cuaRefusal(res); why != "" {
+		return nil, fmt.Errorf("cua-driver %s: %s", tool, why)
+	}
+	if res == nil || len(res.Output) == 0 {
+		return nil, fmt.Errorf("cua-driver %s: no JSON in the answer", tool)
+	}
+	return res.Output, nil
 }
+
+// cuaCauseMax bounds the cause quoted in a refusal and in the log, in runes.
+const cuaCauseMax = 240
 
 // cuaGateOS is the system the gate runs on (tests set it): the protected apps are macOS's, so elsewhere it lets
 // everything go.
@@ -57,9 +71,25 @@ func cuaVerdict(ctx context.Context, tool string, args json.RawMessage) string {
 	if cuaGateOS != "darwin" {
 		return ""
 	}
-	return cuaInputGuard.CheckDriverCall(tool, args, func(tool string, in map[string]any) (json.RawMessage, bool) {
-		return cuaRead(ctx, tool, in)
+	failed := map[string]error{} // the last failure of each tool read
+	why := cuaInputGuard.CheckDriverCall(tool, args, func(tool string, in map[string]any) (json.RawMessage, bool) {
+		out, err := cuaRead(ctx, tool, in)
+		if err != nil {
+			err = errors.New(nodekit.ClipText(nodekit.FirstLine(err.Error()), cuaCauseMax))
+			log.Printf("cua gate: reading the screen failed: %v", err)
+			failed[tool] = err
+		}
+		return out, err == nil
 	})
+	switch {
+	case why == protectedapps.Unchecked && failed["list_windows"] != nil:
+		return protectedapps.UncheckedBecause(failed["list_windows"].Error())
+	case why == protectedapps.Unchecked:
+		return protectedapps.UncheckedBecause("cua-driver list_windows: no window list in the answer")
+	case why != "" && failed["get_window_state"] != nil: // only an element token is traced with it, and that failed
+		return why + " (Reading its window failed: " + failed["get_window_state"].Error() + ")"
+	}
+	return why
 }
 
 // cuaCall is one `cua-driver call <tool> [json]` of a Bash command; args nil when it has none there (read from stdin).
@@ -71,8 +101,24 @@ type cuaCall struct {
 // cuaFlagsWithValue: `cua-driver call` options that take the next word.
 var cuaFlagsWithValue = map[string]bool{"--screenshot-out-file": true, "--socket": true}
 
-// cuaCallText looks like a cua-driver call somewhere in a command: what cannot be followed is refused only then.
-var cuaCallText = lazyre.New(`cua-driver\S*\s+call\b`)
+// cuaCallText looks like a cua-driver call somewhere in a command (including with leading flags before call):
+// what cannot be followed is refused only then.
+var cuaCallText = lazyre.New(`cua-driver\S*(?:[ \t]+-\S+(?:[ \t]+[^-\s]\S*)*)*[ \t]+call\b`)
+
+func skipCuaFlags(words []string) (rest []string, sawFlag, stopped bool) {
+	for len(words) > 0 && strings.HasPrefix(words[0], "-") && words[0] != "-" {
+		if words[0] == "--" {
+			return words[1:], sawFlag, true
+		}
+		sawFlag = true
+		w := words[0]
+		words = words[1:]
+		if cuaFlagsWithValue[w] && len(words) > 0 {
+			words = words[1:]
+		}
+	}
+	return words, sawFlag, false
+}
 
 var cuaQuoteStripper = strings.NewReplacer("\\\n", "", "'", "", "\"", "", "\\", "")
 
@@ -220,22 +266,49 @@ func cuaCallsDepth(cmd string, depth int) (calls []cuaCall, ok bool) {
 			continue
 		}
 		words = words[1:]
-		if len(words) == 0 || words[0] != "call" {
+		var sawLeadingFlag, stopped bool
+		words, sawLeadingFlag, stopped = skipCuaFlags(words)
+		if len(words) == 0 {
+			continue
+		}
+		if words[0] != "call" {
+			if sawLeadingFlag && !stopped && slices.Contains(words[1:], "call") {
+				return nil, false
+			}
 			continue // another subcommand: status, permissions, mcp, …
 		}
 		words = words[1:]
-		for len(words) > 0 && strings.HasPrefix(words[0], "-") {
-			if cuaFlagsWithValue[words[0]] && len(words) > 1 {
+		var positional []string
+		endFlags := false
+		for len(words) > 0 {
+			if !endFlags && strings.HasPrefix(words[0], "-") && words[0] != "-" {
+				if words[0] == "--" {
+					endFlags = true
+					words = words[1:]
+					continue
+				}
+				w := words[0]
 				words = words[1:]
+				if cuaFlagsWithValue[w] {
+					if len(words) == 0 {
+						return nil, false
+					}
+					words = words[1:]
+				}
+				continue
 			}
+			positional = append(positional, words[0])
 			words = words[1:]
 		}
-		if len(words) == 0 {
+		if len(positional) == 0 || len(positional) > 2 {
 			return nil, false
 		}
-		c := cuaCall{tool: words[0]}
-		if len(words) > 1 && json.Valid([]byte(words[1])) {
-			c.args = json.RawMessage(words[1])
+		c := cuaCall{tool: positional[0]}
+		if len(positional) == 2 {
+			if !json.Valid([]byte(positional[1])) {
+				return nil, false
+			}
+			c.args = json.RawMessage(positional[1])
 		}
 		calls = append(calls, c)
 	}

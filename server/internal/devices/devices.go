@@ -82,7 +82,7 @@ type Options struct {
 	ProjectState func(devicewire.States) devicewire.States
 	// UsageOwners snapshots direction membership once per background write batch.
 	// Managers without the assistant never ask a node for session identities.
-	UsageOwners func(context.Context) (UsageOwnerLookup, error)
+	UsageOwners func(context.Context, map[string][]string) (UsageOwnerLookup, error)
 	// OnSessionUsage observes per-session coding-agent usage from live node usage notifications.
 	// byModel maps model name to token counts: when incremental is false, counts are cumulative
 	// across the node's rolling window for (machine, sessionID); when incremental is true, counts
@@ -183,6 +183,8 @@ type Options struct {
 	// WriterEpoch returns the manager's current writer lease epoch (0 when unleased).
 	// Propagated on node.info handshakes and outbound RPC frames (W5-1 Hook #8).
 	WriterEpoch func() int64
+	// IsProbation reports whether the manager's current writer lease is in Stage-A handover probation.
+	IsProbation func() bool
 	// SideEffectGate fences outbound side-effecting node calls/notifications when the
 	// manager's writer lease is fenced, frozen, or in probation. Nil disables gating.
 	SideEffectGate *rpc.SideEffectGate
@@ -268,6 +270,11 @@ type Devices struct {
 	desktopsRep desktopsReporter
 	ringMu      sync.Mutex
 	ring        chan struct{}
+
+	// usageTaskCache holds short-TTL read-only task-outcome and coverage replies
+	// with singleflight coalescing (usage_task_cache.go). Checked only after
+	// usageTaskOutcomesEnabled succeeds.
+	usageTaskCache usageTaskCache
 
 	packages nodePackages // the node builds for the machines' platforms (packages.go)
 	switches linkSwitches // the switches of ssh computers to Persona Link (link_switch.go)
