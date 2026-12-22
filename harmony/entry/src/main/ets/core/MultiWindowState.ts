@@ -449,13 +449,12 @@ export function registerDetachedSubwindow(
 export function unregisterDetachedSubwindow(
   snapshot: MultiWindowSnapshot,
   kind: DetachedWindowKind,
-  expected?: DetachedWindowDescriptor
+  expected: DetachedWindowDescriptor
 ): MultiWindowSnapshot {
   const live = snapshot.activeSubwindows[kind];
-  if (!isDetachedWindowKind(kind) || !live) return snapshot;
-  if (expected && (expected.kind !== kind || !liveOwner(snapshot, expected) || live.machineId !== expected.machineId ||
-    live.sessionId !== expected.sessionId || live.primaryScope !== expected.primaryScope ||
-    live.primaryHubId !== expected.primaryHubId)) return snapshot;
+  if (!isDetachedWindowKind(kind) || !live || !expected || expected.kind !== kind || !liveOwner(snapshot, expected) ||
+    live.machineId !== expected.machineId || live.sessionId !== expected.sessionId ||
+    live.primaryScope !== expected.primaryScope || live.primaryHubId !== expected.primaryHubId) return snapshot;
   return replaceSecondary(snapshot, live);
 }
 
@@ -494,6 +493,15 @@ export function listActiveSubwindows(snapshot: MultiWindowSnapshot): DetachedWin
   return out;
 }
 
+// A directory session can be owned by a different hub than the shell.
+export function matchesPrimaryWindowOwner(
+  desc: DetachedWindowDescriptor, scope: string, hubId: string
+): boolean {
+  const primaryScope = (desc.primaryScope || desc.scope).trim();
+  const primaryHub = desc.primaryHubId || (primaryScope === desc.scope ? desc.hubId : '');
+  return !!scope && !!hubId && primaryScope === scope && (!primaryHub || primaryHub === hubId);
+}
+
 export function subwindowsToCloseOnScopeChange(
   snapshot: MultiWindowSnapshot,
   nextPrimaryScope: string,
@@ -501,16 +509,8 @@ export function subwindowsToCloseOnScopeChange(
 ): DetachedWindowDescriptor[] {
   const cleanScope = (nextPrimaryScope || '').trim();
   const cleanHub = (nextHubId || '').trim();
-  const toClose: DetachedWindowDescriptor[] = [];
-  for (const desc of listActiveSubwindows(snapshot)) {
-    const ownerPrimaryScope = (desc.primaryScope || desc.scope || '').trim();
-    // A directory session can be owned by a different hub than the shell.
-    const primaryHub = desc.primaryHubId || (ownerPrimaryScope === desc.scope ? desc.hubId : '');
-    if (!cleanScope || !cleanHub || ownerPrimaryScope !== cleanScope || (primaryHub && primaryHub !== cleanHub)) {
-      toClose.push(desc);
-    }
-  }
-  return toClose;
+  return listActiveSubwindows(snapshot).filter((desc: DetachedWindowDescriptor): boolean =>
+    !matchesPrimaryWindowOwner(desc, cleanScope, cleanHub));
 }
 
 export function subwindowsToCloseOnForgetHub(

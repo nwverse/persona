@@ -85,7 +85,7 @@ export class ShellWorkstation {
   @Trace private foldInspectorCollapsedRail: boolean = false;
   @Trace private committedFoldLayout: FoldAdaptiveLayout | null = null;
   @Trace private committedBpWide: boolean = false;
-  private readonly pendingWindows: Record<string, boolean> = {};
+  private readonly pendingWindows: Record<string, number> = {};
   private windowEpoch: number = 0;
   @Trace private previewWidth: number = 0;
   private previewPosture: FoldPostureKind | '' = '';
@@ -125,6 +125,7 @@ export class ShellWorkstation {
   clearContinuity(): void {
     this.coverContinuity.clear();
     this.resetWindowFocus();
+    this.floatWindow.reconcilePrimaryOwner(this.model.scope(), this.model.profile.id || (this.model.demo ? 'demo' : ''));
   }
 
   private resetWindowFocus(): void {
@@ -185,15 +186,14 @@ export class ShellWorkstation {
   }
 
   @Computed get cockpitBudget(): ThreePaneBudget {
-    const height = this.foldWindowHeightVp > 0 ? this.foldWindowHeightVp : this.host.phoneHeight();
-    return this.solveBudget(this.wantsFoldInspector(), this.collapsed && !this.foldInspectorCollapsedRail, height);
+    return this.solveBudget(this.wantsFoldInspector(), this.collapsed && !this.foldInspectorCollapsedRail);
   }
 
-  private solveBudget(wantsInspector: boolean, userCollapsed: boolean, height?: number): ThreePaneBudget {
+  private solveBudget(wantsInspector: boolean, userCollapsed: boolean): ThreePaneBudget {
     const layout = this.activeFoldLayout;
     const width = this.effectiveWindowWidthVp();
     return solveThreePaneBudget({
-      windowWidthVp: width, windowHeightVp: height, railWidthVp: Tokens.collapsed, fontScale: this.environment.fontScale,
+      windowWidthVp: width, railWidthVp: Tokens.collapsed, fontScale: this.environment.fontScale,
       posture: this.environment.isFoldable ? layout.posture : undefined,
       preferredMasterWidthVp: resolvePreferredMasterWidth(this.workstationLayout, layout.posture, layout.masterWidth, width),
       masterMinVp: layout.masterMin, masterMaxVp: layout.masterMax, detailMinVp: layout.detailMin,
@@ -348,9 +348,11 @@ export class ShellWorkstation {
     const windowWidth = this.effectiveWindowWidthVp();
     const preferred = resolvePreferredMasterWidth(this.workstationLayout, l.posture, l.masterWidth, windowWidth);
     const rememberMaster = this.workstationHydrated && this.isTriFoldPosture() && !budget.collapsedRail && budget.masterWidth === preferred;
-    this.workstationLayout = applyInspectorDragWidth(this.workstationLayout, l.posture, budget.inspectorWidth,
+    const resized = applyInspectorDragWidth(this.workstationLayout, l.posture, budget.inspectorWidth,
       windowWidth, budget.masterWidth, l.detailMin, rememberMaster);
     this.clearResizePreview();
+    if (resized === this.workstationLayout) return;
+    this.workstationLayout = resized;
     if (!this.workstationHydrated) { this.workstationDirty.widths[l.posture] = true; this.workstationDirty.maximized[l.posture] = true; }
     this.persistWorkstationLayout();
   }
@@ -362,7 +364,10 @@ export class ShellWorkstation {
     const result = toggleInspectorMaximize(this.workstationLayout, l.posture, this.effectiveInspectorWidth(), this.effectiveWindowWidthVp(), this.effectiveMasterWidthVp(), l.detailMin);
     Motion.run(this.host.ui(), Motion.layout(this.environment.reduceMotion), (): void => {
       this.workstationLayout = result.state;
-      if (!this.workstationHydrated) { this.workstationDirty.widths[l.posture] = true; this.workstationDirty.maximized[l.posture] = true; this.workstationDirty.restores[l.posture] = true; }
+      if (!this.workstationHydrated) {
+        this.workstationDirty.maximized[l.posture] = true;
+        this.workstationDirty.restores[l.posture] = true;
+      }
     });
     this.persistWorkstationLayout();
   }
@@ -389,17 +394,17 @@ export class ShellWorkstation {
   }
 
   async togglePopOutWindow(kind: 'code' | 'terminal' | 'screen', explicitRow?: ResourceRow): Promise<void> {
-    if (this.pendingWindows[kind]) return;
     const primaryScope = this.model.scope();
     const primaryHubId = this.model.profile.id || (this.model.demo ? 'demo' : '');
     const epoch = this.windowEpoch;
+    if (this.pendingWindows[kind] === epoch) return;
     const existing = this.floatWindow.currentSnapshot().activeSubwindows[kind];
     if (existing && ((existing.primaryScope || existing.scope) !== primaryScope ||
       (existing.primaryHubId && existing.primaryHubId !== primaryHubId) ||
       (existing.scope === primaryScope && existing.hubId !== primaryHubId))) return;
     const row = kind === 'screen' ? (explicitRow || this.host.screenRow()) :
       (explicitRow || (this.detailModel.selected?.kind === 'session' && this.detailModel.selected?.machine ? this.detailModel.selected : undefined));
-    this.pendingWindows[kind] = true;
+    this.pendingWindows[kind] = epoch;
     try {
       // Redocking must still work after narrowing the window or losing the selection.
       if (existing && (!explicitRow || !this.canPopOutWindowNow())) {
@@ -433,22 +438,23 @@ export class ShellWorkstation {
         this.desktopStatusBar.setCodeDetached(this.floatWindow.codeSubWindowOpen || this.workstationLayout.codeDetached);
       }
     } finally {
-      this.pendingWindows[kind] = false;
+      if (this.pendingWindows[kind] === epoch) this.pendingWindows[kind] = -1;
     }
   }
 
   async toggleFloatPulseWindow(): Promise<void> {
-    if (this.pendingWindows['pulse']) return;
+    const epoch = this.windowEpoch;
+    if (this.pendingWindows['pulse'] === epoch) return;
     const scope = this.model.scope();
     const hubId = this.model.profile.id || (this.model.demo ? 'demo' : '');
     const snapshot = this.floatWindow.currentSnapshot();
     if (!this.floatWindow.floatPulseActive && (!this.model.connected && !this.model.demo)) return;
     if (this.floatWindow.floatPulseActive && (snapshot.floatViewScope !== scope || snapshot.floatViewHubId !== hubId)) return;
-    this.pendingWindows['pulse'] = true;
+    this.pendingWindows['pulse'] = epoch;
     try {
-      await this.toggleOwnedPulse(scope, hubId, this.windowEpoch);
+      await this.toggleOwnedPulse(scope, hubId, epoch);
     } finally {
-      this.pendingWindows['pulse'] = false;
+      if (this.pendingWindows['pulse'] === epoch) this.pendingWindows['pulse'] = -1;
     }
   }
 
@@ -588,14 +594,6 @@ export class ShellWorkstation {
     this.pendingDropTargetKey = '';
     this.pendingDropSnippet = '';
     this.pendingDropNotice = '';
-  }
-
-  handleTrackpadSwipe(fingers: number, dxVp: number, dyVp: number, velocityXVpPerSec: number, pinchFactor: number): boolean {
-    if (!this.wide() || this.host.paletteOpen() || this.host.textInputFocused()) return false;
-    const intent = this.cockpitBudget.surface?.gesture({ fingers, dxVp, dyVp, velocityXVpPerSec, pinchFactor });
-    if (intent !== 'pane_next' && intent !== 'pane_prev') return false;
-    this.cycleFocusedWorkstationPane(intent === 'pane_next' ? 1 : -1);
-    return true;
   }
 
   private cycleFocusedWorkstationPane(direction: 1 | -1): void {
@@ -750,7 +748,7 @@ export class ShellWorkstation {
     } else if (action === 'dismiss') {
       if (this.host.dismissTopOverlay()) {
         event.stopPropagation();
-      } else if (this.host.listActive()) {
+      } else if (!textInputFocused && this.host.listActive()) {
         this.dispatchActiveListShortcut('escape');
       }
     }

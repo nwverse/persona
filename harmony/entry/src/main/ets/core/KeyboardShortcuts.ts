@@ -76,7 +76,6 @@ export interface ShortcutCatalogItem {
   readonly titleKey: string;
   readonly wideOnly?: boolean;
   readonly alternateTitleKey?: string;
-  readonly hintKeys?: readonly string[];
 }
 
 export interface ShortcutCatalogGroup {
@@ -133,10 +132,7 @@ export const KEYBOARD_SHORTCUT_CATALOG: readonly ShortcutCatalogItem[] = [
   { id: 'wb.machines', category: 'workbench', keys: ['⌘/Ctrl', '3'], titleKey: 'workstation_shortcut_tab_machines', wideOnly: true },
   { id: 'window.pulse', category: 'workbench', keys: ['⌘/Ctrl', 'Shift', '1'], titleKey: 'workstation_float_pulse', alternateTitleKey: 'workstation_float_pulse_stop', wideOnly: true },
   { id: 'window.code', category: 'workbench', keys: ['⌘/Ctrl', 'Shift', '2'], titleKey: 'workstation_pop_out_code_title', alternateTitleKey: 'workstation_dock_window', wideOnly: true },
-  { id: 'window.screen', category: 'workbench', keys: ['⌘/Ctrl', 'Shift', '3'], titleKey: 'workstation_pop_out_screen_title', alternateTitleKey: 'workstation_dock_window', wideOnly: true },
-  { id: 'pointer.mouse', category: 'panes', keys: [], titleKey: 'screen_mode_mouse', hintKeys: ['preview', 'pw_more_options'], wideOnly: true },
-  { id: 'pointer.trackpad', category: 'panes', keys: [], titleKey: 'screen_mode_trackpad', hintKeys: ['workstation_shortcut_cycle_panes'], wideOnly: true },
-  { id: 'pointer.pencil', category: 'panes', keys: [], titleKey: 'penkit_stylus_active', hintKeys: ['image_editor_tool_pen', 'penkit_tool_eraser'], wideOnly: true }
+  { id: 'window.screen', category: 'workbench', keys: ['⌘/Ctrl', 'Shift', '3'], titleKey: 'workstation_pop_out_screen_title', alternateTitleKey: 'workstation_dock_window', wideOnly: true }
 ];
 
 export function shortcutCategoryTitleKey(category: KeyboardShortcutCategory): string {
@@ -153,16 +149,30 @@ export function shortcutTitle(item: ShortcutCatalogItem, translate: (key: string
   return item.alternateTitleKey ? title + ' / ' + translate(item.alternateTitleKey) : title;
 }
 
-export function shortcutHint(item: ShortcutCatalogItem, translate: (key: string) => string): string {
-  return item.hintKeys ? item.hintKeys.map(translate).join(' · ') : item.keys.join(' + ');
+export function shortcutHint(item: ShortcutCatalogItem): string {
+  return item.keys.join(item.id === 'list.jk' || item.id === 'palette.arrows' ? ' / ' : ' + ');
 }
 
-export function groupedShortcutCatalog(supportsInspector: boolean, wide: boolean = supportsInspector): ShortcutCatalogGroup[] {
+export interface WindowShortcutAvailability {
+  readonly code: boolean;
+  readonly screen: boolean;
+  readonly pulse: boolean;
+}
+
+export function groupedShortcutCatalog(
+  supportsInspector: boolean, wide: boolean = supportsInspector, windows?: WindowShortcutAvailability
+): ShortcutCatalogGroup[] {
   const groups: ShortcutCatalogGroup[] = [];
   for (const category of SHORTCUT_CATEGORY_ORDER) {
-    const items = KEYBOARD_SHORTCUT_CATALOG.filter((item: ShortcutCatalogItem) =>
-      item.category === category && (!item.wideOnly || (category === 'panes' ? wide : supportsInspector))
-    );
+    const items = KEYBOARD_SHORTCUT_CATALOG.filter((item: ShortcutCatalogItem): boolean => {
+      if (item.category !== category) return false;
+      if (windows) {
+        if (item.id === 'window.code') return windows.code;
+        if (item.id === 'window.screen') return windows.screen;
+        if (item.id === 'window.pulse') return windows.pulse;
+      }
+      return !item.wideOnly || (category === 'panes' ? wide : supportsInspector);
+    });
     if (items.length > 0) {
       groups.push({
         category: category,
@@ -205,11 +215,14 @@ export function resolveGlobalShortcut(input: ShortcutKeyInput): GlobalShortcutAc
   const paletteOpen = input.paletteOpen === true;
   const listActive = input.listActive === true;
 
-  if (!acceptsPaneKeys(textInputFocused, ctrlOrMeta, alt) && !(paletteOpen && !alt && normalized === 'escape')) return 'none';
-  // Only the palette owns unmodified Escape while editing.
+  // These non-printing keys must still work after focus enters an editor.
   if (normalized === 'escape' || normalized === 'esc') {
-    return 'dismiss';
+    return !ctrlOrMeta && !shift && !alt ? 'dismiss' : 'none';
   }
+  if (normalized === 'f6' && !paletteOpen && !ctrlOrMeta && !alt) {
+    return shift ? 'cycle_pane_prev' : 'cycle_pane_next';
+  }
+  if (!acceptsPaneKeys(textInputFocused, ctrlOrMeta, alt)) return 'none';
 
   // Cheat-Sheet HUD toggle: Ctrl/Meta + / (or ? when Shift is held on some layouts).
   if (ctrlOrMeta && !alt && (normalized === '/' || normalized === '?')) {
@@ -225,14 +238,8 @@ export function resolveGlobalShortcut(input: ShortcutKeyInput): GlobalShortcutAc
     return 'none';
   }
 
-  // Pane cycling: F6 / Shift+F6 or Ctrl+Tab / Ctrl+Shift+Tab (outside palette).
-  if (!paletteOpen) {
-    if (normalized === 'f6' && !ctrlOrMeta && !alt) {
-      return shift ? 'cycle_pane_prev' : 'cycle_pane_next';
-    }
-    if (normalized === 'tab' && ctrlOrMeta && !alt) {
-      return shift ? 'cycle_pane_prev' : 'cycle_pane_next';
-    }
+  if (!paletteOpen && normalized === 'tab' && ctrlOrMeta) {
+    return shift ? 'cycle_pane_prev' : 'cycle_pane_next';
   }
 
   // Local list search & select all.
@@ -377,7 +384,7 @@ export function filterShortcutCatalog(
       const item = group.items[j];
       const haystack = (
         shortcutTitle(item, translateTitle) + ' ' +
-        shortcutHint(item, translateTitle) + ' ' +
+        shortcutHint(item) + ' ' +
         catText
       ).toLowerCase();
       let allMatch = true;

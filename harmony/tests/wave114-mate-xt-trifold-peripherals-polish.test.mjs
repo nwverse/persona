@@ -13,11 +13,11 @@ const dual = 'dual_unfolded';
 const triple = 'trifold_unfolded';
 const roundTrip = state => layout.deserializeWorkstationLayout(layout.serializeWorkstationLayout(state));
 
-function budget(width, posture, scale = 1, master = 288, inspector = 320, collapsed = false, wants = true) {
+function budget(width, posture, scale = 1, master = 288, inspector = 320, collapsed = false, wants = true, inspectorMaxVp) {
   return layout.solveThreePaneBudget({
     windowWidthVp: width, posture, fontScale: scale, railWidthVp: 64, userCollapsed: collapsed,
     preferredMasterWidthVp: master, masterMinVp: 244, masterMaxVp: 420, detailMinVp: 340,
-    preferredInspectorWidthVp: inspector, wantsInspector: wants, supportsInspector: true
+    preferredInspectorWidthVp: inspector, inspectorMaxVp, wantsInspector: wants, supportsInspector: true
   });
 }
 
@@ -64,6 +64,18 @@ test('fractional live drags conserve every whole vp and protect scaled content b
         if (b.showInspector) assert.ok(b.inspectorWidth >= 240 + Math.ceil(80 * growth) && b.inspectorWidth <= 640);
       }
     }
+  }
+});
+
+test('an explicit inspector ceiling below the scaled floor hides it without sacrificing the sidebar', () => {
+  for (const max of [0, 300, 319.99]) {
+    const hidden = budget(1400, triple, 2, 360, 500, false, true, max);
+    assert.deepEqual(hidden, budget(1400, triple, 2, 360, 500, false, false));
+    assert.equal(hidden.inspectorWidth, 0);
+    assert.equal(hidden.showInspector, false);
+  }
+  for (const max of [320, 333.9]) {
+    assert.equal(budget(1400, triple, 2, 360, 500, false, true, max).inspectorWidth, Math.floor(max));
   }
 });
 
@@ -173,7 +185,7 @@ test('shortcuts cycle only visible panes, preserve typing and expose searchable,
       assert.equal(keys.cycleWorkstationPane(next, -1, panes), pane);
     }
   }
-  for (const key of [' ', 'j', 'k', 'e', 'f6', 'tab', 'escape', '1', '/', '[']) {
+  for (const key of [' ', 'j', 'k', 'e', 'tab', '1', '/', '[']) {
     assert.equal(keys.resolveGlobalShortcut({ key, ctrlOrMeta: false, textInputFocused: true, listActive: true }), 'none');
   }
   for (const [key, expected] of [['1', 'toggle_pulse_window'], ['2', 'toggle_code_window'], ['3', 'toggle_screen_window'], ['tab', 'cycle_pane_prev']]) {
@@ -188,7 +200,13 @@ test('shortcuts cycle only visible panes, preserve typing and expose searchable,
   assert.equal(keys.resolveGlobalShortcut({ key: 'k', ctrlOrMeta: true, textInputFocused: true }), 'open_palette');
   const catalog = keys.groupedShortcutCatalog(true);
   assert.equal(keys.filterShortcutCatalog(catalog, 'dock shift', key => key)[0].items.length, 2);
-  assert.equal(keys.filterShortcutCatalog(catalog, 'eraser', key => key)[0].items[0].id, 'pointer.pencil');
+  assert.deepEqual(keys.filterShortcutCatalog(catalog, 'eraser', key => key), []);
+  const unavailable = { code: false, screen: false, pulse: false };
+  assert.ok(keys.groupedShortcutCatalog(true, true, unavailable).flatMap(group => group.items)
+    .every(item => !item.id.startsWith('window.')));
+  const dockOnly = { code: true, screen: false, pulse: false };
+  assert.deepEqual(keys.groupedShortcutCatalog(false, false, dockOnly).flatMap(group => group.items)
+    .filter(item => item.wideOnly).map(item => item.id), ['window.code']);
   assert.ok(keys.groupedShortcutCatalog(false, true).flatMap(group => group.items).some(item => item.id === 'pane.next'));
   assert.ok(keys.groupedShortcutCatalog(false).flatMap(group => group.items).every(item => !item.wideOnly));
 });
@@ -276,7 +294,8 @@ registerHooks({
   }
 });
 
-const modelSource = readFileSync(new URL('../entry/src/main/ets/models/ShellWorkstation.ets', import.meta.url), 'utf8');
+const ets = path => readFileSync(new URL('../entry/src/main/ets/' + path + '.ets', import.meta.url), 'utf8');
+const modelSource = ets('models/ShellWorkstation');
 const modelBody = modelSource.slice(modelSource.indexOf('export class ShellWorkstation'))
   .replace('export class', 'class').replace(/@(Trace|Computed) /g, '');
 const bindings = Object.assign({
@@ -287,6 +306,150 @@ const bindings = Object.assign({
 await import('../entry/src/main/ets/core/ShellRouteState.ts'), await import('../entry/src/main/ets/core/HoverFlexContinuity.ts'),
 await import('../entry/src/main/ets/core/TriFoldCockpit.ts'));
 const Shell = new Function(...Object.keys(bindings), stripTypeScriptTypes(modelBody) + '; return ShellWorkstation;')(...Object.values(bindings));
+
+const nativeSource = ets('platform/NativeFloatWindow');
+const nativeBody = nativeSource.slice(nativeSource.indexOf('export class NativeFloatWindow'),
+  nativeSource.indexOf('export const nativeFloatWindow')).replace('export class', 'class').replace(/@Trace /g, '');
+const nativeBindings = Object.assign({
+  DefaultFloatWindowPlatformAdapter: class {}, LocalStorage: class { setOrCreate() {} },
+  DETACHED_WINDOW_PAGE_PATH: 'pages/DetachedWindowPage'
+}, windows, await import('../entry/src/main/ets/core/DetachedWindowSync.ts'));
+const NativeWindows = new Function(...Object.keys(nativeBindings),
+  stripTypeScriptTypes(nativeBody) + '; return NativeFloatWindow;')(...Object.values(nativeBindings));
+
+function directoryWindows() {
+  const native = new NativeWindows();
+  const handles = [];
+  native.setAdapterForTest({
+    isFloatViewEnabled: () => false, getDeviceType: () => 'tablet',
+    getDisplayMetrics: () => ({ widthPx: 1920, heightPx: 1080, density: 2 }),
+    async createSubWindow(_stage, name) {
+      if (handles.some(handle => handle.name === name && !handle.destroyed)) return undefined;
+      const handle = {
+        name,
+        async loadContent() {}, async resize() {}, async moveWindowTo() {}, async showWindow() {},
+        async destroyWindow() { this.destroyed = true; },
+        onSubWindowClose(cb) { this.close = cb; }, offSubWindowClose() { this.close = undefined; }
+      };
+      handles.push(handle);
+      return handle;
+    }
+  });
+  native.bindWindowStage({});
+  const owner = { profile: { id: 'secondary' }, scope: () => 'directory', connected: true };
+  const open = (primaryHubId = 'hub') => native.openSubWindow({
+    kind: 'code', owner, row: { id: 'session', machine: 'computer' }, primaryScope: 'primary', primaryHubId
+  });
+  return { native, handles, open };
+}
+
+test('native teardown and a queued close from A cannot unregister B or remove its close listener', async () => {
+  const { native, handles, open } = directoryWindows();
+  assert.equal(await open(), true);
+  const first = native.currentSnapshot().activeSubwindows.code;
+  assert.equal(first.primaryHubId, 'hub');
+  const delayedClose = handles[0].close;
+  const destroy = Promise.withResolvers();
+  handles[0].destroyWindow = () => destroy.promise;
+  const closing = native.closeSubWindow('code');
+  assert.equal(await open(), true);
+  const live = native.currentSnapshot();
+  assert.ok(live.activeSubwindows.code.openedAtMs > first.openedAtMs);
+  assert.equal(windows.unregisterDetachedSubwindow(live, 'code'), live);
+  assert.equal(windows.unregisterDetachedSubwindow(live, 'code', first), live);
+  delayedClose();
+  destroy.resolve();
+  await closing;
+  assert.equal(native.currentSnapshot(), live);
+  assert.equal(native.codeSubWindowOpen, true);
+  handles[1].close();
+  assert.equal(native.codeSubWindowOpen, false);
+  assert.equal(native.currentSnapshot().activeSubwindows.code, undefined);
+});
+
+test('directory windows close on a primary hub switch with the same scope and on primary forget', async () => {
+  const { native, handles, open } = directoryWindows();
+  assert.equal(await open(), true);
+  await native.reconcileScope('primary', 'hub', true);
+  assert.equal(native.codeSubWindowOpen, true);
+  await native.reconcileScope('primary', 'new-hub', true);
+  assert.equal(handles[0].destroyed, true);
+  assert.equal(await open('new-hub'), true);
+  await native.forgetProfile('new-hub');
+  assert.equal(handles[1].destroyed, true);
+  assert.equal(native.codeSubWindowOpen, false);
+});
+
+test('scope replacement during native show lets B open immediately and retires only the orphan', async () => {
+  const { native, handles, open } = directoryWindows();
+  const showing = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const first = open();
+  handles[0].showWindow = () => { showing.resolve(); return finish.promise; };
+  await showing.promise;
+  const staleClose = handles[0].close;
+  await native.reconcileScope('primary', 'replacement', true);
+  assert.equal(await open('replacement'), true);
+  staleClose();
+  finish.resolve();
+  assert.equal(await first, false);
+  assert.equal(handles[0].destroyed, true);
+  assert.equal(native.currentSnapshot().activeSubwindows.code.primaryHubId, 'replacement');
+  await native.closeSubWindow('code');
+  assert.equal(handles[1].destroyed, true);
+});
+
+test('an offline primary switch cancels a pending directory open, unlike an unrelated detail disconnect', async () => {
+  const { native, handles, open } = directoryWindows();
+  const { shell, host } = workstation();
+  host.floatWindow = native;
+  const showing = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const pending = open();
+  handles[0].showWindow = () => { showing.resolve(); return finish.promise; };
+  await showing.promise;
+  host.model().scope = () => 'offline';
+  host.model().connected = false;
+  shell.clearContinuity();
+  await native.reconcileScope('offline', 'hub', false);
+  finish.resolve();
+  assert.equal(await pending, false);
+  assert.equal(handles[0].destroyed, true);
+  assert.equal(native.codeSubWindowOpen, false);
+  const related = open();
+  await native.reconcileScope('other-detail', 'other', false);
+  assert.equal(await related, true);
+  shell.dispose();
+});
+
+test('native Pulse permission from a retired scope cannot block or close the replacement', async () => {
+  const native = new NativeWindows();
+  const oldPermission = Promise.withResolvers();
+  const newPermission = Promise.withResolvers();
+  let attempts = 0;
+  native.setAdapterForTest({
+    isFloatViewEnabled: () => true, getFloatViewLimits: () => undefined,
+    getDisplayMetrics: () => ({ density: 2 }),
+    requestFloatViewPermission: () => (++attempts === 1 ? oldPermission : newPermission).promise,
+    createFloatView: async () => ({
+      async setUIContext() {}, async setWindowSize() {}, async start() {}, async stop() {},
+      onStateChange() {}, offStateChange() {}
+    })
+  });
+  native.bindWindowStage({}, {});
+  const old = native.toggleFloatPulse({ hubId: 'hub', scope: 'first' });
+  await native.reconcileScope('second', 'hub', true);
+  const current = native.toggleFloatPulse({ hubId: 'hub', scope: 'second' });
+  assert.equal(attempts, 2);
+  oldPermission.resolve(true);
+  assert.equal(await old, false);
+  assert.equal(await native.openFloatPulse(), false);
+  assert.equal(attempts, 2);
+  newPermission.resolve(true);
+  assert.equal(await current, true);
+  assert.equal(native.currentSnapshot().floatViewScope, 'second');
+  await native.closeFloatPulse();
+});
 
 function workstation() {
   const saved = [];
@@ -300,7 +463,7 @@ function workstation() {
   const ui = { getWindowWidthBreakpoint: () => env.windowWidthPx > 800 ? 3 : 1, px2vp: value => value,
     getFocusController: () => ({ requestFocus: id => focused.push(id) }) };
   const native = { snapshot: windows.createInitialMultiWindowSnapshot(), currentSnapshot: () => native.snapshot,
-    isPCOrTablet: () => false, hasWindowStage: () => true, floatViewSupported: true,
+    isPCOrTablet: () => false, hasWindowStage: () => true, floatViewSupported: true, reconcilePrimaryOwner() {},
     closeSubWindowIfIdentityMatches: async (kind, expected) => {
       closed.push(expected.openedAtMs);
       native.snapshot = windows.unregisterDetachedSubwindow(native.snapshot, kind, expected);
@@ -319,6 +482,189 @@ function workstation() {
   }
   return { shell, key, env, host, native, saved, focused, closed };
 }
+
+test('Escape dismisses only an overlay while editing and F6 can leave chat in either direction', () => {
+  const { shell, host, focused, key } = workstation();
+  let overlay = true;
+  host.dismissTopOverlay = () => {
+    const dismissed = overlay;
+    overlay = false;
+    return dismissed;
+  };
+  host.textInputFocused = () => true;
+  assert.equal(key('escape', false, true), false);
+  assert.equal(key('escape', true), false);
+  assert.equal(key('escape', false, false, true), false);
+  assert.equal(key('escape'), true);
+  assert.equal(overlay, false);
+  assert.equal(key('esc'), false);
+  assert.equal(shell.listKeyboardSeq, 0);
+  assert.equal(key('f6', true), false);
+  assert.equal(key('f6', false, false, true), false);
+  assert.equal(key('f6'), true);
+  assert.equal(key('f6', false, true), true);
+  assert.equal(key('f6', false, true), true);
+  assert.equal(key('f6'), true);
+  assert.deepEqual(focused, ['fold.workbench.tab.pulse', 'chat.input', 'shell.peer', 'chat.input']);
+  host.paletteOpen = () => true;
+  assert.equal(key('f6'), false);
+  assert.equal(key('f6', false, true), false);
+  overlay = true;
+  assert.equal(key('escape'), true);
+  shell.dispose();
+});
+
+test('HUD handles Escape before the filter IME and on bubbling, and pages only visible results', () => {
+  const source = ets('components/ShortcutCheatSheetHud');
+  assert.match(source, /Search\([\s\S]*?\.onKeyPreIme\(.*!this\.composing && this\.handleHudKey\(event\)/);
+  assert.match(source, /\.onAppear\(.*focusHudControl\('shortcut.hud.filter'\)/);
+  assert.match(source, /\.onKeyEvent\(.*this\.handleHudKey\(event\)/);
+  assert.match(source, /Scroll\(this\.results\)/);
+  const body = source.slice(source.indexOf('  private handleHudKey('), source.indexOf('  private setFilterFocus('));
+  const codes = { KEYCODE_ESCAPE: 1, KEYCODE_PAGE_UP: 2, KEYCODE_PAGE_DOWN: 3, KEYCODE_F6: 4, KEYCODE_TAB: 5 };
+  const Hud = new Function('KeyCode', 'KeyType', stripTypeScriptTypes('class Hud { ' + body + ' }') + ';return Hud;')(codes, { Down: 0 });
+  const hud = new Hud();
+  const calls = [];
+  hud.onClose = () => calls.push('close');
+  hud.focusHudControl = id => calls.push(id);
+  hud.results = { scrollPage: ({ next }) => calls.push(next ? 'next' : 'prev') };
+  hud.filteredGroups = [];
+  const send = (keyCode, modifier = '', type = 0) => hud.handleHudKey({ keyCode, type,
+    metaKey: Number(modifier === 'Meta'), getModifierKeyState: ([key]) => modifier === key,
+    stopPropagation: () => calls.push('stop') });
+  for (const mod of ['Shift', 'Ctrl', 'Alt', 'Meta']) assert.equal(send(1, mod), false);
+  assert.equal(send(1, '', 1), false);
+  assert.equal(send(3), false);
+  hud.filteredGroups = keys.groupedShortcutCatalog(true);
+  hud.composing = true;
+  assert.equal(send(3), false);
+  hud.composing = false;
+  hud.filterFocused = true;
+  assert.equal(send(4), true);
+  hud.filterFocused = false;
+  assert.equal(send(4, 'Shift'), true);
+  assert.equal(send(5), false);
+  assert.equal(send(5, 'Ctrl'), true);
+  assert.deepEqual(calls.splice(0), ['stop', 'shortcut.hud.close', 'stop', 'shortcut.hud.filter', 'stop', 'shortcut.hud.filter']);
+  assert.equal(send(3), true);
+  assert.equal(send(2), true);
+  assert.equal(send(1), true);
+  assert.deepEqual(calls, ['next', 'stop', 'prev', 'stop', 'stop', 'close']);
+});
+
+test('every HUD entry names a bound keyboard path, including both directions of each window toggle', async () => {
+  const { shell, host, native, key } = workstation();
+  const calls = [];
+  host.screenRow = () => ({ id: 'screen-machine' });
+  native.toggleSubWindow = async request => {
+    calls.push(request.kind);
+    assert.equal(request.primaryHubId, 'hub');
+    const live = descriptor(request.kind, 4);
+    live.sessionId = request.kind === 'screen' ? '' : 'new';
+    native.snapshot = windows.registerDetachedSubwindow(native.snapshot, live);
+    return true;
+  };
+  native.toggleFloatPulse = async () => {
+    const active = !native.floatPulseActive;
+    calls.push(active ? 'pulse' : 'stop');
+    native.floatPulseActive = active;
+    native.snapshot = windows.reconcilePulseWindow(native.snapshot,
+      { kind: 'pulse', openedAtMs: 1, scope: 'primary', hubId: 'hub' }, active ? 'running' : 'idle');
+    return active;
+  };
+  for (const item of keys.KEYBOARD_SHORTCUT_CATALOG) {
+    assert.ok(item.keys.length && !item.id.startsWith('pointer.'), item.id);
+    if (item.category === 'composer') {
+      assert.ok(['composer.send', 'composer.newline'].includes(item.id));
+      assert.match(ets('components/Conversation'), /onKeyPreIme.*observeReturnModifiers/);
+      assert.match(ets('models/ConversationDecisionDockModel'), /KEYCODE_ENTER[\s\S]*triggerShortcutSend\(\)[\s\S]*modified\('Shift'\)/);
+      continue;
+    }
+    if (item.category === 'palette') {
+      const aliases = { '↑': 'arrowup', '↓': 'arrowdown' };
+      for (const label of item.keys) assert.notEqual(keys.resolvePaletteKeyAction(aliases[label] || label), 'none');
+      continue;
+    }
+    for (const label of item.id === 'list.jk' ? item.keys : item.keys.slice(-1)) {
+      const stroke = { key: label, ctrlOrMeta: item.keys.includes('⌘/Ctrl'), shift: item.keys.includes('Shift'),
+        supportsInspector: true, listActive: true };
+      assert.notEqual(keys.resolveGlobalShortcut(stroke), 'none', item.id);
+      if (item.id.startsWith('window.')) {
+        for (let i = 0; i < 2; i++) {
+          assert.equal(key(label, stroke.ctrlOrMeta, stroke.shift), true);
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      }
+    }
+  }
+  assert.deepEqual(calls, ['pulse', 'stop', 'code', 'screen']);
+  assert.deepEqual(windows.listActiveSubwindows(native.snapshot), []);
+  shell.dispose();
+});
+
+test('maximize and rejected drag before hydration preserve the saved inspector ratio', async () => {
+  for (const maximize of [true, false]) {
+    const { shell, host, saved } = workstation();
+    const loaded = layout.applyInspectorDragWidth(layout.createDefaultWorkstationLayout(), triple, 390, 1200, 300, 340);
+    const load = Promise.withResolvers();
+    host.model().loadView = () => load.promise;
+    const hydration = shell.hydrateWorkstationLayout();
+    if (maximize) shell.handleInspectorMaximizeToggle();
+    else {
+      // The measured width disappears between preview and commit.
+      Object.defineProperty(shell, 'cockpitBudget', { value: shell.cockpitBudget });
+      Object.defineProperty(shell, 'foldLayout', { value: shell.foldLayout });
+      shell.effectiveWindowWidthVp = () => 0;
+      shell.handleInspectorResize(410, true);
+    }
+    assert.equal(saved.length, 0);
+    load.resolve(layout.serializeWorkstationLayout(loaded));
+    await hydration;
+    assert.equal(shell.workstationLayout.inspectorRatios[triple], loaded.inspectorRatios[triple]);
+    assert.equal(saved.length, maximize ? 1 : 0);
+    if (maximize) {
+      assert.equal(saved[0].maximizedByPosture[triple], true);
+      shell.handleInspectorMaximizeToggle();
+      assert.equal(shell.effectiveInspectorWidth(), 390);
+    }
+    shell.dispose();
+  }
+});
+
+test('maximize then restore before hydration still uses the saved ratio rather than a transient default', async () => {
+  const { shell, host } = workstation();
+  const loaded = layout.applyInspectorDragWidth(layout.createDefaultWorkstationLayout(), triple, 390, 1200, 300, 340);
+  host.model().loadView = async () => layout.serializeWorkstationLayout(loaded);
+  const hydration = shell.hydrateWorkstationLayout();
+  shell.handleInspectorMaximizeToggle();
+  shell.handleInspectorMaximizeToggle();
+  await hydration;
+  assert.equal(shell.workstationLayout.maximizedByPosture[triple], false);
+  assert.equal(shell.effectiveInspectorWidth(), 390);
+  shell.dispose();
+});
+
+test('pending toggles deduplicate per epoch and a stale completion cannot unlock the newer operation', async () => {
+  for (const pulse of [false, true]) {
+    const { shell, host, native } = workstation();
+    const pending = [Promise.withResolvers(), Promise.withResolvers()];
+    let attempts = 0;
+    native[pulse ? 'toggleFloatPulse' : 'toggleSubWindow'] = () => pending[attempts++].promise;
+    const toggle = () => pulse ? shell.toggleFloatPulseWindow() : shell.togglePopOutWindow('code');
+    const old = toggle();
+    host.model().scope = () => 'replacement';
+    shell.clearContinuity();
+    const current = toggle();
+    assert.equal(attempts, 2);
+    pending[0].resolve(false);
+    await old;
+    await toggle();
+    assert.equal(attempts, 2);
+    pending[1].resolve(false);
+    await current;
+    shell.dispose();
+  }
+});
 
 test('real shell saves committed ratios only, resets disappearing focus and never leaks a preview across folds', async () => {
   const { shell, env, saved, focused, key, host } = workstation();
@@ -387,25 +733,18 @@ test('real shell docks an existing generation even on cover and ignores a stale 
 });
 
 
-test('measured shell surfaces target visible panes, share swipe focus, and isolate pen capture', () => {
-  const { shell, focused, host } = workstation();
-  const b = shell.cockpitBudget;
-  const surface = b.surface;
+test('standalone peripheral surfaces isolate pen capture and classify gestures without a UI binding', () => {
+  const b = budget(1200, triple);
+  const surface = new input.PaneSurface(b, 840);
   assert.equal(surface.pointer(b.masterWidth, 50, true).pane, 'chat');
   surface.pencilHover(1199, 60);
   assert.equal(surface.pencil.hoverPreview.pane, 'workbench');
   surface.pencil.beginStroke();
   assert.equal(surface.pencil.rejectPalm(1), true);
-  assert.equal(workstation().shell.cockpitBudget.surface.pencil.rejectPalm(1), false);
+  assert.equal(new input.PaneSurface(b, 840).pencil.rejectPalm(1), false);
   assert.equal(surface.zoom(1.5, 1.9, false), 2);
   assert.equal(surface.pressure(0.5), 0.5);
-  assert.equal(shell.handleTrackpadSwipe(2, -48, 1, -220, 1), true);
-  assert.deepEqual(focused, ['shell.peer']);
-  assert.equal(shell.handleTrackpadSwipe(2, 48, 1, 220, 1.1), false);
-  host.textInputFocused = () => true;
-  assert.equal(shell.handleTrackpadSwipe(2, 48, 1, 220, 1), false);
-  assert.equal(shell.focusedPane, 'master');
-  shell.dispose();
+  assert.equal(surface.gesture({ fingers: 2, dxVp: -48, dyVp: 1, velocityXVpPerSec: -220, pinchFactor: 1 }), 'pane_prev');
 });
 
 test('Pulse completion after an owner change cannot close a replacement or clear a newer focus ring', async () => {

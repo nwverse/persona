@@ -7,7 +7,6 @@
  * detent crossing, and serialization case deterministically.
  */
 
-import { PaneSurface } from './TriFoldPeripherals.ts';
 import { NARROW_STACK_MAX_WIDTH_VP } from './FoldPosture.ts';
 import type { FoldPostureKind, FoldWidthClass } from './FoldPosture.ts';
 
@@ -88,7 +87,6 @@ export function triFoldPanelMode(posture: FoldPostureKind, widthVp: number): Tri
 }
 
 export interface ThreePaneBudgetInput {
-  readonly windowHeightVp?: number;
   readonly posture?: FoldPostureKind;
   readonly fontScale?: number;
   readonly windowWidthVp: number;
@@ -107,7 +105,6 @@ export interface ThreePaneBudgetInput {
 }
 
 export interface ThreePaneBudget {
-  readonly surface?: PaneSurface;
   readonly masterWidth: number;
   readonly detailWidth: number;
   readonly inspectorWidth: number;
@@ -613,17 +610,6 @@ export function applyInspectorOpenForPosture(
  * An unmeasured foldable has zero content width. Legacy callers retain placeholder widths.
  */
 export function solveThreePaneBudget(input: ThreePaneBudgetInput): ThreePaneBudget {
-  const bounds = solveWidths(input);
-  const height = input.windowHeightVp;
-  if (height === undefined || !Number.isFinite(height) || height <= 0) return bounds;
-  return {
-    masterWidth: bounds.masterWidth, detailWidth: bounds.detailWidth, inspectorWidth: bounds.inspectorWidth,
-    collapsedRail: bounds.collapsedRail, showInspector: bounds.showInspector,
-    surface: new PaneSurface(bounds, height)
-  };
-}
-
-function solveWidths(input: ThreePaneBudgetInput): ThreePaneBudget {
   const winW = Number.isFinite(input.windowWidthVp) ? Math.max(0, Math.floor(input.windowWidthVp)) : 0;
   const mode = input.posture ? triFoldPanelMode(input.posture, winW) : undefined;
   if (mode === 'trifold_single') {
@@ -642,8 +628,8 @@ function solveWidths(input: ThreePaneBudgetInput): ThreePaneBudget {
     ? Math.round(input.inspectorMinVp as number)
     : INSPECTOR_MIN_WIDTH_VP;
   const inspMin = Math.max(inspBase, INSPECTOR_MIN_WIDTH_VP) + Math.ceil(80 * growth);
-  const inspMax = Number.isFinite(input.inspectorMaxVp) && (input.inspectorMaxVp as number) >= inspMin
-    ? Math.round(input.inspectorMaxVp as number)
+  const inspMax = input.inspectorMaxVp !== undefined && Number.isFinite(input.inspectorMaxVp)
+    ? Math.floor(input.inspectorMaxVp)
     : INSPECTOR_MAX_WIDTH_VP;
   const bounds = normalizeMasterBounds(input.masterMinVp, input.masterMaxVp);
   const masterMin = Math.max(bounds.min, MASTER_MIN_WIDTH_VP) + Math.ceil(64 * growth);
@@ -668,7 +654,7 @@ function solveWidths(input: ThreePaneBudgetInput): ThreePaneBudget {
   const adjustable = mode !== undefined || growth > 0;
 
   const foldingToDual = mode === 'trifold_dual' && (input.posture === 'trifold_unfolded' || input.posture === 'trifold_angled');
-  if (!foldingToDual && input.supportsInspector && input.wantsInspector) {
+  if (!foldingToDual && input.supportsInspector && input.wantsInspector && inspMax >= inspMin) {
     const masterFloor = adjustable ? masterMin : desiredMaster;
     const inspectorFloor = adjustable ? inspMin : desiredInsp;
     if (mode !== 'trifold_dual' && canExpand && winW - detailMin - masterFloor >= inspectorFloor) {
