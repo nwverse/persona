@@ -22,7 +22,8 @@ import (
 // one is not asked. One it lets start (a branch, a side chat; also a cleared session, an agent run in a pane) is named
 // to it then (start), and reported to it under that name once the node answers (start_ended: the session made, if
 // any). A launcher switch's pick is only asked of; the message carrying it out (apply_switch) makes the other engine's
-// session, so it is named too, and reported only when refused (its answer names no session: under way meanwhile).
+// session, so it is named too, and reported only when refused (its answer names no session: under way meanwhile). A
+// waiting Codex's first message (no to-do with it) begins its thread: named, never refused, reported with that thread.
 func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 	newNode := proto.NodeInfo{Version: "t", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.SessionSide, nodeproto.LauncherSwitch}}
 	oldNode := proto.NodeInfo{Version: "t", Protocol: nodeproto.Version, Capabilities: []string{nodeproto.Sessions}}
@@ -52,9 +53,14 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 		{"message carrying a switch, refused", `{"text":"busy","apply_switch":true}`, "conversation_busy", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
 		{"message carrying a switch, a visitor's session", `{"text":"go","apply_switch":true}`, "visitor_session", "no", newNode, 0, "sessions/box/s1/messages", "session.send"},
 		{"message carrying a switch, no manager", `{"text":"go","apply_switch":true}`, "visitor_session", "", newNode, 0, "sessions/box/s1/messages", "session.send"},
+		{"first message to a waiting Codex", `{"text":"go"}`, "", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
+		{"first message to a waiting Codex, refused", `{"text":"busy"}`, "conversation_busy", "yes", newNode, 1, "sessions/box/s1/messages", "session.send"},
+		{"first message to a waiting Codex, a session not carried", `{"text":"go"}`, "", "no", newNode, 1, "sessions/box/s1/messages", "session.send"},
+		{"first message to a waiting Codex, no manager", `{"text":"go"}`, "", "", newNode, 1, "sessions/box/s1/messages", "session.send"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h, method, ended := newTestHub(t), cmp.Or(c.method, "session.fork"), make(chan json.RawMessage, 1)
+			waiting := strings.HasPrefix(c.name, "first message") // s1 is a Codex opened with no first message: its thread is the start
 			var mu sync.Mutex
 			var got, asked []map[string]any // the node's params, what the manager was asked (agents.forks); ended: told (start_ended)
 			record := func(to *[]map[string]any, raw json.RawMessage, keep bool) (p map[string]any) {
@@ -68,19 +74,23 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			pipeNodeRPC(t, h, "box", func(_ context.Context, m string, raw json.RawMessage) (any, error) {
 				p := record(&got, raw, m == method)
 				busy := p["at_item_id"] == "busy" || p["text"] == "busy"
-				return map[string]any{"session_id": "side-1"}, map[bool]error{true: &rpc.Error{Code: "conversation_busy"}}[busy]
+				return map[string]any{"session_id": "side-1", "session": map[string]any{"session_id": "side-1"}}, map[bool]error{true: &rpc.Error{Code: "conversation_busy"}}[busy]
 			})
 			if forks := (assistantwire.AgentForksResult{Forks: c.manager == "yes"}); c.manager != "" {
 				peer, _ := testRPCPair(t, nil, func(_ context.Context, m string, raw json.RawMessage) (any, error) {
 					record(&asked, raw, m == assistantwire.MethodAgentForks)
 					return forks, nil
-				}, func(_ string, raw json.RawMessage) { ended <- raw })
+				}, func(event string, raw json.RawMessage) {
+					if event == assistantwire.EventStartEnded { // not what the owner said (user_spoke, a message to a listed session)
+						ended <- raw
+					}
+				})
 				h.bus.current = map[string]*busConn{assistantwire.AssistantID: {peer: peer, presence: busPresence{ID: assistantwire.AssistantID,
 					Capabilities: []string{map[bool]string{true: assistantwire.CapabilityAgentForks}[c.manager != "old"]}}}}
 			}
 			m := h.byID["box"]
 			m.mu.Lock()
-			m.info = c.info
+			m.info, m.sessions = c.info, map[bool][]proto.Session{true: {{SessionID: "s1", Agent: "codex", AwaitingFirstMessage: true}}}[waiting]
 			m.mu.Unlock()
 			code, body := call(t, h.routes(), "POST", "/api/v1/"+cmp.Or(c.route, "sessions/box/s1/fork"), h.cfg.Token, c.body)
 			if want := map[bool]int{true: 200, false: 409}[c.code == ""]; code != want || c.code != "" && body["code"] != c.code {
@@ -101,7 +111,7 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 				asked[0]["session_id"] != sid || (asked[0]["start"] != nil) != starting) {
 				t.Fatalf("the manager was asked %v", asked)
 			}
-			if c.manager != "yes" || c.calls != 1 || !starting || method == "session.send" && c.code == "" {
+			if c.manager != "yes" || c.calls != 1 || !starting || method == "session.send" && c.code == "" && !waiting {
 				return
 			}
 			raw := receiveWithin(t, ended, time.Minute, "start_ended")
@@ -113,4 +123,25 @@ func TestForkSideNeedsANodeThatTakesSides(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The phone's first message to a waiting Codex (no to-do), through a manager on Postgres: the thread it began is held
+// as another start's in the manager's book, so a visitor's start answered under it is refused (larkxdm/visitor_starts.go).
+func TestAWaitingCodexsThreadIsHeldAsTheOwnersStart(t *testing.T) {
+	h, srv, _ := newBusHub(t)
+	store := managerDB(t, h)
+	pipeNodeRPC(t, h, "box", func(context.Context, string, json.RawMessage) (any, error) {
+		return map[string]any{"ok": true, "session": map[string]any{"session_id": "codex-thread-1"}}, nil
+	})
+	dialAssistant(t, h, srv.URL, false)
+	editSessions(h.byID["box"], func([]proto.Session) []proto.Session {
+		return []proto.Session{{SessionID: "s1", AwaitingFirstMessage: true}}
+	})
+	code, body := call(t, h.routes(), "POST", "/api/v1/sessions/box/s1/messages", h.cfg.Token, `{"text":"go","client_msg_id":"m1"}`)
+	requireThat(t, code == 200, "the first message: %d %v", code, body)
+	var book struct{ Given, Owners map[string]any }
+	eventually(t, time.Minute, "the thread held as another start's, none under way", func() bool {
+		_, err := store.Setting(t.Context(), "assistant.larkx_dm_owner_starts", &book)
+		return err == nil && book.Given["codex-thread-1"] != nil && len(book.Owners) == 0
+	})
 }

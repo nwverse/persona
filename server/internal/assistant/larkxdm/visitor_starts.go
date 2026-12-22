@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -391,6 +392,43 @@ func (s *Service) Starting(machine, method string) func(res *json.RawMessage, er
 	return func(res *json.RawMessage, err *error) {
 		*res, *err = s.KeepAnswer(context.Background(), "", machine, method, nil, *res, *err, answered)
 	}
+}
+
+// FirstMessage is call(), the manager's own send of method on machine (params, read as StartRequest reads a start). One
+// to a waiting row (listed: the row its computer lists under that id; proto.Session.AwaitingFirstMessage, a Codex opened
+// with no first message) begins a thread under an id its node picks, so it is an owner's start under way there, as
+// KeepStart notes the manager's own, whoever's conversation sends it: until its answer names that thread, which names
+// the start from then on, or says nothing went in. Else (no thread named, an answer lost, or one that does not say
+// nothing went in) the thread may come still, and it stays under way until ownerStartingFor. A thread named that was
+// stopped as a visitor's start's answer meanwhile is logged: the message went in, so its caller keeps the answer.
+func (s *Service) FirstMessage(machine, method string, params any, listed func(machine, id string) (proto.Session, bool),
+	call func() (json.RawMessage, error)) (json.RawMessage, error) {
+	id := ""
+	if method == assistantwire.DeviceSessionSend || method == assistantwire.DeviceSessionSendOnce {
+		id, _ = s.StartRequest(params, true)["session_id"].(string)
+	}
+	if id == "" {
+		return call()
+	} else if row, ok := listed(machine, id); !ok || !row.AwaitingFirstMessage {
+		return call()
+	}
+	_, answered, _ := s.KeepStart(context.Background(), "", "", machine, method, map[string]any{}, nil, nil)
+	res, err := call()
+	var a struct {
+		Session struct {
+			ID string `json:"session_id"`
+		} `json:"session"`
+	}
+	thread := ownerLost
+	if err != nil && callerror.A2ANoDelivery(err) {
+		thread = ""
+	} else if err == nil && json.Unmarshal(res, &a) == nil && a.Session.ID != "" {
+		thread = a.Session.ID
+	}
+	if stopped, _ := answered(thread); stopped && s.host != nil {
+		s.host.Logf("larkx dm: a waiting Codex's first message began %s on %s, a visitor's start's answer stopped as theirs; start it again", thread, machine)
+	}
+	return res, err
 }
 
 // OwnerStarting notes p, a start the hub is about to send for an app (its params asked of this manager, under the key

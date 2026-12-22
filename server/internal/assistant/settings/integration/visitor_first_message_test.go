@@ -1,0 +1,87 @@
+package integration_test
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+// waitingCodex lists a Codex the owner opened with no first message on server (its waiting row, keyed by an id its
+// node makes) and makes its node answer that message as Codex begins a thread under an id of its own: thread ("": the
+// row's id alone, no thread named yet), which the computer does not list until the test does.
+func (w *visitorWorld) waitingCodex(row, thread string) {
+	w.hub.list("server", proto.Session{SessionID: row, MachineID: "server", Cwd: "/home/u/work/codex", Agent: "codex", Launcher: "codex",
+		Status: proto.StatusIdle, UpdatedAt: w.at, StartedByPersona: true, AwaitingFirstMessage: true})
+	w.hub.node("session.send", func(p map[string]any) (any, error) {
+		if p["session_id"] != row || thread == "" {
+			return map[string]any{"ok": true}, nil
+		}
+		return map[string]any{"ok": true, "session": proto.Session{SessionID: thread, MachineID: "server", Cwd: "/home/u/work/codex",
+			Agent: "codex", Launcher: "codex", Status: proto.StatusWorking, UpdatedAt: w.at}}, nil
+	})
+}
+
+// The manager's own message to a Codex the owner opened with no first message (agent_send from the owner's main
+// conversation) begins that Codex's thread under an id its node picks, so it is the owner's start: under way from before
+// it is sent until its answer names the thread, which names that start from then on. A private-DM visitor's start its
+// node answers under that thread, before the computer lists it, is refused with nothing kept as theirs, nothing stopped
+// and nothing of it named to them, whether the visitor's start was sent before the owner's message or after; the
+// owner's thread keeps mail_list, also after a restart. A first message whose thread was not named yet keeps the
+// owner's start under way: a visitor's start answered there under an id nothing knows is stopped and refused.
+func TestVisitorStartsAnsweredUnderAWaitingCodexsThreadTheManagerBegan(t *testing.T) {
+	for _, c := range []struct {
+		name                string
+		thread              string // the thread the owner's message began, as its answer names it ("": none named)
+		visitorFirst, stops bool   // the visitor's start sent before the owner's message (answered after it); stopped
+	}{
+		{"the visitor's start after the owner's message", "codex-thread-1", false, false},
+		{"the visitor's start under way while the owner's message goes", "codex-thread-2", true, false},
+		{"the owner's message answered with no thread named", "", false, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			w := newVisitorWorld(t)
+			const row = "c0de0000-1111-4222-8333-444455556666"
+			id := c.thread
+			if id == "" {
+				id = "codex-thread-unnamed" // the thread Codex began, which the owner's answer did not name
+			}
+			w.waitingCodex(row, c.thread)
+			owner, full := w.on("owner", "owner-main", true), w.on("full session", w.full, true)
+			ownersMessage := func() {
+				if out, refused := owner.Call("agent_send", `{"machine":"server","session_id":"`+row+`","text":"look into the build"}`); refused {
+					t.Fatalf("the owner's first message to their waiting Codex: %s", out)
+				}
+			}
+			w.hub.vmu.Lock()
+			sentBefore := w.hub.sent
+			w.hub.vmu.Unlock()
+			if c.visitorFirst {
+				nested := false
+				w.hub.on(func(method, _ string) {
+					if method == "session.start" && !nested {
+						nested = true
+						ownersMessage()
+					}
+				}, nil)
+			} else {
+				ownersMessage()
+			}
+			w.answersUnder(id)
+			out, refused := full.Call("agent_start", `{"machine":"server","cwd":"/home/u/work/codex","prompt":"build it"}`)
+			w.hub.on(nil, nil)
+			w.answersUnder("")
+			if stopped := slices.Contains(w.stoppedNow(), id); !refused || stopped != c.stops || strings.Contains(out, id) {
+				t.Errorf("a visitor's start answered under the owner's Codex thread %s: refused %v, stopped %v (want %v): %s", id, refused,
+					stopped, c.stops, out)
+			}
+			if c.stops {
+				return // stopped as the visitor's start's answer: none of theirs, and not the owner's to keep (start it again)
+			}
+			w.hub.list("server", proto.Session{SessionID: id, MachineID: "server", Cwd: "/home/u/work/codex", Agent: "codex", Launcher: "codex",
+				Status: proto.StatusIdle, UpdatedAt: w.at, StartedByPersona: true}) // the thread, now on its computer's list
+			w.ownersApp(id, out, sentBefore)
+		})
+	}
+}

@@ -69,8 +69,8 @@ func (h *Hub) carrying(w http.ResponseWriter, r *http.Request, m *Machine, start
 
 // forks: m's session sid may be carried into a new session, as its manager says (not a private-DM visitor's, nor one
 // whose tree cannot be told, #33523), which notes start (one the hub makes now; "" none) as the owner's start under
-// way; else, also while no manager can be asked, 409 visitor_session. An older manager, which keeps no visitor's tree
-// from these (no agent_forks), is not asked.
+// way; else, also while no manager can be asked, 409 visitor_session (w nil: none written, the caller goes on). An older
+// manager, which keeps no visitor's tree from these (no agent_forks), is not asked.
 func (h *Hub) forks(w http.ResponseWriter, r *http.Request, m *Machine, start assistantwire.StartKey) bool {
 	ref := assistantwire.SessionRef{MachineID: m.cfg.ID, SessionID: r.PathValue("sid")}
 	if conn, asks := h.startConnection(h.sessionOwner(ref.MachineID, ref.SessionID), assistantwire.CapabilityAgentForks); conn != nil && !asks {
@@ -78,7 +78,7 @@ func (h *Hub) forks(w http.ResponseWriter, r *http.Request, m *Machine, start as
 	}
 	res, err := callAssistant(r.Context(), h.asstOf(h.sessionOwner(ref.MachineID, ref.SessionID)), assistantwire.AgentForksMethod,
 		assistantwire.AgentForksParams{SessionRef: ref, Start: start})
-	if err != nil || !res.Forks {
+	if (err != nil || !res.Forks) && w != nil {
 		writeErrCode(w, http.StatusConflict, "visitor_session", i18n.Err("hub-session_side.visitor_session"))
 	}
 	return err == nil && res.Forks

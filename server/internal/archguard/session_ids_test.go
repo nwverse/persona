@@ -61,6 +61,30 @@ func TestHubAsksTheManagerBeforeAnyNewSession(t *testing.T) {
 	}
 }
 
+// waitingRowSenders are the functions sending a message that may be a waiting row's first message (a Codex opened with
+// no first message, proto.Session.AwaitingFirstMessage, whose first message begins its thread under an id its node
+// picks), with what each names to note that message as the owner's start under way until its answer names the thread
+// (the visitor's start answered under that thread meanwhile is then someone else's): the hub's send route reads the
+// row and asks carrying (agents.forks naming the start, then its start_ended), the manager's own node call passes
+// through larkxdm's FirstMessage.
+var waitingRowSenders = map[string][]string{
+	"hub.sendMessageOnce": {"AwaitingFirstMessage", "carrying"},
+	"assistant.call":      {"FirstMessage"},
+}
+
+// TestAWaitingRowsFirstMessageIsAnOwnersStart: see waitingRowSenders.
+func TestAWaitingRowsFirstMessageIsAnOwnersStart(t *testing.T) {
+	for _, name := range slices.Sorted(maps.Keys(waitingRowSenders)) {
+		dir, fn, _ := strings.Cut(name, ".")
+		f, ok := parsePackageFuncs(t, filepath.Join("..", dir))[fn]
+		if ok && !slices.ContainsFunc(waitingRowSenders[name], func(n string) bool { return !f.mentions(n) }) {
+			continue
+		}
+		t.Errorf("%s no longer notes a waiting row's first message as the owner's start: it must name %v (larkxdm/visitor_starts.go "+
+			"FirstMessage; hub/send.go)", name, waitingRowSenders[name])
+	}
+}
+
 // hubSessionSends are the functions of the hub package in dir that name a node method making a session as one they
 // send (a string or a constant of nodeStartMethods' value, outside a comparison or a case), and the package-level
 // tables naming one.
