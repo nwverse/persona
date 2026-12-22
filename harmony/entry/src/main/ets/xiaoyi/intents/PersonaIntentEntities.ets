@@ -195,7 +195,7 @@ export function okIntentResult(
 
 export function errorIntentResult(
   entityId: string,
-  error: Error,
+  error: Error | HeadlessHubFailure,
   deepLinkUri: string = 'persona://open?dest=assistant'
 ): insightIntent.IntentResult<PersonaActionResultEntity> {
   const summary = XiaoYiRuntimeContext.formatError(error);

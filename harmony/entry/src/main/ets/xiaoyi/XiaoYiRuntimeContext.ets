@@ -30,7 +30,7 @@ export class XiaoYiRuntimeContext {
     return new HeadlessHubService(ctx);
   }
 
-  static formatError(error: Error): string {
+  static formatError(error: Error | HeadlessHubFailure): string {
     const code = error instanceof HeadlessHubFailure ? error.code : (error.message || 'xiaoyi_failed');
     const host = error instanceof HeadlessHubFailure ? error.host : '';
     const target = error instanceof HeadlessHubFailure ? error.target : '';
