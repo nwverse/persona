@@ -52,7 +52,8 @@ test('Wave 100: observable façades retain their trace, public API and export fi
     'ClientModel.isHealthModuleAllowed(): boolean {',
     'ClientModel.async applyOverallRecommendation(formFactor: UIPlacementFormFactor, selectedKeys: string[], ' +
       'regions?: UIPlacementRegion[], expected?: OverallAdoptionIdentity): Promise<UIPlacementOverallOutcome> {',
-    'ClientModel.async undoPublicProtectedPlacement(): Promise<UIPlacementUndoOutcome> {'
+    'ClientModel.async undoPublicProtectedPlacement(): Promise<UIPlacementUndoOutcome> {',
+    'ClientModel.routinesBackgroundSeenAt(managerId: string = \'\'): string {'
   ]), [
     [213, '0b49cecb71fa7f7ebd01a292e1c012cd4f54b085effcda4b5aa385b18e00f3d7'],
     // Wave 108/110: modelQueue, scoped forward staging/quarantine/recovery/receipts, durable async useDemo.

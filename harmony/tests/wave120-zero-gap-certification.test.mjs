@@ -45,6 +45,7 @@ const WAVE120_CERTIFIED_IDS = new Set([
 ]);
 
 test('Wave 120: no Harmony gaps in the 70-item Wave 120 baseline and all Harmony evidence exists', () => {
+  assert.equal(WAVE120_CERTIFIED_IDS.size, 70, 'Wave 120 baseline set must freeze all 70 certified IDs');
   const items = trackingItems();
   const byId = new Map(items.map(item => [item.id, item]));
   const missingBaseline = [...WAVE120_CERTIFIED_IDS].filter(id => !byId.has(id));
@@ -53,8 +54,7 @@ test('Wave 120: no Harmony gaps in the 70-item Wave 120 baseline and all Harmony
   const promoted = new Set(['selective-background-unread', 'voice-playout-reports', 'model-inheritance-catalog',
     'model-override-reset-restore', 'model-switch-all', 'model-pick-pin', 'live-swarm-board', 'long-picture-slices',
     'main-background-to-notifications', 'queued-model-change', 'new-conversation-call']);
-  const experimentAllowed = new Set(['selective-background-unread', 'voice-playout-reports',
-    'main-background-to-notifications', 'new-conversation-call']);
+  const experimentAllowed = new Set(['selective-background-unread', 'main-background-to-notifications']);
 
   const certified = [...WAVE120_CERTIFIED_IDS].map(id => byId.get(id));
   const gaps = certified.filter(item => item.clients.harmony.status === 'gap');
@@ -74,6 +74,48 @@ test('Wave 120: no Harmony gaps in the 70-item Wave 120 baseline and all Harmony
     }
   }
   assert.deepEqual([...promoted], [], 'missing Wave 120 items');
+});
+
+test('Wave 120: Scheduled Tasks routine outcome projection and routines_seen_at wiring', async () => {
+  const { ackableTimestampForRoutineRun, projectRoutineRunOutcomes } = await import('../entry/src/main/ets/core/MainChatBackgroundDetach.ts');
+  const runs = [
+    { id: 'seen-ok', settledSuccess: true, completedAt: '2026-12-20T08:00:00Z' },
+    { id: 'quiet-ok', quiet: true, settledSuccess: true, completedAt: '2026-12-22T10:00:00Z' },
+    { id: 'running-now', settledSuccess: false, completedAt: '2026-12-22T12:00:00Z' },
+    { id: 'unseen-ok', settledSuccess: true, completedAt: '2026-12-22T09:30:00.500000000Z' },
+    { id: 'failed-older', failed: true, completedAt: '2026-12-21T07:00:00Z' }
+  ];
+
+  const initial = projectRoutineRunOutcomes(runs, '2026-12-21T00:00:00Z');
+  assert.equal(initial.orderedIds[0], 'failed-older', 'failed runs stay pinned first');
+  assert.equal(initial.failedCount, 1);
+  assert.equal(initial.unseenAckableCount, 1, 'only settled non-quiet success newer than routines_seen_at is ackable');
+  assert.equal(initial.latestAckableIso, '2026-12-22T09:30:00.500000000Z', 'in-flight and failed runs never advance routines_seen_at');
+
+  assert.equal(ackableTimestampForRoutineRun(runs[0], '2026-12-21T00:00:00Z'), '', 'already-seen run does not re-ack');
+  assert.equal(ackableTimestampForRoutineRun(runs[1], '2026-12-21T00:00:00Z'), '', 'quiet run does not advance routines_seen_at');
+  assert.equal(ackableTimestampForRoutineRun(runs[2], '2026-12-21T00:00:00Z'), '', 'in-flight run does not advance routines_seen_at');
+  assert.equal(ackableTimestampForRoutineRun(runs[3], '2026-12-21T00:00:00Z'), '2026-12-22T09:30:00.500000000Z');
+  assert.equal(ackableTimestampForRoutineRun(runs[4], '2026-12-21T00:00:00Z'), '', 'failed run never advances routines_seen_at');
+
+  const afterSeen = projectRoutineRunOutcomes(runs, initial.latestAckableIso);
+  assert.equal(afterSeen.orderedIds[0], 'failed-older', 'acknowledging routines_seen_at never hides failed runs');
+  assert.equal(afterSeen.unseenAckableCount, 0);
+  assert.equal(afterSeen.latestAckableIso, '');
+
+  const incomplete = projectRoutineRunOutcomes(runs, '2026-12-23T00:00:00Z', { scheduleIncomplete: true });
+  assert.equal(incomplete.partition.failOpenAllVisible, true);
+  assert.equal(incomplete.attentionCount, runs.length, 'incomplete schedule read fails open with all runs visible');
+  assert.equal(incomplete.unseenAckableCount, 0, 'already-seen runs do not re-trigger unseen count on incomplete read');
+
+  const settings = read('harmony/entry/src/main/ets/components/SettingsPage.ets');
+  assert.match(settings, /projectRoutineRunOutcomes\(/);
+  assert.match(settings, /ackableTimestampForRoutineRun\(/);
+  assert.match(settings, /routinesBackgroundSeenAt\(/);
+  assert.match(settings, /markBackgroundActivitySeen\('routines',\s*ackIso/);
+
+  const client = read('harmony/entry/src/main/ets/models/ClientModel.ets');
+  assert.match(client, /routinesBackgroundSeenAt\(managerId: string = ''\): string/);
 });
 
 test('Wave 120: modularized Harmony components and models stay below their line budgets', () => {

@@ -2194,6 +2194,11 @@ export class ClientModel {
     return this.backgroundSeenStore.mainSeenForSession(hubId, this.resolveAssistantManager(managerId), sessionId);
   }
 
+  routinesBackgroundSeenAt(managerId: string = ''): string {
+    const hubId = this.profile.hubId || this.profile.id;
+    return this.backgroundSeenStore.routinesSeenAt(hubId, this.resolveAssistantManager(managerId));
+  }
+
   unseenMainBackgroundCount(sessionId: string, managerId: string = '', timestamps: readonly string[] = []): number {
     const hubId = this.profile.hubId || this.profile.id;
     return this.backgroundSeenStore.countUnseenTimestamps(hubId, this.resolveAssistantManager(managerId), sessionId, timestamps);
