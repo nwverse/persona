@@ -11,7 +11,9 @@
 import type { TaskDetailRow, TaskSummary } from "../features/tasks/types";
 import type { CoreTaskWait } from "./task-wait-wire";
 import type { TodoWait, TodoWaitKind } from "./todo-wait-wire";
-import type { Todo } from "./todos";
+import { sameManager } from "./manager-choice";
+import type { Todo, TodoAgent } from "./todos";
+import type { Session } from "./types";
 
 /** The hub hello feature that advertises the Core Task contract for the merged read. */
 export const TASK_CONTRACTS_FEATURE = "tasks_contracts_v1";
@@ -129,6 +131,69 @@ export function taskSummaryToTodo(summary: TaskSummary): Todo {
     ...(direction ? { origin: direction } : {}),
     ...(summary.phase === "working" && summary.working?.reason === "reviewing" ? { supervision: { supervisor: direction, state: "pending_review" } } : {}),
   };
+}
+
+/** Agents lists withLinkedAgents made, so the next session list redoes them and Agents a manager sent (a detail read)
+ *  are never touched. A row copied with a spread keeps the same list, and stays this module's to redo. */
+const linkedAgents = new WeakSet<readonly TodoAgent[]>();
+
+type LinkSession = Pick<Session, "machine_id" | "session_id" | "manager" | "todo" | "deleted" | "started_at" | "title" | "cwd" | "agent">;
+
+/** A linked session as the Agent of the task its own link names. */
+function linkedAgent(s: LinkSession): TodoAgent {
+  return {
+    machine_id: s.machine_id, session_id: s.session_id, linked_at: s.started_at ?? "",
+    ...(s.title ? { title: s.title } : {}), ...(s.cwd ? { cwd: s.cwd } : {}), ...(s.agent ? { agent: s.agent } : {}),
+  };
+}
+
+function sameAgents(a: readonly TodoAgent[] | undefined, b: readonly TodoAgent[] | undefined): boolean {
+  if (!a || !b) return a === b;
+  return a.length === b.length && a.every((x, i) => x.machine_id === b[i].machine_id && x.session_id === b[i].session_id &&
+    x.linked_at === b[i].linked_at && x.title === b[i].title && x.cwd === b[i].cwd && x.agent === b[i].agent);
+}
+
+/**
+ * The Agents of each Core summary row, from the session lists' own task links (`Session.todo`, which the hub sets on
+ * every session an open task holds now; a released Agent has none): the summary names none, and a detail read only
+ * comes for the rows waiting on the owner. A session of another manager, or a deleted one, is never linked. Rows with
+ * the Agents a manager sent, a view, or no Core phase stay as they are. Pure, and the list and each row keep their
+ * identity while the links stay the same, however often the session lists are pushed; returns `todos` itself then.
+ */
+export function withLinkedAgents(todos: readonly Todo[], sessions: Iterable<LinkSession>): Todo[] {
+  let byTodo: Map<string, Map<string, LinkSession>> | undefined;
+  let out: Todo[] | undefined;
+  todos.forEach((todo, i) => {
+    const ours = todo.agents !== undefined && linkedAgents.has(todo.agents);
+    if (!ours && (todo.agents !== undefined || todo.view !== undefined || todo.phase === undefined)) return;
+    if (!byTodo) {
+      byTodo = new Map();
+      for (const s of sessions) {
+        const id = s.todo?.id;
+        if (!id || s.deleted) continue;
+        const rows = byTodo.get(id) ?? new Map<string, LinkSession>();
+        byTodo.set(id, rows);
+        const key = `${s.machine_id}/${s.session_id}`;
+        if (!rows.has(key)) rows.set(key, s);
+      }
+    }
+    const found = [...(byTodo.get(todo.id)?.entries() ?? [])]
+      .filter(([, s]) => sameManager(s.manager, todo.manager))
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([, s]) => linkedAgent(s));
+    const next = found.length ? found : undefined;
+    if (sameAgents(todo.agents, next)) return;
+    let row: Todo;
+    if (next) {
+      linkedAgents.add(next);
+      row = { ...todo, agents: next };
+    } else {
+      row = { ...todo };
+      delete row.agents;
+    }
+    (out ??= todos.slice())[i] = row;
+  });
+  return out ?? (todos as Todo[]);
 }
 
 /**

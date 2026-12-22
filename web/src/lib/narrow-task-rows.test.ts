@@ -9,11 +9,13 @@ import { partitionRunningDetails } from "./assistant-overview";
 import { withTrayFinished } from "./conversation-tray";
 import type { FeedItem } from "./feed";
 import { stateName, waitName } from "./state-labels";
-import { enrichDomainTaskRows, taskSummaryToTodo } from "./todo-domain-wire";
+import { enrichDomainTaskRows, taskSummaryToTodo, withLinkedAgents } from "./todo-domain-wire";
 import { ownerNeeds, todoBucket, triage } from "./todo-triage";
 import { todoLook } from "./todo-wait-reason";
 import { dockAgents, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, shownStatus, todoStatus, type SessionLookup, type Todo } from "./todos";
 import type { Session } from "./types";
+import { applyCompleteSessions, getState, putTodo, reset } from "./store";
+import { taskHandoffs } from "../views/assistant/HandoffGroup";
 
 const NOW = Date.parse("2026-12-23T10:00:00Z");
 const at = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
@@ -21,7 +23,7 @@ const MAIN = "conv_main";
 const DIR = "conv_direction";
 
 const session = (id: string, todo: string | undefined, over: Partial<Session> = {}): Session =>
-  ({ machine_id: "mac", session_id: id, title: id, cwd: "/work", status: "idle", state: "idle", updated_at: at(5),
+  ({ machine_id: "mac", session_id: id, manager: "m1", title: id, cwd: "/work", status: "idle", state: "idle", updated_at: at(5),
     ...(todo ? { todo: { id: todo, title: todo } } : {}), ...over }) as Session;
 const agent = (id: string) => ({ machine_id: "mac", session_id: id, linked_at: at(60) });
 const wide = (id: string, over: Partial<Todo>): Todo =>
@@ -134,6 +136,7 @@ const fullRows = CASES.map((c) => c.full);
 // the store's rows: the summaries as the backbone folds them, no detail read answered (the floor rows)
 const thinRows = enrichDomainTaskRows(CASES.map((c) => c.summary), new Map());
 const thin = (id: string) => thinRows.find((row) => row.id === id)!;
+const full = (id: string) => fullRows.find((row) => row.id === id)!;
 // the main conversation's feed names the tasks it handed out
 const mainFeed: FeedItem[] = [
   { id: "f_main", conversation: MAIN, at: at(100), kind: "task", ref: "t_main" },
@@ -260,5 +263,87 @@ describe("reasons this build does not know", () => {
     expect(todoLook(idle, "follow_up").label).toBe(stateName("follow_up"));
     expect(todoStatus(working, lookup)).toBe("working");
     expect(todoStatus(phase, lookup)).toBe("follow_up");
+  });
+});
+
+describe("Agents from the sessions' own task links", () => {
+  const linked = withLinkedAgents(thinRows, sessions);
+  const row = (id: string) => linked.find((todo) => todo.id === id)!;
+
+  it("gives each narrow row the sessions that name it, and then it reads as its To-dos row", () => {
+    expect(row("t_run").agents?.map((a) => a.session_id)).toEqual(["s_run"]);
+    for (const c of CASES.filter((x) => x.name !== "done, handed out by the main conversation")) {
+      expect([c.name, reading(row(c.full.id))]).toEqual([c.name, reading(c.full)]);
+    }
+  });
+
+  it("reads finished work its Agent's owner has not opened as unseen, as the To-dos row does", () => {
+    const fullRow = wide("t_unseen", { agents: [agent("s_unseen")], view: { phase: "ready", section: "just_finished", reason: "finished_unseen", rank: 0, since: at(20) } });
+    const summary = narrow("t_unseen", { phase: "idle", idle: { reason: "finished", since: at(20) } });
+    const rows = [session("s_unseen", "t_unseen", { state: "unread" })];
+    const [narrowRow] = withLinkedAgents([taskSummaryToTodo(summary)], rows);
+    const unseen = makeSessionLookup(rows);
+    expect(todoStatus(narrowRow, unseen)).toBe("unread");
+    expect(reading(narrowRow, unseen)).toEqual(reading(fullRow, unseen));
+  });
+
+  it("reads a Someday task with a stopped Agent as its To-dos row", () => {
+    const fullRow = wide("t_later", { agents: [agent("s_later")], someday_until: at(-60 * 24 * 30), view: { phase: "someday", section: "someday", reason: "deferred", rank: 0 } });
+    const rows = [session("s_later", "t_later")];
+    const [narrowRow] = withLinkedAgents([taskSummaryToTodo(narrow("t_later", { phase: "idle" }))], rows);
+    expect(reading(narrowRow, makeSessionLookup(rows))).toEqual(reading(fullRow, makeSessionLookup(rows)));
+  });
+
+  it("shows a running task's hand-off card at work, not starting", () => {
+    const handoffs = taskHandoffs(row("t_run"), undefined, "started", {}, { loaded: true }, at(90));
+    expect(handoffs.map((h) => `${h.mid}/${h.sid}`)).toEqual(["mac/s_run"]);
+  });
+
+  it("links no released Agent, no session of another manager and no deleted one", () => {
+    const summary = taskSummaryToTodo(narrow("t_own", { phase: "working", working: { reason: "running" } }));
+    const rows = [
+      session("s_released", undefined, { completed_todo: { id: "t_own", title: "t_own" } }),
+      session("s_other", "t_own", { manager: "m2" }),
+      session("s_gone", "t_own", { deleted: true }),
+      session("s_mine", "t_own", { manager: "m1" }),
+    ];
+    expect(withLinkedAgents([summary], rows)[0].agents?.map((a) => a.session_id)).toEqual(["s_mine"]);
+  });
+
+  it("leaves Agents a manager sent, rows with a view and To-dos rows alone", () => {
+    const detail = { ...thin("t_ask"), agents: [agent("s_elsewhere")] };
+    const rows = [detail, full("t_run"), { ...thin("t_new"), phase: undefined }];
+    expect(withLinkedAgents(rows, [session("s_x", "t_ask"), session("s_y", "t_run"), session("s_z", "t_new")])).toBe(rows);
+  });
+
+  it("drops the Agents once no session names the task, and redoes a row copied with a spread", () => {
+    const [once] = withLinkedAgents([thin("t_run")], [session("s_run", "t_run")]);
+    const copy = { ...once, seen_at: at(1) };
+    const [moved] = withLinkedAgents([copy], [session("s_run2", "t_run")]);
+    expect(moved.agents?.map((a) => a.session_id)).toEqual(["s_run2"]);
+    const [gone] = withLinkedAgents([moved], []);
+    expect("agents" in gone).toBe(false);
+    expect(todoStatus(gone, lookup)).toBe("working");
+  });
+
+  it("keeps the list and every row when the sessions are pushed again with the same links, 100 times", () => {
+    let rows = linked;
+    for (let i = 0; i < 100; i++) {
+      const pushed = sessions.map((s) => ({ ...s, updated_at: at(-i) }));
+      const next = withLinkedAgents(rows, pushed);
+      expect(next).toBe(rows);
+      rows = next;
+    }
+  });
+
+  it("keeps the store's rows through 100 session pushes that change nothing of the links", () => {
+    reset();
+    for (const todo of thinRows) putTodo(todo, true);
+    applyCompleteSessions(sessions);
+    const before = getState().todos;
+    expect(before.find((todo) => todo.id === "t_run")?.agents?.map((a) => a.session_id)).toEqual(["s_run"]);
+    for (let i = 0; i < 100; i++) applyCompleteSessions(sessions.map((s) => ({ ...s, updated_at: at(-i - 1) })));
+    expect(getState().todos).toBe(before);
+    reset();
   });
 });
