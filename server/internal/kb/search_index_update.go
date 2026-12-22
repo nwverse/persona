@@ -1,7 +1,6 @@
 package kb
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -56,13 +55,14 @@ var indexSizes = struct {
 
 // SearchIndexStats is what one update did.
 type SearchIndexStats struct {
-	Files     int  // files searches read from disk
-	Read      int  // read into the index by this update
-	Unchanged int  // read after a rewrite but byte-identical to the indexed content; no new entry was needed
-	Waiting   int  // not in the index: changed too recently, too large, or another file by the time it was read
-	Dropped   int  // entries of files gone or changed, taken out
-	Merged    bool // the segments were written again as one
-	Rebuilt   bool // the index on disk did not check out and was started again
+	Files     int           // files searches read from disk
+	Read      int           // read into the index by this update
+	Unchanged int           // read after a rewrite but byte-identical to the indexed content; no new entry was needed
+	Waiting   int           // not in the index: changed too recently, too large, or another file by the time it was read
+	Dropped   int           // entries of files gone or changed, taken out
+	Merged    bool          // the segments were written again as one
+	Rebuilt   bool          // the index on disk did not check out and was started again
+	Yielded   time.Duration // time spent waiting for foreground searches or host pressure
 	Took      time.Duration
 }
 
@@ -223,6 +223,9 @@ type indexUpdate struct {
 }
 
 func (u *indexUpdate) run(ctx context.Context) error {
+	if err := u.yield(ctx); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(u.dir, 0o700); err != nil {
 		return err
 	}
@@ -249,6 +252,9 @@ func (u *indexUpdate) run(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if err := u.yield(ctx); err != nil {
+		return err
+	}
 	if err := u.maintain(ctx, purge); err != nil {
 		return err
 	}
@@ -261,6 +267,18 @@ func (u *indexUpdate) run(ctx context.Context) error {
 	}
 	u.sweep()
 	return nil
+}
+
+// yield waits while a foreground search or host pressure says this background run should stop touching the disk.
+// Callers are at file/chunk boundaries and hold no index mutex. The wait is not an index failure: published batches
+// stay usable and the next run continues from them.
+func (u *indexUpdate) yield(ctx context.Context) error {
+	start := time.Now()
+	err := u.e.yieldBackground(ctx)
+	if waited := time.Since(start); waited >= time.Millisecond {
+		u.stats.Yielded += waited
+	}
+	return err
 }
 
 // open is the index as it is on disk; one that does not check out (or failed a search's check) is removed, and the
@@ -341,19 +359,19 @@ func (e *Engine) indexFiles() []*dirEnt {
 func (u *indexUpdate) look(ctx context.Context, ents []*dirEnt) (todo []int, stats []fileTime, err error) {
 	stats = make([]fileTime, len(ents))
 	asks := max(1, indexSizes.lookAsks)
-	var stopped atomic.Bool
-	each(len(ents), u.workers, func(i int) {
-		if stopped.Load() {
-			return
+	// Stat in bounded chunks, yielding between them. A first build's full look is the part that competes with a
+	// foreground walk for the disk; it must not run from beginning to end without checking the gate.
+	for start := 0; start < len(ents); start += asks {
+		if err := u.yield(ctx); err != nil {
+			return nil, nil, err
 		}
-		if i%asks == asks-1 && ctx.Err() != nil {
-			stopped.Store(true)
-			return
+		end := min(len(ents), start+asks)
+		each(end-start, u.workers, func(i int) {
+			stats[start+i] = statFile(ents[start+i].fullPath(u.e.Store.Dir))
+		})
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
 		}
-		stats[i] = statFile(ents[i].fullPath(u.e.Store.Dir))
-	})
-	if stopped.Load() {
-		return nil, nil, cmp.Or(ctx.Err(), context.Canceled)
 	}
 	snap := u.snap
 	u.seen, u.alive = make([]bitset, len(snap.segs)), make([]bitset, len(snap.segs))
@@ -363,6 +381,11 @@ func (u *indexUpdate) look(ctx context.Context, ents []*dirEnt) (todo []int, sta
 	u.logSeen, u.logAlive = map[string]bool{}, map[string]bool{}
 	now := time.Now()
 	for i, d := range ents {
+		if i%asks == 0 {
+			if err := u.yield(ctx); err != nil {
+				return nil, nil, err
+			}
+		}
 		st := stats[i]
 		if !st.ok {
 			continue // gone since the walk
@@ -427,6 +450,9 @@ func (u *indexUpdate) read(ctx context.Context, ents []*dirEnt, todo []int, stat
 	digests := make([][sha256.Size]byte, chunk)
 	digestSets := make([]bool, chunk)
 	for start := 0; start < len(todo) && ctx.Err() == nil; start += chunk {
+		if err := u.yield(ctx); err != nil {
+			return err
+		}
 		part := todo[start:min(len(todo), start+chunk)]
 		each(len(part), u.workers, func(i int) {
 			d, st := ents[part[i]], stats[part[i]]
@@ -700,7 +726,7 @@ func (u *indexUpdate) maintain(ctx context.Context, purge bool) error {
 	}
 	name := u.name("seg", ".idx")
 	path := filepath.Join(u.dir, name)
-	n, err := mergeSegs(ctx, path, inputs)
+	n, err := mergeSegsYield(ctx, path, inputs, func() error { return u.yield(ctx) })
 	if err != nil {
 		return err
 	}

@@ -524,7 +524,7 @@ func (s *Component) routes() {
 			}
 			if r.URL.Query().Get("tiered") == "1" {
 				messages := r.URL.Query().Get("messages") != "0"
-				res := e.SearchTieredResults(q, kind, messages, 80, skipPath)
+				res := e.SearchTieredResultsContext(r.Context(), q, kind, messages, 80, skipPath)
 				res, matched := filterMeetingNo(res)
 				if res == nil {
 					res = []kb.Result{}

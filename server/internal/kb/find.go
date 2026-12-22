@@ -1,6 +1,7 @@
 package kb
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"runtime"
@@ -540,8 +541,17 @@ type searchOrder struct {
 // in Search's own order (sort.Slice of the walk's, which can put same-named days of different chats the other way
 // round from Find's). Shared: callers only read it.
 func (e *Engine) searchFiles() *searchOrder {
+	return e.searchFilesContext(context.Background())
+}
+
+// searchFilesContext is searchFiles with a cancellable wait for the shared directory-walk lock. It returns nil when
+// the context ends before the walk can start; the caller then reports the search as partial instead of queueing
+// behind a background index walk.
+func (e *Engine) searchFilesContext(ctx context.Context) *searchOrder {
 	c := &e.find
-	c.walkMu.Lock()
+	if !lockMutexContext(ctx, &c.walkMu) {
+		return nil
+	}
 	defer c.walkMu.Unlock()
 	w := e.walkLocked()
 	if w.search != nil {

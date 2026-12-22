@@ -5,9 +5,11 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"time"
 )
 
 const recordingJournal = ".recording-undo.json"
@@ -133,56 +135,95 @@ func (s *Store) readEntityJSON(kind, id string, out any) (bool, error) {
 	return true, json.Unmarshal(raw, out)
 }
 
-// Freeze search metadata and rendered text together. A response must not pair
-// hits from one accepted revision with a name or revision from another.
+// Freeze search metadata and rendered text together, one recording at a time. A response must not pair hits from
+// one accepted revision with a name or revision from another. The lock is not held over the whole archive: a writer
+// for one recording cannot block every other recording, and a canceled search stops between recordings instead of
+// waiting behind a long recovery or commit section.
 func (s *Store) recordingSearchView() map[string]map[string][]byte {
+	return s.recordingSearchViewContext(context.Background())
+}
+
+// recordingSearchViewContext is recordingSearchView with cancellation while waiting for each recording's read lock.
+// It returns the recordings frozen before the context ended; the caller checks ctx before treating the scan as complete.
+func (s *Store) recordingSearchViewContext(ctx context.Context) map[string]map[string][]byte {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if s.recordingReadWait != nil {
 		s.recordingReadWait()
 	}
-	s.recFilesMu.RLock()
-	defer s.recFilesMu.RUnlock()
 	view := map[string]map[string][]byte{}
 	for _, id := range s.IDs(KindRecording) {
-		groupUndo, err := s.readKBDocCommitUndo(id)
-		if err != nil {
-			continue
+		if ctx.Err() != nil {
+			return view
 		}
-		undo, err := s.readRecordingUndo(id)
-		if err != nil {
-			continue
+		if !s.lockRecordingRead(ctx) {
+			return view
 		}
-		readFile := func(name string) ([]byte, bool) {
-			if groupUndo != nil {
-				if raw, ok := groupUndo.Files[name]; ok {
-					return raw, raw != nil
-				}
-			}
-			if undo != nil {
-				if raw, ok := undo.Files[name]; ok {
-					return raw, raw != nil
-				}
-			}
-			raw, err := os.ReadFile(s.path(KindRecording, id, name))
-			if err != nil {
-				return nil, false
-			}
-			return raw, true
-		}
-		files := map[string][]byte{}
-		for _, name := range []string{"meta.json", "transcript.md"} {
-			if raw, ok := readFile(name); ok {
-				files[name] = raw
-			}
-		}
-		if len(files["transcript.md"]) > 0 && dateOnlyRecording(files["meta.json"]) != nil {
-			// Use the same locked revision to rebuild legacy transcript clocks.
-			if raw, ok := readFile("segments.json"); ok {
-				files["segments.json"] = raw
-			}
-		}
+		files := s.recordingSearchFiles(id)
+		s.recFilesMu.RUnlock()
 		view[id] = files
 	}
 	return view
+}
+
+// lockRecordingRead acquires the recording read lock without allowing one writer to turn a canceled search into a
+// wait for the caller's whole deadline. TryRLock also lets waiting writers acquire the lock between recordings.
+func (s *Store) lockRecordingRead(ctx context.Context) bool {
+	for {
+		if s.recFilesMu.TryRLock() {
+			return true
+		}
+		t := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+	}
+}
+
+// recordingSearchFiles reads one recording's accepted revision. The caller holds recFilesMu for reading.
+func (s *Store) recordingSearchFiles(id string) map[string][]byte {
+	groupUndo, err := s.readKBDocCommitUndo(id)
+	if err != nil {
+		return nil
+	}
+	undo, err := s.readRecordingUndo(id)
+	if err != nil {
+		return nil
+	}
+	readFile := func(name string) ([]byte, bool) {
+		if groupUndo != nil {
+			if raw, ok := groupUndo.Files[name]; ok {
+				return raw, raw != nil
+			}
+		}
+		if undo != nil {
+			if raw, ok := undo.Files[name]; ok {
+				return raw, raw != nil
+			}
+		}
+		raw, err := os.ReadFile(s.path(KindRecording, id, name))
+		if err != nil {
+			return nil, false
+		}
+		return raw, true
+	}
+	files := map[string][]byte{}
+	for _, name := range []string{"meta.json", "transcript.md"} {
+		if raw, ok := readFile(name); ok {
+			files[name] = raw
+		}
+	}
+	if len(files["transcript.md"]) > 0 && dateOnlyRecording(files["meta.json"]) != nil {
+		// Use the same locked revision to rebuild legacy transcript clocks.
+		if raw, ok := readFile("segments.json"); ok {
+			files["segments.json"] = raw
+		}
+	}
+	return files
 }
 
 func (s *Store) recordingDiskSnapshot(id string) (map[string][]byte, error) {

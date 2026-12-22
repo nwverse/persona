@@ -24,6 +24,10 @@ import (
 // defaultRPCParamsLimit is the ordinary KB call's object budget.
 const defaultRPCParamsLimit = 1 << 20
 
+// errKBSearchBudget tells a caller that its read did not finish inside the interactive budget, rather than
+// returning a partial result as if the archive had been searched completely.
+var errKBSearchBudget = errors.New("the knowledge search exceeded its read budget; narrow the query and retry")
+
 // DecodeParams is strict so a misspelled update cannot silently succeed without applying the intended change.
 func DecodeParams(method string, raw json.RawMessage, out any) error {
 	return DecodeParamsLimit(method, raw, out, defaultRPCParamsLimit)
@@ -101,6 +105,10 @@ func rpcAnswer[R any](result *R, err error) (any, bool, error) {
 func (c *Component) RPCRequest(ctx context.Context, method string, raw json.RawMessage) (any, bool, error) {
 	if !assistantwire.IsModuleMethod(method) {
 		return nil, false, nil
+	}
+	switch method { // foreground reads, not provider checkpoints or extension writes
+	case assistantwire.MethodKBList, assistantwire.MethodKBRecent, assistantwire.MethodKBGet, assistantwire.MethodKBDay:
+		c.kbPressure.noteInteraction(time.Now())
 	}
 	switch method {
 	case assistantwire.MethodKBProviderCheckpoint:
@@ -421,6 +429,7 @@ func (c *Component) kbDayRPC(ctx context.Context, day assistantwire.KBDayParams,
 
 func (c *Component) kbSearchRPC(ctx context.Context, search assistantwire.KBSearchParams) (*assistantwire.KBSearchResult, error) {
 	const method = assistantwire.MethodKBSearch
+	c.kbPressure.noteInteraction(time.Now())
 	if strings.TrimSpace(search.Query) == "" || search.Limit < 0 || search.Limit > 200 {
 		return nil, kbInvalidParams(method, "query is required; limit must be between 0 and 200")
 	}
@@ -435,7 +444,18 @@ func (c *Component) kbSearchRPC(ctx context.Context, search assistantwire.KBSear
 	skipPath := kb.DocSkipPath(e, func(sensitive bool, category string) bool {
 		return kbDocHiddenForGrant(grant, sensitive, category)
 	})
-	hits := e.SearchFiltered(search.Query, search.Messages == nil || *search.Messages, search.Limit, skipPath)
+	searchCtx, cancel := context.WithTimeout(ctx, kb.ForegroundSearchBudget)
+	defer cancel()
+	hits, err := e.SearchFilteredContext(searchCtx, search.Query, search.Messages == nil || *search.Messages, search.Limit, skipPath)
+	if err != nil {
+		return nil, kbRPCError(err)
+	}
+	if ctx.Err() != nil {
+		return nil, kbRPCError(ctx.Err())
+	}
+	if searchCtx.Err() != nil {
+		return nil, kbRPCError(errKBSearchBudget)
+	}
 	if hits == nil {
 		hits = []kb.Hit{}
 	}
