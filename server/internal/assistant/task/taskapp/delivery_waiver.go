@@ -188,6 +188,13 @@ func waiverChoicePurpose(choice string) (ok, acceptance bool) {
 		}) {
 			return true, true
 		}
+		// Reclassifying links as references is a delivery-form change, not owner acceptance or closing:
+		// it confirms a delivery waiver but must not override an independent review.
+		if slices.ContainsFunc(deliveryWaiverFormPhrases, func(phrase string) bool {
+			return strings.HasSuffix(label, phrase)
+		}) {
+			matched = true
+		}
 	}
 	return matched, false
 }
@@ -259,9 +266,14 @@ var deliveryWaiverActions = []string{
 	"确认交付", "接受交付", "可以上线", "已部署", "确认部署", "已经上线", // i18n-ignore: literal decision data
 }
 
-// deliveryWaiverClosingPhrases can follow the object being delivered or changed.
+// deliveryWaiverClosingPhrases confirm closing or acceptance and can follow the object being delivered or changed.
 var deliveryWaiverClosingPhrases = []string{ // i18n-ignore: literal owner decision data matched by original text
-	"并结项", "后结项", "并关单", "后关单", "参考链接后关", "改成参考链接", "改参考链接",
+	"并结项", "后结项", "并关单", "后关单", "参考链接后关",
+}
+
+// deliveryWaiverFormPhrases only reclassify the delivery form; they are not acceptance or closing.
+var deliveryWaiverFormPhrases = []string{ // i18n-ignore: literal owner decision data matched by original text
+	"改成参考链接", "改参考链接",
 }
 
 // DeliveryDecisionLister is the narrow store read the waiver needs; the root

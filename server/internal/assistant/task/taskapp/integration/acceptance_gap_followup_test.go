@@ -78,6 +78,8 @@ func (f *dispositionFixture) seedParentWithReport(todoID, sessionID, notes strin
 
 func (f *dispositionFixture) savedReviews(todoID string) []struct {
 	Verdict        string `json:"verdict"`
+	Note           string `json:"note"`
+	Reason         string `json:"reason"`
 	DeferredScope  string `json:"deferred_scope"`
 	FollowUpTodoID string `json:"follow_up_todo_id"`
 	Checks         []struct {
@@ -95,6 +97,8 @@ func (f *dispositionFixture) savedReviews(todoID string) []struct {
 	}
 	var reviews []struct {
 		Verdict        string `json:"verdict"`
+		Note           string `json:"note"`
+		Reason         string `json:"reason"`
 		DeferredScope  string `json:"deferred_scope"`
 		FollowUpTodoID string `json:"follow_up_todo_id"`
 		Checks         []struct {
@@ -699,14 +703,27 @@ func TestLeaderReviewChecksWorkerStructuredCloseout(t *testing.T) {
 	if row, err := fx.store.GetTodo(t.Context(), "todo_worker"); err != nil || row.DoneAt != nil {
 		t.Fatalf("refused leader acceptance closed worker: row=%+v err=%v", row, err)
 	}
+	leaderReason := "No follow-up: Production validation. Reason: Retired."
 	res = callAgentTool(t, fx.s, "box", "lead_sess", "task_review", json.RawMessage(
-		`{"todo_id":"todo_worker","verdict":"accepted","note":"No follow-up: Production validation. Reason: Retired.","checks":`+string(checks)+`}`))
+		`{"todo_id":"todo_worker","verdict":"accepted","note":"Done","reason":`+mustJSON(t, leaderReason)+`,"checks":`+string(checks)+`}`))
 	if res.IsError {
 		t.Fatalf("leader acceptance with explicit closeout disposition refused: %s", toolResultText(res))
 	}
 	if row, err := fx.store.GetTodo(t.Context(), "todo_worker"); err != nil || row.DoneAt == nil {
 		t.Fatalf("disposed leader acceptance did not close worker: row=%+v err=%v", row, err)
 	}
+	if reviews := fx.savedReviews("todo_worker"); len(reviews) == 0 || reviews[len(reviews)-1].Reason != leaderReason {
+		t.Fatalf("leader acceptance audit lost closeout reason: %+v", reviews)
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 func TestAcceptanceGapInitialCloseoutReadFailureIsRetryable(t *testing.T) {
@@ -739,5 +756,94 @@ func TestAcceptanceGapInitialCloseoutReadFailureIsRetryable(t *testing.T) {
 	}
 	if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row == nil || row.DoneAt == nil {
 		t.Fatalf("retried acceptance did not close task: row=%+v err=%v", row, err)
+	}
+}
+
+func TestAcceptanceGapWriteBoundaryRevalidatesRefreshedFollowUp(t *testing.T) {
+	fx := newDispositionFixture(t)
+	fx.setPolicy("autonomous")
+	const c1 = "Ship code fix"
+	fx.seedParentWithReport("todo_parent", "sess_parent", "Ship code fix and verify cluster", []string{c1}, closeoutReport("Missing", "Production validation on real release cluster"))
+	fx.seedTodo(db.TodoRow{
+		ID: "todo_follow", Title: "Post-merge follow-up", PartOf: "todo_parent", Origin: "conv1", PlanID: "plan_follow",
+	}, &db.TodoSupervisionRow{
+		TodoID: "todo_follow", Supervisor: "conv1", State: "working",
+		DoneWhen: []string{"Complete production validation on real release cluster"},
+	})
+	var scopeErr error
+	fx.hub.itemsMu.Lock()
+	fx.hub.beforeItems = func() {
+		res := fx.tool("conv1", "task_scope", map[string]any{
+			"todo_id": "todo_follow", "change": "Narrow the follow-up to documentation polish",
+			"why": "Owner narrowed the follow-up scope", "done_when": []string{"Update README documentation"},
+		})
+		if res.IsError {
+			scopeErr = errors.New(toolResultText(res))
+		}
+	}
+	fx.hub.itemsMu.Unlock()
+	res := fx.tool("conv1", "task_review", map[string]any{
+		"todo_id": "todo_parent", "verdict": "accepted",
+		"note":              "Code fix verified; cluster validation handed to active follow-up.",
+		"deferred_scope":    "Post-merge follow-up",
+		"follow_up_todo_id": "todo_follow", "follow_up_mode": taskapp.FollowUpModeFixNow,
+		"checks": []map[string]any{{"criterion": c1, "met": true, "evidence": "Unit tests passed."}},
+	})
+	if scopeErr != nil {
+		t.Fatalf("follow-up scope refresh failed: %v", scopeErr)
+	}
+	if !res.IsError || !strings.Contains(toolResultText(res), "outstanding acceptance gap") {
+		t.Fatalf("write boundary accepted after follow-up dropped gap coverage: %+v", res)
+	}
+	if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row == nil || row.DoneAt != nil {
+		t.Fatalf("refused write-boundary recheck closed parent task: row=%+v err=%v", row, err)
+	}
+}
+
+func TestAcceptanceGapReasonOnlyDispositionPersistedInReviewAudit(t *testing.T) {
+	fx := newDispositionFixture(t)
+	fx.setPolicy("autonomous")
+	const c1 = "Ship code fix"
+	fx.seedParentWithReport("todo_parent", "sess_parent", "Ship code fix", []string{c1}, closeoutReport("Missing", "Production validation"))
+	reason := "No follow-up: Production validation. Reason: Retired by owner decision."
+	res := fx.tool("conv1", "task_review", map[string]any{
+		"todo_id": "todo_parent", "verdict": "accepted", "reason": reason,
+		"checks": []map[string]any{{"criterion": c1, "met": true, "evidence": "Tests pass"}},
+	})
+	if res.IsError {
+		t.Fatalf("reason-only closeout disposition refused: %s", toolResultText(res))
+	}
+	reviews := fx.savedReviews("todo_parent")
+	if len(reviews) == 0 || reviews[len(reviews)-1].Reason != reason {
+		t.Fatalf("regular acceptance audit lost the closeout reason: %+v", reviews)
+	}
+}
+
+func TestAcceptanceGapLongSharedPrefixCloseoutGapsRemainDistinct(t *testing.T) {
+	fx := newDispositionFixture(t)
+	fx.setPolicy("autonomous")
+	const c1 = "Ship code fix"
+	prefix := strings.Repeat("a", 300)
+	first, second := prefix+"alpha tail", prefix+"beta tail"
+	report := "The analysis is ready.\n\n### Persona 工作报告\n\n- Status: done\n- Merged: n/a\n- Deployed: n/a\n- Missing: " + first + "\n- Missing: " + second + "\n\n---" // i18n-ignore: real report headings
+	fx.seedParentWithReport("todo_parent", "sess_parent", "Ship code fix", []string{c1}, report)
+	res := fx.tool("conv1", "task_review", map[string]any{
+		"todo_id": "todo_parent", "verdict": "accepted",
+		"note":   "No follow-up: " + first + ". Reason: Retired.",
+		"checks": []map[string]any{{"criterion": c1, "met": true, "evidence": "Tests pass"}},
+	})
+	if !res.IsError || !strings.Contains(toolResultText(res), "outstanding acceptance gap") {
+		t.Fatalf("disposing only one long same-prefix gap settled its sibling: %+v", res)
+	}
+	if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row == nil || row.DoneAt != nil {
+		t.Fatalf("refused same-prefix gap closed task: row=%+v err=%v", row, err)
+	}
+	res = fx.tool("conv1", "task_review", map[string]any{
+		"todo_id": "todo_parent", "verdict": "accepted",
+		"note":   "No follow-up: " + first + ". Reason: Retired.\nNo follow-up: " + second + ". Reason: Not required.",
+		"checks": []map[string]any{{"criterion": c1, "met": true, "evidence": "Tests pass"}},
+	})
+	if res.IsError {
+		t.Fatalf("disposing both long same-prefix gaps refused: %s", toolResultText(res))
 	}
 }

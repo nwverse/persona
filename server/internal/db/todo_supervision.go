@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -342,6 +343,22 @@ func putTodoSupervision(ctx context.Context, q execer, r TodoSupervisionRow) err
 	return nil
 }
 
+// TodoReviewReads is the narrow transaction-scoped read surface a TodoReviewGuard.CheckTx may use.
+type TodoReviewReads interface {
+	TodoSupervisionForReview(ctx context.Context, todoID string) (TodoSupervisionRow, bool, error)
+	TodoDecisionsForReview(ctx context.Context, todoID string) ([]TodoDecisionRow, error)
+}
+
+type reviewTxReads struct{ tx pgx.Tx }
+
+func (r reviewTxReads) TodoSupervisionForReview(ctx context.Context, todoID string) (TodoSupervisionRow, bool, error) {
+	return GetTodoSupervisionTx(ctx, r.tx, todoID)
+}
+
+func (r reviewTxReads) TodoDecisionsForReview(ctx context.Context, todoID string) ([]TodoDecisionRow, error) {
+	return ListTodoDecisionsTx(ctx, r.tx, todoID)
+}
+
 // TodoReviewGuard binds acceptance to the execution and delivery evidence the reviewer checked.
 type TodoReviewGuard struct {
 	Run                *TodoRun
@@ -351,8 +368,11 @@ type TodoReviewGuard struct {
 	Stage              *TodoReviewStage
 	CheckCompletion    func(TaskBriefRow, json.RawMessage) error
 	// CheckTx re-validates persisted facts (for example an owner decision) inside the close
-	// transaction after the tentative writes; a non-nil error rolls the whole close back.
-	CheckTx func(context.Context, pgx.Tx) error
+	// transaction before any write; a non-nil error rolls the whole close back.
+	CheckTx func(context.Context, TodoReviewReads) error
+	// CoveredBy records the open task carrying the remaining work, written in the same transaction
+	// as the closure and ledger so a failure cannot leave a closed task without its carrier edge.
+	CoveredBy string
 	// Pipeline writes the collaboration pipeline row in the same transaction as the task closure and ledger, so a
 	// conflict rolls the whole review back for a retryable result.
 	Pipeline *TodoRolePipelineWrite
@@ -417,11 +437,6 @@ func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, a
 				return err
 			}
 		}
-		if expected.CheckTx != nil {
-			if err := expected.CheckTx(ctx, tx); err != nil {
-				return err
-			}
-		}
 		if guard != nil {
 			return guard()
 		}
@@ -452,6 +467,11 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 	}
 	if err := expected.checkDelivery(ctx, tx, id); err != nil {
 		return nil, false, err
+	}
+	if expected.CheckTx != nil {
+		if err := expected.CheckTx(ctx, reviewTxReads{tx}); err != nil {
+			return nil, false, err
+		}
 	}
 	if edit.completed() || cur.Kind == KindConcern {
 		if ledger != nil {
@@ -498,6 +518,12 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 	}
 	if err := writeTodoCompletion(ctx, tx, cur, edit, by, reason, at, ledger); err != nil {
 		return nil, false, err
+	}
+	if target := strings.TrimSpace(expected.CoveredBy); target != "" {
+		if _, err := tx.Exec(ctx, `UPDATE todos SET covered_by = $2 WHERE id = $1`, id, target); err != nil {
+			return nil, false, err
+		}
+		cur.CoveredBy = target
 	}
 	if err := putTodoRolePipelineTx(ctx, tx, id, expected.Pipeline); err != nil {
 		return nil, false, err

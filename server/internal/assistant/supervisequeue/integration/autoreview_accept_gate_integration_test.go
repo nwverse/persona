@@ -3,12 +3,14 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -33,7 +35,42 @@ func (s *autoReviewStore) ListTodoDecisions(_ context.Context, todoID string, al
 	return out, nil
 }
 
-func (s *autoReviewStore) ReviewTodo(_ context.Context, id, reason string, accepted bool, now time.Time, review *db.TodoSupervisionRow, _ *db.FeedRow, _ db.TodoReviewGuard, guard func() error) (*db.TodoRow, bool, error) {
+func (s *autoReviewStore) TodoSupervisionForReview(_ context.Context, todoID string) (db.TodoSupervisionRow, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, row := range s.supervision {
+		if row.TodoID == todoID {
+			row.AutoReview, row.Reviews = slices.Clone(row.AutoReview), slices.Clone(row.Reviews)
+			return row, true, nil
+		}
+	}
+	return db.TodoSupervisionRow{}, false, nil
+}
+
+func (s *autoReviewStore) TodoDecisionsForReview(_ context.Context, todoID string) ([]db.TodoDecisionRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []db.TodoDecisionRow
+	for _, d := range s.decisions {
+		if d.TodoID == todoID && d.SupersededBy == "" {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func (s *autoReviewStore) ReviewTodo(ctx context.Context, id, reason string, accepted bool, now time.Time, review *db.TodoSupervisionRow, _ *db.FeedRow, expected db.TodoReviewGuard, guard func() error) (*db.TodoRow, bool, error) {
+	if expected.CheckTx != nil {
+		if err := expected.CheckTx(ctx, s); err != nil {
+			return nil, false, err
+		}
+	}
+	if expected.PriorSupervisionAt != nil {
+		cur, ok, _ := s.TodoSupervisionForReview(ctx, id)
+		if !ok || !cur.UpdatedAt.Equal(expected.PriorSupervisionAt.Truncate(time.Microsecond)) {
+			return nil, false, db.ErrTodoSupervisionChanged
+		}
+	}
 	if guard != nil {
 		if err := guard(); err != nil {
 			return nil, false, err
@@ -60,6 +97,9 @@ func (s *autoReviewStore) ReviewTodo(_ context.Context, id, reason string, accep
 			if accepted {
 				done := now
 				s.todos[i].DoneAt, s.todos[i].DoneBy, s.todos[i].DoneReason = &done, db.DoneByReview, reason
+			}
+			if target := strings.TrimSpace(expected.CoveredBy); target != "" {
+				s.todos[i].CoveredBy = target
 			}
 			row = s.todos[i]
 		}
@@ -130,7 +170,9 @@ func TestAutoReviewAcceptGateRefusesSilentAcceptance(t *testing.T) {
 		{"running active", "running", now.Add(-time.Minute), now.Add(29 * time.Minute), time.Time{}, "", "", "independent auto-review is still running"},
 		{"running expired", "running", now.Add(-2 * time.Hour), now.Add(-time.Hour), time.Time{}, "", "", "independent auto-review is still running"},
 		{"failed current round", "failed", now.Add(-5 * time.Minute), time.Time{}, now.Add(-4 * time.Minute), assistantwire.AutoReviewOutcomeTimedOut, "review timeout", "independent auto-review is failed"},
+		{"failed missing started_at", "failed", time.Time{}, time.Time{}, now.Add(-4 * time.Minute), assistantwire.AutoReviewOutcomeTimedOut, "review timeout", "independent auto-review is failed"},
 		{"blocking current round", "blocking", now.Add(-5 * time.Minute), time.Time{}, now.Add(-4 * time.Minute), assistantwire.AutoReviewOutcomeBlocking, "", "independent auto-review is blocking"},
+		{"blocking missing started_at", "blocking", time.Time{}, time.Time{}, now.Add(-4 * time.Minute), assistantwire.AutoReviewOutcomeBlocking, "", "independent auto-review is blocking"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := autoReviewSeed(t, "rv_"+strings.ReplaceAll(tc.name, " ", "_"), tc.state, tc.started, tc.deadline, tc.ended, tc.outcome, tc.errText, 0)
@@ -203,6 +245,24 @@ func TestAutoReviewAcceptGateAllowsExplicitDispositions(t *testing.T) {
 		}
 		if raw := latestReviewRaw(t, st); strings.Contains(raw, "auto_review_disposition") {
 			t.Fatalf("clean review should not record an override disposition: %s", raw)
+		}
+	})
+	t.Run("skipped no-change normal path", func(t *testing.T) {
+		skipped := autoReviewSeed(t, "rv_no_change", "skipped", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute), assistantwire.AutoReviewOutcomeSkipped, codereview.WhyNoChange, 0)
+		svc, _, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, skipped)
+		if text, isErr := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "no code change to review", "checks": autoReviewAcceptChecks(),
+		}); isErr {
+			t.Fatalf("skipped no-change review refused: %s", text)
+		}
+	})
+	t.Run("historical failed no-change record allowed", func(t *testing.T) {
+		legacy := autoReviewSeed(t, "rv_no_change_legacy", "failed", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute), assistantwire.AutoReviewOutcomeFailed, codereview.WhyNoChange, 0)
+		svc, _, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, legacy)
+		if text, isErr := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "historical no-change record", "checks": autoReviewAcceptChecks(),
+		}); isErr {
+			t.Fatalf("historical failed no-change record refused: %s", text)
 		}
 	})
 	t.Run("cannot outcome normal path", func(t *testing.T) {
@@ -316,7 +376,7 @@ func TestAutoReviewAcceptGateRejectsUnverifiedOwnerDecisionAndOrdinaryReason(t *
 
 func TestAutoReviewAcceptGateReworkUnsentStaysBlockingUntilNewWorkConfirmed(t *testing.T) {
 	now := time.Now().UTC()
-	reworkSeed := func(reworkStarted time.Time) json.RawMessage {
+	reworkSeed := func(extra map[string]any) json.RawMessage {
 		t.Helper()
 		doc := map[string]any{
 			"id": "rv_rework_unsent", "state": "blocking", "work": now.Add(-10 * time.Minute).Format(time.RFC3339Nano),
@@ -324,8 +384,8 @@ func TestAutoReviewAcceptGateReworkUnsentStaysBlockingUntilNewWorkConfirmed(t *t
 			"started_at": now.Add(-9 * time.Minute), "ended_at": now.Add(-5 * time.Minute),
 			"outcome": assistantwire.AutoReviewOutcomeBlocking,
 		}
-		if !reworkStarted.IsZero() {
-			doc["rework_started_at"] = reworkStarted
+		for k, v := range extra {
+			doc[k] = v
 		}
 		raw, err := json.Marshal(doc)
 		if err != nil {
@@ -333,16 +393,24 @@ func TestAutoReviewAcceptGateReworkUnsentStaysBlockingUntilNewWorkConfirmed(t *t
 		}
 		return raw
 	}
-	t.Run("round bump without delivered rework still refuses bare acceptance", func(t *testing.T) {
-		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, reworkSeed(time.Time{}))
+	setRework := func(st *autoReviewStore) {
 		st.mu.Lock()
+		defer st.mu.Unlock()
 		for i := range st.supervision {
 			if st.supervision[i].TodoID == arTodoID {
 				st.supervision[i].State = "rework"
 				st.supervision[i].Round = 1
 			}
 		}
-		st.mu.Unlock()
+	}
+	dispatch := map[string]any{
+		"rework_dispatched_at":  now.Add(-time.Minute),
+		"rework_target_session": arWorkerSess,
+		"rework_target_machine": "box",
+	}
+	t.Run("round bump without delivered rework still refuses bare acceptance", func(t *testing.T) {
+		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, reworkSeed(nil))
+		setRework(st)
 		text, failed := acceptAutoReview(t, svc, map[string]any{
 			"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
 		})
@@ -350,16 +418,25 @@ func TestAutoReviewAcceptGateReworkUnsentStaysBlockingUntilNewWorkConfirmed(t *t
 			t.Fatalf("unconfirmed rework round bypassed blocking review: isErr=%v text=%s", failed, text)
 		}
 	})
-	t.Run("worker turn start records the confirmed rework round", func(t *testing.T) {
-		svc, st, hub := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, reworkSeed(time.Time{}))
-		st.mu.Lock()
-		for i := range st.supervision {
-			if st.supervision[i].TodoID == arTodoID {
-				st.supervision[i].State = "rework"
-				st.supervision[i].Round = 1
-			}
+	t.Run("undispatched worker turn start does not record rework start", func(t *testing.T) {
+		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, reworkSeed(nil))
+		setRework(st)
+		svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: arWorkerSess})
+		if ar, ok := st.persistedAutoReview(arTodoID); !ok {
+			t.Fatal("missing persisted auto-review")
+		} else if _, has := ar["rework_started_at"]; has {
+			t.Fatalf("turn start without a confirmed rework dispatch stamped rework_started_at: %+v", ar)
 		}
-		st.mu.Unlock()
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if !failed || !strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("undispatched turn start bypassed blocking review: isErr=%v text=%s", failed, text)
+		}
+	})
+	t.Run("worker turn start after confirmed dispatch records the confirmed rework round", func(t *testing.T) {
+		svc, st, hub := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, reworkSeed(dispatch))
+		setRework(st)
 		svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: arWorkerSess})
 		waitAutoReview(t, hub, "rework_started_at stamped by worker turn start", func() bool {
 			ar, ok := st.persistedAutoReview(arTodoID)
@@ -368,20 +445,98 @@ func TestAutoReviewAcceptGateReworkUnsentStaysBlockingUntilNewWorkConfirmed(t *t
 		})
 	})
 	t.Run("confirmed new work round makes the old blocking review stale", func(t *testing.T) {
-		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, reworkSeed(now.Add(-3*time.Minute)))
-		st.mu.Lock()
-		for i := range st.supervision {
-			if st.supervision[i].TodoID == arTodoID {
-				st.supervision[i].State = "rework"
-				st.supervision[i].Round = 1
-			}
-		}
-		st.mu.Unlock()
+		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, reworkSeed(map[string]any{"rework_started_at": now.Add(-3 * time.Minute)}))
+		setRework(st)
 		text, failed := acceptAutoReview(t, svc, map[string]any{
 			"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
 		})
 		if failed && strings.Contains(text, "independent auto-review is blocking") {
 			t.Fatalf("confirmed new work round did not supersede old blocking review: %s", text)
+		}
+	})
+}
+
+func TestAutoReviewAcceptGateReworkDispatchRequiresSuccessfulSend(t *testing.T) {
+	now := time.Now().UTC()
+	worker := autoReviewAcceptWorker(now)
+	worker.Status, worker.LastText = proto.StatusDone, "Done, tests pass."
+	startReview := func(t *testing.T, sendErr error) (*assistant.Service, *autoReviewStore, *autoReviewHub, string) {
+		t.Helper()
+		svc, st, hub := newAutoReviewEnv(t, worker, nil, nil)
+		hub.mu.Lock()
+		hub.sendErr = sendErr
+		hub.mu.Unlock()
+		triggerDoneCheck(t, svc, arTodoID)
+		var reviewerSID string
+		waitAutoReview(t, hub, "reviewer start", func() bool {
+			ar, ok := st.persistedAutoReview(arTodoID)
+			sid, _ := ar["session_id"].(string)
+			reviewerSID = sid
+			return ok && sid != ""
+		})
+		hub.mu.Lock()
+		hub.transcript[reviewerSID] = []proto.Item{{Kind: proto.KindText, Role: "assistant", Text: "P0 auth.go:1 refresh race\n<review-findings count=\"1\" blocking=\"1\"/>"}}
+		hub.mu.Unlock()
+		svc.TurnEnded(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: reviewerSID})
+		return svc, st, hub, reviewerSID
+	}
+	supervisionState := func(st *autoReviewStore) (string, int) {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		for _, row := range st.supervision {
+			if row.TodoID == arTodoID {
+				return row.State, row.Round
+			}
+		}
+		return "", 0
+	}
+	t.Run("failed send rolls back round and keeps blocking until a real dispatch", func(t *testing.T) {
+		svc, st, hub, _ := startReview(t, errors.New("session send failed"))
+		waitAutoReview(t, hub, "failed rework rollback", func() bool {
+			ar, ok := st.persistedAutoReview(arTodoID)
+			state, round := supervisionState(st)
+			return ok && ar["state"] == "blocking" && ar["rework_dispatched_at"] == nil && state == "pending_review" && round == 0
+		})
+		svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: arWorkerSess})
+		if ar, ok := st.persistedAutoReview(arTodoID); !ok {
+			t.Fatal("missing persisted auto-review")
+		} else if _, has := ar["rework_started_at"]; has {
+			t.Fatalf("turn start after failed rework send stamped rework_started_at: %+v", ar)
+		}
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if !failed || !strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("failed rework send bypassed blocking review: isErr=%v text=%s", failed, text)
+		}
+	})
+	t.Run("successful send records dispatch and next worker turn unlocks acceptance", func(t *testing.T) {
+		svc, st, hub, _ := startReview(t, nil)
+		waitAutoReview(t, hub, "rework dispatch recorded", func() bool {
+			ar, ok := st.persistedAutoReview(arTodoID)
+			state, round := supervisionState(st)
+			return ok && ar["state"] == "blocking" && ar["rework_dispatched_at"] != nil && ar["rework_target_session"] == arWorkerSess && state == "rework" && round == 1
+		})
+		sends := hub.snapshotSends()
+		if len(sends) != 1 || sends[0].SessionID != arWorkerSess {
+			t.Fatalf("rework was not delivered to the worker session: %+v", sends)
+		}
+		if text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
+		}); !failed || !strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("delivered rework without a new turn bypassed blocking review: isErr=%v text=%s", failed, text)
+		}
+		svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: arWorkerSess})
+		waitAutoReview(t, hub, "rework_started_at after delivered rework", func() bool {
+			ar, ok := st.persistedAutoReview(arTodoID)
+			_, has := ar["rework_started_at"]
+			return ok && has
+		})
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if failed && strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("confirmed delivered rework round did not supersede blocking review: %s", text)
 		}
 	})
 }
@@ -399,4 +554,55 @@ func autoReviewSeedFindings(t *testing.T, id, state string, started, deadline, e
 		t.Fatal(err)
 	}
 	return out
+}
+
+func TestAutoReviewAcceptGateCoveredByRecordsCarrierTargetAtomically(t *testing.T) {
+	now := time.Now().UTC()
+	raw := autoReviewSeedFindings(t, "rv_covered_by", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute),
+		assistantwire.AutoReviewOutcomeBlocking, "", "P1 auth token refresh race in auth.go", 0)
+	svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+	st.seedSetting("assistant", map[string]any{
+		"machine_id": "server", "main": arMainConv, "main_machine_id": "server",
+		"auto_supervision_mode": "all", "covered_by_task": true,
+	})
+	st.mu.Lock()
+	st.todos = append(st.todos, db.TodoRow{
+		ID: "todo_ar_cover", Title: "Carry auth token refresh race fix", PartOf: arTodoID,
+		Origin: arMainConv, CreatedAt: now, UpdatedAt: now,
+	})
+	st.agents = append(st.agents, db.TodoAgentRow{
+		TodoID: "todo_ar_cover", MachineID: "box", SessionID: "cover-sess",
+		Title: "Carrier", Cwd: arWorktree, Agent: "claude", LinkedAt: now.Add(-time.Minute),
+	})
+	st.mu.Unlock()
+	text, failed := acceptAutoReview(t, svc, map[string]any{
+		"todo_id": arTodoID, "verdict": "accepted", "note": "carried by follow-up task",
+		"covered_by_todo_id": "todo_ar_cover", "checks": autoReviewAcceptChecks(),
+	})
+	if failed {
+		t.Fatalf("covered-by disposition refused: %s", text)
+	}
+	var review struct {
+		AutoReviewDisposition *struct {
+			Kind            string `json:"kind"`
+			ReviewID        string `json:"review_id"`
+			CoveredByTodoID string `json:"covered_by_todo_id"`
+		} `json:"auto_review_disposition"`
+	}
+	if raw := latestReviewRaw(t, st); raw == "" || json.Unmarshal([]byte(raw), &review) != nil ||
+		review.AutoReviewDisposition == nil || review.AutoReviewDisposition.Kind != "covered_by" ||
+		review.AutoReviewDisposition.ReviewID != "rv_covered_by" || review.AutoReviewDisposition.CoveredByTodoID != "todo_ar_cover" {
+		t.Fatalf("covered-by disposition missing carrier id: %s", latestReviewRaw(t, st))
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, row := range st.todos {
+		if row.ID == arTodoID {
+			if row.DoneAt == nil || row.CoveredBy != "todo_ar_cover" {
+				t.Fatalf("closed task missing atomic covered_by relation: %+v", row)
+			}
+			return
+		}
+	}
+	t.Fatal("accepted task missing from store")
 }

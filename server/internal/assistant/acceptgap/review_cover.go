@@ -2,10 +2,10 @@ package acceptgap
 
 import "strings"
 
-// ReviewCovered reports whether the deferred scope and/or carrier text covers every substantive line of an
-// independent auto-review's findings, or of its failure text when it produced no findings. A carrier is an open
-// linked follow-up or covered-by task; an unrelated carrier never disposes of a blocking or failed review, and
-// empty review text fails closed.
+// ReviewCovered reports whether the carrier task's own text (title, notes, done_when criteria) covers every
+// substantive line of an independent auto-review's findings, or of its failure text when it produced no findings.
+// When a deferred scope is named, it must cover the same findings too: a scope alone never disposes of a blocking
+// or failed review, and neither does an unrelated carrier. An empty carrier id or empty review text fails closed.
 func ReviewCovered(scope, carrierID, carrierTitle, carrierNotes string, criteria []string, findings, failureText string) bool {
 	if strings.TrimSpace(carrierID) == "" {
 		return false
@@ -18,21 +18,12 @@ func ReviewCovered(scope, carrierID, carrierTitle, carrierNotes string, criteria
 		return false
 	}
 	parts := FollowUpParts(carrierTitle, carrierNotes, criteria...)
+	hasScope := strings.TrimSpace(scope) != ""
 	for _, target := range targets {
-		if strings.TrimSpace(scope) != "" {
-			if !CoversWithTitle(scope, carrierID, carrierTitle, parts, target, "") {
-				return false
-			}
-			continue
+		if !correspondsAny(parts, target) {
+			return false
 		}
-		covered := false
-		for _, part := range parts {
-			if Correspond(part, target) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
+		if hasScope && !CoversWithTitle(scope, carrierID, "", nil, target, "") {
 			return false
 		}
 	}

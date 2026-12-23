@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,7 +21,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Native read-only Stage Drift Check hook for model_led supervision cycles.
@@ -139,13 +137,10 @@ type driftChatModel interface {
 	Chat(context.Context, ai.Request) (ai.Reply, error)
 }
 
-type driftCheckVerdict struct {
-	GoalDrift   string
-	GoalNote    string
-	FailureLoop bool
-	LoopNote    string
-	Action      string
-	Guidance    string
+type driftCheckVerdict = supervisepure.DriftCheckVerdict
+
+func parseDriftCheckVerdict(raw string) (driftCheckVerdict, error) {
+	return supervisepure.ParseDriftCheckVerdict(raw, outboundtext.SanitizeAdvisory)
 }
 
 type driftCheckReviewNote struct {
@@ -988,67 +983,6 @@ func driftProgressFingerprint(t Todo, e prompts.SuperviseEntry, g superviseSigna
 
 // parseDriftCheckVerdict strictly decodes and validates a single JSON verdict object without
 // loose substring extraction (no FirstObject) or unknown fields.
-func parseDriftCheckVerdict(raw string) (driftCheckVerdict, error) {
-	if len(raw) > driftCheckMaxResponseBytes {
-		return driftCheckVerdict{}, fmt.Errorf("drift check: response exceeds %d bytes", driftCheckMaxResponseBytes)
-	}
-	body := strings.TrimSpace(raw)
-	if body == "" {
-		return driftCheckVerdict{}, errors.New("drift check: empty response")
-	}
-	var err error
-	body, err = textfmt.UnwrapSingleCodeFence(body)
-	if err != nil {
-		return driftCheckVerdict{}, err
-	}
-	if !strings.HasPrefix(body, "{") || !strings.HasSuffix(body, "}") {
-		return driftCheckVerdict{}, errors.New("drift check: response must be a single JSON object")
-	}
-	var parsed struct {
-		GoalDrift   string `json:"goal_drift"`
-		GoalNote    string `json:"goal_note"`
-		FailureLoop *bool  `json:"failure_loop"`
-		LoopNote    string `json:"loop_note"`
-		Action      string `json:"action"`
-		Guidance    string `json:"guidance"`
-	}
-	dec := json.NewDecoder(strings.NewReader(body))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&parsed); err != nil {
-		return driftCheckVerdict{}, fmt.Errorf("drift check: invalid json: %w", err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-		return driftCheckVerdict{}, errors.New("drift check: unexpected trailing json tokens")
-	}
-	if parsed.FailureLoop == nil {
-		return driftCheckVerdict{}, errors.New("drift check: missing failure_loop boolean")
-	}
-	goal := strings.TrimSpace(parsed.GoalDrift)
-	if !validDriftGoal(goal) {
-		return driftCheckVerdict{}, fmt.Errorf("drift check: invalid goal_drift %q", parsed.GoalDrift)
-	}
-	action := strings.TrimSpace(parsed.Action)
-	if !validDriftAction(action) {
-		return driftCheckVerdict{}, fmt.Errorf("drift check: invalid action %q", parsed.Action)
-	}
-	v := driftCheckVerdict{
-		GoalDrift:   goal,
-		GoalNote:    outboundtext.SanitizeAdvisory(parsed.GoalNote, driftOutputNoteMaxRunes),
-		FailureLoop: *parsed.FailureLoop,
-		LoopNote:    outboundtext.SanitizeAdvisory(parsed.LoopNote, driftOutputNoteMaxRunes),
-		Action:      action,
-		Guidance:    outboundtext.SanitizeAdvisory(parsed.Guidance, driftOutputGuidanceMaxRunes),
-	}
-	if !v.FailureLoop {
-		v.LoopNote = ""
-	}
-	if v.Action != driftActionContinue && v.Guidance == "" {
-		return driftCheckVerdict{}, errors.New("drift check: non-continue action requires non-empty guidance")
-	}
-	return v, nil
-}
-
 func runDriftCheckModel(ctx context.Context, m driftChatModel, payload []byte) (driftCheckVerdict, error) {
 	reply, err := m.Chat(ctx, ai.Request{
 		System:          driftCheckSystemPrompt,
@@ -1070,23 +1004,23 @@ func runDriftCheckModel(ctx context.Context, m driftChatModel, payload []byte) (
 // prompt context. All model-generated strings are sanitized and quoted to prevent tag/delimiter
 // collisions. Returns "" when action=="continue" (completely silent pass-through).
 func formatDriftAdvisory(v driftCheckVerdict) string {
-	if !validDriftAction(v.Action) || !validDriftGoal(v.GoalDrift) || v.Action == driftActionContinue {
+	if !validDriftAction(v.Action()) || !validDriftGoal(v.GoalDrift()) || v.Action() == driftActionContinue {
 		return ""
 	}
-	goalNote := outboundtext.SanitizeAdvisory(v.GoalNote, driftOutputNoteMaxRunes)
-	loopNote := outboundtext.SanitizeAdvisory(v.LoopNote, driftOutputNoteMaxRunes)
-	guidance := outboundtext.SanitizeAdvisory(v.Guidance, driftOutputGuidanceMaxRunes)
+	goalNote := outboundtext.SanitizeAdvisory(v.GoalNote(), driftOutputNoteMaxRunes)
+	loopNote := outboundtext.SanitizeAdvisory(v.LoopNote(), driftOutputNoteMaxRunes)
+	guidance := outboundtext.SanitizeAdvisory(v.Guidance(), driftOutputGuidanceMaxRunes)
 	if guidance == "" {
 		return ""
 	}
 	var parts []string
-	parts = append(parts, "action="+v.Action)
+	parts = append(parts, "action="+v.Action())
 	if goalNote != "" {
-		parts = append(parts, fmt.Sprintf("goal_drift=%s note=%s", v.GoalDrift, strconv.Quote(goalNote)))
+		parts = append(parts, fmt.Sprintf("goal_drift=%s note=%s", v.GoalDrift(), strconv.Quote(goalNote)))
 	} else {
-		parts = append(parts, "goal_drift="+v.GoalDrift)
+		parts = append(parts, "goal_drift="+v.GoalDrift())
 	}
-	if v.FailureLoop {
+	if v.FailureLoop() {
 		if loopNote != "" {
 			parts = append(parts, fmt.Sprintf("failure_loop=true note=%s", strconv.Quote(loopNote)))
 		} else {
@@ -1097,7 +1031,7 @@ func formatDriftAdvisory(v driftCheckVerdict) string {
 	}
 	parts = append(parts, "guidance="+strconv.Quote(guidance))
 	line := "[Drift Check] (read-only advisory) " + strings.Join(parts, " | ")
-	if v.Action == driftActionEscalate {
+	if v.Action() == driftActionEscalate {
 		line += " (if owner input is genuinely required, use task_review needs_user)"
 	}
 	return line
@@ -1205,7 +1139,7 @@ func (s *Service) evaluateTaskDriftCheck(ctx context.Context, budget *driftDiges
 		!s.modelLedOrchestration(ctx) || s.driftCheckPolicyBlocked(ctx, to, cur, e, g, "") {
 		return "", 0, time.Time{}, true
 	}
-	if !s.driftChecks.finishSlotSuccess(t.ID, token, fp, now, verdict.Action) {
+	if !s.driftChecks.finishSlotSuccess(t.ID, token, fp, now, verdict.Action()) {
 		return "", 0, time.Time{}, true
 	}
 	return formatDriftAdvisory(verdict), startRound, startReopened, true

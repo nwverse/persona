@@ -6,11 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/proto"
 	"net/http"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func mutateAnswerTodo(e *todoEnv, fn func(*Todo)) {
@@ -18,7 +17,11 @@ func mutateAnswerTodo(e *todoEnv, fn func(*Todo)) {
 	defer e.s.todos.mu.Unlock()
 	fn(e.s.todos.todos["task"])
 }
-
+func mutateAnswerBook(e *todoEnv, fn func()) {
+	e.s.accept.mu.Lock()
+	defer e.s.accept.mu.Unlock()
+	fn()
+}
 func dismissalAnswerEnv(t *testing.T) (*todoEnv, *memStore, taskReviewDismissal) {
 	t.Helper()
 	at := time.Now().UTC().Add(-time.Hour)
@@ -41,15 +44,15 @@ func TestTaskReviewDismissalInvalidAcceptanceKeepsIt(t *testing.T) {
 			card := ""
 			switch kind {
 			case "missing ask":
-				delete(e.s.accept.asks, "task")
+				mutateAnswerBook(e, func() { delete(e.s.accept.asks, "task") })
 			case "zero ask":
-				a.AskedAt = time.Time{}
+				mutateAnswerBook(e, func() { a.AskedAt = time.Time{} })
 			case "accepted":
-				a.AcceptedAt = time.Now()
+				mutateAnswerBook(e, func() { a.AcceptedAt = time.Now() })
 			case "old card":
-				a.MessageID, a.Messages, card = "current", []string{"current"}, "old"
+				mutateAnswerBook(e, func() { a.MessageID, a.Messages, card = "current", []string{"current"}, "old" })
 			case "no recommendation":
-				a.Recommend = ""
+				mutateAnswerBook(e, func() { a.Recommend = "" })
 			case "reopened":
 				at := a.AskedAt.Add(time.Second)
 				mutateAnswerTodo(e, func(t *Todo) { t.ReopenedAt = &at })
@@ -59,7 +62,7 @@ func TestTaskReviewDismissalInvalidAcceptanceKeepsIt(t *testing.T) {
 			case "ended review":
 				mutateAnswerTodo(e, func(t *Todo) { t.Supervision.State = reviewRework })
 			case "ask read failure":
-				e.s.accept.loaded = false
+				mutateAnswerBook(e, func() { e.s.accept.loaded = false })
 				st.FailKey(acceptanceKey, errors.New("ask read failed"))
 			}
 			result, err := e.s.acceptTry(context.Background(), "task", card)
@@ -92,7 +95,7 @@ func TestTaskReviewDismissalInvalidAnswersKeepIt(t *testing.T) {
 						asked = a.AskedAt.Add(-time.Second).Format(timeKeyLayout)
 					}
 				case "accepted":
-					a.AcceptedAt = time.Now()
+					mutateAnswerBook(e, func() { a.AcceptedAt = time.Now() })
 				case "closed":
 					at := time.Now()
 					mutateAnswerTodo(e, func(t *Todo) { t.DoneAt = &at })

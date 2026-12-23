@@ -81,11 +81,11 @@ func Gaps(reply string) (missing, waiting []string, ok bool) {
 		switch key {
 		case "missing":
 			if !nothing(val) {
-				missing = append(missing, clip(val, 300))
+				missing = append(missing, val)
 			}
 		case "waiting":
 			if !nothing(val) {
-				waiting = append(waiting, clip(val, 120))
+				waiting = append(waiting, val)
 			}
 		}
 	}

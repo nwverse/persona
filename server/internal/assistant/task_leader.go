@@ -871,6 +871,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	leaderDisposition := codereview.NewAcceptDisposition("", "", "", "", "", codereview.WaiverReason(a.AutoReviewWaiver), false).
 		WithReviewTarget(leaderReviewID, leaderReviewRound, leaderTaskRound)
+	var acceptedGaps acceptedGapCheck
 	if a.Verdict == reviewAccepted {
 		if t.Supervision != nil && t.Supervision.AutoReview != nil {
 			if err := codereview.AcceptQualityRefusal(t.Supervision.AutoReview.viewInput(t.ID, time.Now().UTC()), t.Supervision.AutoReview.Round, t.Supervision.Round, leaderDisposition, reviewFallback); err != nil {
@@ -882,8 +883,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			if t.Supervision != nil {
 				doneWhen = t.Supervision.DoneWhen
 			}
-			if err := s.acceptedGapError(ctx, t, a.Checks, a.Note, a.Reason, s.acceptanceGapDisposition(doneWhen, "", "")); err != nil {
-				return "", err
+			var gapErr error
+			if acceptedGaps, gapErr = s.acceptedGapError(ctx, t, a.Checks, a.Note, a.Reason, s.acceptanceGapDisposition(doneWhen, "", "")); gapErr != nil {
+				return "", gapErr
 			}
 		}
 		var staleErr error
@@ -1006,6 +1008,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 			} else {
 				criteriaErr = taskapp.CompleteReviewCriteriaError(v.DoneWhen, a.Checks)
 			}
+			if criteriaErr == nil {
+				criteriaErr = acceptedGaps.Recheck(a.Checks, a.Note, a.Reason, s.acceptanceGapDisposition(v.DoneWhen, "", ""))
+			}
 			if criteriaErr != nil {
 				return false
 			}
@@ -1015,7 +1020,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 				verdict, over, overSafetyCap, overCount = reviewNeedsUser, true, safetyCap, count
 			}
 		}
-		r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, VerifiedDelivery: delivery, DeliveryVerification: reviewEvidence, AutoReviewDisposition: autoDisposition}
+		r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, Reason: a.Reason, VerifiedDelivery: delivery, DeliveryVerification: reviewEvidence, AutoReviewDisposition: autoDisposition}
 		if verdict == reviewAccepted && t.DoneAt == nil {
 			r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)
 		}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptgap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // AcceptDisposition is the structured disposition a caller gives task_review(accepted): the
@@ -152,6 +153,7 @@ func AcceptDispositionRecord(in assistantwire.AutoReviewViewInput, reviewRound, 
 	}
 	return &assistantwire.AutoReviewDisposition{
 		Kind: d.Kind(), Reason: d.WaiverReason(), OwnerDecisionID: assistantwire.OwnerDecisionID(d.OwnerDecisionID()),
+		FollowUpTodoID: wireids.TodoID(d.followUpID), CoveredByTodoID: wireids.TodoID(d.coveredByID),
 		ReviewID: in.ReviewID, ReviewState: string(in.RunState), ReviewOutcome: string(in.Outcome),
 		ReviewRound: reviewRound, TaskRound: currentRound,
 	}
@@ -164,7 +166,7 @@ func acceptReviewBlocking(in assistantwire.AutoReviewViewInput) bool {
 }
 
 func acceptReviewFailed(in assistantwire.AutoReviewViewInput) bool {
-	if IsDisabledDegradation(in.FailureText) {
+	if IsDisabledDegradation(in.FailureText) || in.FailureText == WhyNoChange {
 		return false
 	}
 	switch in.Outcome {
@@ -184,11 +186,12 @@ func acceptReviewStale(in assistantwire.AutoReviewViewInput, reviewRound, curren
 // auto-review disposition requirement: a started run is still running, or a current-round
 // blocking/failed run was not superseded by a confirmed new work round.
 func AcceptQualityGateApplies(in assistantwire.AutoReviewViewInput, reviewRound, currentRound int) bool {
-	if in.RunState == "" && in.Outcome == "" || in.StartedAt.IsZero() {
+	if in.RunState == "" && in.Outcome == "" {
 		return false
 	}
 	if in.RunState == assistantwire.AutoReviewRunStateRunning {
-		return true
+		// Only a started running review is gated; terminal states are judged without StartedAt.
+		return !in.StartedAt.IsZero()
 	}
 	return !acceptReviewStale(in, reviewRound, currentRound) && (acceptReviewBlocking(in) || acceptReviewFailed(in))
 }
@@ -229,7 +232,7 @@ func AcceptQualityRefusal(in assistantwire.AutoReviewViewInput, reviewRound, cur
 			in.TodoID, d.targetReviewID, d.targetReviewRound, d.targetTaskRound, in.ReviewID, reviewRound, currentRound,
 		)
 	}
-	if in.RunState == "" && in.Outcome == "" || in.StartedAt.IsZero() {
+	if in.RunState == "" && in.Outcome == "" {
 		return nil
 	}
 	now := in.Now
@@ -237,6 +240,9 @@ func AcceptQualityRefusal(in assistantwire.AutoReviewViewInput, reviewRound, cur
 		now = time.Now().UTC()
 	}
 	if in.RunState == assistantwire.AutoReviewRunStateRunning {
+		if in.StartedAt.IsZero() {
+			return nil
+		}
 		if d.cannot() || d.ownerOverride() {
 			return nil
 		}

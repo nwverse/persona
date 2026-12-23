@@ -187,6 +187,8 @@ type AutoReviewDisposition struct {
 	Kind            string          `json:"kind"`
 	Reason          string          `json:"reason,omitempty"`
 	OwnerDecisionID OwnerDecisionID `json:"owner_decision_id,omitempty"`
+	FollowUpTodoID  wireids.TodoID  `json:"follow_up_todo_id,omitempty"`
+	CoveredByTodoID wireids.TodoID  `json:"covered_by_todo_id,omitempty"`
 	ReviewID        AutoReviewID    `json:"review_id,omitempty"`
 	ReviewState     string          `json:"review_state,omitempty"`
 	ReviewOutcome   string          `json:"review_outcome,omitempty"`

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -28,10 +27,10 @@ func AutoReviewRefCurrent(autoReview json.RawMessage, ledgerRound, taskRound int
 // AutoReviewAcceptTxCheck re-validates inside the close transaction that the persisted ledger
 // still carries the same auto-review run and rounds and that a named owner decision is still in
 // effect for this review. Any failure rolls the close back for a retryable result.
-func AutoReviewAcceptTxCheck(ownerDecisionID, todoID string, taskCreatedAt time.Time, reopenedAt *time.Time, reviewStartedAt time.Time, reviewID string, reviewRound, taskRound int) func(context.Context, pgx.Tx) error {
-	return func(ctx context.Context, tx pgx.Tx) error {
+func AutoReviewAcceptTxCheck(ownerDecisionID, todoID string, taskCreatedAt time.Time, reopenedAt *time.Time, reviewStartedAt time.Time, reviewID string, reviewRound, taskRound int) func(context.Context, db.TodoReviewReads) error {
+	return func(ctx context.Context, reads db.TodoReviewReads) error {
 		if ownerDecisionID != "" {
-			rows, err := db.ListTodoDecisionsTx(ctx, tx, todoID)
+			rows, err := reads.TodoDecisionsForReview(ctx, todoID)
 			if err != nil {
 				return err
 			}
@@ -39,7 +38,7 @@ func AutoReviewAcceptTxCheck(ownerDecisionID, todoID string, taskCreatedAt time.
 				return fmt.Errorf("the owner decision %s is not in effect for accepting task %s; nothing was written, retry task_review", ownerDecisionID, todoID)
 			}
 		}
-		row, ok, err := db.GetTodoSupervisionTx(ctx, tx, todoID)
+		row, ok, err := reads.TodoSupervisionForReview(ctx, todoID)
 		if err != nil {
 			return err
 		}

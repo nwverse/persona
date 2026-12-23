@@ -59,36 +59,39 @@ const reviewerBy = "reviewer"
 
 // AutoReview is one independent review run, as the ledger keeps it and the apps get it.
 type AutoReview struct {
-	ID               string                          `json:"id"` // rv_<hex>: the reviewer's todo_agents via
-	State            string                          `json:"state"`
-	Work             string                          `json:"work"`
-	Round            int                             `json:"round"`
-	Judged           string                          `json:"judged,omitempty"`
-	MachineID        string                          `json:"machine_id"`
-	Cwd              string                          `json:"cwd"`
-	RepoRoot         string                          `json:"repo_root,omitempty"`
-	OtherRepos       []string                        `json:"other_repos,omitempty"`
-	SessionID        string                          `json:"session_id,omitempty"`
-	Worktree         string                          `json:"worktree,omitempty"`
-	Launcher         string                          `json:"launcher,omitempty"`
-	Model            string                          `json:"model,omitempty"`
-	Effort           string                          `json:"effort,omitempty"`
-	WorkerLauncher   string                          `json:"worker_launcher,omitempty"`
-	WorkerModel      string                          `json:"worker_model,omitempty"`
-	SameModelWarning bool                            `json:"same_model_warning,omitempty"`
-	StartedAt        time.Time                       `json:"started_at"`
-	DeadlineAt       time.Time                       `json:"deadline_at,omitzero"`
-	EndedAt          *time.Time                      `json:"ended_at,omitempty"`
-	Outcome          assistantwire.AutoReviewOutcome `json:"outcome,omitempty"`
-	Findings         string                          `json:"findings,omitempty"`
-	Count            int                             `json:"count"`
-	Blocking         int                             `json:"blocking"`
-	ReworkRound      int                             `json:"rework_round,omitempty"`
-	ReworkStartedAt  time.Time                       `json:"rework_started_at,omitzero"`
-	Turns            int                             `json:"turns,omitempty"`
-	ToolCalls        int                             `json:"tool_calls,omitempty"`
-	DedupJoined      bool                            `json:"dedup_joined,omitempty"`
-	Error            string                          `json:"error,omitempty"`
+	ID                  string                          `json:"id"` // rv_<hex>: the reviewer's todo_agents via
+	State               string                          `json:"state"`
+	Work                string                          `json:"work"`
+	Round               int                             `json:"round"`
+	Judged              string                          `json:"judged,omitempty"`
+	MachineID           string                          `json:"machine_id"`
+	Cwd                 string                          `json:"cwd"`
+	RepoRoot            string                          `json:"repo_root,omitempty"`
+	OtherRepos          []string                        `json:"other_repos,omitempty"`
+	SessionID           string                          `json:"session_id,omitempty"`
+	Worktree            string                          `json:"worktree,omitempty"`
+	Launcher            string                          `json:"launcher,omitempty"`
+	Model               string                          `json:"model,omitempty"`
+	Effort              string                          `json:"effort,omitempty"`
+	WorkerLauncher      string                          `json:"worker_launcher,omitempty"`
+	WorkerModel         string                          `json:"worker_model,omitempty"`
+	SameModelWarning    bool                            `json:"same_model_warning,omitempty"`
+	StartedAt           time.Time                       `json:"started_at"`
+	DeadlineAt          time.Time                       `json:"deadline_at,omitzero"`
+	EndedAt             *time.Time                      `json:"ended_at,omitempty"`
+	Outcome             assistantwire.AutoReviewOutcome `json:"outcome,omitempty"`
+	Findings            string                          `json:"findings,omitempty"`
+	Count               int                             `json:"count"`
+	Blocking            int                             `json:"blocking"`
+	ReworkRound         int                             `json:"rework_round,omitempty"`
+	ReworkStartedAt     time.Time                       `json:"rework_started_at,omitzero"`
+	ReworkDispatchedAt  time.Time                       `json:"rework_dispatched_at,omitzero"`
+	ReworkTargetSession string                          `json:"rework_target_session,omitempty"`
+	ReworkTargetMachine string                          `json:"rework_target_machine,omitempty"`
+	Turns               int                             `json:"turns,omitempty"`
+	ToolCalls           int                             `json:"tool_calls,omitempty"`
+	DedupJoined         bool                            `json:"dedup_joined,omitempty"`
+	Error               string                          `json:"error,omitempty"`
 
 	workerSessionID string
 }
@@ -260,7 +263,7 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{skipped: true})
 			return
 		case resolved.noChange:
-			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoChange})
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{skipped: true, failed: whyNoChange})
 			return
 		case resolved.mainCheckout:
 			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyReviewMain})
@@ -279,7 +282,7 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 		run.OtherRepos = otherRepos
 	} else {
 		if len(rev.Files) == 0 && !rev.Truncated {
-			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoChange})
+			s.endAutoReview(ctx, todoID, run.ID, reviewEnd{skipped: true, failed: whyNoChange})
 			return
 		}
 		if key(rev.Root) != key(run.Cwd) {
@@ -650,6 +653,9 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 		endState, endOut, endErr, endFindings, endCount, endBlocking := codereview.ClassifyAutoReviewEnd(
 			e.cancelled, e.failed, e.skipped, e.outcome, clipMiddle(findings, codereview.FindingMaxRunes), count, blocking, marked, a.OtherRepos)
 		a.State, a.Outcome, a.Error = string(endState), endOut, endErr
+		if e.skipped && e.failed == whyNoChange {
+			a.Error = whyNoChange
+		}
 		if e.cancelled == "" && !e.skipped && e.failed == "" {
 			a.Findings, a.Count, a.Blocking = endFindings, endCount, endBlocking
 		}
@@ -671,7 +677,7 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 		case a.State == autoBlocking && a.Error == "" && worker.SessionID != "" &&
 			!s.tasks.softFail.Load().IsSuppressed(s.canonical(worker.MachineID), worker.SessionID) &&
 			codereview.CanAutoRework(reviewerRounds) && v.stalledReworkRounds() < reworkCap && v.Round < maxTotalReworkRounds:
-			beforeRework = *v
+			beforeRework = *v.clone()
 			round, stalled := v.applyReworkAccounting("")
 			v.State = reviewRework
 			a.ReworkRound = reviewerRounds + 1
@@ -761,7 +767,11 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 		}
 		return nil
 	})
-	if skip != "" {
+	if skip != "" || err != nil && !errors.Is(err, db.ErrTodoSupervisionChanged) && !errors.Is(err, db.ErrTodoCompleted) {
+		reason := skip
+		if reason == "" {
+			reason = codereview.WhyReworkUnsent + err.Error()
+		}
 		v, changed, uerr := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
 			return cur.DoneAt == nil && s.taskWorkCurrent(t.ID, work)
 		}, func(v *Supervision) bool {
@@ -770,21 +780,38 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 			}
 			v.State, v.Waits, v.ResumedAt = reviewPending, nil, nil
 			v.Round, v.StalledReworkRounds, v.Reviews = before.Round, before.StalledReworkRounds, before.Reviews
-			v.AutoReview.Error = skip
+			v.AutoReview.Error = reason
+			if before.AutoReview != nil {
+				v.AutoReview.ReworkRound = before.AutoReview.ReworkRound
+			}
 			return true
 		})
 		if uerr != nil {
 			s.logf("task %s: hold unsafe review rework: %v", t.ID, uerr)
 		}
-		if changed {
-			s.signal(superviseSignal{Todo: t.ID, Kind: sigReview, Key: reviewKey(&v), Detail: run.Judged})
+		if skip != "" {
+			if changed {
+				s.signal(superviseSignal{Todo: t.ID, Kind: sigReview, Key: reviewKey(&v), Detail: run.Judged})
+			}
+			return
 		}
-		return
-	}
-	if err != nil && !errors.Is(err, db.ErrTodoSupervisionChanged) && !errors.Is(err, db.ErrTodoCompleted) {
 		s.logf("task %s: review rework: %v", t.ID, err)
 		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: "review@" + run.ID, Handoff: true,
-			Detail: codereview.WhyReworkUnsent + err.Error()})
+			Detail: reason})
+		return
+	}
+	if err != nil {
+		return
+	}
+	dispatchedAt := time.Now().UTC()
+	if _, _, derr := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool { return cur.DoneAt == nil }, func(v *Supervision) bool {
+		if !currentRework(v) || !v.AutoReview.ReworkDispatchedAt.IsZero() {
+			return false
+		}
+		v.AutoReview.ReworkDispatchedAt, v.AutoReview.ReworkTargetSession, v.AutoReview.ReworkTargetMachine = dispatchedAt, worker.SessionID, worker.MachineID
+		return true
+	}); derr != nil {
+		s.logf("task %s: record review rework dispatch: %v", t.ID, derr)
 	}
 }
 
@@ -914,7 +941,9 @@ func (s *Service) autoReviewWorking(ctx context.Context, t Todo) {
 // reworkWorkerStarted reports whether src is the task's active non-review worker session that carries the
 // review's rework, not the reviewer, an unrelated linked session or a read-only session.
 func (s *Service) reworkWorkerStarted(ctx context.Context, t Todo, a *AutoReview, src turnStartSource) bool {
-	if src.machine == "" || src.session == "" || a == nil {
+	if src.machine == "" || src.session == "" || a == nil || a.ReworkDispatchedAt.IsZero() ||
+		a.ReworkTargetSession != "" && src.session != a.ReworkTargetSession || a.ReworkTargetMachine != "" && !s.sameMachine(a.ReworkTargetMachine, src.machine) ||
+		time.Now().UTC().Before(a.ReworkDispatchedAt) {
 		return false
 	}
 	if a.SessionID != "" && src.session == a.SessionID && s.sameMachine(a.MachineID, src.machine) {

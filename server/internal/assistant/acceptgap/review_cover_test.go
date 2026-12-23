@@ -30,4 +30,20 @@ func TestReviewCoveredRequiresCarrierCorrespondence(t *testing.T) {
 	if ReviewCovered("Fix auth token refresh race", "todo_follow", "Follow up auth token refresh race", "", criteria, multi, "") {
 		t.Fatal("covering only one of several review findings must fail closed")
 	}
+	// A deferred scope that names the finding is not enough when the linked task itself carries unrelated work.
+	if ReviewCovered("Fix auth token refresh race", "todo_follow", "Update README documentation", "Documentation polish", criteria, findings, "") {
+		t.Fatal("scope matching the finding must not cover an unrelated carrier task")
+	}
+	if ReviewCovered("Investigate review timeout", "todo_follow", "Update README documentation", "", criteria, "", "Review timeout") {
+		t.Fatal("scope matching the failure text must not cover an unrelated carrier task")
+	}
+	if ReviewCovered("Documentation polish", "todo_follow", "Follow up auth token refresh race", "", criteria, findings, "") {
+		t.Fatal("matching carrier must not cover an unrelated deferred scope")
+	}
+	if !ReviewCovered("Fix auth token refresh race", "todo_follow", "Post-merge follow-up", "Complete auth token refresh race fix", criteria, findings, "") {
+		t.Fatal("matching scope and carrier notes did not cover the review findings")
+	}
+	if !ReviewCovered("Fix auth token refresh race", "todo_follow", "Post-merge follow-up", "", []string{"Complete auth token refresh race fix"}, findings, "") {
+		t.Fatal("matching scope and carrier done_when did not cover the review findings")
+	}
 }

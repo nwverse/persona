@@ -462,7 +462,6 @@ func TestAcceptanceGapsDeclineRequiresRationale(t *testing.T) {
 	}
 }
 
-// multiScopeReviewTask creates a supervised task and drives its agent to pending review.
 func multiScopeReviewTask(t *testing.T, title, prompt string, doneWhen []string, lastText string) (*Service, *fakeHub, Todo) {
 	t.Helper()
 	s, f := newQuietServiceOn(t, nil)
@@ -510,8 +509,6 @@ func TestAcceptLeavesBriefScopeToSupervisor(t *testing.T) {
 	}
 }
 
-// Verify acceptlanding.EvidenceHasGap keeps its predicate matrix while task_review(accepted) treats
-// Met: true evidence wording as advisory rather than hard-refusing.
 func TestGoalAcceptanceMatrix(t *testing.T) {
 	for _, tc := range []struct {
 		text string

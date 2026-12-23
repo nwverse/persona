@@ -244,6 +244,7 @@ type autoReviewHub struct {
 	sends           []recordedSend
 	logs            []string
 	startErr        error
+	sendErr         error
 	startModel      string
 	snapshotEntered chan struct{}
 	releaseSnapshot chan struct{}
@@ -398,6 +399,9 @@ func (h *autoReviewHub) DeviceCall(ctx context.Context, call assistant.DeviceCal
 			Text      string `json:"text"`
 		}
 		_ = json.Unmarshal(call.Params, &in)
+		if h.sendErr != nil {
+			return nil, h.sendErr
+		}
 		h.sends = append(h.sends, recordedSend{SessionID: in.SessionID, OnceID: in.OnceID, Text: in.Text})
 		return json.Marshal(map[string]any{"session_id": in.SessionID, "ok": true})
 	case "launcher.models":

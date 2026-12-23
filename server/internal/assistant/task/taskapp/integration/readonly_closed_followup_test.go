@@ -16,12 +16,13 @@ import (
 
 type readonlyFollowupHub struct {
 	*cleanupTestHub
-	itemsMu    sync.Mutex
-	items      map[string][]proto.Item
-	fullItems  map[string]proto.Item
-	itemErr    error
-	itemsErr   error
-	beforeStop func()
+	itemsMu     sync.Mutex
+	items       map[string][]proto.Item
+	fullItems   map[string]proto.Item
+	itemErr     error
+	itemsErr    error
+	beforeStop  func()
+	beforeItems func()
 }
 
 func newReadonlyFollowupService(t *testing.T) (*assistant.Service, *readonlyFollowupHub) {
@@ -66,7 +67,12 @@ func (h *readonlyFollowupHub) DeviceCall(ctx context.Context, p assistant.Device
 		h.itemsMu.Lock()
 		items := append([]proto.Item(nil), h.items[in.SessionID]...)
 		itemsErr := h.itemsErr
+		hook := h.beforeItems
+		h.beforeItems = nil
 		h.itemsMu.Unlock()
+		if hook != nil {
+			hook()
+		}
 		if itemsErr != nil {
 			return nil, itemsErr
 		}

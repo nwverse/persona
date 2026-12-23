@@ -231,6 +231,9 @@ func TestOwnerAutoReviewOverrideDecision(t *testing.T) {
 		{ID: "dec_agent", TodoID: "t1", Source: db.DecisionAgent, Choice: "通过，结项", CreatedAt: afterReview},
 		{ID: "dec_bare", TodoID: "t1", Source: db.DecisionManual, Choice: "通过，结项", CreatedAt: afterReview},
 		{ID: "dec_defer", TodoID: "t1", Source: db.DecisionCard, SourceMachine: "box", SourceSession: "conv1", Choice: "通过验收，但先不合，等回归后再关", CreatedAt: afterReview},
+		{ID: "dec_links_only", TodoID: "t1", Source: db.DecisionCard, SourceMachine: "box", SourceSession: "conv1", Choice: "把两个 MR 改成参考链接", CreatedAt: afterReview},
+		{ID: "dec_links_close", TodoID: "t1", Source: db.DecisionCard, SourceMachine: "box", SourceSession: "conv1", Choice: "把两个 MR 改成参考链接后关单", CreatedAt: afterReview},
+		{ID: "dec_links_en", TodoID: "t1", Source: db.DecisionCard, SourceMachine: "box", SourceSession: "conv1", Choice: "reclassify links as references", CreatedAt: afterReview},
 	}
 	for _, tc := range []struct {
 		name  string
@@ -243,6 +246,9 @@ func TestOwnerAutoReviewOverrideDecision(t *testing.T) {
 		{name: "multi-clause acceptance decision", id: "dec_close_multi", start: reviewStart, want: true},
 		{name: "deployment-only decision is insufficient", id: "dec_deploy_after", start: reviewStart},
 		{name: "chinese deployment-only decision is insufficient", id: "dec_deploy_cn", start: reviewStart},
+		{name: "delivery-form reclassification is insufficient", id: "dec_links_only", start: reviewStart},
+		{name: "delivery-form reclassification then close is acceptance", id: "dec_links_close", start: reviewStart, want: true},
+		{name: "english delivery-form reclassification is insufficient", id: "dec_links_en", start: reviewStart},
 		{name: "decision predating review rejected", id: "dec_close_before", start: reviewStart},
 		{name: "superseded decision rejected", id: "dec_superseded", start: reviewStart},
 		{name: "low-trust agent decision rejected", id: "dec_agent", start: reviewStart},

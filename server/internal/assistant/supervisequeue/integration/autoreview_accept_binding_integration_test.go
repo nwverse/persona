@@ -76,6 +76,19 @@ func TestAutoReviewAcceptGateOwnerDecisionMustBindCurrentReview(t *testing.T) {
 			t.Fatalf("deployment-only decision bypassed the gate: isErr=%v text=%s", failed, text)
 		}
 	})
+	t.Run("delivery-form reclassification after the review is not an acceptance override", func(t *testing.T) {
+		svc, st := seed(t, card("dec_links", "把两个 MR 改成参考链接", now.Add(-time.Minute)))
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_links",
+			"note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if !failed || !strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("delivery-form reclassification bypassed the gate: isErr=%v text=%s", failed, text)
+		}
+		if autoReviewTodoDone(st) {
+			t.Fatal("refused delivery-form decision closed the task")
+		}
+	})
 	t.Run("close decision after the review is accepted and persisted", func(t *testing.T) {
 		svc, st := seed(t, card("dec_close", "通过，结项", now.Add(-time.Minute)))
 		text, failed := acceptAutoReview(t, svc, map[string]any{
@@ -107,6 +120,13 @@ func TestAutoReviewAcceptGateFollowUpMustCoverReviewFindings(t *testing.T) {
 	if !failed || !strings.Contains(text, "do not cover the independent auto-review findings") {
 		t.Fatalf("unrelated follow-up bypassed blocking review: isErr=%v text=%s", failed, text)
 	}
+	text, failed = acceptAutoReview(t, svc, map[string]any{
+		"todo_id": arTodoID, "verdict": "accepted", "note": "scope names finding but carrier does not",
+		"deferred_scope": "Fix auth token refresh race", "follow_up_todo_id": "todo_ar_follow", "checks": autoReviewAcceptChecks(),
+	})
+	if !failed || !strings.Contains(text, "do not cover the independent auto-review findings") {
+		t.Fatalf("scope-only follow-up bypassed blocking review: isErr=%v text=%s", failed, text)
+	}
 	if autoReviewTodoDone(st) {
 		t.Fatal("refused unrelated follow-up closed the task")
 	}
@@ -119,6 +139,7 @@ func TestAutoReviewAcceptGateOtherSessionDoesNotClearReworkBlock(t *testing.T) {
 		"round": 0, "rework_round": 1, "machine_id": "box", "cwd": arWorktree, "launcher": "codex", "model": "gpt-5",
 		"started_at": now.Add(-9 * time.Minute), "ended_at": now.Add(-5 * time.Minute),
 		"outcome": assistantwire.AutoReviewOutcomeBlocking, "worker_session_id": arWorkerSess,
+		"rework_dispatched_at": now.Add(-time.Minute), "rework_target_session": arWorkerSess, "rework_target_machine": "box",
 	}
 	raw, err := json.Marshal(doc)
 	if err != nil {

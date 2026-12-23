@@ -36,12 +36,16 @@ func TestAcceptQualityRefusalMatrix(t *testing.T) {
 		}
 	}
 
-	// Disabled, synthetic zero StartedAt and normal terminal states stay allowed.
+	// Disabled, synthetic zero StartedAt running and normal terminal states stay allowed; terminal failures and
+	// blocking states stay fail-closed even when their StartedAt is missing.
 	refuse(t, assistantwire.AutoReviewViewInput{}, 0, 0, empty, "")
 	refuse(t, view(assistantwire.AutoReviewRunStateRunning, "", time.Time{}, time.Time{}), 0, 0, empty, "")
-	refuse(t, view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeTimedOut, time.Time{}, time.Time{}), 0, 0, empty, "")
+	refuse(t, view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeTimedOut, time.Time{}, time.Time{}), 0, 0, empty, "failed")
+	refuse(t, view(assistantwire.AutoReviewRunStateFailed, "", time.Time{}, time.Time{}), 0, 0, empty, "failed")
+	refuse(t, view(assistantwire.AutoReviewRunStateBlocking, assistantwire.AutoReviewOutcomeBlocking, time.Time{}, time.Time{}), 0, 0, empty, "blocking")
 	for _, st := range []assistantwire.AutoReviewRunState{assistantwire.AutoReviewRunStateClean, assistantwire.AutoReviewRunStateSkipped, assistantwire.AutoReviewRunStateCancelled} {
 		refuse(t, view(st, "", start, time.Time{}), 0, 0, empty, "")
+		refuse(t, view(st, "", time.Time{}, time.Time{}), 0, 0, empty, "")
 	}
 
 	// Started running review (active or past deadline) refuses bare acceptance, but explicit paths pass.
@@ -74,6 +78,23 @@ func TestAcceptQualityRefusalMatrix(t *testing.T) {
 		exempt.FailureText = degradation
 		refuse(t, exempt, 0, 0, empty, "")
 	}
+	// No-change reviews are skipped, including records persisted before the skip state: neither is a failed review.
+	for _, noChange := range []assistantwire.AutoReviewViewInput{
+		view(assistantwire.AutoReviewRunStateSkipped, assistantwire.AutoReviewOutcomeSkipped, start, time.Time{}),
+		func() assistantwire.AutoReviewViewInput {
+			in := view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeFailed, start, time.Time{})
+			in.FailureText = WhyNoChange
+			return in
+		}(),
+	} {
+		if noChange.RunState == assistantwire.AutoReviewRunStateSkipped {
+			noChange.FailureText = WhyNoChange
+		}
+		refuse(t, noChange, 0, 0, empty, "")
+	}
+	noChangeLegacyNoStarted := view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeFailed, time.Time{}, time.Time{})
+	noChangeLegacyNoStarted.FailureText = WhyNoChange
+	refuse(t, noChangeLegacyNoStarted, 0, 0, empty, "")
 	historical := view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeUnavailable, start, time.Time{})
 	historical.FailureText = "评审员没开起来：launcher does not support enforced read-only reviews"
 	refuse(t, historical, 0, 0, empty, "failed")
@@ -152,6 +173,11 @@ func TestAcceptQualityDispositionCarriersMustCoverReview(t *testing.T) {
 			WithFollowUp("Update README documentation", "Polish examples")
 		refused(t, d, "do not cover the independent auto-review findings")
 	})
+	t.Run("matching scope with unrelated follow-up refused", func(t *testing.T) {
+		d := NewAcceptDisposition("", "todo_follow", "Fix auth token refresh race", "", "", "", false).
+			WithFollowUp("Update README documentation", "Polish examples")
+		refused(t, d, "do not cover the independent auto-review findings")
+	})
 	t.Run("matching linked follow-up accepted", func(t *testing.T) {
 		d := NewAcceptDisposition("", "todo_follow", "Fix auth token refresh race", "", "", "", false).
 			WithFollowUp("Follow up auth token refresh race", "")
@@ -201,6 +227,18 @@ func TestAcceptQualityGateAppliesAndStructuredKinds(t *testing.T) {
 	}
 	if !AcceptQualityGateApplies(blocking, 0, 0) {
 		t.Fatal("current blocking review must apply the acceptance gate")
+	}
+	zeroStarted := blocking
+	zeroStarted.StartedAt = time.Time{}
+	if !AcceptQualityGateApplies(zeroStarted, 0, 0) {
+		t.Fatal("terminal blocking review missing StartedAt must still apply the acceptance gate")
+	}
+	zeroFailed := assistantwire.AutoReviewViewInput{
+		TodoID: wireids.TodoID("t1"), RunState: assistantwire.AutoReviewRunStateFailed,
+		Outcome: assistantwire.AutoReviewOutcomeFailed, Now: now, FailureText: "reviewer crashed",
+	}
+	if !AcceptQualityGateApplies(zeroFailed, 0, 0) {
+		t.Fatal("terminal failed review missing StartedAt must still apply the acceptance gate")
 	}
 	if !AcceptQualityGateApplies(blocking, 1, 0) {
 		t.Fatal("unconfirmed round bump must not bypass the gate")
