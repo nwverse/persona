@@ -449,12 +449,27 @@ Each delta sets the supplied entries. A full replacement advances `gen` before r
 
 The connector checkpoint advances only after every batch on its page succeeds, using atomic replacement so a failed replacement preserves the previous cursor.
 A failed later batch, an interrupted ingestion, or failure between ingestion and checkpoint can therefore replay a page without adding any already receipted ID.
-This transaction covers archive text, identity and chat metadata; people/document indexing and change notifications remain derived, best-effort work. A replay
+For a failed or partial connector read, the cursor also records a redacted gap reason at its last safe position. A successful committed page clears that gap.
+This transaction covers archive text, identity and chat metadata. People/document indexing and change notifications remain derived, best-effort work. A replay
 refreshes the chat's database index from its durable metadata. Compression compares both the latest timestamp and pending count before clearing work or advancing
 its coverage boundary; distinct IDs arriving during a model call can share the same timestamp or minute. A refusal uses the same snapshot gate: it settles an
 unchanged batch without a summary, but leaves concurrent work pending and eligible without adding a refusal cooldown. Ingesting a new ID in a previously
 settled minute moves coverage back to that minute so later processing can read it. Other model failures retain their backoff; paused or cancelled calls do not
 settle pending work.
+
+**Durable source events.** Live chat ingestion, source state or URL changes, and the archive repairs that use the ingest intent
+assign a source revision and an archive epoch in the intent before publishing its file replacements. The exact source/chat pair
+identifies the source. Each event references the changed retained day snapshots or source metadata using their digests, with no
+copy of the original text. Legacy files without a proved revision and other archive writers retain their existing read paths.
+The final file commit step writes the reference receipt under the knowledge root's `.source-event-receipts/` directory. Recovery
+reuses its identity and position. A separate manager lane mirrors the committed receipts to `kb_source_events` in Postgres and
+repairs missing event positions from those receipts. The directory and database records stay in the upgrade backup. A consumer's
+`kb_event_checkpoints` row belongs to its stream and consumer and advances only after the next event has been durably settled.
+An unavailable database or stopped consumer cannot hold back the raw source cursor. The internal consumer can replay the same
+event identity after an uncertain acknowledgement, while the existing `kb.changed` notifications continue unchanged.
+The reference check compares the original commit receipt, current archive epoch and retained content digest. A missing or
+superseded segment is reported as unavailable or superseded. Permission-checked source reads remain authoritative. This foundation
+keeps engine activation and external grants outside the archive transaction.
 
 New attachment filenames use a full SHA-256 digest of the raw message ID, plus the attachment index and bounded extension, under `attachments/<day>/messages/`.
 The separate subdirectory also protects old filenames that happen to resemble the new hashes.

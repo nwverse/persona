@@ -54,6 +54,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/machineresources"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/provenance"
 	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/modruntime"
@@ -300,11 +301,12 @@ type Service struct {
 	todoCategoriesComponent atomic.Pointer[categories.Component]
 	// Background components are shared by their loops, routes and recovery, including on a zero-value Service.
 	backgroundComponents struct {
-		briefing        *briefingadapt.Runner
-		schedule        atomic.Pointer[schedule.Component]
-		memoryDream     atomic.Pointer[memorydream.Component]
-		outboundCompose atomic.Pointer[outboundcomposeadapt.Component]
-		meetingSession  atomic.Pointer[meetingsessionapp.Service]
+		briefing         *briefingadapt.Runner
+		schedule         atomic.Pointer[schedule.Component]
+		memoryDream      atomic.Pointer[memorydream.Component]
+		memoryProvenance *provenance.Service
+		outboundCompose  atomic.Pointer[outboundcomposeadapt.Component]
+		meetingSession   atomic.Pointer[meetingsessionapp.Service]
 	}
 	// refs is the provider extensions' values for launcher keys that are references (launcher_secrets.go); nil: none.
 	refs models.LauncherSecrets

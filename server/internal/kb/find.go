@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -242,7 +243,13 @@ func (e *Engine) Find(query string, limit int) []Result {
 
 // FindContext is Find with foreground admission and cancellation. A context that ends while queued for a scan slot
 // or for the directory-walk lock returns no result; cancellation during the file scan stops at the next boundary.
-func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Result {
+func (e *Engine) FindContext(ctx context.Context, query string, limit int) (results []Result) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			results = nil
+		}
+	}()
 	release, err := e.beginSearch(ctx)
 	if err != nil {
 		return nil

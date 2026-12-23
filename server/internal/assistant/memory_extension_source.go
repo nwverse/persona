@@ -79,7 +79,12 @@ func (c *memoryExtensionCache) cache() *memrecall.BatchCache[memoryExtensionBatc
 	c.once.Do(func() {
 		c.bc = memrecall.NewBatchCache(
 			func(ctx context.Context) (memoryExtensionBatch, bool) {
+				generation := c.r.MemorySourcesGeneration()
 				b, failed, dropped := memoryExtensionMergeReported(c.r.MemorySourceReads(ctx, memoryReadBounds()))
+				if generation != c.r.MemorySourcesGeneration() {
+					return memoryExtensionBatch{}, true
+				}
+				b.sourceGeneration = &generation
 				if len(dropped) > 0 && c.logf != nil {
 					c.logf("memory: ignored invalid applicability dimensions (entries kept): %s", memoryapp.FormatDrops(dropped))
 				}
@@ -103,6 +108,11 @@ func (c *memoryExtensionCache) CachedMemoryExtensionEntries(ctx context.Context)
 	return c.cache().Cached(ctx)
 }
 
+func (c *memoryExtensionCache) MemorySceneConfigured() bool {
+	reader, ok := c.r.(interface{ MemorySceneConfigured() bool })
+	return ok && reader.MemorySceneConfigured()
+}
+
 // memoryReadBounds gives the extensions' manager this manager's limits for one memory_sources read.
 func memoryReadBounds() extmgr.MemoryReadBounds {
 	return extmgr.MemoryReadBounds{PageLimit: memoryExtensionPageLimit, MaxPages: memoryExtensionMaxPages,
@@ -120,7 +130,7 @@ func memoryExtensionMerge(reads []extmgr.MemorySourceRead) (memoryExtensionBatch
 func memoryExtensionMergeReported(reads []extmgr.MemorySourceRead) (memoryExtensionBatch, bool, map[string]int) {
 	sources := make([]memoryapp.SourceRead, 0, len(reads))
 	for _, r := range reads {
-		sources = append(sources, memoryapp.ReadSource(r.Extension, r.Name, r.Pages, r.Drops, r.SceneMatched, r.Err != nil))
+		sources = append(sources, memoryapp.ReadSource(r.Extension, r.Contribution, r.Dataset, r.Name, r.Pages, r.Drops, r.SceneMatched, r.Err != nil))
 	}
 	merged := memoryapp.MergeSources(sources)
 	return memoryExtensionBatch{Entries: merged.Entries(), Tagged: merged.Tagged(), Names: merged.Names(), StandingBytes: merged.Budget(), Drops: merged.Drops()}, merged.Failed(), merged.SemanticDrops()
@@ -184,14 +194,22 @@ func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bo
 	ctx, cancel := context.WithTimeout(ctx, 350*time.Millisecond)
 	defer cancel()
 	gen := c.r.MemorySourcesGeneration()
+	if pool.sourceGeneration != nil && *pool.sourceGeneration != gen {
+		pool = memoryExtensionBatch{}
+	}
+	configured := memoryapp.SceneConfigured(c)
 	reads := reader.MemorySceneReads(ctx, memoryReadBounds(), scene.Request(auto))
 	if gen != c.r.MemorySourcesGeneration() {
 		return memoryExtensionBatch{}
+	}
+	if configured {
+		pool = memoryExtensionBatch{}
 	}
 	if !slices.ContainsFunc(reads, func(r extmgr.MemorySourceRead) bool { return r.Err == nil && len(r.Pages) > 0 }) {
 		return pool
 	}
 	b, _ := memoryExtensionMerge(reads)
+	b.sourceGeneration = &gen
 	// A cold cache has no trust decision yet.
 	if pool.Entries == nil && pool.Names == nil && pool.Drops == nil && pool.StandingBytes == 0 {
 		return b
@@ -383,7 +401,7 @@ func (s *Service) recallExtensionMemoryFor(ctx context.Context, session string, 
 		f.MemoryPlace[memoryapp.PlaceProject] = slug
 	}
 	b := s.extensionMemoryBatch(ctx)
-	if f.Scene.InSpace() || len(q.Layers()) > 0 || q.Domain() != "" {
+	if f.Scene.InSpace() || len(q.Layers()) > 0 || q.Domain() != "" || memoryapp.SceneConfigured(s.memoryExtension) {
 		b = s.sceneBatch(ctx, f.Scene, false, b)
 	}
 	a := s.assembleExtension(ctx, f, b)

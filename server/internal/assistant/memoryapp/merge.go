@@ -1,17 +1,25 @@
 package memoryapp
 
-import "github.com/nwverse/persona/sdk/go/wire"
+import (
+	"slices"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+)
 
 // SourceRead is a detached result from one shared memory provider.
 type SourceRead struct {
-	extension, name      string
-	pages                []wire.MemoryEntriesResult
-	drops                map[string]int
-	sceneMatched, failed bool
+	extension, namespace, name string
+	pages                      []wire.MemoryEntriesResult
+	drops                      map[string]int
+	sceneMatched, failed       bool
 }
 
-func ReadSource(extension, name string, pages []wire.MemoryEntriesResult, drops map[string]int, matched, failed bool) SourceRead {
-	return SourceRead{extension, name, pages, drops, matched, failed}
+func ReadSource(extension, contribution, dataset, name string, pages []wire.MemoryEntriesResult, drops map[string]int, matched, failed bool) SourceRead {
+	namespace := ""
+	if dataset != "" {
+		namespace = extension + "/" + contribution + "/" + dataset + "/"
+	}
+	return SourceRead{extension, namespace, name, pages, drops, matched, failed}
 }
 
 // Merged retains source diagnostics while deduplicating provider-local identifiers.
@@ -34,6 +42,11 @@ func (m Merged) Failed() bool                  { return m.failed }
 
 // MergeSources preserves the first occurrence of each validated id and keeps failed sources out of the pool.
 func MergeSources(reads []SourceRead) Merged {
+	if slices.ContainsFunc(reads, func(r SourceRead) bool { return r.namespace != "" }) {
+		// Assembly spends from the end. Configured providers arrive highest priority first.
+		reads = slices.Clone(reads)
+		slices.Reverse(reads)
+	}
 	out := Merged{tagged: true}
 	var semantic map[string]int
 	failed := false
@@ -51,6 +64,9 @@ func MergeSources(reads []SourceRead) Merged {
 		out.standingBytes = max(out.standingBytes, budget)
 		added := false
 		for _, e := range entries {
+			if r.namespace != "" {
+				e.id = r.namespace + e.record.ID
+			}
 			if seen[e.ID()] {
 				continue
 			}
