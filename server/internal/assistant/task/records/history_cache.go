@@ -6,6 +6,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // What is kept of closed tasks' details and of their briefs, by the size of the documents in the database; decoded they
@@ -16,10 +18,30 @@ const (
 	briefHistoryBytes = 8 << 20
 )
 
+type historyFlightKey struct {
+	role db.PoolRole
+	id   string
+}
+
+// historyFlightRole groups callers by the database pool bulkhead they borrow from so foreground requests
+// never join and wait behind a background-pool read.
+func historyFlightRole(ctx context.Context) db.PoolRole {
+	if r := db.PoolRoleFromContext(ctx); r != db.PoolPrimary {
+		return r
+	}
+	return db.PoolForeground
+}
+
 type historyFlight[T any] struct {
-	done   chan struct{}
-	values map[string]*T
-	err    error
+	done     chan struct{}
+	cancel   context.CancelFunc
+	ids      []string
+	active   int
+	finished bool
+	values   map[string]*T
+	err      error
+	panicked bool
+	panicVal any
 }
 
 // historyCache keeps the closed records' details that were read, decoded and never written to: a record that is written
@@ -30,7 +52,7 @@ type historyCache[T any] struct {
 	mu       sync.Mutex
 	limit    int
 	kept     map[string]*keptRecord[T]
-	inflight map[string]*historyFlight[T]
+	inflight map[historyFlightKey]*historyFlight[T]
 	bytes    int
 	reads    uint64
 }
@@ -44,12 +66,48 @@ type keptRecord[T any] struct {
 // keepRecord hands a loader's record over: its id, its value and its stored size.
 type keepRecord[T any] func(id string, value *T, bytes int)
 
+func (h *historyCache[T]) leaveFlightLocked(role db.PoolRole, fl *historyFlight[T]) context.CancelFunc {
+	if fl == nil || fl.finished {
+		return nil
+	}
+	fl.active--
+	if fl.active > 0 {
+		return nil
+	}
+	for _, id := range fl.ids {
+		k := historyFlightKey{role: role, id: id}
+		if h.inflight[k] == fl {
+			delete(h.inflight, k)
+		}
+	}
+	return fl.cancel
+}
+
+func (h *historyCache[T]) leaveFlights(role db.PoolRole, ownFlight *historyFlight[T], waitFlights []*historyFlight[T]) {
+	var cancels []context.CancelFunc
+	h.mu.Lock()
+	if c := h.leaveFlightLocked(role, ownFlight); c != nil {
+		cancels = append(cancels, c)
+	}
+	for _, fl := range waitFlights {
+		if c := h.leaveFlightLocked(role, fl); c != nil {
+			cancels = append(cancels, c)
+		}
+	}
+	h.mu.Unlock()
+	for _, c := range cancels {
+		c()
+	}
+}
+
 // fetch answers the records of ids, those not kept through load. keep is false for a read whose answer may never be
-// committed: it uses what is here and adds nothing. Concurrent keep=true misses coalesce onto one load per id.
+// committed: it uses what is here and adds nothing. Concurrent keep=true misses coalesce per pool role.
 func (h *historyCache[T]) fetch(ctx context.Context, ids []string, keep bool, load func(context.Context, []string, keepRecord[T]) error) (map[string]*T, error) {
 	out := make(map[string]*T, len(ids))
+	role := historyFlightRole(ctx)
 	var toLoad []string
 	var ownFlight *historyFlight[T]
+	var flightCtx context.Context
 	var waitFlights []*historyFlight[T]
 	waitByID := map[string]*historyFlight[T]{}
 
@@ -69,10 +127,11 @@ func (h *historyCache[T]) fetch(ctx context.Context, ids []string, keep bool, lo
 		}
 		seenMissing[id] = true
 		if keep {
-			if fl := h.inflight[id]; fl != nil {
+			if fl := h.inflight[historyFlightKey{role: role, id: id}]; fl != nil {
 				waitByID[id] = fl
 				if !seenFlight[fl] {
 					seenFlight[fl] = true
+					fl.active++
 					waitFlights = append(waitFlights, fl)
 				}
 				continue
@@ -82,15 +141,26 @@ func (h *historyCache[T]) fetch(ctx context.Context, ids []string, keep bool, lo
 	}
 	if keep && len(toLoad) > 0 {
 		if err := ctx.Err(); err != nil {
+			var cancels []context.CancelFunc
+			for _, fl := range waitFlights {
+				if c := h.leaveFlightLocked(role, fl); c != nil {
+					cancels = append(cancels, c)
+				}
+			}
 			h.mu.Unlock()
+			for _, c := range cancels {
+				c()
+			}
 			return nil, err
 		}
 		if h.inflight == nil {
-			h.inflight = make(map[string]*historyFlight[T])
+			h.inflight = make(map[historyFlightKey]*historyFlight[T])
 		}
-		ownFlight = &historyFlight[T]{done: make(chan struct{})}
+		var flightCancel context.CancelFunc
+		flightCtx, flightCancel = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		ownFlight = &historyFlight[T]{done: make(chan struct{}), cancel: flightCancel, ids: toLoad, active: 1}
 		for _, id := range toLoad {
-			h.inflight[id] = ownFlight
+			h.inflight[historyFlightKey{role: role, id: id}] = ownFlight
 		}
 	}
 	h.mu.Unlock()
@@ -100,57 +170,85 @@ func (h *historyCache[T]) fetch(ctx context.Context, ids []string, keep bool, lo
 	}
 
 	if len(toLoad) > 0 {
-		loaded, loadErr := h.runLoad(ctx, toLoad, keep, read, ownFlight, load)
-		if loadErr != nil {
-			return nil, loadErr
+		if !keep {
+			loaded, err := h.runDirectLoad(ctx, toLoad, false, read, load)
+			if err != nil {
+				return nil, err
+			}
+			for id, val := range loaded {
+				out[id] = val
+			}
+			return out, nil
 		}
-		for id, val := range loaded {
+		go h.runFlightLoad(flightCtx, role, toLoad, read, ownFlight, load)
+		select {
+		case <-ownFlight.done:
+		case <-ctx.Done():
+			h.leaveFlights(role, ownFlight, waitFlights)
+			return nil, ctx.Err()
+		}
+		if ownFlight.panicked {
+			h.leaveFlights(role, nil, waitFlights)
+			panic(ownFlight.panicVal)
+		}
+		if ownFlight.err != nil {
+			h.leaveFlights(role, nil, waitFlights)
+			return nil, ownFlight.err
+		}
+		for id, val := range ownFlight.values {
 			out[id] = val
 		}
 	}
 
-	for _, fl := range waitFlights {
+	for i, fl := range waitFlights {
 		select {
 		case <-fl.done:
 		case <-ctx.Done():
+			h.leaveFlights(role, nil, waitFlights[i:])
 			return nil, ctx.Err()
 		}
-		if fl.err != nil {
-			return nil, fl.err
+	}
+
+	var failedIDs []string
+	seenFailed := map[string]bool{}
+	for _, id := range ids {
+		fl := waitByID[id]
+		if fl == nil {
+			continue
+		}
+		if fl.panicked || fl.err != nil {
+			if !seenFailed[id] {
+				seenFailed[id] = true
+				failedIDs = append(failedIDs, id)
+			}
+			continue
+		}
+		if val, ok := fl.values[id]; ok {
+			out[id] = val
 		}
 	}
-	for id, fl := range waitByID {
-		if val, ok := fl.values[id]; ok {
+	if len(failedIDs) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		retried, err := h.runDirectLoad(ctx, failedIDs, keep, read, load)
+		if err != nil {
+			return nil, err
+		}
+		for id, val := range retried {
 			out[id] = val
 		}
 	}
 	return out, nil
 }
 
-func (h *historyCache[T]) runLoad(ctx context.Context, toLoad []string, keep bool, read uint64, ownFlight *historyFlight[T],
+func (h *historyCache[T]) runDirectLoad(ctx context.Context, toLoad []string, keep bool, read uint64,
 	load func(context.Context, []string, keepRecord[T]) error,
-) (loaded map[string]*T, loadErr error) {
-	base := ctx
-	if keep {
-		base = context.WithoutCancel(ctx)
-	}
-	loadCtx, cancel := context.WithTimeout(base, 10*time.Second)
+) (map[string]*T, error) {
+	loadCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	loaded = make(map[string]*T, len(toLoad))
+	loaded := make(map[string]*T, len(toLoad))
 	sizes := make(map[string]int, len(toLoad))
-	if keep {
-		defer func() {
-			h.mu.Lock()
-			for _, id := range toLoad {
-				if h.inflight[id] == ownFlight {
-					delete(h.inflight, id)
-				}
-			}
-			ownFlight.values, ownFlight.err = loaded, loadErr
-			close(ownFlight.done)
-			h.mu.Unlock()
-		}()
-	}
 	// A missing or malformed record is not handed over, and must not hide the rest of the list.
 	if err := load(loadCtx, toLoad, func(id string, value *T, bytes int) { loaded[id], sizes[id] = value, bytes }); err != nil {
 		return nil, err
@@ -159,6 +257,46 @@ func (h *historyCache[T]) runLoad(ctx context.Context, toLoad []string, keep boo
 		h.admit(loaded, sizes, read)
 	}
 	return loaded, nil
+}
+
+func (h *historyCache[T]) runFlightLoad(ctx context.Context, role db.PoolRole, toLoad []string, read uint64, ownFlight *historyFlight[T],
+	load func(context.Context, []string, keepRecord[T]) error,
+) {
+	var (
+		loaded    = make(map[string]*T, len(toLoad))
+		sizes     = make(map[string]int, len(toLoad))
+		loadErr   error
+		completed bool
+	)
+	defer func() {
+		r := recover()
+		h.mu.Lock()
+		for _, id := range toLoad {
+			k := historyFlightKey{role: role, id: id}
+			if h.inflight[k] == ownFlight {
+				delete(h.inflight, k)
+			}
+		}
+		ownFlight.finished = true
+		if r != nil {
+			ownFlight.panicked, ownFlight.panicVal = true, r
+		} else {
+			ownFlight.values, ownFlight.err = loaded, loadErr
+		}
+		h.mu.Unlock()
+		ownFlight.cancel()
+		close(ownFlight.done)
+	}()
+	// A missing or malformed record is not handed over, and must not hide the rest of the list.
+	if err := load(ctx, toLoad, func(id string, value *T, bytes int) { loaded[id], sizes[id] = value, bytes }); err != nil {
+		loadErr = err
+		completed = true
+		return
+	}
+	completed = true
+	if completed {
+		h.admit(loaded, sizes, read)
+	}
 }
 
 // admit keeps the loaded records of out that fit, in place of ones no read has used since read began.

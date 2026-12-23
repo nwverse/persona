@@ -2232,7 +2232,7 @@ func (s *Service) findPlanAssignment(ctx context.Context, todo Todo, history fun
 			}
 			return p, err
 		},
-		history, planHistoryLimit, s.planAssignmentCandidates, planIsStarted, eachPlanTaskTodoID)
+		history, planHistoryLimit, s.planAssignmentCandidates, planIsStarted, eachPlanTaskTodoID, errTaskNotInPlan)
 }
 
 // retryTask starts again the agent of a task that did not start (#1396): the same task as its plan has it (machine,

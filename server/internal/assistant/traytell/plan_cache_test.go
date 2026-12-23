@@ -2,12 +2,15 @@ package traytell
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 type cacheTestPlan struct {
@@ -512,5 +515,233 @@ func TestResolveAssignmentsBatchesDirectHotAndCold(t *testing.T) {
 	}
 	if matched["t_direct"] != "p_direct" || matched["t_hot"] != "p_hot" || matched["t_cold"] != "p_cold" || matched["t_ambiguous"] != "" {
 		t.Fatalf("matched = %+v", matched)
+	}
+}
+
+func TestFindAssignmentAmbiguousMissingAndMultiTodo(t *testing.T) {
+	type plan struct {
+		id      string
+		started bool
+		todos   []string
+	}
+	errAmbig := errors.New("ambiguous plan binding")
+	isStarted := func(p *plan) bool { return p.started }
+	eachTask := func(p *plan, fn func(int, string)) {
+		for i, id := range p.todos {
+			fn(i, id)
+		}
+	}
+	noDirect := func(*plan) int { return -1 }
+	noLoad := func(context.Context, string, bool) (*plan, error) { return nil, nil }
+
+	for _, tc := range []struct {
+		name       string
+		todoID     string
+		candidates []*plan
+		wantPlan   string
+		wantIdx    int
+		wantErr    error
+	}{
+		{
+			name:       "missing returns -1 and nil error",
+			todoID:     "t1",
+			candidates: []*plan{{id: "p1", started: true, todos: []string{"other"}}},
+			wantPlan:   "",
+			wantIdx:    -1,
+		},
+		{
+			name:       "ambiguous across two started plans returns error",
+			todoID:     "t1",
+			candidates: []*plan{{id: "p1", started: true, todos: []string{"t1"}}, {id: "p2", started: true, todos: []string{"t1"}}},
+			wantIdx:    0,
+			wantErr:    errAmbig,
+		},
+		{
+			name:       "ambiguous duplicate inside one plan returns error",
+			todoID:     "t1",
+			candidates: []*plan{{id: "p1", started: true, todos: []string{"other", "t1", "t1"}}},
+			wantIdx:    0,
+			wantErr:    errAmbig,
+		},
+		{
+			name:       "one plan with several todos resolves exact non-zero index",
+			todoID:     "t2",
+			candidates: []*plan{{id: "p1", started: true, todos: []string{"t1", "t2", "t3"}}},
+			wantPlan:   "p1",
+			wantIdx:    1,
+		},
+		{
+			name:       "several plans for one todo ignores non-started",
+			todoID:     "t1",
+			candidates: []*plan{{id: "p_open", started: false, todos: []string{"t1"}}, {id: "p_started", started: true, todos: []string{"other", "t1"}}},
+			wantPlan:   "p_started",
+			wantIdx:    1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, idx, err := FindAssignment(t.Context(), tc.todoID, "", false, noDirect, noLoad, nil, 5000,
+				func(context.Context, string) ([]*plan, error) { return tc.candidates, nil },
+				isStarted, eachTask, errAmbig)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tc.wantErr)
+			}
+			gotPlan := ""
+			if p != nil {
+				gotPlan = p.id
+			}
+			if gotPlan != tc.wantPlan || idx != tc.wantIdx {
+				t.Fatalf("got (%q, %d), want (%q, %d)", gotPlan, idx, tc.wantPlan, tc.wantIdx)
+			}
+		})
+	}
+}
+
+func TestPoolRoleIsolationWaiterRetryDeadlineAndPanic(t *testing.T) {
+	type readFn func(ctx context.Context, owner any, load func(context.Context) (string, error)) (string, error)
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	modes := map[string]readFn{
+		"Map": func(ctx context.Context, owner any, load func(context.Context) (string, error)) (string, error) {
+			m, err := Map(ctx, owner, []string{"k"}, func(ctx context.Context, _ []string) (map[string]*cacheTestPlan, error) {
+				v, err := load(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]*cacheTestPlan{"k": {ID: "k", Value: v}}, nil
+			})
+			if err != nil || m["k"] == nil {
+				return "", err
+			}
+			return m["k"].Value, nil
+		},
+		"Bindings": func(ctx context.Context, owner any, load func(context.Context) (string, error)) (string, error) {
+			m, err := Bindings(ctx, owner, []string{"k"}, func(ctx context.Context, _ []string) (map[string][]*cacheTestPlan, error) {
+				v, err := load(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return map[string][]*cacheTestPlan{"k": {{ID: "k", Value: v}}}, nil
+			})
+			if err != nil || len(m["k"]) == 0 {
+				return "", err
+			}
+			return m["k"][0].Value, nil
+		},
+		"History": func(ctx context.Context, owner any, load func(context.Context) (string, error)) (string, error) {
+			list, err := History(ctx, owner, base, 10, func(ctx context.Context, _ time.Time) ([]*cacheTestPlan, error) {
+				v, err := load(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return []*cacheTestPlan{{ID: "k", Created: base, Value: v}}, nil
+			}, func(p *cacheTestPlan) time.Time { return p.Created }, func(p *cacheTestPlan) string { return p.ID })
+			if err != nil || len(list) == 0 {
+				return "", err
+			}
+			return list[0].Value, nil
+		},
+	}
+
+	for name, read := range modes {
+		t.Run(name+"/foreground_does_not_wait_on_background", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner := new(int)
+				bgGate := make(chan struct{})
+				bgDone := make(chan error, 1)
+				go func() {
+					_, err := read(db.Background(t.Context()), owner, func(ctx context.Context) (string, error) {
+						<-bgGate
+						return "bg", nil
+					})
+					bgDone <- err
+				}()
+				synctest.Wait()
+				val, err := read(t.Context(), owner, func(ctx context.Context) (string, error) {
+					return "fg", nil
+				})
+				if err != nil || val != "fg" {
+					close(bgGate)
+					<-bgDone
+					t.Fatalf("foreground read = %q, %v; want fg, nil", val, err)
+				}
+				close(bgGate)
+				if err := <-bgDone; err != nil {
+					t.Fatalf("background read err = %v", err)
+				}
+			})
+		})
+
+		t.Run(name+"/waiter_retries_on_leader_error", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner := new(int)
+				gate := make(chan struct{})
+				boom := errors.New("leader failure")
+				leaderDone := make(chan error, 1)
+				go func() {
+					_, err := read(t.Context(), owner, func(context.Context) (string, error) {
+						<-gate
+						return "", boom
+					})
+					leaderDone <- err
+				}()
+				synctest.Wait()
+				waiterDone := make(chan string, 1)
+				waiterErr := make(chan error, 1)
+				go func() {
+					v, err := read(t.Context(), owner, func(context.Context) (string, error) {
+						return "retried", nil
+					})
+					waiterDone <- v
+					waiterErr <- err
+				}()
+				synctest.Wait()
+				close(gate)
+				if err := <-leaderDone; !errors.Is(err, boom) {
+					t.Fatalf("leader err = %v, want %v", err, boom)
+				}
+				if got, err := <-waiterDone, <-waiterErr; err != nil || got != "retried" {
+					t.Fatalf("waiter = (%q, %v), want (retried, nil)", got, err)
+				}
+			})
+		})
+
+		t.Run(name+"/leader_respects_deadline_and_cancels_when_alone", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner := new(int)
+				ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+				defer cancel()
+				start := time.Now()
+				_, err := read(ctx, owner, func(ctx context.Context) (string, error) {
+					select {
+					case <-time.After(700 * time.Millisecond):
+						return "late", nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				})
+				elapsed := time.Since(start)
+				if !errors.Is(err, context.DeadlineExceeded) || elapsed >= 200*time.Millisecond {
+					t.Fatalf("leader returned (%v) after %v, want DeadlineExceeded around 50ms", err, elapsed)
+				}
+				synctest.Wait()
+			})
+		})
+
+		t.Run(name+"/panic_does_not_poison_cache", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner := new(int)
+				var recovered any
+				func() {
+					defer func() { recovered = recover() }()
+					_, _ = read(t.Context(), owner, func(context.Context) (string, error) { panic("decode boom") })
+				}()
+				if recovered != "decode boom" {
+					t.Fatalf("recovered = %v, want decode boom", recovered)
+				}
+				got, err := read(t.Context(), owner, func(context.Context) (string, error) { return "healthy", nil })
+				if err != nil || got != "healthy" {
+					t.Fatalf("read after panic = (%q, %v), want (healthy, nil)", got, err)
+				}
+			})
+		})
 	}
 }

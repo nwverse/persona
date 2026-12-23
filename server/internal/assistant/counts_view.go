@@ -107,7 +107,7 @@ func (s *Service) tellCounts(v assistantwire.CountsView) {
 // tellTrays tells the apps each conversation's tray that changed this round (traytell, #25810): sorted from the to-dos
 // as the list last read them, this round's agents (quiet tasks' too) and cards, and the plans the to-dos name.
 func (s *Service) tellTrays(agents, quiet []fleetlive.Input, ixs []proto.Interaction) {
-	ctx := db.Background(context.Background())
+	ctx := context.Background()
 	gen, rows := s.fleet.live.counts.todos.tracker.Snapshot()
 	cfg := s.settings(ctx)
 	in := assistantwire.TrayInput{Main: wireids.ConversationID(cfg.Main), BackgroundSupervisor: wireids.SessionID(cfg.BackgroundSupervisor), Interactions: ixs, Now: time.Now()}

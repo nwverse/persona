@@ -14,8 +14,8 @@ type uniquePlanMatch[P any] struct {
 }
 
 // UniqueStartedBinding returns the unique started plan and task index binding targetID across plans.
-// Returns (nil, -1) when absent or ambiguous (matched more than once within or across started plans).
-func UniqueStartedBinding[P any](plans []*P, targetID string, isStarted func(*P) bool, eachTask func(*P, func(int, string))) (*P, int) {
+// Returns (nil, -1, false) when absent, and (nil, -1, true) when ambiguous (matched more than once within or across started plans).
+func UniqueStartedBinding[P any](plans []*P, targetID string, isStarted func(*P) bool, eachTask func(*P, func(int, string))) (*P, int, bool) {
 	var found *P
 	foundAt := -1
 	ambiguous := false
@@ -34,10 +34,10 @@ func UniqueStartedBinding[P any](plans []*P, targetID string, isStarted func(*P)
 			found, foundAt = p, i
 		})
 		if ambiguous {
-			return nil, -1
+			return nil, -1, true
 		}
 	}
-	return found, foundAt
+	return found, foundAt, false
 }
 
 // GroupStartedByTodo groups started plans by every requested todoID they reference.
@@ -110,7 +110,7 @@ func StartedBindings[P any](
 
 // FindAssignment resolves one item's current plan assignment, reusing cached direct plans when a shared history
 // closure is passed and falling back to exact started-plan bindings for cold or truncated history without
-// repeating the direct plan lookup.
+// repeating the direct plan lookup. Returns (nil, -1, nil) when absent and (nil, 0, ambiguousErr) when ambiguous.
 func FindAssignment[P any](
 	ctx context.Context,
 	todoID, planID string,
@@ -122,6 +122,7 @@ func FindAssignment[P any](
 	exactCandidates func(context.Context, string) ([]*P, error),
 	isStarted func(*P) bool,
 	eachTask func(*P, func(int, string)),
+	ambiguousErr error,
 ) (*P, int, error) {
 	shared := history != nil
 	if planID != "" {
@@ -140,14 +141,18 @@ func FindAssignment[P any](
 	if err != nil {
 		return nil, 0, err
 	}
+	found, foundAt, ambiguous := UniqueStartedBinding(plans, todoID, isStarted, eachTask)
+	if ambiguous {
+		return nil, 0, ambiguousErr
+	}
 	if shared && (len(plans) >= historyLimit || cold) {
 		if plans, err = exactCandidates(ctx, todoID); err != nil {
 			return nil, 0, err
 		}
-	}
-	found, foundAt := UniqueStartedBinding(plans, todoID, isStarted, eachTask)
-	if found == nil {
-		return nil, 0, nil
+		found, foundAt, ambiguous = UniqueStartedBinding(plans, todoID, isStarted, eachTask)
+		if ambiguous {
+			return nil, 0, ambiguousErr
+		}
 	}
 	return found, foundAt, nil
 }
@@ -259,7 +264,7 @@ func ResolveAssignments[Item, P any](
 	}
 	for _, i := range coldIndices {
 		id := itemID(items[i])
-		if p, idx := UniqueStartedBinding(bindings[id], id, isStarted, eachTask); p != nil && idx >= 0 {
+		if p, idx, ambiguous := UniqueStartedBinding(bindings[id], id, isStarted, eachTask); !ambiguous && p != nil && idx >= 0 {
 			visit(i, p, idx)
 		}
 	}

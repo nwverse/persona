@@ -10,6 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // The history cache's readers: each record is one byte in the database, but "big", which is more than fits.
@@ -178,5 +181,116 @@ func TestHistoryCacheCoalescesConcurrentKeepReads(t *testing.T) {
 		if loads.Load() != 1 {
 			t.Fatalf("concurrent keep=true cold loads = %d, want 1", loads.Load())
 		}
+	})
+}
+
+func TestHistoryCachePoolRoleIsolationWaiterRetryDeadlineAndPanic(t *testing.T) {
+	t.Run("foreground_does_not_wait_on_background", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := &historyCache[string]{limit: 100}
+			bgGate := make(chan struct{})
+			bgDone := make(chan error, 1)
+			go func() {
+				_, err := h.fetch(db.Background(t.Context()), []string{"a"}, true, func(_ context.Context, _ []string, keep keepRecord[string]) error {
+					<-bgGate
+					v := "bg"
+					keep("a", &v, 1)
+					return nil
+				})
+				bgDone <- err
+			}()
+			synctest.Wait()
+			got, err := h.fetch(t.Context(), []string{"a"}, true, func(_ context.Context, _ []string, keep keepRecord[string]) error {
+				v := "fg"
+				keep("a", &v, 1)
+				return nil
+			})
+			if err != nil || got["a"] == nil || *got["a"] != "fg" {
+				close(bgGate)
+				<-bgDone
+				t.Fatalf("foreground fetch = (%+v, %v), want fg", got, err)
+			}
+			close(bgGate)
+			if err := <-bgDone; err != nil {
+				t.Fatalf("background fetch err = %v", err)
+			}
+		})
+	})
+
+	t.Run("waiter_retries_on_leader_error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := &historyCache[string]{limit: 100}
+			gate := make(chan struct{})
+			boom := errors.New("leader failed")
+			leaderDone := make(chan error, 1)
+			go func() {
+				_, err := h.fetch(t.Context(), []string{"a"}, true, func(context.Context, []string, keepRecord[string]) error {
+					<-gate
+					return boom
+				})
+				leaderDone <- err
+			}()
+			synctest.Wait()
+			waiterVal := make(chan string, 1)
+			waiterErr := make(chan error, 1)
+			go func() {
+				got, err := h.fetch(t.Context(), []string{"a"}, true, func(_ context.Context, _ []string, keep keepRecord[string]) error {
+					v := "retried"
+					keep("a", &v, 1)
+					return nil
+				})
+				if got["a"] != nil {
+					waiterVal <- *got["a"]
+				} else {
+					waiterVal <- ""
+				}
+				waiterErr <- err
+			}()
+			synctest.Wait()
+			close(gate)
+			if err := <-leaderDone; !errors.Is(err, boom) {
+				t.Fatalf("leader err = %v, want %v", err, boom)
+			}
+			if got, err := <-waiterVal, <-waiterErr; err != nil || got != "retried" {
+				t.Fatalf("waiter = (%q, %v), want (retried, nil)", got, err)
+			}
+		})
+	})
+
+	t.Run("leader_respects_deadline_and_panic_does_not_admit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := &historyCache[string]{limit: 100}
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			_, err := h.fetch(ctx, []string{"slow"}, true, func(ctx context.Context, _ []string, _ keepRecord[string]) error {
+				select {
+				case <-time.After(700 * time.Millisecond):
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			})
+			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) >= 200*time.Millisecond {
+				t.Fatalf("deadline err = %v after %v", err, time.Since(start))
+			}
+			synctest.Wait()
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_, _ = h.fetch(t.Context(), []string{"bad"}, true, func(_ context.Context, _ []string, keep keepRecord[string]) error {
+					v := "partial"
+					keep("bad", &v, 1)
+					panic("boom")
+				})
+			}()
+			if recovered != "boom" {
+				t.Fatalf("recovered = %v, want boom", recovered)
+			}
+			if h.cached("bad") != nil {
+				t.Fatal("panicking load admitted record into cache")
+			}
+		})
 	})
 }
