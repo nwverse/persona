@@ -208,6 +208,7 @@ go server/internal/assistant/clubagentread core
 go server/internal/assistant/cardburst core
 go server/internal/assistant/cardburst/integration core
 go server/internal/assistant/cardpolicy core
+go server/internal/assistant/cardpolicy/cardledger core
 go server/internal/assistant/cardreceipt core
 go server/internal/assistant/cardreport core
 go server/internal/assistant/channelimages core
@@ -795,8 +796,8 @@ go server/internal/hub/reviewshares/reviewtest core
 go server/internal/hub/rewind core
 go server/internal/hub/routeowner core
 go server/internal/hub/routeowner/routeownertest core
-go server/internal/hub/sessioncache core
 go server/internal/hub/routeowner/setuproutestest core
+go server/internal/hub/sessioncache core
 go server/internal/hub/startplan core
 go server/internal/hub/startplan/startplantest core
 go server/internal/hub/storeguard core
