@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/turnerr"
 )
 
 const (
@@ -439,21 +441,28 @@ func (c *Component) manual(ctx context.Context, t db.TurnExecution, reason strin
 	}
 }
 
-// turnEndedInSafetyRefusal reads how the owner's own segment ended: only its last model-facing item counts.
+// turnEndedInSafetyRefusal reads how the owner's own segment ended: only its last model-facing item counts. A
+// model_refusal_fallback row is not an ending once the runtime's fallback model worked on the request (thinking, text,
+// tools) or failed for a reason of its own; it is one while nothing came after it, or when that fallback is not served.
 func turnEndedInSafetyRefusal(items []proto.Item, ownerSeq, lastSeq int) bool {
-	sawCutOffReply := false
+	cutOff, sawCutOffReply, sawThinking := "", false, false
 	for i := len(items) - 1; i >= 0 && items[i].Seq > ownerSeq; i-- {
 		it := items[i]
 		switch {
 		case it.Seq > lastSeq:
 			continue
 		case it.ModelRefusal != nil:
-			if sawCutOffReply {
-				return it.ModelRefusal.Subtype == "model_refusal_no_fallback"
+			if it.ModelRefusal.Subtype != "model_refusal_fallback" {
+				return true
 			}
-			return true
+			if sawCutOffReply {
+				return refusalFallbackUnserved(cutOff, it.ModelRefusal.FallbackModel)
+			}
+			return !sawThinking
 		case it.Kind == proto.KindToolUse || it.Kind == proto.KindToolResult:
 			return false
+		case it.Role == "assistant" && it.Kind == proto.KindThinking:
+			sawThinking = true
 		case it.Kind == proto.KindNotice && it.IsError, it.Role == "assistant" && it.Kind == proto.KindText:
 			if sawCutOffReply {
 				return false
@@ -462,13 +471,27 @@ func turnEndedInSafetyRefusal(items []proto.Item, ownerSeq, lastSeq int) bool {
 				return true
 			}
 			if it.Role == "assistant" && it.Kind == proto.KindText && (it.IsError || assistantwire.CutOff(it.Text)) {
-				sawCutOffReply = true
+				cutOff, sawCutOffReply = it.Text, true
 				continue
 			}
 			return false
 		}
 	}
 	return false
+}
+
+// refusalFallbackUnserved reports whether cutOff says the refusal fallback model is not served, matching
+// proto.TurnErrorModelFallbackUnavailable (never a transient 503/429 that happens to name the fallback model).
+func refusalFallbackUnserved(text, model string) bool {
+	if turnerr.TransientError(text) || turnerr.RateLimitTurnText(text) {
+		return false
+	}
+	if turnerr.TurnErrorCode(text) == proto.TurnErrorModelRoute {
+		return true
+	}
+	low := strings.ToLower(text)
+	return strings.Contains(low, "model_not_found") ||
+		model != "" && strings.Contains(low, strings.ToLower(model)) && strings.Contains(low, "404")
 }
 
 func randomTurnToken() string {
