@@ -15,6 +15,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -3114,5 +3115,152 @@ class SpaceProWave45MachineManagementTest {
         timed { hHerdrRec.coordinator.awaitActiveJobsForTest() }
         assertEquals(SpatialMachineNoticeKind.Reconnected, hHerdrRec.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
         assertEquals(0, hHerdrRec.coordinator.trackedBookkeepingSizeForTest())
+    }
+
+    @Test
+    fun round15Hardening_feedbackOwnershipIsolationAndTruncatedOrMalformedHttp200MetricsPartialDetection() = runBlocking {
+        val m1A = testMachine("m1", name = "Node Alpha", online = true, manager = "manager-a")
+        val m2B = testMachine("m2", name = "Node Beta", online = true, manager = "manager-b")
+
+        // 1) Round 15 P2-1: Dismissing an unrelated Reconnect banner MUST NOT clear pending deployAmbiguousFailure / deployBaselineError!
+        val mRetryErr = m1A.copy(deploying = false, deployError = "prior timeout")
+        val h1 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(mRetryErr),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 80L),
+            ),
+        )
+        h1.wire.deployHandler = { throw HubFailure(HubError.Timeout, detail = "read timed out") }
+        h1.coordinator.deployMachine("m1", expectedHubGen = 80L, expectedManagerOwner = "manager-a")
+        timed { h1.coordinator.awaitActiveJobsForTest() }
+        assertTrue(h1.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        // Reconnect replaces feedback with Reconnecting (Reconnect-owned), then user dismisses that Reconnecting banner!
+        h1.coordinator.reconnectMachine("m1", expectedHubGen = 80L, expectedManagerOwner = "manager-a")
+        timed { h1.coordinator.awaitActiveJobsForTest() }
+        assertEquals(SpatialMachineNoticeKind.Reconnecting, h1.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+        h1.coordinator.dismissMachineFeedback("m1", expectedHubGen = 80L)
+        assertNull(h1.state.value.machineManagement.forMachine("m1").feedback)
+        assertTrue(
+            "Dismissing Reconnect-owned feedback must preserve deployAmbiguousFailure",
+            h1.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure,
+        )
+        assertEquals("prior timeout", h1.state.value.machineManagement.forMachine("m1").deployBaselineError)
+        // Subsequent hub deploy progress still reconciles DeployStarted -> DeployCompleted!
+        h1.applyAuthoritativeRosterLocked(listOf(mRetryErr.copy(deploying = true, deployPhase = "transferring", deployError = null)))
+        assertEquals(SpatialMachineNoticeKind.DeployStarted, h1.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+        h1.applyAuthoritativeRosterLocked(listOf(mRetryErr.copy(deploying = false, deployPhase = null, deployError = null)))
+        assertEquals(SpatialMachineNoticeKind.DeployCompleted, h1.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+
+        // 2) Round 15 P2-2: Deploy failure reconciliation MUST NOT erase independent Reconnecting feedback or block eventual Reconnected!
+        val h2 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 81L),
+            ),
+        )
+        h2.wire.deployHandler = { throw HubFailure(HubError.Timeout, detail = "read timed out") }
+        h2.coordinator.deployMachine("m1", expectedHubGen = 81L, expectedManagerOwner = "manager-a")
+        timed { h2.coordinator.awaitActiveJobsForTest() }
+        assertTrue(h2.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        h2.coordinator.reconnectMachine("m1", expectedHubGen = 81L, expectedManagerOwner = "manager-a")
+        timed { h2.coordinator.awaitActiveJobsForTest() }
+        assertEquals(SpatialMachineNoticeKind.Reconnecting, h2.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+        // Roster reports a new deploy error while Reconnecting is active -> deploy tracking clears, Reconnecting stays!
+        h2.applyAuthoritativeRosterLocked(listOf(m1A.copy(deploying = false, deployError = "new deploy failed")))
+        assertFalse(h2.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        assertEquals(
+            "Deploy failure cleanup must NOT erase independent Reconnecting feedback",
+            SpatialMachineNoticeKind.Reconnecting,
+            h2.state.value.machineManagement.forMachine("m1").feedback?.noticeKind,
+        )
+        // Subsequent offline -> online cycle completes reconnect -> publishes Reconnected!
+        h2.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = false, deployError = "new deploy failed")))
+        h2.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = true, deployError = "new deploy failed")))
+        assertEquals(SpatialMachineNoticeKind.Reconnected, h2.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+
+        // 3) Round 15 P2-3: Truncated HTTP 200 stream (IOException during body read) AND HTTP 200 malformed JSON MUST
+        // both set partialFailure=true so unrelated Manager B's telemetry is never cleared by Manager A's empty 200!
+        val ctrlHttp = SpatialAppController()
+        ctrlHttp.mutateStateForTest {
+            it.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A, m2B),
+            )
+        }
+        val httpGen = ctrlHttp.state.value.machineManagement.hubGeneration
+        var mgrBMode = "healthy"
+        val fakeClient = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val mgr = req.url.queryParameter("manager")
+                val jsonMedia = "application/json".toMediaType()
+                val body: okhttp3.ResponseBody = when {
+                    path.endsWith("/api/v1/managers") ->
+                        """{"managers":[{"id":"manager-a","online":true},{"id":"manager-b","online":true}]}""".toResponseBody(jsonMedia)
+                    path.endsWith("/api/v1/metrics") && mgr == "manager-a" ->
+                        """{"machines":[]}""".toResponseBody(jsonMedia)
+                    path.endsWith("/api/v1/metrics") && mgr == "manager-b" -> when (mgrBMode) {
+                        "healthy" -> """{"machines":[{"machine_id":"m2","online":true,"latest":{"t":1700000010,"cpu":41.0},"points":[]}]}""".toResponseBody(jsonMedia)
+                        "malformed" -> """{"machines":[{"machine_id":"m2", NOT_JSON""".toResponseBody(jsonMedia)
+                        "truncated" -> object : okhttp3.ResponseBody() {
+                            override fun contentType() = jsonMedia
+                            override fun contentLength() = -1L
+                            override fun source(): okio.BufferedSource = okio.Buffer().apply {
+                                writeUtf8("""{"machines":[""")
+                            }.let {
+                                object : okio.ForwardingSource(it) {
+                                    override fun read(sink: okio.Buffer, byteCount: Long): Long {
+                                        throw java.io.IOException("unexpected EOF mid-body")
+                                    }
+                                }.buffer()
+                            }
+                        }
+                        else -> "{}".toResponseBody(jsonMedia)
+                    }
+                    else -> "{}".toResponseBody(jsonMedia)
+                }
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(body)
+                    .build()
+            }
+            .build()
+        val parCoord = ctrlHttp.parityCoordinatorForTest()
+        // Seed healthy m2/B (cpu=41)
+        val s1 = ctrlHttp.startDashboardMetricsOrderSeqForTest()
+        val o1 = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeClient, { true })
+        assertFalse(o1.partialFailure)
+        synchronized(ctrlHttp.runtimeForTest().hubStorageLock) {
+            parCoord.applyParityResultLocked(httpGen, s1, fullMetrics = o1.machines, freshlyDecodedIds = o1.freshlyDecodedIds, partialDashboardFailure = o1.partialFailure)
+        }
+        assertEquals(41.0, ctrlHttp.state.value.hubParity.machineMetrics["m2"]?.latest?.cpu)
+
+        // (a) Manager B returns HTTP 200 with truncated body stream (IOException) while Manager A returns 200 empty -> partialFailure MUST be true & m2/B preserved!
+        mgrBMode = "truncated"
+        val s2 = ctrlHttp.startDashboardMetricsOrderSeqForTest()
+        val o2 = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeClient, { true })
+        assertTrue("Truncated HTTP 200 body must set partialFailure=true", o2.partialFailure)
+        assertTrue(o2.machines.isEmpty())
+        synchronized(ctrlHttp.runtimeForTest().hubStorageLock) {
+            parCoord.applyParityResultLocked(httpGen, s2, fullMetrics = o2.machines, freshlyDecodedIds = o2.freshlyDecodedIds, partialDashboardFailure = o2.partialFailure)
+        }
+        assertEquals("Truncated HTTP 200 body from manager-b must preserve m2/B telemetry", 41.0, ctrlHttp.state.value.hubParity.machineMetrics["m2"]?.latest?.cpu)
+
+        // (b) Manager B returns HTTP 200 with malformed JSON while Manager A returns 200 empty -> partialFailure MUST be true & m2/B preserved!
+        mgrBMode = "malformed"
+        val s3 = ctrlHttp.startDashboardMetricsOrderSeqForTest()
+        val o3 = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeClient, { true })
+        assertTrue("Malformed HTTP 200 JSON must set partialFailure=true", o3.partialFailure)
+        assertTrue(o3.machines.isEmpty())
+        synchronized(ctrlHttp.runtimeForTest().hubStorageLock) {
+            parCoord.applyParityResultLocked(httpGen, s3, fullMetrics = o3.machines, freshlyDecodedIds = o3.freshlyDecodedIds, partialDashboardFailure = o3.partialFailure)
+        }
+        assertEquals("Malformed HTTP 200 JSON from manager-b must preserve m2/B telemetry", 41.0, ctrlHttp.state.value.hubParity.machineMetrics["m2"]?.latest?.cpu)
     }
 }

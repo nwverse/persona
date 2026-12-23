@@ -42,12 +42,23 @@ enum class SpatialMachineErrorKind {
     Failed,
 }
 
+/** Action domain that produced a [SpatialMachineFeedback] banner, preventing cross-action bookkeeping cleanup. */
+enum class SpatialMachineFeedbackOwner {
+    None,
+    Reconnect,
+    Deploy,
+    Rename,
+    Remove,
+    Herdr,
+}
+
 /** User-visible status or error feedback for a machine or global machine management action. */
 data class SpatialMachineFeedback(
     val noticeKind: SpatialMachineNoticeKind? = null,
     val errorKind: SpatialMachineErrorKind? = null,
     val detail: String? = null,
     val isError: Boolean = errorKind != null,
+    val owner: SpatialMachineFeedbackOwner = SpatialMachineFeedbackOwner.None,
 )
 
 /** Active inline rename draft bound to a single machine, normalized manager owner, and monotonic token. */

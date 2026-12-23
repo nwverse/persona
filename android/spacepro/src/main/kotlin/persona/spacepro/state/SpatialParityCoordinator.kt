@@ -21,6 +21,7 @@ import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
+import okhttp3.ResponseBody.Companion.toResponseBody
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
@@ -190,18 +191,45 @@ internal class SpatialParityCoordinator(
                     okhttp3.Interceptor { chain ->
                         val req = chain.request()
                         val isMetricsRoute = req.url.encodedPath.endsWith("/api/v1/metrics")
-                        try {
-                            val response = chain.proceed(req)
-                            if (isMetricsRoute && !response.isSuccessful) {
-                                sawPartialFailure.set(true)
-                            }
-                            response
+                        val response = try {
+                            chain.proceed(req)
                         } catch (err: Throwable) {
                             if (isMetricsRoute) {
                                 sawPartialFailure.set(true)
                             }
                             throw err
                         }
+                        if (!isMetricsRoute) return@Interceptor response
+                        if (!response.isSuccessful) {
+                            sawPartialFailure.set(true)
+                            return@Interceptor response
+                        }
+                        val rawBody = response.body
+                        if (rawBody == null) {
+                            sawPartialFailure.set(true)
+                            return@Interceptor response
+                        }
+                        // Buffer and validate MetricsDashboard JSON inside the observer so truncated HTTP 200
+                        // streams or malformed JSON payloads are reliably detected as partial manager failures!
+                        val contentType = rawBody.contentType()
+                        val bodyBytes = try {
+                            rawBody.use { it.bytes() }
+                        } catch (err: Throwable) {
+                            sawPartialFailure.set(true)
+                            throw err
+                        }
+                        val charset = contentType?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
+                        val decodedOk = runCatching {
+                            JsonCodec.decodeFromString<persona.core.contracts.MetricsDashboard>(
+                                bodyBytes.toString(charset),
+                            )
+                        }.isSuccess
+                        if (!decodedOk) {
+                            sawPartialFailure.set(true)
+                        }
+                        response.newBuilder()
+                            .body(bodyBytes.toResponseBody(contentType))
+                            .build()
                     },
                 )
             }

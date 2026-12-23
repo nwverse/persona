@@ -861,6 +861,10 @@ internal class SpatialMachineManagementCoordinator(
                 }
             }
             val kind = row.feedback?.noticeKind
+            val feedbackOwner = row.feedback?.owner
+            val isDeployOwnedFeedback = feedbackOwner == SpatialMachineFeedbackOwner.Deploy ||
+                kind == SpatialMachineNoticeKind.DeployStarted ||
+                kind == SpatialMachineNoticeKind.DeployCompleted
             val deployDispatchedForMid = mid in dispatchedDeployMachines
             val newDeployFail = isNewDeployFailure(live, row)
             if (live.deploying && (!row.deployObservedActive || row.deployObservedCompleted || row.deployAmbiguousFailure || row.deployBaselineError != null)) {
@@ -871,7 +875,14 @@ internal class SpatialMachineManagementCoordinator(
                         observedCompleted = false,
                         ambiguousFailure = false,
                         baselineError = null,
-                        feedback = if (upgradedFeedback) SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted) else row.feedback,
+                        feedback = if (upgradedFeedback) {
+                            SpatialMachineFeedback(
+                                noticeKind = SpatialMachineNoticeKind.DeployStarted,
+                                owner = SpatialMachineFeedbackOwner.Deploy,
+                            )
+                        } else {
+                            row.feedback
+                        },
                         updateFeedback = upgradedFeedback,
                     )
                 }
@@ -888,13 +899,13 @@ internal class SpatialMachineManagementCoordinator(
                     )
                 } else {
                     val nextFeedback = when {
-                        !live.deployError.isNullOrBlank() &&
-                            (kind == SpatialMachineNoticeKind.DeployStarted ||
-                                kind == SpatialMachineNoticeKind.DeployCompleted ||
-                                row.deployAmbiguousFailure) -> null
+                        !live.deployError.isNullOrBlank() && isDeployOwnedFeedback -> null
                         live.deployError.isNullOrBlank() &&
                             (kind == SpatialMachineNoticeKind.DeployStarted || row.deployAmbiguousFailure) ->
-                            SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployCompleted)
+                            SpatialMachineFeedback(
+                                noticeKind = SpatialMachineNoticeKind.DeployCompleted,
+                                owner = SpatialMachineFeedbackOwner.Deploy,
+                            )
                         else -> row.feedback
                     }
                     deployStateUpdates[mid] = DeployStateUpdate(
@@ -907,13 +918,14 @@ internal class SpatialMachineManagementCoordinator(
                     )
                 }
             } else if (!live.deploying && newDeployFail && (row.deployObservedCompleted || row.deployAmbiguousFailure)) {
+                val clearDeployFeedback = isDeployOwnedFeedback
                 deployStateUpdates[mid] = DeployStateUpdate(
                     observedActive = false,
                     observedCompleted = false,
                     ambiguousFailure = false,
                     baselineError = null,
-                    feedback = null,
-                    updateFeedback = true,
+                    feedback = if (clearDeployFeedback) null else row.feedback,
+                    updateFeedback = clearDeployFeedback,
                 )
             } else if (!live.deploying && live.deployError.isNullOrBlank() && row.deployBaselineError != null) {
                 deployStateUpdates[mid] = DeployStateUpdate(
@@ -926,10 +938,13 @@ internal class SpatialMachineManagementCoordinator(
                 )
             }
             val reconnectDispatchedForMid = mid in dispatchedReconnectMachines
+            val reconnectTrackingActive = reconnectDispatchedForMid ||
+                row.reconnectDispatchRosterSeq > 0L ||
+                kind == SpatialMachineNoticeKind.Reconnecting
             val snapshotPredatesReconnect = snapshotStartRosterSeq != null &&
                 row.reconnectDispatchRosterSeq > 0L &&
                 snapshotStartRosterSeq < row.reconnectDispatchRosterSeq
-            if (!snapshotPredatesReconnect && (reconnectDispatchedForMid || kind == SpatialMachineNoticeKind.Reconnecting)) {
+            if (!snapshotPredatesReconnect && reconnectTrackingActive) {
                 if (!live.online && !row.reconnectObservedOffline) {
                     reconnectStateUpdates[mid] = ReconnectStateUpdate(
                         observedOffline = true,
@@ -937,11 +952,14 @@ internal class SpatialMachineManagementCoordinator(
                         feedback = row.feedback,
                         updateFeedback = false,
                     )
-                } else if (live.online && row.reconnectObservedOffline && !reconnectDispatchedForMid && kind == SpatialMachineNoticeKind.Reconnecting) {
+                } else if (live.online && row.reconnectObservedOffline && !reconnectDispatchedForMid) {
                     reconnectStateUpdates[mid] = ReconnectStateUpdate(
                         observedOffline = false,
                         dispatchRosterSeq = 0L,
-                        feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Reconnected),
+                        feedback = SpatialMachineFeedback(
+                            noticeKind = SpatialMachineNoticeKind.Reconnected,
+                            owner = SpatialMachineFeedbackOwner.Reconnect,
+                        ),
                         updateFeedback = true,
                     )
                 }
@@ -1363,7 +1381,12 @@ internal class SpatialMachineManagementCoordinator(
             if (isDemoLocked()) {
                 if (!machine.online) {
                     updateMachineLocked(cleanId) {
-                        it.copy(feedback = SpatialMachineFeedback(errorKind = SpatialMachineErrorKind.Offline))
+                        it.copy(
+                            feedback = SpatialMachineFeedback(
+                                errorKind = SpatialMachineErrorKind.Offline,
+                                owner = SpatialMachineFeedbackOwner.Herdr,
+                            ),
+                        )
                     }
                     return
                 }
@@ -1376,7 +1399,10 @@ internal class SpatialMachineManagementCoordinator(
                         herdrStarting = false,
                         herdrError = null,
                         herdrFailed = false,
-                        feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.HerdrStarted),
+                        feedback = SpatialMachineFeedback(
+                            noticeKind = SpatialMachineNoticeKind.HerdrStarted,
+                            owner = SpatialMachineFeedbackOwner.Herdr,
+                        ),
                     )
                 }
                 return
@@ -1385,7 +1411,12 @@ internal class SpatialMachineManagementCoordinator(
             val wire = activeWireLocked() ?: return
             if (!machine.online) {
                 updateMachineLocked(cleanId) {
-                    it.copy(feedback = SpatialMachineFeedback(errorKind = SpatialMachineErrorKind.Offline))
+                    it.copy(
+                        feedback = SpatialMachineFeedback(
+                            errorKind = SpatialMachineErrorKind.Offline,
+                            owner = SpatialMachineFeedbackOwner.Herdr,
+                        ),
+                    )
                 }
                 return
             }
@@ -1444,7 +1475,10 @@ internal class SpatialMachineManagementCoordinator(
                                     herdrError = null,
                                     herdrFailed = false,
                                     feedback = if (started.running) {
-                                        SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.HerdrStarted)
+                                        SpatialMachineFeedback(
+                                            noticeKind = SpatialMachineNoticeKind.HerdrStarted,
+                                            owner = SpatialMachineFeedbackOwner.Herdr,
+                                        )
                                     } else {
                                         it.feedback?.takeUnless { fb -> fb.noticeKind == SpatialMachineNoticeKind.HerdrStarted }
                                     },
@@ -1456,7 +1490,11 @@ internal class SpatialMachineManagementCoordinator(
                                 it.copy(
                                     herdrStarting = false,
                                     herdrUnsupported = kind == SpatialMachineErrorKind.Unsupported,
-                                    feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
+                                    feedback = SpatialMachineFeedback(
+                                        errorKind = kind,
+                                        detail = detail,
+                                        owner = SpatialMachineFeedbackOwner.Herdr,
+                                    ),
                                 )
                             }
                         }
@@ -2004,14 +2042,20 @@ internal class SpatialMachineManagementCoordinator(
                             quotaByLauncher = emptyMap(),
                             runtimeReloadGen = it.runtimeReloadGen + 1L,
                             observedOnline = true,
-                            feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Reconnected),
+                            feedback = SpatialMachineFeedback(
+                                noticeKind = SpatialMachineNoticeKind.Reconnected,
+                                owner = SpatialMachineFeedbackOwner.Reconnect,
+                            ),
                         )
                     } else {
                         it.copy(
                             reconnecting = false,
                             reconnectObservedOffline = false,
                             observedOnline = true,
-                            feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Reconnected),
+                            feedback = SpatialMachineFeedback(
+                                noticeKind = SpatialMachineNoticeKind.Reconnected,
+                                owner = SpatialMachineFeedbackOwner.Reconnect,
+                            ),
                         )
                     }
                 }
@@ -2087,7 +2131,10 @@ internal class SpatialMachineManagementCoordinator(
                                     reconnecting = false,
                                     reconnectObservedOffline = if (confirmedRecovered) false else it.reconnectObservedOffline,
                                     reconnectDispatchRosterSeq = if (confirmedRecovered) 0L else it.reconnectDispatchRosterSeq,
-                                    feedback = SpatialMachineFeedback(noticeKind = notice),
+                                    feedback = SpatialMachineFeedback(
+                                        noticeKind = notice,
+                                        owner = SpatialMachineFeedbackOwner.Reconnect,
+                                    ),
                                 )
                             }
                         }.onFailure { failure ->
@@ -2097,7 +2144,11 @@ internal class SpatialMachineManagementCoordinator(
                                     reconnecting = false,
                                     reconnectObservedOffline = false,
                                     reconnectDispatchRosterSeq = 0L,
-                                    feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
+                                    feedback = SpatialMachineFeedback(
+                                        errorKind = kind,
+                                        detail = detail,
+                                        owner = SpatialMachineFeedbackOwner.Reconnect,
+                                    ),
                                 )
                             }
                         }
@@ -2148,7 +2199,10 @@ internal class SpatialMachineManagementCoordinator(
                 updateMachineLocked(cleanId) {
                     it.copy(
                         deploying = false,
-                        feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployCompleted),
+                        feedback = SpatialMachineFeedback(
+                            noticeKind = SpatialMachineNoticeKind.DeployCompleted,
+                            owner = SpatialMachineFeedbackOwner.Deploy,
+                        ),
                     )
                 }
                 return
@@ -2216,6 +2270,7 @@ internal class SpatialMachineManagementCoordinator(
                                 val alreadyFailed = isNewDeployFailure(latestMachine, it)
                                 val observedActive = it.deployObservedActive || latestMachine.deploying
                                 val completedDuringRequest = !alreadyFailed && !latestMachine.deploying && it.deployObservedCompleted
+                                val keepNonDeployFeedback = it.feedback != null && it.feedback.owner != SpatialMachineFeedbackOwner.Deploy
                                 it.copy(
                                     deploying = false,
                                     deployObservedActive = if (completedDuringRequest) false else observedActive,
@@ -2223,9 +2278,15 @@ internal class SpatialMachineManagementCoordinator(
                                     deployAmbiguousFailure = false,
                                     deployBaselineError = if (alreadyFailed || completedDuringRequest || observedActive) null else it.deployBaselineError,
                                     feedback = when {
-                                        alreadyFailed -> null
-                                        completedDuringRequest -> SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployCompleted)
-                                        else -> SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted)
+                                        alreadyFailed -> if (keepNonDeployFeedback) it.feedback else null
+                                        completedDuringRequest -> SpatialMachineFeedback(
+                                            noticeKind = SpatialMachineNoticeKind.DeployCompleted,
+                                            owner = SpatialMachineFeedbackOwner.Deploy,
+                                        )
+                                        else -> SpatialMachineFeedback(
+                                            noticeKind = SpatialMachineNoticeKind.DeployStarted,
+                                            owner = SpatialMachineFeedbackOwner.Deploy,
+                                        )
                                     },
                                 )
                             }
@@ -2240,6 +2301,7 @@ internal class SpatialMachineManagementCoordinator(
                             )
                             updateMachineLocked(cleanId) {
                                 val alreadyFailedOnHub = isNewDeployFailure(latestMachine, it)
+                                val keepNonDeployFeedback = it.feedback != null && it.feedback.owner != SpatialMachineFeedbackOwner.Deploy
                                 if (ambiguousTransport) {
                                     when {
                                         alreadyFailedOnHub -> it.copy(
@@ -2248,7 +2310,7 @@ internal class SpatialMachineManagementCoordinator(
                                             deployObservedCompleted = false,
                                             deployAmbiguousFailure = false,
                                             deployBaselineError = null,
-                                            feedback = null,
+                                            feedback = if (keepNonDeployFeedback) it.feedback else null,
                                         )
                                         latestMachine.deploying -> it.copy(
                                             deploying = false,
@@ -2256,7 +2318,10 @@ internal class SpatialMachineManagementCoordinator(
                                             deployObservedCompleted = false,
                                             deployAmbiguousFailure = false,
                                             deployBaselineError = null,
-                                            feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted),
+                                            feedback = SpatialMachineFeedback(
+                                                noticeKind = SpatialMachineNoticeKind.DeployStarted,
+                                                owner = SpatialMachineFeedbackOwner.Deploy,
+                                            ),
                                         )
                                         it.deployObservedCompleted -> it.copy(
                                             deploying = false,
@@ -2264,12 +2329,19 @@ internal class SpatialMachineManagementCoordinator(
                                             deployObservedCompleted = false,
                                             deployAmbiguousFailure = false,
                                             deployBaselineError = null,
-                                            feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployCompleted),
+                                            feedback = SpatialMachineFeedback(
+                                                noticeKind = SpatialMachineNoticeKind.DeployCompleted,
+                                                owner = SpatialMachineFeedbackOwner.Deploy,
+                                            ),
                                         )
                                         else -> it.copy(
                                             deploying = false,
                                             deployAmbiguousFailure = true,
-                                            feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
+                                            feedback = SpatialMachineFeedback(
+                                                errorKind = kind,
+                                                detail = detail,
+                                                owner = SpatialMachineFeedbackOwner.Deploy,
+                                            ),
                                         )
                                     }
                                 } else {
@@ -2279,7 +2351,11 @@ internal class SpatialMachineManagementCoordinator(
                                         deployObservedCompleted = false,
                                         deployAmbiguousFailure = false,
                                         deployBaselineError = null,
-                                        feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
+                                        feedback = SpatialMachineFeedback(
+                                            errorKind = kind,
+                                            detail = detail,
+                                            owner = SpatialMachineFeedbackOwner.Deploy,
+                                        ),
                                     )
                                 }
                             }
@@ -2451,7 +2527,10 @@ internal class SpatialMachineManagementCoordinator(
                             renameDraft = null,
                             byMachine = mm.byMachine + (
                                 cleanId to prev.copy(
-                                    feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Renamed),
+                                    feedback = SpatialMachineFeedback(
+                                        noticeKind = SpatialMachineNoticeKind.Renamed,
+                                        owner = SpatialMachineFeedbackOwner.Rename,
+                                    ),
                                 )
                                 ),
                         ),
@@ -2541,7 +2620,10 @@ internal class SpatialMachineManagementCoordinator(
                                         renameDraft = null,
                                         byMachine = mm.byMachine + (
                                             cleanId to prev.copy(
-                                                feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Renamed),
+                                                feedback = SpatialMachineFeedback(
+                                                    noticeKind = SpatialMachineNoticeKind.Renamed,
+                                                    owner = SpatialMachineFeedbackOwner.Rename,
+                                                ),
                                             )
                                             ),
                                     ),
@@ -2870,7 +2952,10 @@ internal class SpatialMachineManagementCoordinator(
                             machineId to prev.copy(
                                 removing = false,
                                 restartRequired = true,
-                                feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.RemovedRestartRequired),
+                                feedback = SpatialMachineFeedback(
+                                    noticeKind = SpatialMachineNoticeKind.RemovedRestartRequired,
+                                    owner = SpatialMachineFeedbackOwner.Remove,
+                                ),
                             )
                             ),
                     ),
@@ -2928,13 +3013,12 @@ internal class SpatialMachineManagementCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val cur = state.value.machineManagement.byMachine[machineId] ?: return
             if (cur.feedback == null) return
-            val clearDeployTracking = !cur.deploying && machineId !in dispatchedDeployMachines &&
-                (cur.deployAmbiguousFailure ||
-                    cur.feedback.noticeKind == SpatialMachineNoticeKind.DeployStarted ||
-                    cur.feedback.noticeKind == SpatialMachineNoticeKind.DeployCompleted)
-            val clearReconnectTracking = !cur.reconnecting && machineId !in dispatchedReconnectMachines &&
-                (cur.feedback.noticeKind == SpatialMachineNoticeKind.Reconnecting ||
-                    cur.feedback.noticeKind == SpatialMachineNoticeKind.Reconnected)
+            val clearDeployTracking = cur.feedback.owner == SpatialMachineFeedbackOwner.Deploy &&
+                !cur.deploying &&
+                machineId !in dispatchedDeployMachines
+            val clearReconnectTracking = cur.feedback.owner == SpatialMachineFeedbackOwner.Reconnect &&
+                !cur.reconnecting &&
+                machineId !in dispatchedReconnectMachines
             updateExistingMachineLocked(machineId) {
                 it.copy(
                     feedback = null,
