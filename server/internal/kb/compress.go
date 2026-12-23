@@ -366,8 +366,10 @@ func (e *Engine) CompressWith(ctx context.Context, c *Chat, compressor ChatCompr
 		})
 	}
 	owner := e.knowledgeOwner()
+	summary := e.Store.Summary(KindChat, c.ID)
 	in := prompts.KBCompressInput{Language: owner.Language, Name: c.Name, Kind: c.Kind, Automated: c.Kind == "mail" && !HasPeople(c),
-		Pinned: c.Pinned, People: e.pinnedPeople(c.People), Projects: e.knownProjects(), Tags: e.TopTags(40), Summary: e.Store.Summary(KindChat, c.ID), News: news}
+		Pinned: c.Pinned, People: e.pinnedPeople(c.People), Projects: e.knownProjects(strings.Join([]string{c.Name, c.Pinned, summary, news}, "\n")),
+		Tags: e.TopTags(40), Summary: summary, News: news}
 
 	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
