@@ -681,7 +681,11 @@ func begins(title string) string {
 // begun reports whether said is what a cut leaves of letter: the letter itself, unless the cut is only inside it (short), or its
 // beginning, as a letter may be written with its marks apart.
 func begun(letter, said rune, short bool) bool {
-	return letter == said && !short || letter != said && strings.HasPrefix(norm.NFD.String(string(letter)), norm.NFD.String(string(said)))
+	if letter == said {
+		return !short
+	}
+	whole, part := []rune(norm.NFD.String(string(letter))), []rune(norm.NFD.String(string(said)))
+	return whole[0] == part[0] && !slices.ContainsFunc(part, func(mark rune) bool { return !slices.Contains(whole, mark) }) // in any order
 }
 
 // uncut is t with other for title where t cuts it short: before an ellipsis, or at the end of a long text.
@@ -698,7 +702,7 @@ func (n Names) uncut(t text, title string) text {
 		}
 		for k := min(len(full), len(said)); k >= least; k-- {
 			at, last := len(said)-k, len(said)-1
-			if string(said[at:last]) == string(full[:k-1]) && begun(full[k-1], said[last], k == len(full)) && (at == 0 || !spaced(said[at-1]) || !spaced(full[0])) {
+			if string(said[at:last]) == string(full[:k-1]) && begun(full[k-1], said[last], k == len(full)) && !t.inside(starts[at]) && (at == 0 || !spaced(said[at-1]) || !spaced(full[0])) {
 				return t.part(0, starts[at]) + n.other
 			}
 		}

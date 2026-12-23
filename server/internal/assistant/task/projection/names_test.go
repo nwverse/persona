@@ -224,6 +224,9 @@ func TestATitleIsFoundHoweverItIsWritten(t *testing.T) {
 		{"여권 갱신 서류 준비", "여권 갱신 서류 \u110c\u116e…", "Related to-do…"}, // cut inside the syllable 준
 		{"Fix a" + strings.Repeat("\u0300", 31) + " now", "Fix a" + strings.Repeat("\u0300", 31) + "  now", "Related to-do"},
 		{pass, "Renew the\npassports", "Renew the\npassports"},
+		{"\u0110i kh\u00e1m b\u00ea\u0323nh cho m\u1eb9", "After \u0110i kh\u00e1m b\u00ea…", "After Related to-do…"}, // cut between ê and the dot under it
+		{"\u0301b to", "Cafe\u0301, x\u0301b to", "Cafe\u0301, x\u0301b to"},
+		{"\u0301b to the sea side", "Cafe\u0301, x\u0301b to the sea…", "Cafe\u0301, x\u0301b to the sea…"},
 		{"Call Max", "Cafe\u0301: Call Max\u0301 today", "Cafe\u0301: Call Max\u0301 today"},
 		{cafe, "Cafe\u0301  Zoe visit", "Cafe\u0301  Zoe visit"},
 	} {
