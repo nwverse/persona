@@ -164,6 +164,9 @@ class SpatialAppController(
         onFinishDashboardTelemetryLocked = { dashboardOrderSeq ->
             machineMetricsCoordinator.onFinishDashboardTelemetryLocked(dashboardOrderSeq)
         },
+        onHasTrackedDashboardTelemetryLocked = { dashboardOrderSeq ->
+            machineMetricsCoordinator.hasTrackedDashboardTelemetryLocked(dashboardOrderSeq)
+        },
         onIsDashboardMachineOwnerContinuousLocked = { machineId, dashboardOrderSeq, requireTracked ->
             machineMetricsCoordinator.isDashboardMachineOwnerContinuousLocked(
                 machineId = machineId,

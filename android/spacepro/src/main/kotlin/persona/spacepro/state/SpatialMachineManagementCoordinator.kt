@@ -625,6 +625,7 @@ internal class SpatialMachineManagementCoordinator(
         val deployStateUpdates: Map<String, DeployStateUpdate> = emptyMap(),
         val reconnectStateUpdates: Map<String, ReconnectStateUpdate> = emptyMap(),
         val staleNoticeIds: Set<String> = emptySet(),
+        val staleReconnectNoticeIds: Set<String> = emptySet(),
         val eventConfirmedDispatchedRemove: Boolean = false,
         val pendingRemovalsEmpty: Boolean = true,
         val clearPendingNoticeOnReassignmentOnly: Boolean = false,
@@ -835,6 +836,7 @@ internal class SpatialMachineManagementCoordinator(
         val deployStateUpdates = LinkedHashMap<String, DeployStateUpdate>()
         val reconnectStateUpdates = LinkedHashMap<String, ReconnectStateUpdate>()
         val staleNoticeIds = HashSet<String>()
+        val staleReconnectNoticeIds = HashSet<String>()
         for ((mid, row) in mm.byMachine) {
             if (mid !in liveIds || mid in reassignedIds) continue
             val live = liveById[mid] ?: continue
@@ -969,7 +971,14 @@ internal class SpatialMachineManagementCoordinator(
                     (effectiveKind == SpatialMachineNoticeKind.DeployStarted && isNewDeployFailure(live, effectiveDeployRow)) ||
                     (effectiveKind == SpatialMachineNoticeKind.DeployCompleted && !live.deploying && !live.deployError.isNullOrBlank()) ||
                     (effectiveKind == SpatialMachineNoticeKind.HerdrStarted && !live.online)
-                if (contradicted) staleNoticeIds.add(mid)
+                if (contradicted) {
+                    staleNoticeIds.add(mid)
+                    if (effectiveKind == SpatialMachineNoticeKind.Reconnecting ||
+                        effectiveKind == SpatialMachineNoticeKind.Reconnected
+                    ) {
+                        staleReconnectNoticeIds.add(mid)
+                    }
+                }
             }
         }
         val resetRemovingId = removePromptTarget?.machineId?.takeIf {
@@ -1012,6 +1021,7 @@ internal class SpatialMachineManagementCoordinator(
             deployStateUpdates = deployStateUpdates,
             reconnectStateUpdates = reconnectStateUpdates,
             staleNoticeIds = staleNoticeIds,
+            staleReconnectNoticeIds = staleReconnectNoticeIds,
             eventConfirmedDispatchedRemove = eventConfirmedDispatchedRemove,
             pendingRemovalsEmpty = pendingRemovalsEmpty,
             clearPendingNoticeOnReassignmentOnly = clearPendingNoticeOnReassignmentOnly,
@@ -1117,7 +1127,14 @@ internal class SpatialMachineManagementCoordinator(
         if (delta.staleNoticeIds.isNotEmpty()) {
             for (mid in delta.staleNoticeIds) {
                 val row = nextBy[mid] ?: continue
-                nextBy = nextBy + (mid to row.copy(feedback = null, reconnectObservedOffline = false, reconnectDispatchRosterSeq = 0L))
+                val clearReconnect = mid in delta.staleReconnectNoticeIds
+                nextBy = nextBy + (
+                    mid to row.copy(
+                        feedback = null,
+                        reconnectObservedOffline = if (clearReconnect) false else row.reconnectObservedOffline,
+                        reconnectDispatchRosterSeq = if (clearReconnect) 0L else row.reconnectDispatchRosterSeq,
+                    )
+                    )
             }
         }
         val nextGlobalFeedback = when {
@@ -2007,12 +2024,11 @@ internal class SpatialMachineManagementCoordinator(
             val reqId = ++nextRequestId
             activeReconnectReqByMachine[cleanId] = reqId
             updateMachineLocked(cleanId) {
+                // Preserve independent deploy retry bookkeeping across concurrent reconnect initiation.
                 it.copy(
                     reconnecting = true,
                     reconnectObservedOffline = false,
                     reconnectDispatchRosterSeq = 0L,
-                    deployAmbiguousFailure = false,
-                    deployBaselineError = null,
                     feedback = null,
                 )
             }
@@ -2912,13 +2928,20 @@ internal class SpatialMachineManagementCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val cur = state.value.machineManagement.byMachine[machineId] ?: return
             if (cur.feedback == null) return
+            val clearDeployTracking = !cur.deploying && machineId !in dispatchedDeployMachines &&
+                (cur.deployAmbiguousFailure ||
+                    cur.feedback.noticeKind == SpatialMachineNoticeKind.DeployStarted ||
+                    cur.feedback.noticeKind == SpatialMachineNoticeKind.DeployCompleted)
+            val clearReconnectTracking = !cur.reconnecting && machineId !in dispatchedReconnectMachines &&
+                (cur.feedback.noticeKind == SpatialMachineNoticeKind.Reconnecting ||
+                    cur.feedback.noticeKind == SpatialMachineNoticeKind.Reconnected)
             updateExistingMachineLocked(machineId) {
                 it.copy(
                     feedback = null,
-                    deployAmbiguousFailure = false,
-                    deployBaselineError = null,
-                    reconnectObservedOffline = false,
-                    reconnectDispatchRosterSeq = 0L,
+                    deployAmbiguousFailure = if (clearDeployTracking) false else it.deployAmbiguousFailure,
+                    deployBaselineError = if (clearDeployTracking) null else it.deployBaselineError,
+                    reconnectObservedOffline = if (clearReconnectTracking) false else it.reconnectObservedOffline,
+                    reconnectDispatchRosterSeq = if (clearReconnectTracking) 0L else it.reconnectDispatchRosterSeq,
                 )
             }
         }

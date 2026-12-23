@@ -67,6 +67,7 @@ internal class SpatialParityCoordinator(
     private val onNextTelemetryOrderSeqLocked: () -> Long = { 0L },
     private val onBeginDashboardTelemetryLocked: (dashboardOrderSeq: Long) -> Unit = {},
     private val onFinishDashboardTelemetryLocked: (dashboardOrderSeq: Long) -> Unit = {},
+    private val onHasTrackedDashboardTelemetryLocked: (dashboardOrderSeq: Long) -> Boolean = { true },
     private val onIsDashboardMachineOwnerContinuousLocked: (machineId: String, dashboardOrderSeq: Long, requireTracked: Boolean) -> Boolean = { _, _, _ -> true },
     private val onRecordTelemetryOwnersLocked: (machineIds: Set<String>) -> Unit = {},
     private val onCanApplyGlobalMetricsUnsupportedLocked: (dashboardOrderSeq: Long) -> Boolean = { true },
@@ -157,10 +158,69 @@ internal class SpatialParityCoordinator(
         return freshlyDecoded
     }
 
-    private data class DashboardFetchOutcome(
+    internal data class DashboardFetchOutcome(
         val machines: Map<String, persona.core.contracts.MachineMetrics>,
         val freshlyDecodedIds: Set<String>,
+        val partialFailure: Boolean = false,
     )
+
+    /**
+     * Fetches live dashboard metrics through canonical [HttpMachineMetricsApi] using a fresh per-fetch
+     * cache and an HTTP observer on `/api/v1/metrics` so:
+     * 1. An unavailable prior manager's cached row can never shadow a replacement manager's fresh metrics
+     *    in `HttpMachineMetricsApi.dashboard()`'s `distinctBy { it.machineId }`, and
+     * 2. Any per-manager non-2xx / transport failure marks `partialFailure = true`, preserving omission
+     *    protection for unrelated managers without coupling their fallback cache to single-machine removals.
+     */
+    internal suspend fun fetchDashboardWithPartialTracking(
+        hubGen: Long,
+        baseUrl: String,
+        token: String,
+        client: okhttp3.OkHttpClient,
+        isCurrent: () -> Boolean,
+        recordFreshlyDecoded: (Map<String, persona.core.contracts.MachineMetrics>) -> Set<String> = { byMachine ->
+            classifyAndRecordDashboardFetchLocked(hubGen, byMachine)
+        },
+    ): DashboardFetchOutcome {
+        val sawPartialFailure = java.util.concurrent.atomic.AtomicBoolean(false)
+        val observingClient = client.newBuilder()
+            .apply {
+                interceptors().add(
+                    0,
+                    okhttp3.Interceptor { chain ->
+                        val req = chain.request()
+                        val isMetricsRoute = req.url.encodedPath.endsWith("/api/v1/metrics")
+                        try {
+                            val response = chain.proceed(req)
+                            if (isMetricsRoute && !response.isSuccessful) {
+                                sawPartialFailure.set(true)
+                            }
+                            response
+                        } catch (err: Throwable) {
+                            if (isMetricsRoute) {
+                                sawPartialFailure.set(true)
+                            }
+                            throw err
+                        }
+                    },
+                )
+            }
+            .build()
+        val dashboard = HttpMachineMetricsApi(
+            baseUrl = baseUrl,
+            token = token,
+            client = observingClient,
+            isCurrent = isCurrent,
+            cache = HttpMachineMetricsApi.Cache(),
+        ).dashboard()
+        val byMachine = dashboard.machines.associateBy { it.machineId }
+        val freshlyDecodedIds = recordFreshlyDecoded(byMachine)
+        return DashboardFetchOutcome(
+            machines = byMachine,
+            freshlyDecodedIds = freshlyDecodedIds,
+            partialFailure = sawPartialFailure.get(),
+        )
+    }
 
     internal data class LiveManagersProbeOutcome(
         val confirmed: Boolean,
@@ -444,7 +504,6 @@ internal class SpatialParityCoordinator(
         val extMgmt: HttpExtensionManagement?
         val token: String?
         val baseUrl: String?
-        val hubMetricsCache: HttpMachineMetricsApi.Cache
         val dashboardOrderSeq: Long
         val extensionsFetchSeq: Long
         synchronized(hubStorageLock) {
@@ -468,7 +527,7 @@ internal class SpatialParityCoordinator(
             extMgmt = activeExtensionManagementLocked()
             token = activeTokenLocked()
             baseUrl = connection.route.value?.endpoint?.url ?: activeHubUrlLocked()
-            hubMetricsCache = metricsCacheForHubLocked(hubGen)
+            metricsCacheForHubLocked(hubGen)
             dashboardOrderSeq = onNextTelemetryOrderSeqLocked()
             onBeginDashboardTelemetryLocked(dashboardOrderSeq)
             state.update { it.copy(hubParity = it.hubParity.copy(loading = true)) }
@@ -628,22 +687,23 @@ internal class SpatialParityCoordinator(
                 val metricsDeferred = async {
                     if (token == null || baseUrl == null) null
                     else try {
-                        val dashboard = HttpMachineMetricsApi(
+                        val outcome = fetchDashboardWithPartialTracking(
+                            hubGen = hubGen,
                             baseUrl = baseUrl,
                             token = token,
                             client = connection.http.client,
                             isCurrent = { isCurrentLiveConnection(hubGen, connection) },
-                            cache = hubMetricsCache,
-                        ).dashboard()
-                        val byMachine = dashboard.machines.associateBy { it.machineId }
-                        val freshlyDecodedIds = synchronized(hubStorageLock) {
-                            if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection) {
-                                emptySet()
-                            } else {
-                                classifyAndRecordDashboardFetchLocked(hubGen, byMachine)
-                            }
-                        }
-                        Result.success(DashboardFetchOutcome(byMachine, freshlyDecodedIds))
+                            recordFreshlyDecoded = { byMachine ->
+                                synchronized(hubStorageLock) {
+                                    if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection) {
+                                        emptySet()
+                                    } else {
+                                        classifyAndRecordDashboardFetchLocked(hubGen, byMachine)
+                                    }
+                                }
+                            },
+                        )
+                        Result.success(outcome)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (err: Exception) {
@@ -706,6 +766,7 @@ internal class SpatialParityCoordinator(
                 val metricsOutcome = metricsResult?.getOrNull()
                 val fullMetrics = metricsOutcome?.machines
                 val freshlyDecodedIds = metricsOutcome?.freshlyDecodedIds
+                val partialDashboardFailure = metricsOutcome?.partialFailure == true
                 val metricsUnsupported = metricsResult?.exceptionOrNull() is persona.core.contracts.api.MetricsUnavailable
 
                 synchronized(hubStorageLock) {
@@ -778,6 +839,7 @@ internal class SpatialParityCoordinator(
                         fullMetrics = fullMetrics,
                         freshlyDecodedIds = freshlyDecodedIds,
                         metricsUnsupported = metricsUnsupported,
+                        partialDashboardFailure = partialDashboardFailure,
                         requireTrackedOwners = true,
                     )
                     if (canPublishExtensionsRows && legacyConfirmedNoConcrete && extensionsListing != null) {
@@ -862,42 +924,49 @@ internal class SpatialParityCoordinator(
         fullMetrics: Map<String, persona.core.contracts.MachineMetrics>? = null,
         freshlyDecodedIds: Set<String>? = null,
         metricsUnsupported: Boolean = false,
+        partialDashboardFailure: Boolean = false,
         requireTrackedOwners: Boolean = false,
     ) {
         metricsCacheForHubLocked(hubGen)
-        val filteredFullMetrics = fullMetrics?.filterKeys { id ->
+        // Request-level tracking validation: an untracked live dashboard (including empty or 404 unsupported)
+        // must fail closed rather than claiming authoritative membership or clearing existing telemetry.
+        val dashboardTracked = !requireTrackedOwners || onHasTrackedDashboardTelemetryLocked(dashboardOrderSeq)
+        val effectiveMetricsUnsupported = metricsUnsupported && dashboardTracked
+        val effectiveFullMetrics = if (dashboardTracked) fullMetrics else null
+        val filteredFullMetrics = effectiveFullMetrics?.filterKeys { id ->
             onIsDashboardMachineOwnerContinuousLocked(id, dashboardOrderSeq, requireTrackedOwners)
         }
-        val droppedMetricsForOwnership = fullMetrics != null && filteredFullMetrics != null &&
-            filteredFullMetrics.size != fullMetrics.size
+        val droppedMetricsForOwnership = effectiveFullMetrics != null && filteredFullMetrics != null &&
+            filteredFullMetrics.size != effectiveFullMetrics.size
         val hadConcreteParityBefore = state.value.hubParity.extensions.any { !it.manager.isNullOrBlank() }
-        val applyGlobalUnsupported = metricsUnsupported && onCanApplyGlobalMetricsUnsupportedLocked(dashboardOrderSeq)
-        val decodedIds = if (!metricsUnsupported && filteredFullMetrics != null) {
+        val applyGlobalUnsupported = effectiveMetricsUnsupported && onCanApplyGlobalMetricsUnsupportedLocked(dashboardOrderSeq)
+        val decodedIds = if (!effectiveMetricsUnsupported && filteredFullMetrics != null) {
             (freshlyDecodedIds ?: classifyAndRecordDashboardFetchLocked(hubGen, filteredFullMetrics))
                 .filterTo(HashSet()) { it in filteredFullMetrics }
         } else {
             emptySet()
         }
-        // If any returned machine instance came from HttpMachineMetricsApi.Cache (manager 503 fallback)
-        // or was filtered out due to mid-flight ownership change, treat membership as non-authoritative.
-        val membershipAuthoritative = !metricsUnsupported && filteredFullMetrics != null &&
+        // If any manager returned a partial failure, any returned machine instance came from fallback cache,
+        // or any row was filtered for mid-flight ownership change, treat membership as non-authoritative.
+        val membershipAuthoritative = !effectiveMetricsUnsupported && filteredFullMetrics != null &&
             !droppedMetricsForOwnership &&
+            !partialDashboardFailure &&
             (filteredFullMetrics.isEmpty() || decodedIds.size == filteredFullMetrics.size)
-        val authoritativeHourIds = if (!metricsUnsupported && filteredFullMetrics != null) {
+        val authoritativeHourIds = if (!effectiveMetricsUnsupported && filteredFullMetrics != null) {
             decodedIds.filterTo(HashSet()) { id ->
                 onCanApplyDashboardHourForMachineLocked(id, dashboardOrderSeq)
             }
         } else {
             emptySet()
         }
-        val authoritativeSampleIds = if (!metricsUnsupported && filteredFullMetrics != null) {
+        val authoritativeSampleIds = if (!effectiveMetricsUnsupported && filteredFullMetrics != null) {
             decodedIds.filterTo(HashSet()) { id ->
                 onCanApplyDashboardSampleForMachineLocked(id, dashboardOrderSeq)
             }
         } else {
             emptySet()
         }
-        val authoritativeUsageIds = if (!metricsUnsupported && filteredFullMetrics != null) {
+        val authoritativeUsageIds = if (!effectiveMetricsUnsupported && filteredFullMetrics != null) {
             decodedIds.filterTo(HashSet()) { id ->
                 onCanApplyDashboardUsageForMachineLocked(id, dashboardOrderSeq)
             }
@@ -907,7 +976,7 @@ internal class SpatialParityCoordinator(
         if (applyGlobalUnsupported) {
             resetMetricsHttpCacheLocked()
             onInvalidateMetricsHistoryLocked()
-        } else if (metricsUnsupported) {
+        } else if (effectiveMetricsUnsupported) {
             onDeferGlobalMetricsUnsupportedLocked(dashboardOrderSeq)
         } else if (filteredFullMetrics != null) {
             onRecordTelemetryOwnersLocked(filteredFullMetrics.keys)
@@ -951,7 +1020,7 @@ internal class SpatialParityCoordinator(
             val prev = current.hubParity
             val mergedMetrics = when {
                 applyGlobalUnsupported -> emptyMap()
-                !metricsUnsupported && filteredFullMetrics != null -> buildMap(filteredFullMetrics.size) {
+                !effectiveMetricsUnsupported && filteredFullMetrics != null -> buildMap(filteredFullMetrics.size) {
                     filteredFullMetrics.forEach { (id, incoming) ->
                         val existing = prev.machineMetrics[id]
                         val allowHour = id in authoritativeHourIds
@@ -1055,7 +1124,7 @@ internal class SpatialParityCoordinator(
             }
             val mergedLoads = when {
                 applyGlobalUnsupported -> emptyMap()
-                !metricsUnsupported && filteredFullMetrics != null -> buildMap(filteredFullMetrics.size) {
+                !effectiveMetricsUnsupported && filteredFullMetrics != null -> buildMap(filteredFullMetrics.size) {
                     filteredFullMetrics.forEach { (id, incoming) ->
                         val existingLoad = prev.machineLoads[id]
                         val freshLoad = incoming.latest
@@ -1086,7 +1155,7 @@ internal class SpatialParityCoordinator(
                     metricsUnsupported = true,
                     historyByMachine = emptyMap(),
                 )
-                !metricsUnsupported && filteredFullMetrics != null -> {
+                !effectiveMetricsUnsupported && filteredFullMetrics != null -> {
                     val reconciledHistory = buildMap {
                         current.machineTelemetry.historyByMachine.forEach { (id, hist) ->
                             val protectedByNewer = !membershipAuthoritative ||
@@ -1128,7 +1197,9 @@ internal class SpatialParityCoordinator(
                             put(id, updated)
                         }
                     }
-                    val hasAuthoritativeDashboardResponse = fullMetrics.isEmpty() || decodedIds.isNotEmpty()
+                    val hasAuthoritativeDashboardResponse =
+                        (filteredFullMetrics.isEmpty() && !partialDashboardFailure && !droppedMetricsForOwnership) ||
+                            decodedIds.isNotEmpty()
                     current.machineTelemetry.copy(
                         metricsUnsupported = if (hasAuthoritativeDashboardResponse) false else current.machineTelemetry.metricsUnsupported,
                         historyByMachine = reconciledHistory,

@@ -187,11 +187,10 @@ internal class SpatialServerEventDispatcher(
                     ) {
                         return
                     }
-                    // Reject delayed MachinesEvent frames from a prior socket that reach the collector
-                    // before the replacement socket's FIFO Hello so they cannot overwrite fresher state.
-                    if (liveConnection.currentHello.value != null &&
-                        !onIsEventStreamHelloCurrentForSocketLocked(hubGen, liveConnection)
-                    ) {
+                    // Require validated FIFO Hello provenance for every live MachinesEvent — including during
+                    // the disconnected interval when currentHello is null — so delayed prior-socket frames can
+                    // never overwrite fresher state or advance roster sequences.
+                    if (!onIsEventStreamHelloCurrentForSocketLocked(hubGen, liveConnection)) {
                         return
                     }
                 } else if (runtime.activeDemoHub == null && isRevokedLive) {

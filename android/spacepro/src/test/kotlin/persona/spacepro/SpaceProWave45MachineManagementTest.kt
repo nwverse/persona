@@ -13,6 +13,8 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -2882,5 +2884,235 @@ class SpaceProWave45MachineManagementTest {
             }
             liveConn.close()
         }
+    }
+
+    @Test
+    fun round14Hardening_dispatcherDisconnectedProvenanceUntrackedEmptyDashboardConcurrentReconnectDeployMultiManagerHttpCacheAndHerdrContradiction() = runBlocking {
+        val m1A = testMachine("m1", name = "Node Alpha", online = true, manager = "manager-a")
+        val m1B = testMachine("m1", name = "Node Alpha", online = true, manager = "manager-b")
+        val m2B = testMachine("m2", name = "Node Beta", online = true, manager = "manager-b")
+
+        // 1) Round 14 P1-1: Real SpatialServerEventDispatcher MUST drop delayed live MachinesEvent when currentHello is null (disconnected interval)!
+        val ctrlDisp = SpatialAppController()
+        val liveConn = persona.core.hub.OkHttpHubConnection(
+            config = persona.core.hub.HubConnectionConfig(
+                hubId = "hub-1",
+                fingerprint = null,
+                token = "tok",
+                endpoints = emptyList(),
+                version = "test",
+            ),
+            initialNetwork = persona.core.hub.HubNetwork(id = "test"),
+            connectOnCreation = false,
+        )
+        try {
+            ctrlDisp.mutateStateForTest {
+                it.copy(
+                    workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                    machines = listOf(m1B),
+                )
+            }
+            synchronized(ctrlDisp.runtimeForTest().hubStorageLock) {
+                ctrlDisp.runtimeForTest().activeLiveConnection = liveConn
+            }
+            assertNull("Disconnected OkHttpHubConnection has currentHello == null", liveConn.currentHello.value)
+            val eventSeqBefore = ctrlDisp.currentMachinesEventSeqForTest()
+            val rosterSeqBefore = ctrlDisp.currentMachinesRosterAuthoritySeqForTest()
+            // Deliver delayed old-socket MachinesEvent(m1A) through REAL SpatialServerEventDispatcher!
+            ctrlDisp.applyServerEventForTest(MachinesEvent(listOf(m1A)), liveConnectionOverride = liveConn)
+            assertEquals("Disconnected delayed MachinesEvent must NOT overwrite fresher m1B", "manager-b", ctrlDisp.state.value.machines.first { it.id == "m1" }.manager)
+            assertEquals("Disconnected delayed MachinesEvent must NOT advance machinesEventSeq", eventSeqBefore, ctrlDisp.currentMachinesEventSeqForTest())
+            assertEquals("Disconnected delayed MachinesEvent must NOT advance machinesRosterAuthoritySeq", rosterSeqBefore, ctrlDisp.currentMachinesRosterAuthoritySeqForTest())
+        } finally {
+            synchronized(ctrlDisp.runtimeForTest().hubStorageLock) {
+                ctrlDisp.runtimeForTest().activeLiveConnection = null
+            }
+            liveConn.close()
+        }
+
+        // 2) Round 14 P2-2: Empty untracked production dashboard AND untracked metricsUnsupported MUST NOT clear existing metrics/loads/history!
+        val ctrlDash = SpatialAppController()
+        ctrlDash.mutateStateForTest {
+            it.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+            )
+        }
+        val dashGen = ctrlDash.state.value.machineManagement.hubGeneration
+        val seqSeed = ctrlDash.startDashboardMetricsOrderSeqForTest()
+        ctrlDash.applyDashboardMetricsForTest(
+            fullMetrics = mapOf(
+                "m1" to persona.core.contracts.MachineMetrics(
+                    machineId = "m1",
+                    latest = persona.core.contracts.MetricSample(t = 1_700_000_010L, cpu = 44.0),
+                ),
+            ),
+            dashboardOrderSeq = seqSeed,
+        )
+        assertNotNull(ctrlDash.state.value.hubParity.machineMetrics["m1"])
+        assertNotNull(ctrlDash.state.value.hubParity.machineLoads["m1"])
+        val untrackedEmptySeq = ctrlDash.startDashboardMetricsOrderSeqForTest()
+        synchronized(ctrlDash.runtimeForTest().hubStorageLock) {
+            ctrlDash.parityCoordinatorForTest().applyParityResultLocked(
+                hubGen = dashGen,
+                dashboardOrderSeq = untrackedEmptySeq,
+                fullMetrics = emptyMap(),
+                requireTrackedOwners = true,
+            )
+        }
+        assertNotNull("Untracked empty production dashboard must NOT clear existing metrics", ctrlDash.state.value.hubParity.machineMetrics["m1"])
+        assertNotNull("Untracked empty production dashboard must NOT clear existing loads", ctrlDash.state.value.hubParity.machineLoads["m1"])
+        val untracked404Seq = ctrlDash.startDashboardMetricsOrderSeqForTest()
+        synchronized(ctrlDash.runtimeForTest().hubStorageLock) {
+            ctrlDash.parityCoordinatorForTest().applyParityResultLocked(
+                hubGen = dashGen,
+                dashboardOrderSeq = untracked404Seq,
+                metricsUnsupported = true,
+                requireTrackedOwners = true,
+            )
+        }
+        assertFalse("Untracked metricsUnsupported must NOT mark telemetry unsupported", ctrlDash.state.value.machineTelemetry.metricsUnsupported)
+        assertNotNull("Untracked metricsUnsupported must NOT wipe metrics", ctrlDash.state.value.hubParity.machineMetrics["m1"])
+
+        // 3) Round 14 P2-4: Concurrent reconnect initiated while a deploy retry is suspended MUST NOT wipe deployBaselineError!
+        val mRetryPriorErr = m1A.copy(deploying = false, deployError = "prior package error")
+        val hDeployRec = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(mRetryPriorErr),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 70L),
+            ),
+        )
+        val deployEntered = CompletableDeferred<Unit>()
+        val releaseDeploy = CompletableDeferred<Unit>()
+        hDeployRec.wire.deployHandler = {
+            deployEntered.complete(Unit)
+            timed { releaseDeploy.await() }
+            throw HubFailure(HubError.Timeout, detail = "read timed out")
+        }
+        hDeployRec.coordinator.deployMachine("m1", expectedHubGen = 70L, expectedManagerOwner = "manager-a")
+        timed { deployEntered.await() }
+        // Start concurrent reconnect while deploy retry is suspended!
+        hDeployRec.coordinator.reconnectMachine("m1", expectedHubGen = 70L, expectedManagerOwner = "manager-a")
+        releaseDeploy.complete(Unit)
+        timed { hDeployRec.coordinator.awaitActiveJobsForTest() }
+        assertTrue(
+            "Concurrent reconnect must preserve deployBaselineError so timed-out deploy retry keeps deployAmbiguousFailure=true",
+            hDeployRec.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure,
+        )
+        hDeployRec.applyAuthoritativeRosterLocked(listOf(mRetryPriorErr.copy(deploying = true, deployPhase = "transferring", deployError = null)))
+        assertEquals(SpatialMachineNoticeKind.DeployStarted, hDeployRec.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+        hDeployRec.applyAuthoritativeRosterLocked(listOf(mRetryPriorErr.copy(deploying = false, deployPhase = null, deployError = null)))
+        assertEquals(SpatialMachineNoticeKind.DeployCompleted, hDeployRec.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+
+        // 4) Round 14 P2-9: Real HttpMachineMetricsApi via fetchDashboardWithPartialTracking —
+        // (a) manager-a 503 + manager-b 200 fresh reassigned m1B delivers fresh m1B (never shadowed by A's old cache!)
+        // (b) removing m1A + manager-a 200([]) + manager-b 503 flags partialFailure=true so m2B telemetry is preserved!
+        val ctrlHttp = SpatialAppController()
+        ctrlHttp.mutateStateForTest {
+            it.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A, m2B),
+            )
+        }
+        val httpGen = ctrlHttp.state.value.machineManagement.hubGeneration
+        var mgrAStatus = 200
+        var mgrBStatus = 200
+        var mgrABody = """{"machines":[{"machine_id":"m1","online":true,"latest":{"t":1700000010,"cpu":11.0},"points":[]}]}"""
+        var mgrBBody = """{"machines":[{"machine_id":"m2","online":true,"latest":{"t":1700000010,"cpu":22.0},"points":[]}]}"""
+        val fakeHttpClient = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.encodedPath
+                val mgr = req.url.queryParameter("manager")
+                val (code, body) = when {
+                    path.endsWith("/api/v1/managers") -> 200 to """{"managers":[{"id":"manager-a","online":true},{"id":"manager-b","online":true}]}"""
+                    path.endsWith("/api/v1/metrics") && mgr == "manager-a" -> mgrAStatus to mgrABody
+                    path.endsWith("/api/v1/metrics") && mgr == "manager-b" -> mgrBStatus to mgrBBody
+                    else -> 404 to "{}"
+                }
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Error")
+                    .body(body.toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val parCoord = ctrlHttp.parityCoordinatorForTest()
+        // Initial healthy fetch populates m1/A (cpu=11) and m2/B (cpu=22)
+        val seq1 = ctrlHttp.startDashboardMetricsOrderSeqForTest()
+        val out1 = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeHttpClient, { true })
+        assertFalse(out1.partialFailure)
+        synchronized(ctrlHttp.runtimeForTest().hubStorageLock) {
+            parCoord.applyParityResultLocked(httpGen, seq1, fullMetrics = out1.machines, freshlyDecodedIds = out1.freshlyDecodedIds, partialDashboardFailure = out1.partialFailure)
+        }
+        assertEquals(11.0, ctrlHttp.state.value.hubParity.machineMetrics["m1"]?.latest?.cpu)
+        assertEquals(22.0, ctrlHttp.state.value.hubParity.machineMetrics["m2"]?.latest?.cpu)
+        // Reassign m1 to manager-b; now manager-a returns 503 while manager-b returns fresh m1/B (cpu=93)!
+        ctrlHttp.applyServerEventForTest(MachinesEvent(listOf(m1B, m2B)))
+        assertNull("Reassignment must clear old manager-a telemetry", ctrlHttp.state.value.hubParity.machineMetrics["m1"])
+        mgrAStatus = 503
+        mgrABody = """{"error":"manager_offline"}"""
+        mgrBBody = """{"machines":[{"machine_id":"m1","online":true,"latest":{"t":1700000050,"cpu":93.0},"points":[]},{"machine_id":"m2","online":true,"latest":{"t":1700000050,"cpu":25.0},"points":[]}]}"""
+        val seq2 = ctrlHttp.startDashboardMetricsOrderSeqForTest()
+        val out2 = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeHttpClient, { true })
+        assertTrue("Manager A 503 must be flagged as partialFailure", out2.partialFailure)
+        assertEquals("Manager B fresh m1/B must NOT be shadowed by stale Manager A cache", 93.0, out2.machines["m1"]?.latest?.cpu)
+        synchronized(ctrlHttp.runtimeForTest().hubStorageLock) {
+            parCoord.applyParityResultLocked(httpGen, seq2, fullMetrics = out2.machines, freshlyDecodedIds = out2.freshlyDecodedIds, partialDashboardFailure = out2.partialFailure)
+        }
+        assertEquals(93.0, ctrlHttp.state.value.hubParity.machineMetrics["m1"]?.latest?.cpu)
+        // Now remove m1; manager-a returns 200([]) while manager-b returns 503 -> partialFailure=true MUST preserve m2/B telemetry!
+        ctrlHttp.applyServerEventForTest(MachinesEvent(listOf(m2B)))
+        mgrAStatus = 200
+        mgrABody = """{"machines":[]}"""
+        mgrBStatus = 503
+        mgrBBody = """{"error":"manager_offline"}"""
+        val seq3 = ctrlHttp.startDashboardMetricsOrderSeqForTest()
+        val out3 = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeHttpClient, { true })
+        assertTrue(out3.partialFailure)
+        synchronized(ctrlHttp.runtimeForTest().hubStorageLock) {
+            parCoord.applyParityResultLocked(httpGen, seq3, fullMetrics = out3.machines, freshlyDecodedIds = out3.freshlyDecodedIds, partialDashboardFailure = out3.partialFailure)
+        }
+        assertEquals("Partial 503 dashboard from manager-b must preserve existing m2/B telemetry", 25.0, ctrlHttp.state.value.hubParity.machineMetrics["m2"]?.latest?.cpu)
+
+        // 5) Round 14 P2-10: Contradicting unrelated HerdrStarted on offline roster MUST NOT erase concurrent reconnect evidence!
+        val hHerdrRec = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 71L),
+            ),
+        )
+        val recGate = CompletableDeferred<Unit>()
+        val releaseRecGate = CompletableDeferred<Unit>()
+        hHerdrRec.wire.reconnectHandler = {
+            recGate.complete(Unit)
+            timed { releaseRecGate.await() }
+        }
+        hHerdrRec.coordinator.reconnectMachine("m1", expectedHubGen = 71L, expectedManagerOwner = "manager-a")
+        timed { recGate.await() }
+        // Start Herdr concurrently while reconnect is in flight -> wait reactively for HerdrStarted!
+        hHerdrRec.coordinator.startHerdr("m1", expectedHubGen = 71L, expectedManagerOwner = "manager-a")
+        timed {
+            hHerdrRec.state.first {
+                it.machineManagement.forMachine("m1").feedback?.noticeKind == SpatialMachineNoticeKind.HerdrStarted
+            }
+        }
+        // Offline roster update simultaneously contradicts HerdrStarted AND supplies reconnectObservedOffline=true!
+        hHerdrRec.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = false)))
+        assertNull("Offline roster must clear contradicted HerdrStarted notice", hHerdrRec.state.value.machineManagement.forMachine("m1").feedback)
+        assertTrue(
+            "Contradicted HerdrStarted cleanup must preserve independent reconnectObservedOffline evidence",
+            hHerdrRec.state.value.machineManagement.forMachine("m1").reconnectObservedOffline,
+        )
+        // Subsequent online roster + reconnect ack MUST publish Reconnected (not stay stuck on Reconnecting)!
+        hHerdrRec.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = true)))
+        releaseRecGate.complete(Unit)
+        timed { hHerdrRec.coordinator.awaitActiveJobsForTest() }
+        assertEquals(SpatialMachineNoticeKind.Reconnected, hHerdrRec.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+        assertEquals(0, hHerdrRec.coordinator.trackedBookkeepingSizeForTest())
     }
 }

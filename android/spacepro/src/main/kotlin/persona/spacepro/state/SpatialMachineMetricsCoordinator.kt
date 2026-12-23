@@ -512,6 +512,10 @@ internal class SpatialMachineMetricsCoordinator(
         activeDashboardOwnersByOrderSeq.remove(dashboardOrderSeq)
     }
 
+    /** Returns true iff [dashboardOrderSeq] currently holds a live tracked dashboard ownership snapshot. */
+    fun hasTrackedDashboardTelemetryLocked(dashboardOrderSeq: Long): Boolean =
+        dashboardOrderSeq in activeDashboardOwnersByOrderSeq
+
     /**
      * Returns true iff [machineId] remained continuously present under the same manager owner from dashboard
      * request start through completion. When [requireTracked] is true (live production parity fetches), missing
