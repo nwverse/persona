@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -61,6 +62,23 @@ type taskDetailRow struct {
 	RuntimePhase    assistantwire.TaskPhase          `json:"runtime_phase,omitempty"`
 	WaitState       *assistantwire.TaskWaitState     `json:"wait_state,omitempty"`
 	ExternalRun     *assistantwire.TaskExternalRun   `json:"external_run,omitempty"`
+}
+
+// taskCardRow is a detail row with its long parts cut as fields=list cuts them (todoListRow).
+type taskCardRow struct {
+	taskDetailRow
+	Notes        struct{}             `json:"notes,omitzero"`
+	NotesPreview string               `json:"notes_preview,omitempty"`
+	Brief        *todolist.RowBrief   `json:"brief,omitempty"`
+	Supervision  *todoListSupervision `json:"supervision,omitempty"`
+}
+
+// taskCard is row's whole detail row and the short one its card carries in the list (assistantwire.TaskCard).
+func (s *Service) taskCard(ctx context.Context, row listedTodo) (taskDetailRow, taskCardRow) {
+	row.Todo = s.withBrief(row.Todo)
+	row.ResultReport = s.taskResultReport(ctx, row.Todo)
+	detail, short := taskDetailOf(row, false), row.listRow()
+	return detail, taskCardRow{taskDetailRow: detail, NotesPreview: short.NotesPreview, Brief: short.Brief, Supervision: short.Supervision}
 }
 
 // taskStartFailureOf is t's start failure for the task page (startfailure) and the launchers suggested instead, or nil.
