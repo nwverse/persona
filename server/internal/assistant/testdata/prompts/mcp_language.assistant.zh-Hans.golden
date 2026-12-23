@@ -6676,7 +6676,7 @@
   },
   {
     "name": "memory_remember",
-    "description": "Remember memory\n",
+    "description": "Remember memory",
     "input_schema": {
       "type": "object",
       "required": [
@@ -6684,15 +6684,6 @@
       ],
       "properties": {
         "text": {
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "title": {
-          "type": "string"
-        },
-        "operation_id": {
           "type": "string"
         }
       }
