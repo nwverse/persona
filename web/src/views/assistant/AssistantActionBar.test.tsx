@@ -604,6 +604,24 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(host.querySelector("[data-task-slot] .status-mark")!.getAttribute("data-state")).toBe("working");
   });
 
+  it("takes a start in an In progress row from what the hub says of the task, not from the plan that once made it", async () => {
+    const row = async (more: Partial<Todo>) => {
+      Object.assign(todo, { agents: [], view: undefined, ...more });
+      await act(async () => { await refreshTodos(); });
+      const at = host.querySelector("[data-task-status]");
+      return at && [at.textContent, !!host.querySelector("[data-task-slot] [data-shape='arc']")];
+    };
+    act(() => entry("running").click());
+    expect(await row({})).toEqual([t("assistant-tasks.status_starting"), true]);
+    expect(await row({ view: { phase: "working", section: "working", reason: "starting", rank: 0 } })).toEqual([t("assistant-tasks.status_starting"), true]);
+    await row({ view: { phase: "todo", section: "todo", reason: "rest", rank: 0 } });
+    // the hub says nobody works on it: it is under Not started, and its row says the same
+    act(() => host.querySelector<HTMLButtonElement>("[data-running-not-started] button")!.click());
+    const drawn = host.querySelector("[data-running-not-started] [data-task-status]")!;
+    expect(drawn.textContent).toBe(stateName("not_started"));
+    expect(host.querySelector("[data-running-not-started] [data-shape='arc']")).toBeNull();
+  });
+
   /** The In progress row titled title, and the dock's pill titles. */
   const trayRow = (title: string) => [...host.querySelectorAll<HTMLElement>("[data-task-slot]")].find((row) => row.querySelector(".font-semibold")?.textContent === title);
   const dockTitles = () => {
