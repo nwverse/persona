@@ -24,7 +24,7 @@
   "cat_labs": "Labs",
   "hint_general": "Language, translation, start page, and main chat behavior",
   "hint_appearance": "Theme, surface tones, typography, sidebar layout, and customization",
-  "hint_interface_layout": "Visual layout workbench for sidebar groups, toolbars, and preview styles",
+  "hint_interface_layout": "Customize which toolbar and menu buttons show directly, tuck into More, or stay hidden. Changes apply right away.",
   "hint_notifications": "Browser alerts, quiet hours, push preferences, and message sources",
   "hint_shortcuts": "Keyboard shortcut recorder and desktop shortcuts",
   "hint_assistant": "Avatar, multiple assistants, and runtime environment",

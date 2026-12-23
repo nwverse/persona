@@ -335,6 +335,11 @@ describe("Studio UI indentation controls & 1:1 PreviewSidebar", () => {
       root.render(<InterfaceLayoutPage />);
     });
 
+    // Select Sidebar Conversations in the two-pane directory
+    act(() => {
+      host.querySelector<HTMLButtonElement>(`[data-dir-region="${SIDEBAR_CONVERSATIONS_REGION}"]`)!.click();
+    });
+
     const indentSection = host.querySelector<HTMLElement>(`[data-testid="uil-indent-${SIDEBAR_CONVERSATIONS_REGION}"]`);
     expect(indentSection).not.toBeNull();
     expect(indentSection!.querySelector("[data-indent-heading-value]")?.textContent).toBe("0u · 0px");
@@ -351,11 +356,10 @@ describe("Studio UI indentation controls & 1:1 PreviewSidebar", () => {
     act(() => rowInc.click());
     act(() => dotBtn.click());
 
-    // Immediate optimistic update in both controls and PreviewSidebar before debounce fires!
+    // Immediate optimistic update before debounce fires!
     expect(patchSpy).not.toHaveBeenCalled();
     expect(indentSection!.querySelector("[data-indent-heading-value]")?.textContent).toBe("1u · 4px");
     expect(indentSection!.querySelector("[data-indent-row-value]")?.textContent).toBe("2u · 8px");
-    expect(host.querySelector<HTMLElement>("[data-preview-conv-indent]")?.dataset.previewConvIndent).toBe("1:2:dot");
     expect(indentSection!.querySelector("[data-indent-reset]")).not.toBeNull();
 
     // Flush debounce -> coalesced into ONE atomic set_indent PATCH!
@@ -371,8 +375,16 @@ describe("Studio UI indentation controls & 1:1 PreviewSidebar", () => {
       },
     ]);
 
-    // Click the conversations PreviewZone to verify RegionQuickPopover also renders indent controls
-    const convZone = host.querySelector<HTMLElement>(`[data-uil-slot="${SIDEBAR_CONVERSATIONS_REGION}"]`)!;
+    // Enter Visual Canvas with inspector collapsed -> verify PreviewSidebar + RegionQuickPopover indent controls
+    act(() => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    expect(fsRoot.querySelector<HTMLElement>("[data-preview-conv-indent]")?.dataset.previewConvIndent).toBe("1:2:dot");
+    act(() => {
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-inspector-toggle"]')!.click();
+    });
+    const convZone = fsRoot.querySelector<HTMLElement>(`[data-uil-slot="${SIDEBAR_CONVERSATIONS_REGION}"]`)!;
     act(() => convZone.click());
     const popoverIndent = document.body.querySelector<HTMLElement>('[data-testid="uil-rpop-indent"]');
     expect(popoverIndent).not.toBeNull();
@@ -380,7 +392,10 @@ describe("Studio UI indentation controls & 1:1 PreviewSidebar", () => {
     expect(popoverIndent!.querySelector("[data-rpop-indent-row-value]")?.textContent).toBe("2u · 8px");
     expect(popoverIndent!.querySelector('[data-rpop-indent-anchor="dot"]')?.getAttribute("aria-pressed")).toBe("true");
 
-    // Click local Reset -> sends clear_override(leaf: "indent")
+    // Exit Visual Canvas back to two-pane workspace and click local Reset -> sends clear_override(leaf: "indent")
+    act(() => {
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
     const resetBtn = host.querySelector<HTMLButtonElement>(`[data-indent-reset="${SIDEBAR_CONVERSATIONS_REGION}"]`)!;
     await act(async () => {
       resetBtn.click();

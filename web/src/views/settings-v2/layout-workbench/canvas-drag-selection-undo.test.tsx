@@ -476,15 +476,19 @@ describe("Phase 12-2/3/6 Web Studio UI integration", () => {
     });
 
     await act(async () => root.render(<InterfaceLayoutPage />));
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
     await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
 
-    const canvas = host.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
-    const inComposerZone = host.querySelector<HTMLElement>('[data-composer-slot="in-composer-right"]')!;
-    const bottomZone = host.querySelector<HTMLElement>('[data-composer-slot="bottom-bar"]')!;
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    const canvas = fsRoot.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
+    const inComposerZone = fsRoot.querySelector<HTMLElement>('[data-composer-slot="in-composer-right"]')!;
+    const bottomZone = fsRoot.querySelector<HTMLElement>('[data-composer-slot="bottom-bar"]')!;
     const meterWrap = bottomZone.querySelector<HTMLElement>('[data-canvas-draggable="true"][data-composer-drop-item="core/composer.context-meter"]')!;
     const modelWrap = inComposerZone.querySelector<HTMLElement>('[data-canvas-draggable="true"][data-composer-drop-item="core/composer.model"]')!;
-    const plusWrap = host.querySelector<HTMLElement>('[data-ui-placement="core/composer.open-attachments"]')!;
+    const plusWrap = fsRoot.querySelector<HTMLElement>('[data-ui-placement="core/composer.open-attachments"]')!;
 
     expect(meterWrap).not.toBeNull();
     expect(modelWrap).not.toBeNull();
@@ -512,13 +516,13 @@ describe("Phase 12-2/3/6 Web Studio UI integration", () => {
     expect(inComposerZone.dataset.dropEligible).toBe("true");
     expect(bottomZone.dataset.dropEligible).toBe("true");
     expect(plusWrap.dataset.dropEligible).toBe("true");
-    expect(host.querySelector('[data-testid="uil-composer-hide-drop-zone"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-composer-hide-drop-zone"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="uil-canvas-drag-ghost"]')).not.toBeNull();
 
     await act(async () => {
       vi.advanceTimersByTime(PLUS_HOVER_DWELL_MS + 20);
     });
-    expect(host.querySelector('[data-testid="uil-composer-plus-drop-preview"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-composer-plus-drop-preview"]')).not.toBeNull();
 
     // 2. Press Escape -> cancels drag cleanly with ZERO network requests.
     await act(async () => {
@@ -593,10 +597,14 @@ describe("Phase 12-2/3/6 Web Studio UI integration", () => {
     });
 
     await act(async () => root.render(<InterfaceLayoutPage />));
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
     await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
 
-    const meterWrap = host.querySelector<HTMLElement>(
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    const meterWrap = fsRoot.querySelector<HTMLElement>(
       '[data-composer-slot="bottom-bar"] [data-canvas-draggable="true"][data-composer-drop-item="core/composer.context-meter"]',
     )!;
     expect(meterWrap).not.toBeNull();
@@ -612,7 +620,7 @@ describe("Phase 12-2/3/6 Web Studio UI integration", () => {
     ]);
 
     // Click ContextMeter on canvas -> ControlFloatBar shows non-drag Move Left / Move Right step buttons.
-    const movedMeter = host.querySelector<HTMLElement>(
+    const movedMeter = fsRoot.querySelector<HTMLElement>(
       '[data-composer-slot="in-composer-right"] [data-composer-drop-item="core/composer.context-meter"]',
     )!;
     await act(async () => movedMeter.click());
@@ -626,23 +634,34 @@ describe("Phase 12-2/3/6 Web Studio UI integration", () => {
     expect(patchSpy.mock.calls[1][0].operations[0]?.op).toBe("move_before");
   });
 
-  it("synchronizes a single WorkbenchSelection across Canvas, Feed, ControlFloatBar, and Fullscreen Inspector", async () => {
+  it("synchronizes a single WorkbenchSelection across Visual Canvas, Two-Pane Workspace, ControlFloatBar, and Fullscreen Inspector", async () => {
     vi.spyOn(client, "usePublicUIPlacements").mockReturnValue(makeComposerSnapshot());
     await act(async () => root.render(<InterfaceLayoutPage />));
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
     await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
 
-    // 1. Click ContextMeter on canvas -> FloatBar + Feed card share the same single selection.
-    const meterOnCanvas = host.querySelector<HTMLElement>('[data-ui-placement="core/composer.context-meter"]')!;
+    // 1. Click ContextMeter on Visual Canvas -> FloatBar + Fullscreen Inspector share the same single selection.
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    const meterOnCanvas = fsRoot.querySelector<HTMLElement>('[data-ui-placement="core/composer.context-meter"]')!;
     await act(async () => meterOnCanvas.click());
     await flush();
 
     expect(document.body.querySelector('[data-uil-float-bar="true"]')?.getAttribute("data-selected-item")).toBe(METER_ID);
+    expect(fsRoot.querySelector<HTMLElement>('[data-testid="uil-inspector-selected-item"]')?.dataset.selectedItem).toBe(METER_ID);
+
+    // 2. Exit Visual Canvas -> Two-Pane Workspace displays the exact same selected region & item.
+    await act(async () => {
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await flush();
     const composerCard = host.querySelector<HTMLElement>('[data-feed-slot="core/composer.actions"]')!;
     expect(composerCard.dataset.active).toBe("true");
     expect(composerCard.dataset.selectedItem).toBe(METER_ID);
 
-    // 2. Click a different row in Feed (Model) -> updates the same selection and dismisses stale FloatBar.
+    // 3. Click a different row in Workspace (Model) -> updates the same selection and dismisses stale FloatBar.
     const modelRow = composerCard.querySelector<HTMLElement>(`[data-deck-row="${MODEL_ID}"]`)!;
     await act(async () => modelRow.click());
     await flush();
@@ -650,7 +669,7 @@ describe("Phase 12-2/3/6 Web Studio UI integration", () => {
     expect(composerCard.dataset.selectedItem).toBe(MODEL_ID);
     expect(document.body.querySelector('[data-uil-float-bar="true"]')).toBeNull();
 
-    // 3. Enter Fullscreen -> Inspector displays the exact same selected item bar & allows switching selection cleanly.
+    // 4. Re-enter Fullscreen -> Inspector displays the exact same selected item bar & allows switching selection cleanly.
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
     });
@@ -802,12 +821,16 @@ describe("Phase 12-2/3/6 Web Studio UI integration", () => {
     });
 
     await act(async () => root.render(<InterfaceLayoutPage />));
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
     await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
 
-    const canvas = host.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
-    const inComposerZone = host.querySelector<HTMLElement>('[data-composer-slot="in-composer-right"]')!;
-    const bottomZone = host.querySelector<HTMLElement>('[data-composer-slot="bottom-bar"]')!;
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    const canvas = fsRoot.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
+    const inComposerZone = fsRoot.querySelector<HTMLElement>('[data-composer-slot="in-composer-right"]')!;
+    const bottomZone = fsRoot.querySelector<HTMLElement>('[data-composer-slot="bottom-bar"]')!;
     const meterWrap = bottomZone.querySelector<HTMLElement>('[data-composer-drop-item="core/composer.context-meter"]')!;
 
     mockRect(canvas, 0, 0, 1280, 760);
@@ -824,8 +847,8 @@ describe("Phase 12-2/3/6 Web Studio UI integration", () => {
     await flush();
 
     expect(patchSpy).toHaveBeenCalledTimes(1);
-    expect(host.querySelector('[data-composer-slot="bottom-bar"] [data-ui-placement="core/composer.context-meter"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="uil-conflict-banner"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-composer-slot="bottom-bar"] [data-ui-placement="core/composer.context-meter"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-conflict-banner"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="uil-undo-toast"]')).toBeNull();
 
     // History v2 rollback hitting 409 conflict reports "conflict" and omits blind retry button.
@@ -839,18 +862,18 @@ describe("Phase 12-2/3/6 Web Studio UI integration", () => {
     });
     layoutHistoryStore.captureBeforeAction(WEB_REGULAR, defaultPayload, "before_restore");
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-tools-trigger"]')!.click();
     });
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-history-trigger"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-history-trigger"]')!.click();
     });
     await flush();
-    const pop = host.querySelector<HTMLElement>('[data-testid="uil-history-popover"]')!;
+    const pop = fsRoot.querySelector<HTMLElement>('[data-testid="uil-history-popover"]')!;
     const restoreBtn = pop.querySelector<HTMLButtonElement>("[data-history-restore]")!;
     await act(async () => restoreBtn.click());
     await flush();
 
-    const report = host.querySelector<HTMLElement>('[data-testid="uil-history-rollback-report"]')!;
+    const report = fsRoot.querySelector<HTMLElement>('[data-testid="uil-history-rollback-report"]')!;
     expect(report).not.toBeNull();
     expect(report.querySelector('[data-history-report-source="public"]')?.getAttribute("data-history-report-outcome")).toBe("conflict");
     expect(report.querySelector('[data-history-retry-source="public"]')).toBeNull();

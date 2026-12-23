@@ -142,6 +142,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
   const [deckTab, setDeckTab] = useState<"current" | "all">("current");
   const [deckFilter, setDeckFilter] = useState<"all" | "hidden">("all");
   const [feedFilter, setFeedFilter] = useState<FeedFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
   const [showHidden, setShowHidden] = useState(false);
   const [historyAlignRight, setHistoryAlignRight] = useState(false);
   const [confirmClearHistory, setConfirmClearHistory] = useState(false);
@@ -625,6 +626,25 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
     [flashLocatePulse, fullscreen, inspectorOpen, syncCanvasToRegion],
   );
 
+  const focusControlInWorkspace = useCallback(
+    (regionId: string, itemId: string) => {
+      setRawSelection((cur) => selectWorkbenchItem(cur, regionId, itemId, "inspector"));
+      setDeckTab("current");
+      setOpenInfoRegionId(null);
+      setOverlayAnchor(null);
+      requestAnimationFrame(() => {
+        const root = workbenchRef.current;
+        const escapedItem = escapeAttrValue(itemId);
+        const row = root?.querySelector<HTMLElement>(`[data-deck-row="${escapedItem}"]`);
+        if (row) {
+          row.scrollIntoView?.({ block: "nearest", behavior: scrollBehavior() });
+          flashLocatePulse([row]);
+        }
+      });
+    },
+    [flashLocatePulse],
+  );
+
   const jumpToManagement = useCallback(
     (link: WorkbenchManagementLink, sourceLabel: string) => {
       setFloatBar(null);
@@ -666,6 +686,8 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
     setDeckFilter,
     feedFilter,
     setFeedFilter,
+    searchQuery,
+    setSearchQuery,
     showHidden,
     setShowHidden,
     openInfoRegionId,
@@ -684,6 +706,7 @@ export function useWorkbenchNavigation({ onNavigate }: InterfaceLayoutPageProps)
     syncCanvasToRegion,
     selectControl,
     focusRegion,
+    focusControlInWorkspace,
     locateTarget,
     handleSelectZone,
     handleSelectItem,

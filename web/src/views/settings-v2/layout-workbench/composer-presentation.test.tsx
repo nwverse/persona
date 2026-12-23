@@ -474,22 +474,39 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
     });
     await flush(2);
 
-    // 1. Unified Feed hides redundant core/composer.status-bar card and shows Composer & Status Bar.
-    expect(host.querySelector('[data-feed-slot="core/composer.status-bar"]')).toBeNull();
+    // 1. Unified directory hides redundant core/composer.status-bar and shows Composer & Status Bar.
+    expect(host.querySelector('[data-dir-region="core/composer.status-bar"]')).toBeNull();
+    const composerDirBtn = host.querySelector<HTMLButtonElement>('[data-dir-region="core/composer.actions"]')!;
+    expect(composerDirBtn).not.toBeNull();
+    await act(async () => composerDirBtn.click());
+    await flush(2);
     const composerCard = host.querySelector<HTMLElement>('[data-feed-slot="core/composer.actions"]')!;
     expect(composerCard).not.toBeNull();
     expect(composerCard.textContent).toContain("Composer & Status Bar");
+    // 1:1 live preview renders in the focused workspace.
+    expect(composerCard.querySelector('[data-testid="uil-live-preview"]')).not.toBeNull();
+
+    // Enter Visual Canvas (fullscreen) to test canvas locate menu, ChatScene slots & ControlFloatBar.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    await flush(3);
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    expect(fsRoot).not.toBeNull();
 
     // Locate menu also omits core/composer.status-bar in unified mode.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-locate-trigger"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-locate-trigger"]')!.click();
     });
     await flush(2);
-    expect(host.querySelector('[data-locate-slot="core/composer.status-bar"]')).toBeNull();
-    expect(host.querySelector('[data-locate-slot="core/composer.actions"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-locate-slot="core/composer.status-bar"]')).toBeNull();
+    expect(fsRoot.querySelector('[data-locate-slot="core/composer.actions"]')).not.toBeNull();
 
     // 2. Click ContextMeter directly on ChatScene canvas -> opens rich FloatBar with 4 destinations + Bar/Ring/Percent.
-    const bottomSlotBefore = host.querySelector<HTMLElement>('[data-composer-slot="bottom-bar"]')!;
+    const bottomSlotBefore = fsRoot.querySelector<HTMLElement>('[data-composer-slot="bottom-bar"]')!;
     const meterBtn = bottomSlotBefore.querySelector<HTMLElement>('[data-ui-placement="core/composer.context-meter"]')!;
     expect(meterBtn).not.toBeNull();
     expect(meterBtn.getAttribute("data-context-variant")).toBe("bar");
@@ -529,7 +546,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
       },
     ]);
     // Canvas IMMEDIATELY reflects ContextMeter inside in-composer-right slot!
-    const inBoxSlot = host.querySelector<HTMLElement>('[data-composer-slot="in-composer-right"]')!;
+    const inBoxSlot = fsRoot.querySelector<HTMLElement>('[data-composer-slot="in-composer-right"]')!;
     expect(inBoxSlot.querySelector('[data-ui-placement="core/composer.context-meter"]')).not.toBeNull();
 
     // 4. Switch ContextMeter to Ring, then Percent from FloatBar -> immediate canvas update!
@@ -538,7 +555,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
     });
     await flush(4);
     expect(
-      host.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]')
+      fsRoot.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]')
         ?.getAttribute("data-context-variant"),
     ).toBe("ring");
 
@@ -547,7 +564,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
     });
     await flush(4);
     expect(
-      host.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]')
+      fsRoot.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]')
         ?.getAttribute("data-context-variant"),
     ).toBe("percent");
 
@@ -562,9 +579,16 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
       { op: "clear_override", target: { region_id: ACTIONS_REGION, id: "core/composer.context-meter" }, leaf: "entry_variant" },
     ]);
     expect(
-      host.querySelector('[data-composer-slot="bottom-bar"] [data-ui-placement="core/composer.context-meter"]')
+      fsRoot.querySelector('[data-composer-slot="bottom-bar"] [data-ui-placement="core/composer.context-meter"]')
         ?.getAttribute("data-context-variant"),
     ).toBe("bar");
+
+    // Exit Visual Canvas back to two-pane workspace for RegionEditorBody variant checks.
+    await act(async () => {
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await flush(3);
+    const workspaceCard = host.querySelector<HTMLElement>('[data-feed-slot="core/composer.actions"]')!;
 
     // 6. Verify all 5 other controls expose exact server variants in RegionEditorBody and update preview live.
     const variantChecks: readonly [string, string][] = [
@@ -575,7 +599,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
       ["core/composer.permission-mode", "compact"],
     ];
     for (const [entryId, nextVariant] of variantChecks) {
-      const btn = composerCard.querySelector<HTMLButtonElement>(`[data-entry-variant-btn="${entryId}:${nextVariant}"]`);
+      const btn = workspaceCard.querySelector<HTMLButtonElement>(`[data-entry-variant-btn="${entryId}:${nextVariant}"]`);
       expect(btn).not.toBeNull();
       await act(async () => {
         btn!.click();
@@ -608,7 +632,17 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
     });
     await flush(2);
 
-    const meterInBottom = host.querySelector<HTMLElement>(
+    // Enter Visual Canvas to verify optimistic move and rollback on ChatScene + Inspector.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    await flush(3);
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+
+    const meterInBottom = fsRoot.querySelector<HTMLElement>(
       '[data-composer-slot="bottom-bar"] [data-ui-placement="core/composer.context-meter"]',
     )!;
     expect(meterInBottom).not.toBeNull();
@@ -623,7 +657,7 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
 
     // While in-flight, ChatScene immediately reflects the optimistic move.
     expect(
-      host.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]'),
+      fsRoot.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]'),
     ).not.toBeNull();
 
     // Simulate server error -> optimistic preview reverts cleanly, error banner displays, controls re-enable.
@@ -633,17 +667,17 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
     await flush(4);
 
     expect(
-      host.querySelector('[data-composer-slot="bottom-bar"] [data-ui-placement="core/composer.context-meter"]'),
+      fsRoot.querySelector('[data-composer-slot="bottom-bar"] [data-ui-placement="core/composer.context-meter"]'),
     ).not.toBeNull();
     expect(
-      host.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]'),
+      fsRoot.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="core/composer.context-meter"]'),
     ).toBeNull();
-    const banner = host.querySelector<HTMLElement>('[data-testid="uil-conflict-banner"]');
+    const banner = fsRoot.querySelector<HTMLElement>('[data-testid="uil-conflict-banner"]');
     expect(banner).not.toBeNull();
     expect(banner?.textContent).toContain("Could not save your layout change");
 
     // Buttons are NOT stuck disabled after failure.
-    const destBtn = host.querySelector<HTMLButtonElement>(
+    const destBtn = fsRoot.querySelector<HTMLButtonElement>(
       '[data-dest-btn="core/composer.context-meter:in-composer"]',
     )!;
     expect(destBtn.disabled).toBe(false);
@@ -660,17 +694,29 @@ describe("Phase 11-6: Workbench UI end-to-end interactions", () => {
     });
     await flush(2);
 
-    // Both legacy cards remain visible in Feed.
-    expect(host.querySelector('[data-feed-slot="core/composer.actions"]')).not.toBeNull();
-    expect(host.querySelector('[data-feed-slot="core/composer.status-bar"]')).not.toBeNull();
+    // Both legacy regions remain visible in the directory.
+    expect(host.querySelector('[data-dir-region="core/composer.actions"]')).not.toBeNull();
+    expect(host.querySelector('[data-dir-region="core/composer.status-bar"]')).not.toBeNull();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-dir-region="core/composer.actions"]')!.click();
+    });
+    await flush(2);
     expect(host.querySelector('[data-feed-slot="core/composer.actions"]')?.textContent).toContain("Composer Bar");
 
-    // Zero destination or entry-variant controls anywhere in Feed.
+    // Zero destination or entry-variant controls anywhere in Workspace.
     expect(host.querySelector("[data-dest-btn]")).toBeNull();
     expect(host.querySelector("[data-entry-variant-btn]")).toBeNull();
 
-    // Clicking ContextMeter opens classic 36px FloatBar without rich destination/variant buttons.
-    const meter = host.querySelector<HTMLElement>('[data-ui-placement="core/composer.context-meter"]')!;
+    // Enter Visual Canvas -> clicking ContextMeter opens classic 36px FloatBar without rich destination/variant buttons.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    await flush(3);
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    const meter = fsRoot.querySelector<HTMLElement>('[data-ui-placement="core/composer.context-meter"]')!;
     await act(async () => meter.click());
     await flush(2);
     const bar = document.body.querySelector<HTMLElement>('[data-testid="uil-quick-popover"]')!;

@@ -304,52 +304,58 @@ describe("Background & Timeline independent workbench scene (#37328 Slice 3)", (
     });
     await flush(12);
 
-    // 1. Open Scene selector and verify Background & Timeline sits right alongside Conversation in primary scenes.
-    const sceneTrigger = host.querySelector<HTMLButtonElement>('[data-testid="uil-scene-trigger"]')!;
+    // 1. Open Visual Canvas, then open Scene selector and verify Background & Timeline sits right alongside Conversation in primary scenes.
+    const fsToggle = host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!;
+    await act(async () => fsToggle.click());
+    await flush(8);
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    expect(fsRoot).not.toBeNull();
+
+    const sceneTrigger = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-scene-trigger"]')!;
     await act(async () => sceneTrigger.click());
     await flush(4);
-    const sceneButtons = Array.from(host.querySelectorAll<HTMLButtonElement>('[data-testid="uil-scene-menu"] [data-scene-btn]')).map(
+    const sceneButtons = Array.from(fsRoot.querySelectorAll<HTMLButtonElement>('[data-testid="uil-scene-menu"] [data-scene-btn]')).map(
       (btn) => btn.dataset.sceneBtn,
     );
     expect(sceneButtons.slice(0, 2)).toEqual(["chat", "timeline"]);
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-scene-btn="timeline"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-scene-btn="timeline"]')!.click();
     });
     await vi.waitFor(() => {
-      expect(host.querySelector('[data-testid="uil-timeline-workbench"]')).not.toBeNull();
+      expect(fsRoot.querySelector('[data-testid="uil-timeline-workbench"]')).not.toBeNull();
     });
     await flush(12);
 
     // 2. Verify all 18 catalog classes render, protected rows stay outside, and zero <details> elements exist.
-    expect(host.querySelector('[data-testid="uil-timeline-workbench"]')?.getAttribute("data-timeline-supported")).toBe("true");
-    expect(host.querySelectorAll('[data-timeline-class-row]').length).toBe(UIPLACEMENT_TIMELINE_CLASS_IDS.length);
-    expect(host.querySelectorAll('[data-testid="uil-timeline-preview-protected-row"]').length).toBe(3);
-    expect(host.querySelectorAll("details").length).toBe(0);
+    expect(fsRoot.querySelector('[data-testid="uil-timeline-workbench"]')?.getAttribute("data-timeline-supported")).toBe("true");
+    expect(fsRoot.querySelectorAll('[data-timeline-class-row]').length).toBe(UIPLACEMENT_TIMELINE_CLASS_IDS.length);
+    expect(fsRoot.querySelectorAll('[data-testid="uil-timeline-preview-protected-row"]').length).toBe(3);
+    expect(fsRoot.querySelectorAll("details").length).toBe(0);
 
     // 3. Adopt recommended baseline -> fires adopt_timeline_baseline and shows protected undo banner.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-timeline-adopt-btn"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-timeline-adopt-btn"]')!.click();
     });
     await flush(14);
     expect(placementPatches[0]?.operations).toEqual([
       { op: "adopt_timeline_baseline", revision: "rev-tl-1", recommendation_digest: "digest-tl-v1" },
     ]);
-    expect(host.querySelector('[data-testid="uil-protected-undo-banner"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-protected-undo-banner"]')).not.toBeNull();
 
     // 4. Undo grouped adoption via existing protected undo banner.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-protected-undo-btn"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-protected-undo-btn"]')!.click();
     });
     await flush(14);
     expect(placementPatches[1]?.operations).toEqual([
       { op: "undo_grouped_adoption", revision: "rev-tl-2" },
     ]);
-    expect(host.querySelector('[data-testid="uil-protected-undo-banner"]')).toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-protected-undo-banner"]')).toBeNull();
 
     // 5. Toggle `today_briefing` to `inside` and switch scene strategy (`expanded`, `same_class`, `card`).
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-tl-pos-btn="today_briefing:inside"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-tl-pos-btn="today_briefing:inside"]')!.click();
     });
     await flush(14);
     expect(placementPatches[2]?.operations).toEqual([
@@ -357,18 +363,18 @@ describe("Background & Timeline independent workbench scene (#37328 Slice 3)", (
     ]);
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-timeline-disclosure-opt="expanded"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-timeline-disclosure-opt="expanded"]')!.click();
     });
     await flush(14);
     expect(placementPatches[3]?.operations).toEqual([
       { op: "set_timeline_scene", scope: "web:regular", initial_disclosure: "expanded" },
     ]);
     expect(
-      host.querySelector('[data-testid="uil-timeline-preview-group"]')?.getAttribute("data-timeline-group-open"),
+      fsRoot.querySelector('[data-testid="uil-timeline-preview-group"]')?.getAttribute("data-timeline-group-open"),
     ).toBe("true");
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-timeline-grouping-opt="same_class"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-timeline-grouping-opt="same_class"]')!.click();
     });
     await flush(14);
     expect(placementPatches[4]?.operations).toEqual([
@@ -376,7 +382,7 @@ describe("Background & Timeline independent workbench scene (#37328 Slice 3)", (
     ]);
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-timeline-style-opt="card"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-timeline-style-opt="card"]')!.click();
     });
     await flush(14);
     expect(placementPatches[5]?.operations).toEqual([
@@ -385,7 +391,7 @@ describe("Background & Timeline independent workbench scene (#37328 Slice 3)", (
 
     // 6. Reset single class override -> emits clear_timeline_override with class_id.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-tl-reset-class="today_briefing"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-tl-reset-class="today_briefing"]')!.click();
     });
     await flush(14);
     expect(placementPatches[6]?.operations).toEqual([
@@ -394,7 +400,7 @@ describe("Background & Timeline independent workbench scene (#37328 Slice 3)", (
 
     // 7. Reset remaining scope overrides in one atomic batch.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-timeline-reset-scope-btn"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-timeline-reset-scope-btn"]')!.click();
     });
     await flush(14);
     expect(placementPatches[7]?.operations).toEqual([
@@ -408,15 +414,15 @@ describe("Background & Timeline independent workbench scene (#37328 Slice 3)", (
 
     // 8. Switch editing scope to `global` and edit -> writes to `global` scope.
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click();
     });
     await flush(4);
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-scope-value="global"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-scope-value="global"]')!.click();
     });
     await flush(8);
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-tl-pos-btn="supervision:outside"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-tl-pos-btn="supervision:outside"]')!.click();
     });
     await flush(14);
     expect(placementPatches[8]?.operations).toEqual([
@@ -425,7 +431,7 @@ describe("Background & Timeline independent workbench scene (#37328 Slice 3)", (
 
     // 9. Named Assistant Behavior section writes strictly to `/assistant` with X-Persona-Manager and NEVER patches ui_placements.
     const patchCountBeforeBehavior = placementPatches.length;
-    const rhythmSelect = host.querySelector<HTMLSelectElement>('[data-testid="uil-tl-rhythm-select"]')!;
+    const rhythmSelect = fsRoot.querySelector<HTMLSelectElement>('[data-testid="uil-tl-rhythm-select"]')!;
     expect(rhythmSelect.value).toBe("queue");
     await act(async () => {
       rhythmSelect.value = "immediate";

@@ -516,8 +516,17 @@ describe("Phase 12-8C: End-to-end Studio controls, optimistic preview, rollback 
     });
     await flush(3);
 
-    // 1. ControlFloatBar on core/message.turn-usage exposes BOTH visibility switcher and Summary/Compact variant buttons (no broken composer step arrows).
-    const turnUsageEl = host.querySelector<HTMLElement>('[data-ui-placement="core/message.turn-usage"]')!;
+    // 1. Enter Visual Canvas -> ControlFloatBar on core/message.turn-usage exposes BOTH visibility switcher and Summary/Compact variant buttons.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    await flush(3);
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+
+    const turnUsageEl = fsRoot.querySelector<HTMLElement>('[data-ui-placement="core/message.turn-usage"]')!;
     expect(turnUsageEl.textContent).toBe("Worth $0.04");
     await act(async () => turnUsageEl.click());
     await flush(3);
@@ -538,17 +547,23 @@ describe("Phase 12-8C: End-to-end Studio controls, optimistic preview, rollback 
     expect(patchSpy.mock.calls.at(-1)![0].operations).toEqual([
       { op: "set_entry_variant", target: { region_id: FOOTER_REGION, id: "core/message.turn-usage" }, variant: "compact" },
     ]);
-    expect(host.querySelector('[data-ui-placement="core/message.turn-usage"]')?.textContent).toBe("$0.04");
+    expect(fsRoot.querySelector('[data-ui-placement="core/message.turn-usage"]')?.textContent).toBe("$0.04");
 
     // Single-edit Undo toast reverts core/message.turn-usage cleanly back to summary.
     const undoBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="uil-undo-action"]');
     expect(undoBtn).not.toBeNull();
     await act(async () => undoBtn!.click());
     await flush(4);
-    expect(host.querySelector('[data-ui-placement="core/message.turn-usage"]')?.textContent).toBe("Worth $0.04");
+    expect(fsRoot.querySelector('[data-ui-placement="core/message.turn-usage"]')?.textContent).toBe("Worth $0.04");
 
     // 2. RegionQuickPopover on core/navigation.sidebar-footer exposes visibility + spaces/usage variant controls.
-    const footerZone = host.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-footer"]')!;
+    // Close inspector first so clicking a zone opens RegionQuickPopover.
+    const inspectorToggle = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-inspector-toggle"]');
+    if (inspectorToggle?.getAttribute("aria-pressed") === "true") {
+      await act(async () => inspectorToggle.click());
+      await flush(2);
+    }
+    const footerZone = fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-footer"]')!;
     await act(async () => footerZone.click());
     await flush(3);
     const regionPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
@@ -560,32 +575,43 @@ describe("Phase 12-8C: End-to-end Studio controls, optimistic preview, rollback 
       regionPop.querySelector<HTMLButtonElement>('[data-rpop-entry-variant="core/navigation.sidebar-spaces:icon-badge"]')!.click();
     });
     await flush(4);
-    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-spaces"]')?.getAttribute("data-ui-variant")).toBe("icon-badge");
+    expect(fsRoot.querySelector('[data-ui-placement="core/navigation.sidebar-spaces"]')?.getAttribute("data-ui-variant")).toBe("icon-badge");
 
-    // 3. WorkbenchFeed exposes visibility + variant buttons for sidebar-header theme (pinned/more/hidden + Icon only/Icon & label).
-    const sidebarHeaderFeed = host.querySelector<HTMLElement>('[data-feed-slot="core/navigation.sidebar-header"]')!;
-    expect(sidebarHeaderFeed.querySelector('[data-vis-btn="core/navigation.theme:more"]')).not.toBeNull();
-    expect(sidebarHeaderFeed.querySelector('[data-entry-variant-btn="core/navigation.theme:icon-label"]')?.textContent).toBe("Icon & label");
-    await act(async () => {
-      sidebarHeaderFeed.querySelector<HTMLButtonElement>('[data-entry-variant-btn="core/navigation.theme:icon-label"]')!.click();
-    });
-    await flush(4);
-    expect(host.querySelector('[data-ui-placement="core/navigation.theme"]')?.getAttribute("data-ui-variant")).toBe("icon-label");
-
-    // 4. Fullscreen WorkbenchInspector exposes the same visibility + variant controls for conversation.header.
-    const fullscreenBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!;
-    await act(async () => fullscreenBtn.click());
-    await flush(3);
-    const headerZone = document.body.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!;
+    // 3. Fullscreen WorkbenchInspector exposes visibility + variant controls for conversation.header.
+    if (inspectorToggle?.getAttribute("aria-pressed") !== "true") {
+      await act(async () => inspectorToggle?.click());
+      await flush(2);
+    }
+    const headerZone = fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!;
     await act(async () => headerZone.click());
     await flush(3);
-    const inspector = document.body.querySelector<HTMLElement>('[data-testid="uil-control-deck"]')!;
+    const inspector = fsRoot.querySelector<HTMLElement>('[data-testid="uil-control-deck"]')!;
     expect(inspector.querySelector('[data-entry-variant-btn="core/conversation.tasks:icon-label"]')?.textContent).toBe("Icon & label");
     await act(async () => {
       inspector.querySelector<HTMLButtonElement>('[data-entry-variant-btn="core/conversation.tasks:icon-label"]')!.click();
     });
     await flush(4);
-    expect(document.body.querySelector('[data-ui-placement="core/conversation.tasks"] [data-header-action-label]')?.textContent).toBe("Tasks");
+    expect(fsRoot.querySelector('[data-ui-placement="core/conversation.tasks"] [data-header-action-label]')?.textContent).toBe("Tasks");
+
+    // 4. Exit Visual Canvas -> Two-Pane RegionWorkspace exposes visibility + variant buttons for sidebar-header theme.
+    await act(async () => {
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await flush(3);
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-dir-region="core/navigation.sidebar-header"]')!.click();
+    });
+    await flush(2);
+    const sidebarHeaderWs = host.querySelector<HTMLElement>('[data-feed-slot="core/navigation.sidebar-header"]')!;
+    expect(sidebarHeaderWs.querySelector('[data-vis-btn="core/navigation.theme:more"]')).not.toBeNull();
+    expect(sidebarHeaderWs.querySelector('[data-entry-variant-btn="core/navigation.theme:icon-label"]')?.textContent).toBe("Icon & label");
+    await act(async () => {
+      sidebarHeaderWs.querySelector<HTMLButtonElement>('[data-entry-variant-btn="core/navigation.theme:icon-label"]')!.click();
+    });
+    await flush(4);
+    expect(patchSpy.mock.calls.at(-1)![0].operations).toEqual([
+      { op: "set_entry_variant", target: { region_id: SIDEBAR_HEADER_REGION, id: "core/navigation.theme" }, variant: "icon-label" },
+    ]);
   }, 15_000);
 
   it("shows optimistic canvas preview during in-flight variant PATCH and rolls back cleanly on save failure or 409 conflict", async () => {
@@ -609,34 +635,48 @@ describe("Phase 12-8C: End-to-end Studio controls, optimistic preview, rollback 
     });
     await flush(3);
 
+    // Enter Visual Canvas and select sidebar-footer so both PreviewSidebar and Inspector are live.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    await flush(3);
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    await act(async () => {
+      fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-footer"]')!.click();
+    });
+    await flush(3);
+
     // Trigger optimistic variant change on sidebar-usage -> icon.
-    const feedUsageIconBtn = host.querySelector<HTMLButtonElement>(
+    const usageIconBtn = fsRoot.querySelector<HTMLButtonElement>(
       '[data-entry-variant-btn="core/navigation.sidebar-usage:icon"]',
     )!;
-    await act(async () => feedUsageIconBtn.click());
+    await act(async () => usageIconBtn.click());
     await flush(1);
 
     // Immediately reflects optimistic icon preview on canvas while PATCH is in flight.
     expect(
-      host.querySelector('[data-ui-placement="core/navigation.sidebar-usage"]')?.getAttribute("data-usage-variant"),
+      fsRoot.querySelector('[data-ui-placement="core/navigation.sidebar-usage"]')?.getAttribute("data-usage-variant"),
     ).toBe("icon");
 
     // Server returns 500 error -> rolls back cleanly to authoritative "summary".
     await act(async () => rejectFirst(new ApiError(500, "internal error", {})));
     await flush(4);
     expect(
-      host.querySelector('[data-ui-placement="core/navigation.sidebar-usage"]')?.getAttribute("data-usage-variant"),
+      fsRoot.querySelector('[data-ui-placement="core/navigation.sidebar-usage"]')?.getAttribute("data-usage-variant"),
     ).toBe("summary");
-    expect(host.querySelector('[data-testid="uil-conflict-banner"]')).not.toBeNull();
-    expect(feedUsageIconBtn.disabled).toBe(false);
+    expect(fsRoot.querySelector('[data-testid="uil-conflict-banner"]')).not.toBeNull();
+    expect(usageIconBtn.disabled).toBe(false);
 
     // Second attempt returns 409 conflict -> also rolls back cleanly to authoritative "summary".
-    await act(async () => feedUsageIconBtn.click());
+    await act(async () => usageIconBtn.click());
     await flush(4);
     expect(patchSpy).toHaveBeenCalledTimes(2);
     expect(
-      host.querySelector('[data-ui-placement="core/navigation.sidebar-usage"]')?.getAttribute("data-usage-variant"),
+      fsRoot.querySelector('[data-ui-placement="core/navigation.sidebar-usage"]')?.getAttribute("data-usage-variant"),
     ).toBe("summary");
-    expect(host.querySelector('[data-testid="uil-conflict-banner"]')?.textContent).toContain("refreshed");
+    expect(fsRoot.querySelector('[data-testid="uil-conflict-banner"]')?.textContent).toContain("refreshed");
   });
 });

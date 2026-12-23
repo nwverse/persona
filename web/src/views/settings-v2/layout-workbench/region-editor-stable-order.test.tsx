@@ -70,7 +70,7 @@ import {
   type ResolvedWorkbenchRegion,
 } from "../interface-layout-model";
 import { PrivateSavedPromptsEditor } from "./PrivateSavedPromptsEditor";
-import { createWorkbenchProjection, selectFeedDomains, type FeedFilter } from "./projection";
+import { createWorkbenchProjection, type FeedFilter } from "./projection";
 import { RegionAdoptionDialog } from "./RegionAdoptionDialog";
 import { RegionEditorBody } from "./RegionEditorBody";
 import { RegionQuickPopover } from "./RegionQuickPopover";
@@ -79,7 +79,9 @@ import { useFloatBarPosition } from "./useAnchorPosition";
 import type { WorkbenchController } from "./useWorkbenchController";
 import type { FloatBarState, RegionPopoverState } from "./useWorkbenchNavigation";
 import { OMITTED_DESTINATION, useWorkbenchSidebar } from "./useWorkbenchSidebar";
-import { WorkbenchFeed } from "./WorkbenchFeed";
+import { buildDirectoryGroups, RegionDirectory } from "./RegionDirectory";
+import { RegionWorkspace } from "./RegionWorkspace";
+import { TwoPaneToolbar } from "./TwoPaneToolbar";
 import { InterfaceLayoutPage } from "../InterfaceLayoutPage";
 import { planOverallLayoutAdoption } from "../../../lib/ui-placements-edits";
 
@@ -1055,10 +1057,11 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
     expect(rowIds(host)).toEqual([]);
     expect(host.querySelector(".uil-empty-note")).not.toBeNull();
 
-    // Part B: WorkbenchFeed Hidden & Modified card + row retention.
-    function FeedHarness({ initialFilter }: { initialFilter: FeedFilter }) {
+    // Part B: Two-pane RegionDirectory + RegionWorkspace Hidden & Modified retention.
+    function TwoPaneRetentionHarness({ initialFilter }: { initialFilter: FeedFilter }) {
       const [scope, setScope] = useState<UIPlacementScope>(REGULAR_SCOPE);
       const [feedFilter, setFeedFilter] = useState<FeedFilter>(initialFilter);
+      const [activeRegionId, setActiveRegionId] = useState<string>(MESSAGE_FOOTER_REGION);
       const [pubSnap, setPubSnap] = useState<PublicPlacements>(() =>
         makeMessageFooterSnapshot({
           overrides: [
@@ -1072,30 +1075,88 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
       );
       const [privSnap, setPrivSnap] = useState<PrivatePlacements>(() => makePrivateSavedPromptsSnapshot());
 
+      const isRetainingFilter = feedFilter === "hidden" || feedFilter === "modified";
+      const retentionKey = `${feedFilter}\0${scope}`;
+      const [retention, setRetention] = useState<{
+        key: string;
+        regionIds: ReadonlySet<string>;
+        itemsByRegion: ReadonlyMap<string, ReadonlySet<string>>;
+      }>({ key: retentionKey, regionIds: new Set(), itemsByRegion: new Map() });
+      if (retention.key !== retentionKey) {
+        setRetention({ key: retentionKey, regionIds: new Set(), itemsByRegion: new Map() });
+      }
+      const activeRetainedRegions = retention.key === retentionKey ? retention.regionIds : new Set<string>();
+      const activeRetainedItems = retention.key === retentionKey ? retention.itemsByRegion : new Map<string, ReadonlySet<string>>();
+      const retain = (regionId: string, itemIds?: readonly string[]) => {
+        if (!isRetainingFilter) return;
+        setRetention((prev) => {
+          const baseR = prev.key === retentionKey ? prev.regionIds : new Set<string>();
+          const baseI = prev.key === retentionKey ? prev.itemsByRegion : new Map<string, ReadonlySet<string>>();
+          const nextR = new Set(baseR);
+          nextR.add(regionId);
+          const nextI = new Map(baseI);
+          if (itemIds?.length) {
+            const merged = new Set(baseI.get(regionId));
+            for (const id of itemIds) merged.add(id);
+            nextI.set(regionId, merged);
+          }
+          return { key: retentionKey, regionIds: nextR, itemsByRegion: nextI };
+        });
+      };
+
       const resolvedMsg = resolveWorkbenchRegion(msgRegionDef, pubSnap, scope, "regular");
       const resolvedRegions: ResolvedWorkbenchRegion[] = [resolvedMsg];
       const privateResolved = resolvePrivateSavedPromptsRegion(privSnap, scope, promptCatalog, "m-assistant");
       const privateHiddenCount = privateResolved.items.filter((e) => e.visibility === "hidden").length;
-      const feedDomains = selectFeedDomains(resolvedRegions, feedFilter);
-      const showPrivateSavedPromptsInFeed =
-        feedFilter === "all" ||
-        feedFilter === "chat" ||
-        (feedFilter === "modified" && privateResolved.modified) ||
-        (feedFilter === "hidden" && privateHiddenCount > 0);
+      const groups = buildDirectoryGroups({
+        visibleRegions: resolvedRegions,
+        privateModified: privateResolved.modified,
+        privateHiddenCount,
+        assistantName: "Persona",
+        feedFilter,
+        retainedRegionIds: activeRetainedRegions,
+        searchQuery: "",
+        matchedEntriesByRegion: new Map(),
+      });
+      const flatRows = groups.flatMap((g) => g.rows);
+      const displayedId = flatRows.some((r) => r.id === activeRegionId)
+        ? activeRegionId
+        : flatRows[0]?.id ?? activeRegionId;
+      const displayedIsPrivate = displayedId === COMPOSER_SAVED_PROMPTS_REGION;
 
       const controller = {
         navigation: {
-          selection: { regionId: MESSAGE_FOOTER_REGION, itemId: null, scope, surface: "feed" },
+          selection: { regionId: displayedId, itemId: null, scope, surface: "feed" },
+          previewViewport: "regular" as const,
+          editingScope: scope,
+          selectEditingScope: vi.fn(),
+          effectiveScope: scope,
           feedFilter,
           setFeedFilter,
+          searchQuery: "",
+          setSearchQuery: vi.fn(),
+          setFullscreen: vi.fn(),
           deckFilter: "all" as const,
           setDeckFilter: vi.fn(),
           focusedItemId: null,
-          openInfoRegionId: null,
-          setOpenInfoRegionId: vi.fn(),
-          feedCardRefs: { current: new Map() },
-          focusRegion: vi.fn(),
+          toolbar: {
+            toggleMenu: vi.fn(),
+            closeMenu: vi.fn(),
+            scopeRef: { current: null },
+            toolsRef: { current: null },
+            scopeMenuOpen: false,
+            toolsMenuOpen: false,
+            copyMenuOpen: false,
+            historyOpen: false,
+            historyAlignRight: false,
+            confirmClearHistory: false,
+            setConfirmClearHistory: vi.fn(),
+            restoreOpen: false,
+            restoreAlignRight: false,
+          },
+          focusRegion: setActiveRegionId,
           selectControl: vi.fn(),
+          focusControlInWorkspace: vi.fn(),
           syncCanvasToRegion: vi.fn(),
           jumpToManagement: vi.fn(),
         },
@@ -1110,10 +1171,31 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
           totalHiddenCount:
             resolvedMsg.items.filter((e) => e.visibility === "hidden").length + privateHiddenCount,
           modifiedRegionCount: (resolvedMsg.modified ? 1 : 0) + (privateResolved.modified ? 1 : 0),
-          feedDomains,
-          showPrivateSavedPromptsInFeed,
         },
-        sidebar: {},
+        sidebar: {
+          navArrangement: { top: [], groups: [], more: [], ids: [], keys: [] },
+        },
+        restore: {
+          resetPlan: { publicRegionCount: 0, publicOps: [], privateItemCount: 0, privateOps: [], sidebarCustomized: false, overviewCustomized: false },
+          openRestoreDialog: vi.fn(),
+          canConfirmRestoreAll: false,
+          restoreIncludePrivate: false,
+          setRestoreIncludePrivate: vi.fn(),
+          restoreIncludeSidebar: false,
+          setRestoreIncludeSidebar: vi.fn(),
+          restoreIncludeOverview: false,
+          setRestoreIncludeOverview: vi.fn(),
+          handleConfirmRestoreAll: vi.fn(),
+          handleRollbackSnapshot: vi.fn(),
+        },
+        history: {
+          historyEntries: [],
+          currentPayloadFingerprint: "",
+          clearHistory: vi.fn(),
+          removeHistoryEntry: vi.fn(),
+        },
+        copyDiff: { pending: null, confirmCopy: vi.fn(), cancelCopy: vi.fn() },
+        preset: { open: vi.fn(), available: false },
         status: {
           canWritePlacements: true,
           canWritePrivate: true,
@@ -1124,6 +1206,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
           dismissPrivateConflict: vi.fn(),
         },
         adoption: { plansByRegion: new Map(), expand: vi.fn() },
+        overallAdoption: { dismissed: false, dismiss: vi.fn() },
         edits: {
           handleVisibilityChange: (_region: unknown, entry: ResolvedWorkbenchItem, mode: UIPlacementVisibility) => {
             setPubSnap((prev) =>
@@ -1153,6 +1236,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
           handleResetPrivateSavedPrompts: () => {
             setPrivSnap((prev) => ({ ...prev, layout: { ...prev.layout, overrides: [] } }));
           },
+          handleCopyToScope: vi.fn(),
           handleEntryDestinationChange: vi.fn(),
           handleEntryVariantChange: vi.fn(),
           handleResetEntry: vi.fn(),
@@ -1172,59 +1256,90 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
           <button type="button" data-testid="switch-scope" onClick={() => setScope(COMPACT_SCOPE)}>
             scope
           </button>
-          <WorkbenchFeed controller={controller} />
+          <TwoPaneToolbar controller={controller} totalRegionCount={2} />
+          <RegionDirectory
+            controller={controller}
+            groups={groups}
+            activeRegionId={displayedId}
+            searchQuery=""
+            onSelectRegion={setActiveRegionId}
+            onSelectMatchedItem={vi.fn()}
+            onClearFilters={() => setFeedFilter("all")}
+          />
+          {flatRows.length > 0 && (
+            <RegionWorkspace
+              controller={controller}
+              isPrivate={displayedIsPrivate}
+              resolved={resolvedMsg}
+              onlyHidden={feedFilter === "hidden"}
+              externalRetainedItemIds={activeRetainedItems.get(displayedId)}
+              onFilterInteraction={retain}
+              onResetRegion={(res) => {
+                retain(res.region.id);
+                controller.edits.handleResetRegion(res);
+              }}
+              onResetPrivate={() => {
+                retain(COMPOSER_SAVED_PROMPTS_REGION);
+                controller.edits.handleResetPrivateSavedPrompts();
+              }}
+            />
+          )}
         </>
       );
     }
 
-    // Feed "hidden": unhide the last hidden item in both public and private cards -> cards & rows stay in place.
+    // Two-pane "hidden": unhide the last hidden item in both public and private regions -> directory entries & rows stay in place.
     act(() => {
-      root.render(<FeedHarness initialFilter="hidden" />);
+      root.render(<TwoPaneRetentionHarness initialFilter="hidden" />);
     });
-    expect(host.querySelector(`[data-feed-slot="${MESSAGE_FOOTER_REGION}"]`)).not.toBeNull();
-    expect(host.querySelector(`[data-feed-slot="${COMPOSER_SAVED_PROMPTS_REGION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-dir-region="${MESSAGE_FOOTER_REGION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-dir-region="${COMPOSER_SAVED_PROMPTS_REGION}"]`)).not.toBeNull();
 
     act(() => {
       host.querySelector<HTMLButtonElement>('[data-vis-btn="core/message.rewind-fork:pinned"]')!.click();
     });
-    expect(host.querySelector(`[data-feed-slot="${MESSAGE_FOOTER_REGION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-dir-region="${MESSAGE_FOOTER_REGION}"]`)).not.toBeNull();
     expect(host.querySelector('[data-deck-row="core/message.rewind-fork"]')).not.toBeNull();
 
+    // Switch to private saved prompts region and unhide its last hidden prompt -> stays in place too.
+    act(() => {
+      host.querySelector<HTMLButtonElement>(`[data-dir-region="${COMPOSER_SAVED_PROMPTS_REGION}"]`)!.click();
+    });
     const explainId = savedPromptPlacementID("p-explain");
     act(() => {
       host.querySelector<HTMLButtonElement>(`[data-vis-btn="${explainId}:pinned"]`)!.click();
     });
-    expect(host.querySelector(`[data-feed-slot="${COMPOSER_SAVED_PROMPTS_REGION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-dir-region="${COMPOSER_SAVED_PROMPTS_REGION}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-deck-row="${explainId}"]`)).not.toBeNull();
 
-    // Switching feedFilter to All and back to Hidden clears card/row retention.
+    // Switching feedFilter to All and back to Hidden clears retention.
     act(() => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="all"]')!.click();
     });
     act(() => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="hidden"]')!.click();
     });
-    expect(host.querySelector(`[data-feed-slot="${MESSAGE_FOOTER_REGION}"]`)).toBeNull();
-    expect(host.querySelector(`[data-feed-slot="${COMPOSER_SAVED_PROMPTS_REGION}"]`)).toBeNull();
+    expect(host.querySelector(`[data-dir-region="${MESSAGE_FOOTER_REGION}"]`)).toBeNull();
+    expect(host.querySelector(`[data-dir-region="${COMPOSER_SAVED_PROMPTS_REGION}"]`)).toBeNull();
 
-    // Feed "modified": resetting a modified card keeps it visible in place until scope/filter changes.
+    // Two-pane "modified": resetting a modified region keeps it visible in place until scope/filter changes.
     act(() => {
-      root.render(<FeedHarness key="modified" initialFilter="modified" />);
+      root.render(<TwoPaneRetentionHarness key="modified" initialFilter="modified" />);
     });
-    expect(host.querySelector(`[data-feed-slot="${MESSAGE_FOOTER_REGION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-dir-region="${MESSAGE_FOOTER_REGION}"]`)).not.toBeNull();
     act(() => {
       host.querySelector<HTMLButtonElement>(`[data-feed-reset="${MESSAGE_FOOTER_REGION}"]`)!.click();
     });
-    expect(host.querySelector(`[data-feed-slot="${MESSAGE_FOOTER_REGION}"]`)).not.toBeNull();
+    expect(host.querySelector(`[data-dir-region="${MESSAGE_FOOTER_REGION}"]`)).not.toBeNull();
 
-    // Switching scope clears retention and removes the now-unmodified card.
+    // Switching scope clears retention and removes the now-unmodified region.
     act(() => {
       host.querySelector<HTMLButtonElement>('[data-testid="switch-scope"]')!.click();
     });
-    expect(host.querySelector(`[data-feed-slot="${MESSAGE_FOOTER_REGION}"]`)).toBeNull();
+    expect(host.querySelector(`[data-dir-region="${MESSAGE_FOOTER_REGION}"]`)).toBeNull();
   });
 
-  it("keeps an indent-only modified region card in place when resetting indentation in the Modified filter until the filter changes", () => {
+  it("keeps an indent-only modified region in place when resetting indentation in the Modified filter until the filter changes", () => {
     const convRegionDef = WORKBENCH_REGIONS.find((r) => r.id === SIDEBAR_CONVERSATIONS_REGION)!;
     const convRegionId = uIPlacementRegionID(SIDEBAR_CONVERSATIONS_REGION);
     const baseBucket = {
@@ -1270,22 +1385,70 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
     function IndentFilterHarness() {
       const [feedFilter, setFeedFilter] = useState<FeedFilter>("modified");
       const [snapshot, setSnapshot] = useState<PublicPlacements>(() => initialSnapshot);
+      const isRetaining = feedFilter === "modified" || feedFilter === "hidden";
+      const [retention, setRetention] = useState<{ filter: FeedFilter; ids: ReadonlySet<string> }>({
+        filter: feedFilter,
+        ids: new Set(),
+      });
+      if (retention.filter !== feedFilter) {
+        setRetention({ filter: feedFilter, ids: new Set() });
+      }
+      const retained = retention.filter === feedFilter ? retention.ids : new Set<string>();
+      const retain = (regionId: string) => {
+        if (!isRetaining) return;
+        setRetention((prev) => {
+          const next = new Set(prev.filter === feedFilter ? prev.ids : []);
+          next.add(regionId);
+          return { filter: feedFilter, ids: next };
+        });
+      };
+
       const resolved = resolveWorkbenchRegion(convRegionDef, snapshot, REGULAR_SCOPE, "regular");
       const resolvedRegions: ResolvedWorkbenchRegion[] = [resolved];
-      const feedDomains = selectFeedDomains(resolvedRegions, feedFilter);
+      const groups = buildDirectoryGroups({
+        visibleRegions: resolvedRegions,
+        privateModified: false,
+        privateHiddenCount: 0,
+        assistantName: "Persona",
+        feedFilter,
+        retainedRegionIds: retained,
+        searchQuery: "",
+        matchedEntriesByRegion: new Map(),
+      });
+      const flatRows = groups.flatMap((g) => g.rows);
       const controller = {
         navigation: {
           selection: { regionId: convRegionId, itemId: null, scope: REGULAR_SCOPE, surface: "feed" },
+          previewViewport: "regular" as const,
+          editingScope: REGULAR_SCOPE,
+          selectEditingScope: vi.fn(),
+          effectiveScope: REGULAR_SCOPE,
           feedFilter,
           setFeedFilter,
+          searchQuery: "",
+          setSearchQuery: vi.fn(),
+          setFullscreen: vi.fn(),
           deckFilter: "all" as const,
           setDeckFilter: vi.fn(),
           focusedItemId: null,
-          openInfoRegionId: null,
-          setOpenInfoRegionId: vi.fn(),
-          feedCardRefs: { current: new Map() },
+          toolbar: {
+            toggleMenu: vi.fn(),
+            closeMenu: vi.fn(),
+            scopeRef: { current: null },
+            toolsRef: { current: null },
+            scopeMenuOpen: false,
+            toolsMenuOpen: false,
+            copyMenuOpen: false,
+            historyOpen: false,
+            historyAlignRight: false,
+            confirmClearHistory: false,
+            setConfirmClearHistory: vi.fn(),
+            restoreOpen: false,
+            restoreAlignRight: false,
+          },
           focusRegion: vi.fn(),
           selectControl: vi.fn(),
+          focusControlInWorkspace: vi.fn(),
           syncCanvasToRegion: vi.fn(),
           jumpToManagement: vi.fn(),
         },
@@ -1300,10 +1463,29 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
           privateReadOnlyReason: null,
           totalHiddenCount: 0,
           modifiedRegionCount: resolved.modified ? 1 : 0,
-          feedDomains,
-          showPrivateSavedPromptsInFeed: false,
         },
-        sidebar: {},
+        sidebar: { navArrangement: { top: [], groups: [], more: [], ids: [], keys: [] } },
+        restore: {
+          resetPlan: { publicRegionCount: 0, publicOps: [], privateItemCount: 0, privateOps: [], sidebarCustomized: false, overviewCustomized: false },
+          openRestoreDialog: vi.fn(),
+          canConfirmRestoreAll: false,
+          restoreIncludePrivate: false,
+          setRestoreIncludePrivate: vi.fn(),
+          restoreIncludeSidebar: false,
+          setRestoreIncludeSidebar: vi.fn(),
+          restoreIncludeOverview: false,
+          setRestoreIncludeOverview: vi.fn(),
+          handleConfirmRestoreAll: vi.fn(),
+          handleRollbackSnapshot: vi.fn(),
+        },
+        history: {
+          historyEntries: [],
+          currentPayloadFingerprint: "",
+          clearHistory: vi.fn(),
+          removeHistoryEntry: vi.fn(),
+        },
+        copyDiff: { pending: null, confirmCopy: vi.fn(), cancelCopy: vi.fn() },
+        preset: { open: vi.fn(), available: false },
         status: {
           canWritePlacements: true,
           canWritePrivate: true,
@@ -1317,6 +1499,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
         adoption: { plansByRegion: new Map(), expand: vi.fn() },
         overallAdoption: { dismissed: false, dismiss: vi.fn() },
         edits: {
+          handleCopyToScope: vi.fn(),
           handleVisibilityChange: vi.fn(),
           handleEntryDestinationChange: vi.fn(),
           handleEntryVariantChange: vi.fn(),
@@ -1346,7 +1529,31 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
         },
       } as unknown as WorkbenchController;
 
-      return <WorkbenchFeed controller={controller} />;
+      return (
+        <>
+          <TwoPaneToolbar controller={controller} totalRegionCount={1} />
+          <RegionDirectory
+            controller={controller}
+            groups={groups}
+            activeRegionId={SIDEBAR_CONVERSATIONS_REGION}
+            searchQuery=""
+            onSelectRegion={vi.fn()}
+            onSelectMatchedItem={vi.fn()}
+            onClearFilters={() => setFeedFilter("all")}
+          />
+          {flatRows.length > 0 && (
+            <RegionWorkspace
+              controller={controller}
+              isPrivate={false}
+              resolved={resolved}
+              onlyHidden={false}
+              onFilterInteraction={(regionId) => retain(regionId)}
+              onResetRegion={vi.fn()}
+              onResetPrivate={vi.fn()}
+            />
+          )}
+        </>
+      );
     }
 
     act(() => {
@@ -1363,7 +1570,7 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
       resetBtn!.click();
     });
 
-    // Card stays in place even though the indent-only override is cleared and the region is no longer modified.
+    // Region stays in place even though the indent-only override is cleared and the region is no longer modified.
     expect(host.querySelector(`[data-feed-slot="${SIDEBAR_CONVERSATIONS_REGION}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-indent-reset="${SIDEBAR_CONVERSATIONS_REGION}"]`)).toBeNull();
 
@@ -1508,6 +1715,14 @@ describe("Workbench anti-jump stable list, popover, floatbar & filter retention 
       root.render(<InterfaceLayoutPage />);
     });
     await flush(10);
+
+    // Select Conversation Header in the two-pane directory to inspect its region adoption banner.
+    const headerDirBtn = host.querySelector<HTMLButtonElement>('[data-dir-region="core/conversation.header"]');
+    expect(headerDirBtn).not.toBeNull();
+    await act(async () => {
+      headerDirBtn!.click();
+    });
+    await flush(4);
 
     // Override-only (safeCount === 0, overrideCount === 1): neither overall banner nor region banner is shown!
     expect(host.querySelector('[data-testid="uil-overall-adopt-banner"]')).toBeNull();

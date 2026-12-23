@@ -123,7 +123,7 @@ export function useWorkbenchLayout(
     formFactor, effectiveScope, explicitPatchScope, readOnlyReason, privateReadOnlyReason,
     publicWritable, privateWritable, sidebarNavModified, overviewModified,
     resolvedRegions, visibleRegions, regionsById, activeResolved, activeRegion, privateResolved, previewPinnedSavedPrompts,
-    totalHiddenCount, modifiedRegionCount, feedDomains, showPrivateSavedPromptsInFeed, isEntryAvailable,
+    totalHiddenCount, privateHiddenCount, modifiedRegionCount, feedDomains, showPrivateSavedPromptsInFeed, isEntryAvailable,
   };
 }
 

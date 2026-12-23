@@ -19,6 +19,7 @@ export interface PrivateSavedPromptsEditorProps {
   onlyHidden?: boolean;
   controller: WorkbenchController;
   externalRetainedItemIds?: ReadonlySet<string>;
+  highlightedItemIds?: ReadonlySet<string>;
   onFilterInteraction?: (regionId: string) => void;
 }
 
@@ -27,6 +28,7 @@ export function PrivateSavedPromptsEditor({
   onlyHidden = false,
   controller,
   externalRetainedItemIds,
+  highlightedItemIds,
   onFilterInteraction,
 }: PrivateSavedPromptsEditorProps) {
   const { navigation, layout, status, edits } = controller;
@@ -95,6 +97,7 @@ export function PrivateSavedPromptsEditor({
         data-deck-row={entry.id}
         data-private-prompt-row={entry.promptId}
         data-entry-source={entry.source}
+        data-search-match={highlightedItemIds?.has(entry.id) ? "true" : undefined}
         data-dragging={isDragging ? "true" : undefined}
         data-drop-pos={dropPos}
         onDragStart={(e) => {

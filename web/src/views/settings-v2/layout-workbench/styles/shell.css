@@ -211,3 +211,45 @@
   overflow: visible;
 }
 
+/* Scheme A: Default Two-Pane Focused Workspace Shell (#39408) */
+.uil-two-pane {
+  display: grid;
+  grid-template-columns: 252px minmax(0, 1fr);
+  align-items: start;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.uil-tp-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 40px 20px;
+  text-align: center;
+}
+
+.uil-tp-empty-text {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--text-label);
+  line-height: 1.5;
+}
+
+.uil-tp-empty-reset {
+  border: 1px solid var(--line);
+  background: var(--inset);
+  color: var(--ink);
+}
+
+@media (max-width: 48rem) {
+  .uil-two-pane {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+

@@ -24,7 +24,7 @@
   "cat_labs": "实验室",
   "hint_general": "语言、自动翻译、启动页与主对话体验",
   "hint_appearance": "主题配色、字体排印、侧边栏布局与界面定制",
-  "hint_interface_layout": "1:1 可视化工作台，按设备调整侧栏分组、工具栏入口与显示样式",
+  "hint_interface_layout": "自定义各处工具栏和菜单里哪些按钮直接显示、哪些收进「更多」、哪些隐藏，改动即时生效。",
   "hint_notifications": "浏览器提醒、免打扰时段、推送偏好与消息源",
   "hint_shortcuts": "全局与页面快捷键录制及桌面快捷方式",
   "hint_assistant": "形象头像、多助手管理与运行环境",

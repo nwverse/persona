@@ -1,21 +1,27 @@
-// Non-fullscreen full-site UI components vertical Feed for the Interface Layout workbench.
-import { useCallback, useMemo, useState } from "react";
+// Default Scheme A non-fullscreen two-pane workspace for Settings > Interface Layout (#39408).
+// Consolidates the single-row TwoPaneToolbar, left domain-grouped RegionDirectory, and right focused
+// RegionWorkspace (with 1:1 native-scale RegionLivePreview), while keeping sticky filter retention (#38854).
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { t } from "../../../i18n";
 import { Icon } from "../../../ui/icons";
 import { COMPOSER_SAVED_PROMPTS_REGION } from "../../chat/composer-saved-prompt-placements";
 import { WORKBENCH_DOMAINS } from "../interface-layout-catalog";
 import type { ResolvedWorkbenchRegion } from "../interface-layout-model";
-import { PrivateSavedPromptsEditor } from "./PrivateSavedPromptsEditor";
 import { visibleWorkbenchRegions } from "./projection";
-import { RegionEditorBody } from "./RegionEditorBody";
-import { isRegionSelected } from "./selection";
+import {
+  RegionDirectory,
+  type DirectoryDomainGroup,
+  type DirectoryRegionRow,
+} from "./RegionDirectory";
+import { RegionWorkspace } from "./RegionWorkspace";
+import { TwoPaneToolbar } from "./TwoPaneToolbar";
 import type { WorkbenchController } from "./useWorkbenchController";
 import {
-  formatClients,
-  formatManagementLinkText,
-  formatManagementLinkTitle,
-  SAVED_PROMPTS_MANAGEMENT_LINK,
-} from "./workbenchFormatters";
+  buildWorkbenchSearchEntries,
+  collectServerHostsByEntry,
+  scoreSearchEntry,
+  type SearchEntry,
+} from "./workbenchSearchIndex";
 
 const EMPTY_REGION_IDS: ReadonlySet<string> = new Set();
 const EMPTY_ITEMS_BY_REGION: ReadonlyMap<string, ReadonlySet<string>> = new Map();
@@ -25,38 +31,37 @@ export interface WorkbenchFeedProps {
 }
 
 export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
-  const { navigation, layout, status, edits } = controller;
+  const { navigation, layout, sidebar, edits } = controller;
   const {
-    selection,
+    previewHost,
+    effectiveScope,
     feedFilter,
     setFeedFilter,
-    openInfoRegionId,
-    setOpenInfoRegionId,
-    feedCardRefs,
+    searchQuery,
+    setSearchQuery,
+    activeRegionId,
     focusRegion,
-    selectControl,
-    jumpToManagement,
+    focusControlInWorkspace,
   } = navigation;
   const {
+    snapshot,
     assistantName,
-    shownManagerId,
-    effectiveScope,
     resolvedRegions,
     visibleRegions,
+    regionsById,
+    activeResolved,
     privateResolved,
-    totalHiddenCount,
-    modifiedRegionCount,
+    privateHiddenCount,
     feedDomains: baseFeedDomains,
     showPrivateSavedPromptsInFeed: baseShowPrivateSavedPromptsInFeed,
   } = layout;
-  const { canResetRegion, canResetPrivate } = status;
   const {
     handleResetRegion: commitResetRegion,
     handleResetPrivateSavedPrompts: commitResetPrivateSavedPrompts,
   } = edits;
 
-  // Keep cards edited during an active Hidden / Modified feed filter in place until the user
-  // switches feedFilter or effectiveScope, so misclicks can be reversed immediately in place.
+  // Keep regions and rows edited during an active Hidden / Modified filter in place until the user
+  // switches feedFilter or effectiveScope, so misclicks can be reversed immediately (#38854).
   const isRetainingFilter = feedFilter === "hidden" || feedFilter === "modified";
   const retentionKey = `${feedFilter}\0${effectiveScope}`;
   const [retention, setRetention] = useState<{
@@ -105,18 +110,21 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
     [isRetainingFilter, retentionKey],
   );
 
-  const handleResetRegion = (resolved: ResolvedWorkbenchRegion) => {
-    if (isRetainingFilter) {
-      const hiddenIds =
-        feedFilter === "hidden"
-          ? resolved.items.filter((e) => e.visibility === "hidden").map((e) => e.item.id)
-          : undefined;
-      retainFeedRegion(resolved.region.id, hiddenIds);
-    }
-    commitResetRegion(resolved);
-  };
+  const handleResetRegion = useCallback(
+    (resolved: ResolvedWorkbenchRegion) => {
+      if (isRetainingFilter) {
+        const hiddenIds =
+          feedFilter === "hidden"
+            ? resolved.items.filter((e) => e.visibility === "hidden").map((e) => e.item.id)
+            : undefined;
+        retainFeedRegion(resolved.region.id, hiddenIds);
+      }
+      commitResetRegion(resolved);
+    },
+    [commitResetRegion, feedFilter, isRetainingFilter, retainFeedRegion],
+  );
 
-  const handleResetPrivateSavedPrompts = () => {
+  const handleResetPrivateSavedPrompts = useCallback(() => {
     if (isRetainingFilter) {
       const hiddenIds =
         feedFilter === "hidden"
@@ -125,7 +133,7 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
       retainFeedRegion(COMPOSER_SAVED_PROMPTS_REGION, hiddenIds);
     }
     commitResetPrivateSavedPrompts();
-  };
+  }, [commitResetPrivateSavedPrompts, feedFilter, isRetainingFilter, privateResolved.items, retainFeedRegion]);
 
   const feedDomains = useMemo(() => {
     if (!isRetainingFilter || activeRetainedRegions.size === 0) return baseFeedDomains;
@@ -145,277 +153,194 @@ export function WorkbenchFeed({ controller }: WorkbenchFeedProps) {
     baseShowPrivateSavedPromptsInFeed ||
     (isRetainingFilter && activeRetainedRegions.has(COMPOSER_SAVED_PROMPTS_REGION));
 
-  const isPrivateActive = isRegionSelected(selection, COMPOSER_SAVED_PROMPTS_REGION);
-  const privateSavedPromptsHint = t("settings-ui-layout.slot_composer_saved_prompts_hint", {
-    assistant: assistantName,
-  });
+  // Real-time search matching across all regions, controls, aliases, and sidebar pages
+  const serverHostsByEntry = useMemo(() => collectServerHostsByEntry(snapshot), [snapshot]);
+  const searchEntries = useMemo(
+    () =>
+      searchQuery.trim().length > 0
+        ? buildWorkbenchSearchEntries({ layout, sidebar, previewHost, serverHostsByEntry })
+        : [],
+    [layout, previewHost, searchQuery, serverHostsByEntry, sidebar],
+  );
+
+  const matchedEntriesByRegion = useMemo(() => {
+    const map = new Map<string, SearchEntry[]>();
+    const trimmed = searchQuery.trim().toLowerCase();
+    if (!trimmed) return map;
+    const tokens = trimmed.split(/\s+/).filter(Boolean);
+    const scored: { entry: SearchEntry; score: number }[] = [];
+    for (const entry of searchEntries) {
+      const score = scoreSearchEntry(entry, tokens);
+      if (score >= 0) scored.push({ entry, score });
+    }
+    scored.sort((a, b) => b.score - a.score || a.entry.title.localeCompare(b.entry.title));
+    for (const { entry } of scored) {
+      const bucket = map.get(entry.regionId);
+      if (bucket) bucket.push(entry);
+      else map.set(entry.regionId, [entry]);
+    }
+    return map;
+  }, [searchEntries, searchQuery]);
+
+  const directoryGroups = useMemo<DirectoryDomainGroup[]>(() => {
+    const hasSearch = searchQuery.trim().length > 0;
+    const groups: DirectoryDomainGroup[] = [];
+
+    for (const group of feedDomains) {
+      const rows: DirectoryRegionRow[] = [];
+      for (const resolved of group.regions) {
+        if (hasSearch && !matchedEntriesByRegion.has(resolved.region.id)) continue;
+        const hiddenCount = resolved.items.filter((e) => e.visibility === "hidden").length;
+        const matches = (matchedEntriesByRegion.get(resolved.region.id) ?? []).filter(
+          (m) => m.kind !== "region",
+        );
+        rows.push({
+          id: resolved.region.id,
+          title: t(resolved.region.titleKey),
+          icon: resolved.region.icon,
+          modified: resolved.modified,
+          hiddenCount,
+          matchedItems: matches,
+        });
+      }
+      if (rows.length > 0) {
+        groups.push({ id: group.domain.id, title: t(group.domain.titleKey), rows });
+      }
+    }
+
+    if (
+      showPrivateSavedPromptsInFeed &&
+      (!hasSearch || matchedEntriesByRegion.has(COMPOSER_SAVED_PROMPTS_REGION))
+    ) {
+      const privateMatches = (matchedEntriesByRegion.get(COMPOSER_SAVED_PROMPTS_REGION) ?? []).filter(
+        (m) => m.kind !== "region",
+      );
+      groups.push({
+        id: "assistant-private",
+        title: t("settings-ui-layout.private_domain_title", { assistant: assistantName }),
+        rows: [
+          {
+            id: COMPOSER_SAVED_PROMPTS_REGION,
+            title: t("settings-ui-layout.slot_composer_saved_prompts"),
+            icon: "spark",
+            modified: privateResolved.modified,
+            hiddenCount: privateHiddenCount,
+            isPrivate: true,
+            matchedItems: privateMatches,
+          },
+        ],
+      });
+    }
+
+    return groups;
+  }, [
+    assistantName,
+    feedDomains,
+    matchedEntriesByRegion,
+    privateHiddenCount,
+    privateResolved.modified,
+    searchQuery,
+    showPrivateSavedPromptsInFeed,
+  ]);
+
+  const flatDirectoryRows = useMemo(
+    () => directoryGroups.flatMap((g) => g.rows),
+    [directoryGroups],
+  );
+
+  // Keep right workspace populated whenever filters or search exclude the currently selected region.
+  const firstAvailableRegionId = flatDirectoryRows[0]?.id ?? null;
+  const activeRegionInDirectory = flatDirectoryRows.some((row) => row.id === activeRegionId);
+  const displayedRegionId = activeRegionInDirectory
+    ? activeRegionId
+    : firstAvailableRegionId ?? activeRegionId;
+
+  useEffect(() => {
+    if (firstAvailableRegionId && !activeRegionInDirectory) {
+      focusRegion(firstAvailableRegionId);
+    }
+  }, [activeRegionInDirectory, firstAvailableRegionId, focusRegion]);
+
+  const displayedIsPrivate = displayedRegionId === COMPOSER_SAVED_PROMPTS_REGION;
+  const displayedResolved = displayedIsPrivate
+    ? activeResolved
+    : regionsById.get(displayedRegionId) ?? activeResolved;
+
+  const highlightedItemIds = useMemo(() => {
+    const matches = matchedEntriesByRegion.get(displayedRegionId);
+    if (!matches?.length) return undefined;
+    const ids = new Set<string>();
+    for (const m of matches) {
+      if (m.itemId) ids.add(m.itemId);
+    }
+    return ids.size > 0 ? ids : undefined;
+  }, [displayedRegionId, matchedEntriesByRegion]);
+
+  const handleClearFilters = useCallback(() => {
+    setSearchQuery("");
+    setFeedFilter("all");
+  }, [setFeedFilter, setSearchQuery]);
+
+  const handleSearchEnter = useCallback(() => {
+    const firstRow = flatDirectoryRows[0];
+    if (!firstRow) return;
+    const firstItem = firstRow.matchedItems.find((m) => m.itemId);
+    if (firstItem?.itemId) {
+      focusControlInWorkspace(firstRow.id, firstItem.itemId);
+    } else {
+      focusRegion(firstRow.id);
+    }
+  }, [flatDirectoryRows, focusControlInWorkspace, focusRegion]);
 
   return (
-    <div className="uil-feed" data-testid="uil-feed">
-      <div
-        className="uil-feed-bar"
-        data-testid="uil-feed-filters"
-        role="group"
-        aria-label={t("settings-ui-layout.feed_aria")}
-      >
-        <button
-          type="button"
-          className="uil-feed-pill"
-          data-feed-filter="all"
-          aria-pressed={feedFilter === "all"}
-          onClick={() => setFeedFilter("all")}
-        >
-          {t("settings-ui-layout.feed_all", { count: visibleRegions.length + 1 })}
-        </button>
-        {WORKBENCH_DOMAINS.map((domain) => (
-          <button
-            key={domain.id}
-            type="button"
-            className="uil-feed-pill"
-            data-feed-filter={domain.id}
-            aria-pressed={feedFilter === domain.id}
-            onClick={() => setFeedFilter(domain.id)}
-          >
-            {t(domain.titleKey)}
-          </button>
-        ))}
-        <button
-          type="button"
-          className="uil-feed-pill"
-          data-feed-filter="modified"
-          aria-pressed={feedFilter === "modified"}
-          onClick={() => setFeedFilter("modified")}
-        >
-          {t("settings-ui-layout.feed_modified", { count: modifiedRegionCount })}
-        </button>
-        <button
-          type="button"
-          className="uil-feed-pill"
-          data-feed-filter="hidden"
-          aria-pressed={feedFilter === "hidden"}
-          onClick={() => setFeedFilter("hidden")}
-        >
-          {t("settings-ui-layout.feed_hidden", { count: totalHiddenCount })}
-        </button>
-      </div>
-
-      {feedDomains.length === 0 && !showPrivateSavedPromptsInFeed ? (
-        <div className="uil-feed-empty">
-          <p className="uil-empty-note">
-            {t(feedFilter === "modified" ? "settings-ui-layout.feed_empty_modified" : "settings-ui-layout.filter_empty")}
-          </p>
-        </div>
-      ) : (
-        <>
-          {feedDomains.map(({ domain, regions }) => (
-            <div key={domain.id} className="uil-feed-domain" data-feed-domain={domain.id}>
-              <div className="uil-feed-domain-head">
-                <span className="uil-feed-domain-title">{t(domain.titleKey)}</span>
-                <span className="uil-feed-domain-count">{regions.length}</span>
-              </div>
-
-              <div className="uil-feed-cards">
-                {regions.map((resolved) => {
-                  const { region, modified } = resolved;
-                  const regionPlatformHint = t("settings-ui-layout.platforms_hint", {
-                    platforms: formatClients(region.clients),
-                  });
-                  const isActiveCard = isRegionSelected(selection, region.id);
-                  const canResetCard = canResetRegion(resolved);
-
-                  return (
-                    <section
-                      key={region.id}
-                      ref={(el) => {
-                        feedCardRefs.current.set(region.id, el);
-                      }}
-                      className="uil-feed-card"
-                      data-feed-slot={region.id}
-                      data-active={isActiveCard ? "true" : undefined}
-                      data-selected-item={isActiveCard && selection.itemId ? selection.itemId : undefined}
-                      aria-label={t(region.titleKey)}
-                    >
-                      <div className="uil-inspector-head">
-                        <div className="uil-inspector-title-wrap">
-                          <Icon name={region.icon} size={15} stroke={1.9} />
-                          <h3 className="uil-inspector-title">{t(region.titleKey)}</h3>
-                          {modified && (
-                            <span className="uil-modified-dot" title={t("settings-ui-layout.feed_modified_badge")} />
-                          )}
-                          <div className="uil-info-wrap">
-                            <button
-                              type="button"
-                              className="uil-info-btn"
-                              data-testid={isActiveCard ? "uil-platform-info" : undefined}
-                              data-slot-info={region.id}
-                              aria-label={regionPlatformHint}
-                              title={regionPlatformHint}
-                              aria-expanded={openInfoRegionId === region.id}
-                              onClick={() => setOpenInfoRegionId((cur) => (cur === region.id ? null : region.id))}
-                            >
-                              <Icon name="info" size={13} />
-                            </button>
-                            {openInfoRegionId === region.id && (
-                              <div className="uil-info-pop" role="tooltip">
-                                {regionPlatformHint}
-                              </div>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="uil-inspector-head-actions">
-                          <button
-                            type="button"
-                            className="uil-subtle-btn uil-locate-canvas-btn"
-                            data-feed-locate={region.id}
-                            onClick={() => focusRegion(region.id, { scrollCanvas: true })}
-                          >
-                            <Icon name="locate" size={12} stroke={1.9} />
-                            <span>{t("settings-ui-layout.feed_locate_canvas")}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="uil-subtle-btn"
-                            data-feed-reset={region.id}
-                            disabled={!canResetCard}
-                            onClick={() => handleResetRegion(resolved)}
-                          >
-                            {t("settings-ui-layout.reset_slot")}
-                          </button>
-                        </div>
-                      </div>
-
-                      <div
-                        className="uil-inspector-body"
-                        onClick={(e) => {
-                          const row = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-deck-row]");
-                          const rowId = row?.getAttribute("data-deck-row");
-                          if (rowId && (selection.regionId !== region.id || selection.itemId !== rowId)) {
-                            selectControl(region.id, rowId, { surface: "feed", syncCanvas: true });
-                          }
-                        }}
-                      >
-                        <RegionEditorBody
-                          resolved={resolved}
-                          compact={false}
-                          onlyHidden={feedFilter === "hidden"}
-                          controller={controller}
-                          externalRetainedItemIds={activeRetainedItemsByRegion.get(region.id)}
-                          onFilterInteraction={retainFeedRegion}
-                        />
-                      </div>
-                    </section>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-
-          {showPrivateSavedPromptsInFeed && (
-            <div
-              className="uil-feed-domain"
-              data-feed-domain="assistant-private"
-              data-testid="uil-private-saved-prompts-section"
+    <>
+      <TwoPaneToolbar
+        controller={controller}
+        totalRegionCount={visibleRegions.length + 1}
+        onSearchEnter={handleSearchEnter}
+      />
+      <div className="uil-two-pane" data-testid="uil-two-pane">
+        <RegionDirectory
+          controller={controller}
+          groups={directoryGroups}
+          activeRegionId={displayedRegionId}
+          searchQuery={searchQuery}
+          onSelectRegion={(regionId) => focusRegion(regionId)}
+          onSelectMatchedItem={(regionId, itemId) => focusControlInWorkspace(regionId, itemId)}
+          onClearFilters={handleClearFilters}
+        />
+        {flatDirectoryRows.length === 0 ? (
+          <div className="uil-tp-empty" data-testid="uil-two-pane-empty">
+            <Icon name="search" size={18} className="text-ink-3" />
+            <p className="uil-tp-empty-text">
+              {searchQuery.trim()
+                ? t("settings-ui-layout.search_no_results", { query: searchQuery.trim() })
+                : feedFilter === "modified"
+                  ? t("settings-ui-layout.feed_empty_modified")
+                  : t("settings-ui-layout.filter_empty")}
+            </p>
+            <button
+              type="button"
+              className="uil-subtle-btn uil-tp-empty-reset"
+              onClick={handleClearFilters}
             >
-              <div className="uil-feed-domain-head">
-                <span className="uil-feed-domain-title">
-                  {t("settings-ui-layout.private_domain_title", { assistant: assistantName })}
-                </span>
-                <span className="uil-feed-domain-count">1</span>
-              </div>
-
-              <div className="uil-feed-cards">
-                <section
-                  ref={(el) => {
-                    feedCardRefs.current.set(COMPOSER_SAVED_PROMPTS_REGION, el);
-                  }}
-                  className="uil-feed-card"
-                  data-feed-slot={COMPOSER_SAVED_PROMPTS_REGION}
-                  data-owner-kind="assistant_private"
-                  data-owner-manager={shownManagerId}
-                  data-active={isPrivateActive ? "true" : undefined}
-                  aria-label={t("settings-ui-layout.slot_composer_saved_prompts")}
-                >
-                  <div className="uil-inspector-head" data-private-head="true">
-                    <div className="uil-inspector-title-wrap">
-                      <Icon name="spark" size={15} stroke={1.9} />
-                      <h3 className="uil-inspector-title">{t("settings-ui-layout.slot_composer_saved_prompts")}</h3>
-                      <span className="uil-private-badge" data-testid="uil-private-owner-badge">
-                        <Icon name="lock" size={10} />
-                        <span>{t("settings-ui-layout.private_owner_badge", { assistant: assistantName })}</span>
-                      </span>
-                      {privateResolved.modified && (
-                        <span className="uil-modified-dot" title={t("settings-ui-layout.feed_modified_badge")} />
-                      )}
-                      <div className="uil-info-wrap">
-                        <button
-                          type="button"
-                          className="uil-info-btn"
-                          data-slot-info={COMPOSER_SAVED_PROMPTS_REGION}
-                          aria-label={privateSavedPromptsHint}
-                          title={privateSavedPromptsHint}
-                          aria-expanded={openInfoRegionId === COMPOSER_SAVED_PROMPTS_REGION}
-                          onClick={() =>
-                            setOpenInfoRegionId((cur) =>
-                              cur === COMPOSER_SAVED_PROMPTS_REGION ? null : COMPOSER_SAVED_PROMPTS_REGION,
-                            )
-                          }
-                        >
-                          <Icon name="info" size={13} />
-                        </button>
-                        {openInfoRegionId === COMPOSER_SAVED_PROMPTS_REGION && (
-                          <div className="uil-info-pop" role="tooltip">
-                            {privateSavedPromptsHint}
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="uil-inspector-head-actions">
-                      <button
-                        type="button"
-                        className="uil-setting-link"
-                        data-testid="uil-manage-saved-prompts"
-                        data-jump-setting="skills"
-                        title={formatManagementLinkTitle(SAVED_PROMPTS_MANAGEMENT_LINK, assistantName)}
-                        onClick={() =>
-                          jumpToManagement(
-                            SAVED_PROMPTS_MANAGEMENT_LINK,
-                            t("settings-ui-layout.slot_composer_saved_prompts"),
-                          )
-                        }
-                      >
-                        <span>{formatManagementLinkText(SAVED_PROMPTS_MANAGEMENT_LINK, assistantName, false)}</span>
-                        <Icon name="arrowUpRight" size={11} stroke={2} />
-                      </button>
-                      <button
-                        type="button"
-                        className="uil-subtle-btn"
-                        data-testid="uil-private-reset"
-                        data-feed-reset={COMPOSER_SAVED_PROMPTS_REGION}
-                        disabled={!canResetPrivate}
-                        onClick={handleResetPrivateSavedPrompts}
-                      >
-                        {t("settings-ui-layout.reset_slot")}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="uil-inspector-body">
-                    <PrivateSavedPromptsEditor
-                      compact={false}
-                      onlyHidden={feedFilter === "hidden"}
-                      controller={controller}
-                      externalRetainedItemIds={activeRetainedItemsByRegion.get(COMPOSER_SAVED_PROMPTS_REGION)}
-                      onFilterInteraction={retainFeedRegion}
-                    />
-                  </div>
-                </section>
-              </div>
-            </div>
-          )}
-        </>
-      )}
-    </div>
+              {t("settings-ui-layout.dir_clear_filters")}
+            </button>
+          </div>
+        ) : (
+          <RegionWorkspace
+            controller={controller}
+            isPrivate={displayedIsPrivate}
+            resolved={displayedResolved}
+            onlyHidden={feedFilter === "hidden"}
+            externalRetainedItemIds={activeRetainedItemsByRegion.get(displayedRegionId)}
+            highlightedItemIds={highlightedItemIds}
+            onFilterInteraction={retainFeedRegion}
+            onResetRegion={handleResetRegion}
+            onResetPrivate={handleResetPrivateSavedPrompts}
+          />
+        )}
+      </div>
+    </>
   );
 }

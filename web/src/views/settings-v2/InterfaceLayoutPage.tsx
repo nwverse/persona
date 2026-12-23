@@ -323,16 +323,14 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
         ) : (
           <>
             {statusBannerEl}
-            <div className="uil-workbench">
-              {topbarEl}
-              {scene === "timeline" ? (
+            {scene === "timeline" && (
+              <div className="uil-workbench">
+                {topbarEl}
                 <Suspense fallback={null}>
                   <TimelineWorkbenchScene controller={controller} previewDark={previewDark} />
                 </Suspense>
-              ) : (
-                stageEl
-              )}
-            </div>
+              </div>
+            )}
             {scene !== "timeline" && <WorkbenchFeed controller={controller} />}
           </>
         )}
@@ -342,8 +340,8 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
 
   const overlays = (
     <>
-      <ControlFloatBar controller={controller} effectiveScale={effectiveScale} />
-      <RegionQuickPopover controller={controller} effectiveScale={effectiveScale} />
+      {fullscreen && <ControlFloatBar controller={controller} effectiveScale={effectiveScale} />}
+      {fullscreen && <RegionQuickPopover controller={controller} effectiveScale={effectiveScale} />}
       <UndoToast
         item={undo.pending}
         undoing={undo.undoing}

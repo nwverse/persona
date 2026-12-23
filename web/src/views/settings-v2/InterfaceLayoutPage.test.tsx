@@ -710,7 +710,41 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
 });
 
 describe("InterfaceLayoutPage runtime behavior", () => {
-  it("mounts the 1:1 preview across all scenes & form factors with zero network, storage, or pseudo-switch side effects", async () => {
+  async function selectRegion(regionId: string) {
+    const btn = host.querySelector<HTMLButtonElement>(`[data-dir-region="${regionId}"]`);
+    expect(btn, `directory entry for ${regionId}`).not.toBeNull();
+    await act(async () => btn!.click());
+    await flush(4);
+  }
+
+  async function enterVisualCanvas() {
+    const btn = host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!;
+    expect(btn, "Visual Canvas toggle button").not.toBeNull();
+    await act(async () => btn.click());
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
+    await flush(6);
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    expect(fsRoot, "fullscreen Visual Canvas overlay").not.toBeNull();
+    return fsRoot;
+  }
+
+  async function exitVisualCanvas(fsRoot: HTMLElement) {
+    const btn = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!;
+    await act(async () => btn.click());
+    await flush(4);
+  }
+
+  async function collapseFullscreenInspector(fsRoot: HTMLElement) {
+    const toggle = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-inspector-toggle"]');
+    if (toggle?.getAttribute("aria-pressed") === "true") {
+      await act(async () => toggle.click());
+      await flush(4);
+    }
+  }
+
+  it("mounts default Scheme A two-pane workspace + 1:1 live preview and full-screen Visual Canvas across all scenes with zero network, storage, or pseudo-switch side effects", async () => {
     const fetchSpy = vi.fn(() => Promise.resolve(Response.json({})));
     const setItemSpy = vi.spyOn(Storage.prototype, "setItem");
     vi.stubGlobal("fetch", fetchSpy);
@@ -720,66 +754,86 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
+    // Default Scheme A view: two-pane workspace with NO embedded scaled canvas.
+    expect(host.querySelector('[data-testid="uil-two-pane"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-canvas"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-region-directory"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-region-workspace"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-live-preview"]')).not.toBeNull();
+
+    // Selecting Agents > New Agent Launch Bar (#38962) renders its 1:1 live preview & switches cleanly.
+    await selectRegion("core/agents.launch-bar");
+    expect(host.querySelector('[data-feed-slot="core/agents.launch-bar"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-live-preview"]')).not.toBeNull();
+    // Clicking a control in the 1:1 live preview focuses its corresponding row in the editor below.
+    const previewCtrl = host.querySelector<HTMLButtonElement>('[data-testid="uil-live-preview"] [data-preview-item]');
+    expect(previewCtrl).not.toBeNull();
+    const previewCtrlId = previewCtrl!.dataset.previewItem!;
+    await act(async () => previewCtrl!.click());
+    await flush(2);
+    expect(host.querySelector<HTMLElement>('[data-feed-slot="core/agents.launch-bar"]')?.dataset.selectedItem).toBe(previewCtrlId);
+
+    // Enter full-screen Visual Canvas and switch through every scene & form factor + Ghost X-Ray.
+    const fsRoot = await enterVisualCanvas();
     const pickScene = async (scene: string) => {
       await act(async () => {
-        host.querySelector<HTMLButtonElement>('[data-testid="uil-scene-trigger"]')!.click();
+        fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-scene-trigger"]')!.click();
       });
       await act(async () => {
-        host.querySelector<HTMLButtonElement>(`[data-scene-btn="${scene}"]`)!.click();
+        fsRoot.querySelector<HTMLButtonElement>(`[data-scene-btn="${scene}"]`)!.click();
       });
       await flush();
     };
 
-    // Switch through every scene and form factor + Ghost X-Ray + in-canvas menus
     await pickScene("files");
-    expect(host.querySelector('[data-testid="uil-real-file-sidepanel"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="uil-preview-sidebar"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="uil-preview-chat-header"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-real-file-sidepanel"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-sidebar"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-chat-header"]')).not.toBeNull();
 
     await pickScene("terminal");
-    expect(host.querySelector('[data-testid="uil-preview-terminal"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-terminal"]')).not.toBeNull();
 
     await pickScene("inbox");
-    expect(host.querySelector('[data-testid="uil-preview-inbox"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/inbox.detail-toolbar"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-inbox"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-uil-slot="core/inbox.detail-toolbar"]')).not.toBeNull();
 
     await pickScene("overview");
-    expect(host.querySelector('[data-testid="uil-preview-overview"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/overview.header"]')).not.toBeNull();
-    expect(host.querySelectorAll("[data-overview-preview-card]")).toHaveLength(4);
+    expect(fsRoot.querySelector('[data-testid="uil-preview-overview"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-uil-slot="core/overview.header"]')).not.toBeNull();
+    expect(fsRoot.querySelectorAll("[data-overview-preview-card]")).toHaveLength(4);
 
     await pickScene("tasks");
-    expect(host.querySelector('[data-testid="uil-preview-tasks"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/tasks.board-toolbar"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/tasks.detail-toolbar"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-tasks"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-uil-slot="core/tasks.board-toolbar"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-uil-slot="core/tasks.detail-toolbar"]')).not.toBeNull();
 
     await pickScene("agents");
-    expect(host.querySelector('[data-testid="uil-preview-agents"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/agents.directory-actions"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/agents.row-menu"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/agents.worktree-actions"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/agents.history-actions"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/agents.workspace-board-toolbar"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-agents"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-uil-slot="core/agents.directory-actions"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-uil-slot="core/agents.row-menu"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-uil-slot="core/agents.worktree-actions"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-uil-slot="core/agents.history-actions"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-uil-slot="core/agents.workspace-board-toolbar"]')).not.toBeNull();
 
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click();
     });
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click();
     });
     await pickScene("chat");
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-show-hidden-toggle"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-show-hidden-toggle"]')!.click();
     });
     await flush();
 
     // Zero network requests, zero localStorage writes, zero pseudo module power switches!
     expect(fetchSpy).not.toHaveBeenCalled();
     expect(setItemSpy).not.toHaveBeenCalled();
-    expect(host.querySelectorAll('[role="switch"]')).toHaveLength(0);
+    expect(fsRoot.querySelectorAll('[role="switch"]')).toHaveLength(0);
   });
 
-  it("keeps identical header folding (ChatHeaderActions + overflow) at 54% zoom and 100% zoom via pre-scale logical width", async () => {
+  it("keeps identical header folding (ChatHeaderActions + overflow) at fit zoom and 200% zoom via pre-scale logical width in Visual Canvas", async () => {
     await seedLivePlacements(makeSnapshot({ withSecondEntry: true }));
     installObservers(730, 760);
 
@@ -788,17 +842,18 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    const headerBefore = host.querySelector<HTMLElement>('[data-testid="uil-preview-chat-header"]')!;
-    const canvas = host.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
+    const fsRoot = await enterVisualCanvas();
+    const headerBefore = fsRoot.querySelector<HTMLElement>('[data-testid="uil-preview-chat-header"]')!;
+    const canvas = fsRoot.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
     expect(Number(canvas.dataset.zoom)).toBeLessThanOrEqual(74);
     const logicalBefore = headerBefore.dataset.logicalWidth;
     const exposedBefore = headerBefore.dataset.headerExposedIds;
     const overflowBefore = headerBefore.dataset.headerOverflowIds;
     expect(exposedBefore).toContain(CONVERSATION_TASKS);
-    expect(host.querySelector(`[data-ui-placement="${CONVERSATION_TASKS}"]`)).not.toBeNull();
+    expect(fsRoot.querySelector(`[data-ui-placement="${CONVERSATION_TASKS}"]`)).not.toBeNull();
 
     // Zoom all the way up past 100% to the 200% ceiling (MAX_SCALE = 2.0)
-    const zoomIn = host.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-in"]')!;
+    const zoomIn = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-in"]')!;
     for (let i = 0; i < 20 && !zoomIn.disabled; i++) {
       await act(async () => zoomIn.click());
     }
@@ -806,7 +861,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(canvas.dataset.zoom).toBe("200");
     expect(zoomIn.disabled).toBe(true);
 
-    const headerAfter = host.querySelector<HTMLElement>('[data-testid="uil-preview-chat-header"]')!;
+    const headerAfter = fsRoot.querySelector<HTMLElement>('[data-testid="uil-preview-chat-header"]')!;
     expect(headerAfter.dataset.logicalWidth).toBe(logicalBefore);
     expect(headerAfter.dataset.headerExposedIds).toBe(exposedBefore);
     expect(headerAfter.dataset.headerOverflowIds).toBe(overflowBefore);
@@ -819,6 +874,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
+    await selectRegion("core/conversation.header");
 
     const scopeBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!;
     expect(scopeBtn.dataset.activeScope).toBe("web:regular");
@@ -837,22 +893,13 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       },
     ]);
 
-    // 2. Switch preview viewport to Phone via Preview-Only section -> editingScope stays web:regular until user clicks explicit switch (#28869 Phase 12-4)
+    // 2. Switch editing scope directly to Web Phone (web:compact) in the two-pane Device menu
     await act(async () => scopeBtn.click());
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click();
-    });
-    await flush();
-    expect(scopeBtn.dataset.activeScope).toBe("web:regular");
-    const switchBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-switch-editing-scope-btn"]')!;
-    expect(switchBtn.dataset.suggestedScope).toBe("web:compact");
-    await act(async () => {
-      switchBtn.click();
+      host.querySelector<HTMLButtonElement>('[data-scope-value="web:compact"]')!.click();
     });
     await flush();
     expect(scopeBtn.dataset.activeScope).toBe("web:compact");
-    await act(async () => scopeBtn.click());
-    await flush();
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>(`[data-vis-btn="${CONVERSATION_TASKS}:hidden"]`)!.click();
@@ -929,6 +976,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
+    await selectRegion("core/conversation.header");
 
     const unsupportedBanner = host.querySelector<HTMLElement>('[data-testid="uil-readonly-banner"]');
     expect(unsupportedBanner?.dataset.reason).toBe("unsupported");
@@ -990,6 +1038,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
+    await selectRegion("core/conversation.header");
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>(`[data-vis-btn="${CONVERSATION_TASKS}:more"]`)!.click();
@@ -1024,6 +1073,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush();
+    await selectRegion(regionId);
     const button = (mode: string) => host.querySelector<HTMLButtonElement>(`[data-vis-btn="${id}:${mode}"]`);
     expect(button(position)?.getAttribute("aria-pressed")).toBe("true");
     if (itemId === "core/message.publish-review") expect(button("pinned")).toBeNull();
@@ -1058,22 +1108,32 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush();
+    await selectRegion("core/conversation.header");
     const row = `[data-deck-row="${id}"]`;
     const preview = `[data-testid="uil-preview-chat-header"] [data-ui-placement="${id}"]:not([data-ui-ghost]) button`;
     expect(host.querySelector(row)?.getAttribute("data-entry-source")).toBe("adoptable");
     expect(host.querySelector(`[data-vis-btn="${id}:hidden"]`)?.getAttribute("aria-pressed")).toBe("true");
-    expect(host.querySelector(preview)).toBeNull();
+    expect(host.querySelector(`[data-testid="uil-live-preview"] [data-preview-item="${id}"]`)).toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>(`[data-vis-btn="${id}:pinned"]`)!.click());
     await flush();
     expect(seeded.patches[0].operations).toMatchObject([
       { op: "adopt_recommendation", confirmed: [{ target: { ...region, id }, leaf: "binding" }] },
       { op: "set_visibility", target: { ...region, id }, visibility: "pinned" },
     ]);
-    expect(host.querySelector(preview)?.getAttribute("aria-label")).toBe("Chat width");
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click());
+    expect(host.querySelector(`[data-testid="uil-live-preview"] [data-preview-item="${id}"]`)).not.toBeNull();
+    const fsRoot = await enterVisualCanvas();
+    expect(fsRoot.querySelector(preview)?.getAttribute("aria-label")).toBe("Chat width");
+    await act(async () => fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click());
+    await act(async () => fsRoot.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click());
     await flush();
-    expect(host.querySelector(preview)).toBeNull();
+    expect(fsRoot.querySelector(preview)).toBeNull();
+    await exitVisualCanvas(fsRoot);
+    if (!host.querySelector('[data-scope-value="web:compact"]')) {
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click());
+      await flush(2);
+    }
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-scope-value="web:compact"]')!.click());
+    await flush();
     expect(host.querySelector(row)).toBeNull();
   });
 
@@ -1084,6 +1144,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
+    await selectRegion("core/conversation.header");
 
     // Adoptable entry with visible recommendation keeps real runtime visibility (not falsely tagged default-hidden)
     // and emits adopt_recommendation + set_visibility in one atomic PATCH on first edit.
@@ -1126,6 +1187,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     ]);
 
     // Real sidebar-pages.ts grouped navigation: create group, move page, delete group -> zero PATCHes to /navigation/placements
+    await selectRegion("core/navigation.sidebar-pages");
     const patchCountBeforeNav = patches.length;
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-testid="uil-new-group-btn"]')!.click();
@@ -1189,29 +1251,31 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Non-fullscreen Feed shows all enabled public regions + 1 assistant-private Saved Prompts region;
+    // Default Scheme A directory shows all enabled public regions + 1 assistant-private Saved Prompts region;
     // the 3 module-only regions (trailing-actions/voice, online-meetings/recording, health-starter/health)
     // stay hidden when their modules are not registered/enabled.
-    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 18 enabled regions.
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 3 + 1);
+    expect(host.querySelectorAll("[data-dir-region]")).toHaveLength(WORKBENCH_REGIONS.length - 3 + 1);
+    expect(host.querySelectorAll('[data-dir-domain="agents"] [data-dir-region]')).toHaveLength(6);
+    expect(host.querySelectorAll('[data-dir-domain="workspace"] [data-dir-region]')).toHaveLength(18);
+    expect(host.querySelector('[data-dir-region="core/agents.launch-bar"]')).not.toBeNull();
+
+    // Enter Fullscreen Visual Canvas -> portaled to document.body with 340px inspector, FloatBar portal, toggle inspector, Escape exits
+    const fsRoot = await enterVisualCanvas();
+    expect(fsRoot.querySelector('[data-testid="uil-control-deck"]')).not.toBeNull();
+
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
+      document.body.querySelector<HTMLButtonElement>('[data-testid="uil-inspector-toggle"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(6);
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
-    });
-    await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(18);
+    expect(document.body.querySelector('[data-testid="uil-control-deck"]')).toBeNull();
 
     // Expand "More" (collapsed by default to match real Sidebar 1:1), then click nav:kb -> opens Notion 36px FloatBar portaled to document.body
-    const moreToggle1 = host.querySelector<HTMLButtonElement>('[data-preview-more-toggle="true"]');
+    const moreToggle1 = fsRoot.querySelector<HTMLButtonElement>('[data-preview-more-toggle="true"]');
     if (moreToggle1) {
       await act(async () => moreToggle1.click());
       await flush();
     }
-    const kbNavBtn = host.querySelector<HTMLButtonElement>('[data-ui-placement="nav:kb"]')!;
+    const kbNavBtn = fsRoot.querySelector<HTMLButtonElement>('[data-ui-placement="nav:kb"]')!;
     await act(async () => kbNavBtn.click());
     await flush();
     const floatBar = document.body.querySelector<HTMLElement>('[data-uil-float-bar="true"]');
@@ -1224,20 +1288,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       expect.objectContaining({ category: "knowledge" }),
     ]);
 
-    // Enter Fullscreen Figma workbench -> portaled to document.body with 340px inspector, toggle inspector, Escape exits
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
-    });
-    await flush();
-    expect(document.body.querySelector('[data-uil-fullscreen="true"]')).not.toBeNull();
-    expect(document.body.querySelector('[data-testid="uil-control-deck"]')).not.toBeNull();
-
-    await act(async () => {
-      document.body.querySelector<HTMLButtonElement>('[data-testid="uil-inspector-toggle"]')!.click();
-    });
-    await flush();
-    expect(document.body.querySelector('[data-testid="uil-control-deck"]')).toBeNull();
-
+    // Re-enter Visual Canvas and verify Escape exits cleanly back to two-pane workspace
+    await enterVisualCanvas();
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
@@ -1258,6 +1310,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await act(async () => vi.dynamicImportSettled());
     await flush();
 
+    await selectRegion("core/navigation.sidebar-pages");
     const knowledgeJump = host.querySelector<HTMLButtonElement>('[data-jump-setting="knowledge"]')!;
     await act(async () => knowledgeJump.click());
     await flush();
@@ -1294,6 +1347,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
+    await selectRegion("core/conversation.header");
 
     const resetBtn = host.querySelector<HTMLButtonElement>('[data-feed-reset="core/conversation.header"]')!;
     expect(resetBtn.disabled).toBe(false);
@@ -1485,17 +1539,20 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush(14);
 
+    // Select Assistant-private Saved Prompts region in the directory.
+    await selectRegion(COMPOSER_SAVED_PROMPTS_REGION);
+
     // Clearly labeled as Nova's private layout with zero pseudo switches
     const section = host.querySelector<HTMLElement>('[data-testid="uil-private-saved-prompts-section"]');
     expect(section).not.toBeNull();
-    expect(section!.querySelector('[data-owner-kind="assistant_private"]')).not.toBeNull();
-    expect(section!.querySelector('[data-testid="uil-private-owner-badge"]')?.textContent).toContain("Nova");
+    expect(host.querySelector('[data-owner-kind="assistant_private"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-private-owner-badge"]')?.textContent).toContain("Nova");
     expect(section!.querySelectorAll('[role="switch"]')).toHaveLength(0);
     expect(section!.textContent).toContain("/review");
     expect(section!.textContent).toContain("/standup");
 
     // Named management link navigates to Skills -> saved-prompts
-    const manageBtn = section!.querySelector<HTMLButtonElement>('[data-testid="uil-manage-saved-prompts"]')!;
+    const manageBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-manage-saved-prompts"]')!;
     expect(manageBtn.textContent).toContain("Nova");
     await act(async () => manageBtn.click());
     await flush();
@@ -1522,8 +1579,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     ]);
     for (const op of privatePatches[0].body.operations) assertValidWireOp(op);
 
-    // Preview reflects pinned Saved Prompt chip; clicking the strip opens Region Quick-Edit Popover for private Saved Prompts
-    const promptStrip = host.querySelector<HTMLElement>('[data-testid="uil-preview-saved-prompts"]')!;
+    // 1:1 live preview reflects pinned Saved Prompt chip; in Visual Canvas clicking the strip opens Region Quick-Edit Popover
+    expect(host.querySelector('[data-testid="uil-live-preview"]')?.textContent).toContain("/review");
+    const fsRoot = await enterVisualCanvas();
+    await collapseFullscreenInspector(fsRoot);
+    const promptStrip = fsRoot.querySelector<HTMLElement>('[data-testid="uil-preview-saved-prompts"]')!;
     expect(promptStrip.textContent).toContain("review");
     await act(async () => promptStrip.click());
     await flush();
@@ -1554,12 +1614,14 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     ]);
     for (const op of privatePatches[2].body.operations) assertValidWireOp(op);
 
-    // Switching active assistant to Atlas updates the private section cleanly with zero Nova bleed
+    // Exit Visual Canvas and switch active assistant to Atlas -> updates private section cleanly with zero Nova bleed
+    await exitVisualCanvas(fsRoot);
     await act(async () => { chooseManager("m-beta"); });
     await flush(14);
-    expect(section!.querySelector('[data-testid="uil-private-owner-badge"]')?.textContent).toContain("Atlas");
-    expect(section!.textContent).toContain("/atlas-notes");
-    expect(section!.textContent).not.toContain("/review");
+    expect(host.querySelector('[data-testid="uil-private-owner-badge"]')?.textContent).toContain("Atlas");
+    const sectionAfter = host.querySelector<HTMLElement>('[data-testid="uil-private-saved-prompts-section"]')!;
+    expect(sectionAfter.textContent).toContain("/atlas-notes");
+    expect(sectionAfter.textContent).not.toContain("/review");
   });
 
   it("handles private 503 offline, 409 conflict banner, and skips lazy saved-prompts fetch when assistant has zero prompts", async () => {
@@ -1634,6 +1696,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     FakeSocket.last.push({ type: "hello", features: [UI_PLACEMENTS_FEATURE], ui_placements_owner: OWNER });
     await act(async () => { root.render(<InterfaceLayoutPage />); });
     await flush(12);
+    await selectRegion(COMPOSER_SAVED_PROMPTS_REGION);
 
     // 0 saved prompts -> empty state rendered and `/assistant/saved-prompts` never fetched
     expect(host.querySelector('[data-testid="uil-private-saved-prompts-empty"]')).not.toBeNull();
@@ -1663,6 +1726,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     FakeSocket.last.push({ type: "hello", features: [UI_PLACEMENTS_FEATURE], ui_placements_owner: OWNER });
     await act(async () => { root.render(<InterfaceLayoutPage />); });
     await flush(14);
+    await selectRegion(COMPOSER_SAVED_PROMPTS_REGION);
     const pinBtn = host.querySelector<HTMLButtonElement>(`[data-vis-btn="${sp1}:pinned"]`)!;
     expect(pinBtn).not.toBeNull();
     await act(async () => pinBtn.click());
@@ -1688,6 +1752,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
+    await selectRegion("core/overview.cards-and-sections");
 
     const overviewCard = host.querySelector<HTMLElement>('[data-feed-slot="core/overview.cards-and-sections"]')!;
     expect(overviewCard).not.toBeNull();
@@ -1709,9 +1774,12 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       { section: "future_widget" },
     ]);
 
-    // Preview switches to Overview scene automatically and hides Tokens while keeping 3 visible cards.
-    expect(host.querySelector('[data-testid="uil-preview-overview"]')).not.toBeNull();
-    expect([...host.querySelectorAll<HTMLElement>("[data-overview-preview-card]")].map((el) => el.dataset.overviewPreviewCard)).toEqual([
+    // 1:1 live preview immediately reflects the 3 visible cards with Tokens hidden.
+    expect(
+      [...host.querySelectorAll<HTMLElement>('[data-testid="uil-live-preview"] [data-preview-item]')].map(
+        (el) => el.dataset.previewItem,
+      ),
+    ).toEqual([
       "core/overview.computers",
       "core/overview.knowledge",
       "core/overview.persona",
@@ -1736,7 +1804,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       { section: "future_widget" },
       { section: "knowledge" },
     ]);
-    expect([...host.querySelectorAll<HTMLElement>("[data-overview-preview-card]")].map((el) => el.dataset.overviewPreviewCard)).toEqual([
+    expect(
+      [...host.querySelectorAll<HTMLElement>('[data-testid="uil-live-preview"] [data-preview-item]')].map(
+        (el) => el.dataset.previewItem,
+      ),
+    ).toEqual([
       "core/overview.computers",
       "core/overview.persona",
       "core/overview.knowledge",
@@ -1783,7 +1855,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       { extension: "ext-alpha", id: "summary", span: "full" },
       { section: "future_widget" },
     ]);
-    expect([...host.querySelectorAll<HTMLElement>("[data-overview-preview-card]")].map((el) => el.dataset.overviewPreviewCard)).toEqual([
+    expect(
+      [...host.querySelectorAll<HTMLElement>('[data-testid="uil-live-preview"] [data-preview-item]')].map(
+        (el) => el.dataset.previewItem,
+      ),
+    ).toEqual([
       "core/overview.computers",
       "core/overview.tokens",
       "core/overview.knowledge",
@@ -1832,17 +1908,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
+    await selectRegion("core/navigation.sidebar-conversation-menu");
 
     const menuCard = host.querySelector<HTMLElement>('[data-feed-slot="core/navigation.sidebar-conversation-menu"]')!;
     expect(menuCard).not.toBeNull();
     expect(menuCard.querySelectorAll("[data-deck-row]")).toHaveLength(10);
-
-    // Clicking Locate opens the live sidebar conversation menu overlay inside the 1:1 preview.
-    await act(async () => {
-      menuCard.querySelector<HTMLButtonElement>('[data-feed-locate="core/navigation.sidebar-conversation-menu"]')!.click();
-    });
-    await flush();
-    expect(host.querySelector('[data-testid="uil-preview-conv-menu"]')).not.toBeNull();
 
     // Hiding Archive sends a valid set_visibility PATCH scoped to web:regular.
     await act(async () => {
@@ -1862,6 +1932,10 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       },
     ]);
     assertValidWireOp(patches[0].operations[0]!);
+
+    // Entering Visual Canvas displays the live sidebar conversation menu overlay for this active region.
+    const fsRoot = await enterVisualCanvas();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-conv-menu"]')).not.toBeNull();
   });
 
   it("shows automatic placement for a bundled header with no accepted actions or limit", async () => {
@@ -1870,6 +1944,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await seedLivePlacements(snapshot);
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush();
+    await selectRegion("core/conversation.header");
     const card = host.querySelector<HTMLElement>('[data-feed-slot="core/conversation.header"]')!;
     expect(card.querySelector("[data-limit-value]")?.textContent).toBe("Automatic");
     expect(card.querySelector("[data-limit-step]:enabled")).toBeNull();
@@ -1901,8 +1976,9 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       const { patches } = await seedLivePlacements(snapshot);
       await act(async () => root.render(<InterfaceLayoutPage />));
       await flush();
-      const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region}"]`)
-        ?? host.querySelector<HTMLElement>('[data-feed-slot="core/composer.actions"]')!;
+      const targetRegion = host.querySelector(`[data-dir-region="${region}"]`) ? region : "core/composer.actions";
+      await selectRegion(targetRegion);
+      const card = host.querySelector<HTMLElement>(`[data-feed-slot="${targetRegion}"]`)!;
       const value = card.querySelector<HTMLElement>(`[data-limit-region="${region}"]`);
       expect(value?.textContent).toBe(label);
       const stepperRoot = value!.closest<HTMLElement>(".uil-stepper")!;
@@ -1952,20 +2028,24 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       await flush();
       if (region === tabsRegion) {
         await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-scope-trigger"]')!.click());
-        await act(async () => host.querySelector<HTMLButtonElement>('[data-form-btn="compact"]')!.click());
-        await flush();
-        await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-switch-editing-scope-btn"]')!.click());
+        await act(async () => host.querySelector<HTMLButtonElement>('[data-scope-value="web:compact"]')!.click());
         await flush();
       }
+      await selectRegion(region);
       const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region}"]`)!;
       expect(card.querySelector("[data-limit-value]")?.textContent).toBe(label);
-      await act(async () => host.querySelector<HTMLElement>(`[data-uil-slot="${region}"]`)!.click());
+      const wsDecDisabled = card.querySelector<HTMLButtonElement>('[data-limit-step="dec"]')!.disabled;
+      const wsIncDisabled = card.querySelector<HTMLButtonElement>('[data-limit-step="inc"]')!.disabled;
+
+      const fsRoot = await enterVisualCanvas();
+      await collapseFullscreenInspector(fsRoot);
+      await act(async () => fsRoot.querySelector<HTMLElement>(`[data-uil-slot="${region}"]`)!.click());
       await flush();
       expect(document.querySelector("[data-rpop-limit-value]")?.textContent).toBe(label);
       for (const [step, expected] of [["inc", higher], ["dec", lower]] as const) {
         const button = document.querySelector<HTMLButtonElement>(`[data-rpop-limit-step="${step}"]`)!;
         expect(button.disabled).toBe(expected === undefined);
-        expect(card.querySelector<HTMLButtonElement>(`[data-limit-step="${step}"]`)!.disabled).toBe(button.disabled);
+        expect(step === "inc" ? wsIncDisabled : wsDecDisabled).toBe(button.disabled);
         if (expected === undefined) continue;
         await act(async () => button.click());
         await flush();
@@ -1997,12 +2077,15 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     const { patches } = await seedLivePlacements(snapshot);
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush();
+    await selectRegion(region_id);
     const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region_id}"]`)!;
     expect(card.querySelector('[draggable="true"], .uil-drag-handle')).toBeNull();
     expect(card.querySelector<HTMLElement>("[data-deck-row]")?.dataset.deckRow).toBe(rail);
     expect(buildReorderOps(region_id, [rail, topics], topics, rail)).toEqual([]);
     expect(buildAdoptAndReorderOps(snapshot, region_id, [rail, topics, goal], [goal], goal, rail)).toEqual([]);
-    await act(async () => host.querySelector<HTMLElement>(`[data-uil-slot="${region_id}"]`)!.click());
+    const fsRoot = await enterVisualCanvas();
+    await collapseFullscreenInspector(fsRoot);
+    await act(async () => fsRoot.querySelector<HTMLElement>(`[data-uil-slot="${region_id}"]`)!.click());
     await flush();
     const popover = document.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(popover.querySelector('[draggable="true"], [data-rpop-move], .uil-rpop-grip')).toBeNull();
@@ -2043,40 +2126,49 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
+    await selectRegion("core/conversation.header");
 
-    const headerFeedCard = host.querySelector<HTMLElement>('[data-feed-slot="core/conversation.header"]')!;
-    const scrollSpy = vi.fn();
-    headerFeedCard.scrollIntoView = scrollSpy;
-    const headerZone = host.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!;
+    // Capture workspace variant buttons before entering Visual Canvas.
+    const workspaceVariants = Array.from(
+      host.querySelectorAll<HTMLButtonElement>("[data-variant-card]"),
+      (button) => ({
+        id: button.dataset.variantCard,
+        selected: button.dataset.selected === "true",
+        disabled: button.disabled,
+      }),
+    );
+
+    const fsRoot = await enterVisualCanvas();
+    await collapseFullscreenInspector(fsRoot);
+    const headerZone = fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!;
     await act(async () => headerZone.click());
     await flush();
-    expect(scrollSpy).not.toHaveBeenCalled();
     const popover = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(popover).not.toBeNull();
-    return { patches, headerZone, headerFeedCard, scrollSpy, popover };
+    return { patches, fsRoot, headerZone, workspaceVariants, popover };
   }
 
   it.each([{ variants: [] }, { variants: ["default", "future"] }])(
     "hides region styles without a usable alternative ($variants)", async ({ variants }) => {
-      const { popover } = await openHeaderQuickEdit(variants);
-      expect(host.querySelector('[data-testid^="uil-variants-"]')).toBeNull();
+      const { fsRoot, popover, workspaceVariants } = await openHeaderQuickEdit(variants);
+      expect(workspaceVariants).toEqual([]);
       expect(popover.querySelector('[data-testid="uil-rpop-variants"]')).toBeNull();
-      await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click());
+      await act(async () => fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-inspector-toggle"]')!.click());
       await flush();
       expect(document.querySelector('[data-testid="uil-limit-control"]')).not.toBeNull();
       expect(document.querySelector('[data-testid="uil-variants-section"]')).toBeNull();
     },
   );
 
-  it("shows only default and offered region styles in the Feed, Quick-Edit and Inspector", async () => {
-    const { headerFeedCard, popover, patches } = await openHeaderQuickEdit(["compact"]);
+  it("shows only default and offered region styles in the Workspace, Quick-Edit and Inspector", async () => {
+    const { fsRoot, workspaceVariants, popover, patches } = await openHeaderQuickEdit(["compact"]);
     const expected = ["default", "compact"];
-    expect(Array.from(headerFeedCard.querySelectorAll<HTMLButtonElement>("[data-variant-card]"),
-      (button) => button.dataset.variantCard)).toEqual(expected);
+    expect(workspaceVariants.map((v) => v.id)).toEqual(expected);
+    expect(workspaceVariants.every((v) => !v.disabled)).toBe(true);
     expect(Array.from(popover.querySelectorAll<HTMLButtonElement>("[data-rpop-variant]"),
       (button) => button.dataset.rpopVariant)).toEqual(expected);
-    expect(document.querySelector("[data-variant-card]:disabled, [data-rpop-variant]:disabled")).toBeNull();
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click());
+    expect(document.querySelector("[data-rpop-variant]:disabled")).toBeNull();
+    await act(async () => fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-inspector-toggle"]')!.click());
     await flush();
     const inspector = document.querySelector<HTMLElement>('[data-testid="uil-variants-section"]')!;
     expect(Array.from(inspector.querySelectorAll<HTMLButtonElement>("[data-variant-card]"),
@@ -2089,22 +2181,23 @@ describe("InterfaceLayoutPage runtime behavior", () => {
   });
 
   it("keeps the effective style visible without allowing an unoffered write", async () => {
-    const { headerFeedCard, popover } = await openHeaderQuickEdit(["compact"], "status");
-    expect(headerFeedCard.querySelector('[data-variant-card="status"][data-selected="true"]:disabled')).not.toBeNull();
+    const { workspaceVariants, popover } = await openHeaderQuickEdit(["compact"], "status");
+    expect(workspaceVariants).toContainEqual({ id: "status", selected: true, disabled: true });
     expect(popover.querySelector('[data-rpop-variant="status"][aria-pressed="true"]:disabled')).not.toBeNull();
   });
 
   it("disables all cached region styles when the Hub becomes read-only", async () => {
-    const { headerFeedCard, popover, patches } = await openHeaderQuickEdit();
+    const { fsRoot, popover, patches } = await openHeaderQuickEdit();
     await act(async () => FakeSocket.last.push({ type: "hello", features: [], ui_placements_owner: OWNER }));
     await flush();
-    expect(headerFeedCard.querySelectorAll("[data-variant-card]:disabled")).toHaveLength(HEADER_VARIANTS.length);
     expect(popover.querySelectorAll("[data-rpop-variant]:disabled")).toHaveLength(HEADER_VARIANTS.length);
     await act(async () => popover.querySelector<HTMLButtonElement>('[data-rpop-variant="compact"]')!.click());
     expect(patches).toHaveLength(0);
+    await exitVisualCanvas(fsRoot);
+    expect(host.querySelectorAll("[data-variant-card]:disabled")).toHaveLength(HEADER_VARIANTS.length);
   });
 
-  it("opens Region Quick-Edit without scrolling the Feed and patches the header limit and variant", async () => {
+  it("opens Region Quick-Edit in Visual Canvas and patches the header limit and variant", async () => {
     const { patches, popover } = await openHeaderQuickEdit();
     expect(popover.dataset.popoverRegion).toBe("core/conversation.header");
     expect(document.body.querySelector('[data-testid="uil-quick-popover"]')).toBeNull();
@@ -2142,7 +2235,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
   });
 
   it("edits and resets visibility in Region Quick-Edit and keeps the single-control popover mutually exclusive", async () => {
-    const { patches, popover } = await openHeaderQuickEdit();
+    const { patches, fsRoot, popover } = await openHeaderQuickEdit();
     await act(async () => {
       popover.querySelector<HTMLButtonElement>(`[data-rpop-vis="${CONVERSATION_TASKS}:hidden"]`)!.click();
     });
@@ -2171,25 +2264,21 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       leaf: "visibility",
     });
 
-    const moreToggle = host.querySelector<HTMLButtonElement>('[data-preview-more-toggle="true"]');
-    if (moreToggle && !host.querySelector('[data-ui-placement="nav:kb"]')) {
+    const moreToggle = fsRoot.querySelector<HTMLButtonElement>('[data-preview-more-toggle="true"]');
+    if (moreToggle && !fsRoot.querySelector('[data-ui-placement="nav:kb"]')) {
       await act(async () => moreToggle.click());
       await flush();
     }
-    const kbNavBtn = host.querySelector<HTMLButtonElement>('[data-ui-placement="nav:kb"]')!;
+    const kbNavBtn = fsRoot.querySelector<HTMLButtonElement>('[data-ui-placement="nav:kb"]')!;
     await act(async () => kbNavBtn.click());
     await flush();
     expect(document.body.querySelector('[data-testid="uil-quick-popover"]')).not.toBeNull();
     expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
 
     // Clicking Sidebar Navigation zone replaces FloatBar with grouped_nav Region Popover (delegates to sidebar-pages.ts, zero placement PATCHes)
-    const navZone = host.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-pages"]')!;
-    const navFeedCard = host.querySelector<HTMLElement>('[data-feed-slot="core/navigation.sidebar-pages"]')!;
-    const navScrollSpy = vi.fn();
-    navFeedCard.scrollIntoView = navScrollSpy;
+    const navZone = fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-pages"]')!;
     await act(async () => navZone.click());
     await flush();
-    expect(navScrollSpy).not.toHaveBeenCalled();
     expect(document.body.querySelector('[data-testid="uil-quick-popover"]')).toBeNull();
     const navPopover = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(navPopover.dataset.popoverRegion).toBe("core/navigation.sidebar-pages");
@@ -2211,38 +2300,16 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
   });
 
-  it("dismisses Region Quick-Edit on outside click or Escape and scrolls only on Full settings", async () => {
-    const { headerZone, scrollSpy } = await openHeaderQuickEdit();
+  it("dismisses Region Quick-Edit on outside click or Escape and expands Inspector on Open inspector", async () => {
+    const { fsRoot, headerZone } = await openHeaderQuickEdit();
     await act(async () => {
       document.body.dispatchEvent(new Event("pointerdown", { bubbles: true }));
     });
     await flush();
     expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
 
+    // Re-open Region Popover with Inspector collapsed -> Escape closes popover without exiting Visual Canvas
     await act(async () => headerZone.click());
-    await flush();
-    expect(scrollSpy).not.toHaveBeenCalled();
-    const fullBtn = document.body.querySelector<HTMLButtonElement>('[data-testid="uil-region-popover-full"]')!;
-    await act(async () => fullBtn.click());
-    await flush();
-    expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
-    await vi.waitFor(() => expect(scrollSpy).toHaveBeenCalledTimes(1));
-
-    await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
-    });
-    await flush();
-    const fsHeaderZone = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"] [data-uil-slot="core/conversation.header"]')!;
-    await act(async () => fsHeaderZone.click());
-    await flush();
-    expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
-
-    // Collapse right inspector -> clicking zone now opens Region Popover; Escape closes popover without exiting fullscreen
-    await act(async () => {
-      document.body.querySelector<HTMLButtonElement>('[data-testid="uil-inspector-toggle"]')!.click();
-    });
-    await flush();
-    await act(async () => fsHeaderZone.click());
     await flush();
     expect(document.body.querySelector('[data-testid="uil-region-popover"]')).not.toBeNull();
 
@@ -2253,15 +2320,20 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
     expect(document.body.querySelector('[data-uil-fullscreen="true"]')).not.toBeNull();
 
-    // Re-open in collapsed fullscreen and click "Open inspector" -> closes popover and expands inspector
-    await act(async () => fsHeaderZone.click());
+    // Re-open in collapsed Visual Canvas and click "Open inspector" -> closes popover and expands inspector
+    await act(async () => headerZone.click());
     await flush();
     await act(async () => {
       document.body.querySelector<HTMLButtonElement>('[data-testid="uil-region-popover-full"]')!.click();
     });
     await flush();
     expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
-    expect(document.body.querySelector('[data-testid="uil-control-deck"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-control-deck"]')).not.toBeNull();
+
+    // Clicking zone while Inspector is expanded updates Inspector instead of opening Region Popover
+    await act(async () => headerZone.click());
+    await flush();
+    expect(document.body.querySelector('[data-testid="uil-region-popover"]')).toBeNull();
   });
 
   it("aligns adoptable unadopted Phase 5 regions with Web runtime preview visibility & hidden counts while preserving single-PATCH adoption", async () => {
@@ -2419,41 +2491,50 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    const hiddenToggle = host.querySelector<HTMLButtonElement>('[data-testid="uil-show-hidden-toggle"]')!;
-    // The leader timeline retirement (#35466) leaves 13 default-hidden controls; the
-    // task outcomes settings row and core/message.background-activity (default hidden =
-    // folded, #36137) each add one, core/message.add-to-outline (#38708) adds one,
-    // and core/files.touched-only adds one, so the merged total is 17.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("17");
+    // Verify exact hidden count & default-hidden badges across two-pane regions
+    expect(host.querySelector('[data-feed-filter="hidden"]')?.textContent).toContain("17");
+    await selectRegion("core/conversation.header");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
-    // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, and Keep in Unread are all opt-in.
-    expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
-    expect(host.querySelector('[data-vis-btn="core/inbox.handoff-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.auto-rename:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
-    expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
-    expect(host.querySelector('[data-vis-btn="core/composer.follow-up-mode:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector('[data-vis-btn="core/conversation.direction-handoff:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
     expect(host.querySelector(`[data-vis-btn="${CONVERSATION_CHAT_WIDTH}:hidden"]`)?.getAttribute("aria-pressed")).toBe("true");
+
+    await selectRegion("core/agents.row-menu");
+    expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    await selectRegion("core/inbox.detail-toolbar");
+    expect(host.querySelector('[data-vis-btn="core/inbox.handoff-images:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    await selectRegion("core/navigation.sidebar-conversations");
+    expect(host.querySelector('[data-vis-btn="core/navigation.conversation-row-direction-badge:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    await selectRegion("core/composer.actions");
+    expect(host.querySelector('[data-vis-btn="core/composer.follow-up-mode:hidden"]')?.getAttribute("aria-pressed")).toBe("true");
+    await selectRegion("core/navigation.sidebar-header");
     expect(host.querySelector('[data-default-hidden-badge="core/navigation.fullscreen"]')).not.toBeNull();
+    await selectRegion("core/files.preview-toolbar");
     expect(host.querySelector('[data-default-hidden-badge="core/files.preview-reload"]')).not.toBeNull();
+    await selectRegion("core/agents.directory-actions");
     expect(host.querySelector('[data-default-hidden-badge="core/agents.directory-search"]')).toBeNull();
 
-    // Switch preview to Agents scene -> all 5 regions render real controls (11 / 17 / 10 / 5 / 5), zero empty shells!
+    // Enter Visual Canvas -> check HUD hidden count (17) and switch preview to Agents scene
+    const fsRoot = await enterVisualCanvas();
+    await collapseFullscreenInspector(fsRoot);
+    const hiddenToggle = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-show-hidden-toggle"]')!;
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("17");
+
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-scene-trigger"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-scene-trigger"]')!.click();
     });
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-scene-btn="agents"]')!.click();
+      fsRoot.querySelector<HTMLButtonElement>('[data-scene-btn="agents"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll('[data-uil-slot="core/agents.directory-actions"] [data-ui-placement]')).toHaveLength(11);
-    expect(host.querySelectorAll('[data-uil-slot="core/agents.row-menu"] [data-ui-placement]')).toHaveLength(17);
-    expect(host.querySelectorAll('[data-uil-slot="core/agents.worktree-actions"] [data-ui-placement]')).toHaveLength(10);
-    expect(host.querySelectorAll('[data-uil-slot="core/agents.history-actions"] [data-ui-placement]')).toHaveLength(5);
-    expect(host.querySelectorAll('[data-uil-slot="core/agents.workspace-board-toolbar"] [data-ui-placement]')).toHaveLength(5);
+    expect(fsRoot.querySelectorAll('[data-uil-slot="core/agents.directory-actions"] [data-ui-placement]')).toHaveLength(11);
+    expect(fsRoot.querySelectorAll('[data-uil-slot="core/agents.row-menu"] [data-ui-placement]')).toHaveLength(17);
+    expect(fsRoot.querySelectorAll('[data-uil-slot="core/agents.worktree-actions"] [data-ui-placement]')).toHaveLength(10);
+    expect(fsRoot.querySelectorAll('[data-uil-slot="core/agents.history-actions"] [data-ui-placement]')).toHaveLength(5);
+    expect(fsRoot.querySelectorAll('[data-uil-slot="core/agents.workspace-board-toolbar"] [data-ui-placement]')).toHaveLength(5);
 
     // Click Agents Directory zone on canvas -> opens Region Quick-Edit Popover; hiding an unadopted entry emits single atomic [adopt_recommendation, set_visibility] PATCH!
-    const agentsDirZone = host.querySelector<HTMLElement>('[data-uil-slot="core/agents.directory-actions"]')!;
+    const agentsDirZone = fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/agents.directory-actions"]')!;
     await act(async () => agentsDirZone.click());
     await flush();
     const agentsPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
@@ -2501,13 +2582,14 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     vi.stubGlobal("fetch", fetchSpy);
     await act(async () => { root.render(<InterfaceLayoutPage />); });
     await flush();
+    await selectRegion("core/navigation.sidebar-pages");
     const restore = () => host.querySelector<HTMLButtonElement>('[data-restore-omitted-nav="future"]');
-    expect(host.querySelector('[data-ui-placement="nav:future"]')).toBeNull();
+    expect(host.querySelector('[data-preview-item="nav:future"]')).toBeNull();
     expect(restore()).not.toBeNull();
     expect(fetchSpy).not.toHaveBeenCalled();
     await act(async () => { restore()!.click(); });
     expect(getSidebarPrefs().shown).toContain("future");
-    expect(host.querySelector('[data-ui-placement="nav:future"]')).not.toBeNull();
+    expect(host.querySelector('[data-preview-item="nav:future"]')).not.toBeNull();
     await act(async () => { resetSidebarPrefs(); });
     expect(restore()).not.toBeNull();
     const select = host.querySelector<HTMLSelectElement>('[data-group-select="future"]')!;
@@ -2552,35 +2634,36 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
+    const fsRoot1 = await enterVisualCanvas();
 
     // Zero network requests on pure preview render!
     expect(fetchSpy).not.toHaveBeenCalled();
 
     // 1:1 nav parity: shows "tasks" instead of legacy "todos", preserves custom "Personal" group, hides "review-center", keeps protected "settings".
-    expect(host.querySelector('[data-ui-placement="nav:tasks"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="nav:todos"]')).toBeNull();
-    expect(host.querySelector('[data-ui-placement="nav:review-center"]')).toBeNull();
-    expect(host.querySelector('[data-ui-placement="nav:settings"]')).not.toBeNull();
-    const personalGroup = host.querySelector<HTMLElement>('[data-preview-nav-group="u:personal"]');
+    expect(fsRoot1.querySelector('[data-ui-placement="nav:tasks"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="nav:todos"]')).toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="nav:review-center"]')).toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="nav:settings"]')).not.toBeNull();
+    const personalGroup = fsRoot1.querySelector<HTMLElement>('[data-preview-nav-group="u:personal"]');
     expect(personalGroup).not.toBeNull();
     expect(personalGroup!.textContent).toContain("Personal");
     expect(personalGroup!.querySelector('[data-ui-placement="nav:kb"]')).not.toBeNull();
 
     // 1:1 sidebar chrome: protected Collapse button, conversation status counts/hover-card/view-all, Agents section + 2·6·3 + chip + ... + + + History + Terminal, Footer Spaces + Usage strip.
-    expect(host.querySelector('[data-ui-placement="protected/sidebar.collapse"][data-ui-protected="true"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-status-counts"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-hover-card"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-view-all"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/navigation.sidebar-agents"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-agents-counts"]')?.textContent).toContain("2");
-    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-agents-pinned-chip"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-agents-display"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-agents-add"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-history"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-terminal"]')).not.toBeNull();
-    expect(host.querySelector('[data-uil-slot="core/navigation.sidebar-footer"]')).not.toBeNull();
-    expect(host.querySelector('[data-ui-placement="core/navigation.sidebar-spaces"]')).not.toBeNull();
-    const usageStrip = host.querySelector<HTMLElement>('[data-ui-placement="core/navigation.sidebar-usage"]');
+    expect(fsRoot1.querySelector('[data-ui-placement="protected/sidebar.collapse"][data-ui-protected="true"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="core/navigation.conversation-status-counts"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="core/navigation.conversation-hover-card"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="core/navigation.conversation-view-all"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-uil-slot="core/navigation.sidebar-agents"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="core/navigation.sidebar-agents-counts"]')?.textContent).toContain("2");
+    expect(fsRoot1.querySelector('[data-ui-placement="core/navigation.sidebar-agents-pinned-chip"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="core/navigation.sidebar-agents-display"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="core/navigation.sidebar-agents-add"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="core/navigation.sidebar-history"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="core/navigation.sidebar-terminal"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-uil-slot="core/navigation.sidebar-footer"]')).not.toBeNull();
+    expect(fsRoot1.querySelector('[data-ui-placement="core/navigation.sidebar-spaces"]')).not.toBeNull();
+    const usageStrip = fsRoot1.querySelector<HTMLElement>('[data-ui-placement="core/navigation.sidebar-usage"]');
     expect(usageStrip).not.toBeNull();
     expect(usageStrip!.textContent).toContain("Codex");
     expect(usageStrip!.textContent).toContain("Antigravity");
@@ -2678,15 +2761,13 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Clicking sidebar-agents zone opens Region Quick-Edit Popover in place (zero Feed scroll) & hiding History emits atomic [adopt_recommendation, set_visibility].
-    const agentsFeedCard = host.querySelector<HTMLElement>('[data-feed-slot="core/navigation.sidebar-agents"]')!;
-    const agentsScrollSpy = vi.fn();
-    agentsFeedCard.scrollIntoView = agentsScrollSpy;
+    // Enter Visual Canvas (collapsed Inspector) to test sidebar-agents, sidebar-footer & conversation-hover-card popovers
+    const fsRoot2 = await enterVisualCanvas();
+    await collapseFullscreenInspector(fsRoot2);
 
-    const sidebarAgentsZone = host.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-agents"]')!;
+    const sidebarAgentsZone = fsRoot2.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-agents"]')!;
     await act(async () => sidebarAgentsZone.click());
     await flush();
-    expect(agentsScrollSpy).not.toHaveBeenCalled();
 
     const agentsPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(agentsPop).not.toBeNull();
@@ -2727,7 +2808,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     for (const op of patches[0].operations) assertValidWireOp(op);
 
     // Clicking sidebar-footer zone opens Region Quick-Edit Popover in place & hiding Model Usage emits atomic [adopt_recommendation, set_visibility].
-    const sidebarFooterZone = host.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-footer"]')!;
+    const sidebarFooterZone = fsRoot2.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-footer"]')!;
     await act(async () => sidebarFooterZone.click());
     await flush();
     const footerPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
@@ -2764,7 +2845,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     for (const op of patches[1].operations) assertValidWireOp(op);
 
     // Clicking conversation-hover-card directly on canvas opens single-control micro-bar and emits atomic [adopt_recommendation, set_visibility].
-    const hoverChip = host.querySelector<HTMLButtonElement>('[data-ui-placement="core/navigation.conversation-hover-card"]')!;
+    const hoverChip = fsRoot2.querySelector<HTMLButtonElement>('[data-ui-placement="core/navigation.conversation-hover-card"]')!;
     await act(async () => hoverChip.click());
     await flush();
     const microBar = document.body.querySelector<HTMLElement>('[data-testid="uil-quick-popover"]')!;
@@ -3148,6 +3229,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush(12);
 
     // Rapid consecutive edits in web:regular (hide tasks, then hide files) must produce ONLY 1 pre_edit baseline (no intermediate spam).
+    await selectRegion("core/conversation.header");
     const hideTasksBtn = host.querySelector<HTMLButtonElement>('[data-vis-btn="core/conversation.tasks:hidden"]')!;
     const hideFilesBtn = host.querySelector<HTMLButtonElement>('[data-vis-btn="core/conversation.files:hidden"]')!;
     await act(async () => hideTasksBtn.click());
@@ -3350,6 +3432,8 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush(12);
+    const fsRoot = await enterVisualCanvas();
+    await collapseFullscreenInspector(fsRoot);
 
     // 1. All 11 new sidebar-conversations elements render in the 1:1 sidebar preview.
     for (const id of [
@@ -3365,30 +3449,30 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       "core/navigation.conversation-row-timestamp",
       "core/navigation.conversation-row-secondary-hints",
     ]) {
-      expect(host.querySelector(`[data-ui-placement="${id}"]`), `preview renders ${id}`).not.toBeNull();
+      expect(fsRoot.querySelector(`[data-ui-placement="${id}"]`), `preview renders ${id}`).not.toBeNull();
     }
     // Direction badge defaults hidden and stays absent from the 1:1 preview until Show hidden or explicit opt-in.
-    expect(host.querySelector('[data-ui-placement="core/navigation.conversation-row-direction-badge"]')).toBeNull();
-    const showHiddenBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-show-hidden-toggle"]')!;
+    expect(fsRoot.querySelector('[data-ui-placement="core/navigation.conversation-row-direction-badge"]')).toBeNull();
+    const showHiddenBtn = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-show-hidden-toggle"]')!;
     expect(showHiddenBtn).not.toBeNull();
     await act(async () => showHiddenBtn.click());
     await flush();
-    const ghostDirBadge = host.querySelector<HTMLButtonElement>('[data-ui-placement="core/navigation.conversation-row-direction-badge"]')!;
+    const ghostDirBadge = fsRoot.querySelector<HTMLButtonElement>('[data-ui-placement="core/navigation.conversation-row-direction-badge"]')!;
     expect(ghostDirBadge).not.toBeNull();
     expect(ghostDirBadge.dataset.uiGhost).toBe("true");
     await act(async () => ghostDirBadge.click());
     await flush();
-    expect(host.querySelector<HTMLElement>('[data-ui-placement="core/navigation.conversation-row-direction-badge"]')?.dataset.uiFocused).toBe("true");
+    expect(fsRoot.querySelector<HTMLElement>('[data-ui-placement="core/navigation.conversation-row-direction-badge"]')?.dataset.uiFocused).toBe("true");
     await act(async () => showHiddenBtn.click());
     await flush();
 
     // 2. Clicking the Hover Card trigger reveals the 1:1 hover card preview and inline Quick-Edit popover,
     //    and hiding an unadopted entry emits atomic [adopt_recommendation, set_visibility].
-    const hoverTrigger = host.querySelector<HTMLButtonElement>('[data-testid="uil-preview-hover-card-trigger"]')!;
+    const hoverTrigger = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-preview-hover-card-trigger"]')!;
     expect(hoverTrigger).not.toBeNull();
     await act(async () => hoverTrigger.click());
     await flush();
-    expect(host.querySelector('[data-testid="uil-preview-hover-card"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-hover-card"]')).not.toBeNull();
     const hoverPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(hoverPop.dataset.popoverRegion).toBe("core/navigation.sidebar-hover-card");
     await act(async () => {
@@ -3409,11 +3493,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
 
     // 3. Clicking the Usage Popover trigger reveals the 1:1 Usage Popover preview and inline Quick-Edit popover,
     //    and hiding an unadopted entry emits atomic [adopt_recommendation, set_visibility].
-    const usageTrigger = host.querySelector<HTMLButtonElement>('[data-testid="uil-preview-usage-popover-trigger"]')!;
+    const usageTrigger = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-preview-usage-popover-trigger"]')!;
     expect(usageTrigger).not.toBeNull();
     await act(async () => usageTrigger.click());
     await flush();
-    expect(host.querySelector('[data-testid="uil-preview-usage-popover"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-usage-popover"]')).not.toBeNull();
     const usagePop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
     expect(usagePop.dataset.popoverRegion).toBe("core/usage.popover");
     await act(async () => {
@@ -3528,19 +3612,21 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush(12);
+    const fsRoot = await enterVisualCanvas();
+    await collapseFullscreenInspector(fsRoot);
 
     // 1. Verify 1:1 Chat canvas renders nav rail, top chrome, process blocks, task tray, permission picker, and status bar.
-    expect(host.querySelector('[data-testid="uil-preview-nav-rail"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="uil-preview-chat-chrome-top"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="uil-preview-process-blocks"]')?.getAttribute("data-process-block-order")).toBe(
+    expect(fsRoot.querySelector('[data-testid="uil-preview-nav-rail"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-chat-chrome-top"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-process-blocks"]')?.getAttribute("data-process-block-order")).toBe(
       "core/message.thinking-block,core/message.work-steps,core/message.answer-body,core/message.turn-sources,core/message.turn-changes",
     );
-    expect(host.querySelector('[data-testid="uil-preview-task-tray"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="uil-preview-permission-picker"]')).not.toBeNull();
-    expect(host.querySelector('[data-testid="uil-preview-composer-status-bar"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-task-tray"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-permission-picker"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-composer-status-bar"]')).not.toBeNull();
 
     // 2. Open inline Quick-Edit popover for core/message.process-blocks.
-    const processZone = host.querySelector<HTMLElement>('[data-uil-slot="core/message.process-blocks"]')!;
+    const processZone = fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/message.process-blocks"]')!;
     await act(async () => processZone.click());
     await flush();
 
@@ -3692,12 +3778,13 @@ describe("InterfaceLayoutPage runtime behavior", () => {
 
     // 2. Both native-bound regions (conversation header & message footer) surface recommendation update banners;
     //    regions with no recommendation diff render NO banner.
+    await selectRegion("core/composer.actions");
+    expect(host.querySelector('[data-adopt-region="core/composer.actions"]')).toBeNull();
+    await selectRegion("core/message.footer");
+    expect(host.querySelector('[data-adopt-region="core/message.footer"]')).not.toBeNull();
+    await selectRegion("core/conversation.header");
     const headerBanner = host.querySelector<HTMLElement>('[data-adopt-region="core/conversation.header"]');
-    const footerBanner = host.querySelector<HTMLElement>('[data-adopt-region="core/message.footer"]');
-    const composerBanner = host.querySelector<HTMLElement>('[data-adopt-region="core/composer.actions"]');
     expect(headerBanner).not.toBeNull();
-    expect(footerBanner).not.toBeNull();
-    expect(composerBanner).toBeNull();
 
     // 3. Open preview dialog for conversation header
     const reviewBtn = host.querySelector<HTMLButtonElement>('[data-adopt-trigger="core/conversation.header"]')!;
@@ -3899,15 +3986,17 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush(12);
+    const fsRoot = await enterVisualCanvas();
+    await collapseFullscreenInspector(fsRoot);
 
     // 1. ChatScene renders the compatibility redirect anchor (no legacy expanded preview).
-    const bgBtn = host.querySelector<HTMLButtonElement>('[data-testid="uil-preview-background-activity"]')!;
+    const bgBtn = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-preview-background-activity"]')!;
     expect(bgBtn).not.toBeNull();
     expect(bgBtn.dataset.bgActivityRedirect).toBe("true");
-    expect(host.querySelector('[data-testid="uil-preview-background-activity-expanded"]')).toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-preview-background-activity-expanded"]')).toBeNull();
 
     // 2. RegionQuickPopover still exposes process-blocks region controls cleanly.
-    const processZone = host.querySelector<HTMLElement>('[data-uil-slot="core/message.process-blocks"]')!;
+    const processZone = fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/message.process-blocks"]')!;
     await act(async () => processZone.click());
     await flush();
     const pop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
@@ -3920,10 +4009,10 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await act(async () => bgBtn.click());
     await flush(14);
     expect(patches).toHaveLength(0);
-    const sceneTrigger = host.querySelector<HTMLElement>('[data-testid="uil-scene-trigger"]')!;
+    const sceneTrigger = fsRoot.querySelector<HTMLElement>('[data-testid="uil-scene-trigger"]')!;
     expect(sceneTrigger.dataset.activeScene).toBe("timeline");
     // Older Hub without recommendation.timeline degrades gracefully to read-only notice without crashing.
-    expect(host.querySelector('[data-testid="uil-timeline-unsupported"]')).not.toBeNull();
+    expect(fsRoot.querySelector('[data-testid="uil-timeline-unsupported"]')).not.toBeNull();
   });
 
   it("hides the Compact Focus preset trigger on older Hubs without presets and previews, applies, conflicts, and undoes cleanly (#36368)", async () => {
@@ -4189,6 +4278,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
 
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush(12);
+    await selectRegion("core/conversation.header");
 
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-adopt-trigger="core/conversation.header"]')!.click();
@@ -4615,9 +4705,10 @@ describe("InterfaceLayoutPage runtime behavior", () => {
 
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush(12);
+    const fsRoot = await enterVisualCanvas();
 
     // 1. Regular control float card shows title, region, explicit description, and destination hints on More / Hide.
-    const tasksBtn = host.querySelector<HTMLElement>(`[data-ui-placement="${CONVERSATION_TASKS}"]`)!;
+    const tasksBtn = fsRoot.querySelector<HTMLElement>(`[data-ui-placement="${CONVERSATION_TASKS}"]`)!;
     await act(async () => tasksBtn.click());
     await flush();
 
@@ -4653,7 +4744,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(hiddenHint?.textContent).toBe(t("settings-ui-layout.float_where_hidden"));
 
     // 2. Rich control float card (composer model) shows title, region, explicit description, and + menu destination hint.
-    const modelBtn = host.querySelector<HTMLElement>('[data-ui-placement="core/composer.model"]')!;
+    const modelBtn = fsRoot.querySelector<HTMLElement>('[data-ui-placement="core/composer.model"]')!;
     await act(async () => modelBtn.click());
     await flush();
     expect(floatCard().dataset.uilFloatRich).toBe("true");
@@ -4675,7 +4766,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     expect(plusHint?.textContent).toBe(t("settings-ui-layout.float_where_plus"));
 
     // 3. Protected control float card renders both functional description and protected reason.
-    const sendProtected = host.querySelector<HTMLElement>('[data-ui-placement="protected/composer.send"]')!;
+    const sendProtected = fsRoot.querySelector<HTMLElement>('[data-ui-placement="protected/composer.send"]')!;
     await act(async () => sendProtected.click());
     await flush();
     expect(floatCard().querySelector('[data-testid="uil-float-title"]')?.textContent).toBe(
@@ -4689,7 +4780,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     );
 
     // 4. Sidebar navigation page float card shows title, Sidebar Navigation region, explicit nav description, and More hint.
-    const homeNavBtn = host.querySelector<HTMLElement>('[data-ui-placement="nav:home"]')!;
+    const homeNavBtn = fsRoot.querySelector<HTMLElement>('[data-ui-placement="nav:home"]')!;
     await act(async () => homeNavBtn.click());
     await flush();
     expect(floatCard().querySelector('[data-testid="uil-float-region"]')?.textContent).toBe(
@@ -4772,37 +4863,19 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await act(async () => root.render(<InterfaceLayoutPage />));
     await flush(14);
 
-    // 1. Chat Header RegionQuickPopover renders explicit descKey text for rows (not hidden in title).
-    const headerZone = host.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!;
-    await act(async () => headerZone.click());
-    await flush();
-    const headerPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
-    const tasksPopDesc = headerPop.querySelector<HTMLElement>(`[data-rpop-desc="${CONVERSATION_TASKS}"]`);
-    expect(tasksPopDesc?.textContent).toBe(t("settings-ui-layout.item_header_tasks_desc"));
-
-    // 2. Sidebar Navigation RegionQuickPopover renders explicit page descriptions.
-    const navZone = host.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-pages"]')!;
-    await act(async () => navZone.click());
-    await flush();
-    const navPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
-    expect(navPop.querySelector<HTMLElement>('[data-rpop-nav-desc="home"]')?.textContent).toBe(
-      t("settings-ui-layout.nav_page_desc_home"),
-    );
-
-    // 3. Feed RegionEditorBody and PrivateSavedPromptsEditor render explicit descriptions.
+    // 1. Two-Pane RegionEditorBody and PrivateSavedPromptsEditor render explicit descriptions.
+    await selectRegion("core/conversation.header");
     const feedTasksDesc = host.querySelector<HTMLElement>(`[data-feed-slot="core/conversation.header"] [data-deck-desc="${CONVERSATION_TASKS}"]`);
     expect(feedTasksDesc?.textContent).toBe(t("settings-ui-layout.item_header_tasks_desc"));
+    await selectRegion(COMPOSER_SAVED_PROMPTS_REGION);
     const privateDesc = host.querySelector<HTMLElement>(`[data-private-prompt-row="prompt-daily"] [data-deck-desc="${promptId}"]`);
     expect(privateDesc?.textContent).toBe("Summarize today's highlights in three bullets.");
 
-    // 4. Fullscreen Inspector (compact RegionEditorBody + WorkbenchInspector selected bar) also renders explicit descriptions.
+    // 2. Enter Visual Canvas -> RegionQuickPopover (when inspector collapsed) & Fullscreen Inspector both render explicit descriptions.
+    const fsRoot = await enterVisualCanvas();
+    const deck = fsRoot.querySelector<HTMLElement>('[data-testid="uil-control-deck"]')!;
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
-    });
-    await flush();
-    const deck = document.body.querySelector<HTMLElement>('[data-testid="uil-control-deck"]')!;
-    await act(async () => {
-      document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"] [data-uil-slot="core/conversation.header"]')!.click();
+      fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!.click();
     });
     await flush();
     expect(deck.querySelector<HTMLElement>(`[data-deck-desc="${CONVERSATION_TASKS}"]`)?.textContent).toBe(
@@ -4814,6 +4887,22 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     await flush();
     const selectedBar = deck.querySelector<HTMLElement>('[data-testid="uil-inspector-selected-item"]')!;
     expect(selectedBar.textContent).toContain(t("settings-ui-layout.item_header_tasks_desc"));
+
+    await collapseFullscreenInspector(fsRoot);
+    const headerZone = fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/conversation.header"]')!;
+    await act(async () => headerZone.click());
+    await flush();
+    const headerPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
+    const tasksPopDesc = headerPop.querySelector<HTMLElement>(`[data-rpop-desc="${CONVERSATION_TASKS}"]`);
+    expect(tasksPopDesc?.textContent).toBe(t("settings-ui-layout.item_header_tasks_desc"));
+
+    const navZone = fsRoot.querySelector<HTMLElement>('[data-uil-slot="core/navigation.sidebar-pages"]')!;
+    await act(async () => navZone.click());
+    await flush();
+    const navPop = document.body.querySelector<HTMLElement>('[data-testid="uil-region-popover"]')!;
+    expect(navPop.querySelector<HTMLElement>('[data-rpop-nav-desc="home"]')?.textContent).toBe(
+      t("settings-ui-layout.nav_page_desc_home"),
+    );
   });
 
 });

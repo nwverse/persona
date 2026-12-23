@@ -30,6 +30,7 @@ export interface RegionEditorBodyProps {
   onlyHidden?: boolean;
   controller: WorkbenchController;
   externalRetainedItemIds?: ReadonlySet<string>;
+  highlightedItemIds?: ReadonlySet<string>;
   onFilterInteraction?: (regionId: string) => void;
 }
 
@@ -121,6 +122,7 @@ export function RegionEditorBody({
   onlyHidden = false,
   controller,
   externalRetainedItemIds,
+  highlightedItemIds,
   onFilterInteraction,
 }: RegionEditorBodyProps) {
   const { navigation, layout, sidebar, status, adoption, overallAdoption, edits } = controller;
@@ -282,6 +284,7 @@ export function RegionEditorBody({
           data-entry-source={source}
           data-entry-rich="true"
           data-focused={isFocused ? "true" : undefined}
+          data-search-match={highlightedItemIds?.has(item.id) ? "true" : undefined}
           data-dragging={isDragging ? "true" : undefined}
           data-drop-pos={dropPos}
           onDragStart={(e) => {
@@ -450,6 +453,7 @@ export function RegionEditorBody({
         data-deck-row={item.id}
         data-entry-source={source}
         data-focused={isFocused ? "true" : undefined}
+        data-search-match={highlightedItemIds?.has(item.id) ? "true" : undefined}
         data-dragging={isDragging ? "true" : undefined}
         data-drop-pos={dropPos}
         onDragStart={(e) => {

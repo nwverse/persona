@@ -238,22 +238,30 @@ describe("WorkbenchStage unified pan & zoom (embedded + fullscreen)", () => {
     expect(shellCss).toMatch(/\.uil-fs-stage-col\s+\.uil-stage-viewport\s*\{[^}]*height:\s*100%;/s);
   });
 
-  it("supports embedded zoom (34%-200%), Ctrl/Cmd+wheel anchored zoom, non-hijacked plain wheel, and one-click fit reset", async () => {
+  it("supports zoom (34%-200%), Ctrl/Cmd+wheel anchored zoom, non-hijacked plain wheel, and one-click fit reset in Visual Canvas", async () => {
     await act(async () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
 
-    const canvas = host.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
-    const scaleBox = host.querySelector<HTMLElement>('[data-testid="uil-scale-box"]')!;
-    const zoomIn = host.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-in"]')!;
-    const zoomOut = host.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-out"]')!;
-    const zoomReset = host.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-reset"]')!;
+    // Default two-pane view does not embed WorkbenchStage; enter Visual Canvas first.
+    expect(host.querySelector('[data-testid="uil-canvas"]')).toBeNull();
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await flush();
+
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    const canvas = fsRoot.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
+    const scaleBox = fsRoot.querySelector<HTMLElement>('[data-testid="uil-scale-box"]')!;
+    const zoomIn = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-in"]')!;
+    const zoomOut = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-out"]')!;
+    const zoomReset = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-zoom-reset"]')!;
     mockViewportGeometry(canvas, 920, 480);
 
     const defaultZoom = Number(canvas.dataset.zoom);
-    expect(defaultZoom).toBeLessThanOrEqual(74);
-    expect(host.querySelector('[data-testid="uil-stage-hud"]')).not.toBeNull();
+    expect(defaultZoom).toBeGreaterThanOrEqual(34);
+    expect(fsRoot.querySelector('[data-testid="uil-stage-hud"]')).not.toBeNull();
     expect(scaleBox.style.transform).toContain("translate3d(0px, 0px, 0)");
     expect(zoomReset.getAttribute("aria-label")).toContain(`${defaultZoom}%`);
     expect(zoomReset.title.length).toBeGreaterThan(0);
@@ -326,16 +334,22 @@ describe("WorkbenchStage unified pan & zoom (embedded + fullscreen)", () => {
     expect(zoomOut.disabled).toBe(true);
   });
 
-  it("distinguishes <5px click (opens FloatBar) from >=5px drag-to-pan (pans, suppresses click, dismisses FloatBar) in embedded mode", async () => {
+  it("distinguishes <5px click (opens FloatBar) from >=5px drag-to-pan (pans, suppresses click, dismisses FloatBar) in Visual Canvas", async () => {
     await act(async () => {
       root.render(<InterfaceLayoutPage />);
     });
     await flush();
 
-    const canvas = host.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await flush();
+
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    const canvas = fsRoot.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
     mockViewportGeometry(canvas, 920, 480);
 
-    const tasksBtn = host.querySelector<HTMLElement>(`[data-ui-placement="${CONVERSATION_TASKS}"]`)!;
+    const tasksBtn = fsRoot.querySelector<HTMLElement>(`[data-ui-placement="${CONVERSATION_TASKS}"]`)!;
     expect(tasksBtn).not.toBeNull();
 
     // 1. Sub-threshold pointer jitter (< 5px) followed by click opens the ControlFloatBar normally.
@@ -488,12 +502,11 @@ describe("WorkbenchStage unified pan & zoom (embedded + fullscreen)", () => {
     expect(canvas.dataset.panY).toBe("0");
     expect(Number(canvas.dataset.zoom)).toBeGreaterThan(zoomBeforeHud);
 
-    // 5. Exiting fullscreen resets embedded view cleanly.
+    // 5. Exiting Visual Canvas returns to the default two-pane workspace cleanly.
     const exitBtn = fsRoot.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!;
     await act(async () => exitBtn.click());
     await flush();
-    const embeddedCanvas = host.querySelector<HTMLElement>('[data-testid="uil-canvas"]')!;
-    expect(embeddedCanvas.dataset.panX).toBe("0");
-    expect(embeddedCanvas.dataset.panY).toBe("0");
+    expect(document.body.querySelector('[data-testid="uil-canvas"]')).toBeNull();
+    expect(host.querySelector('[data-testid="uil-two-pane"]')).not.toBeNull();
   });
 });

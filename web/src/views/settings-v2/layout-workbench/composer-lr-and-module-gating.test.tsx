@@ -299,9 +299,15 @@ describe("Composer left/right free arrangement & dynamic module/extension gating
     await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
 
-    // Voice call renders in right composer slot and in the Composer editor list with 5 destinations.
+    // Select Composer Actions in the two-pane directory.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>(`[data-dir-region="${ACTIONS_REGION}"]`)!.click();
+    });
+    await flush();
+
+    // Voice call renders in right composer slot of 1:1 live preview and in the Composer editor list with 5 destinations.
     expect(
-      host.querySelector('[data-composer-slot="in-composer-right"] [data-ui-placement="module/voice/call"]'),
+      host.querySelector('[data-preview-slot="in-composer-right"] [data-preview-item="module/voice/call"]'),
     ).not.toBeNull();
     const callRow = host.querySelector<HTMLElement>('[data-deck-row="module/voice/call"]')!;
     expect(callRow).not.toBeNull();
@@ -311,7 +317,7 @@ describe("Composer left/right free arrangement & dynamic module/extension gating
     expect(callRow.querySelector('[data-dest-btn="module/voice/call:more"]')).not.toBeNull();
     expect(callRow.querySelector('[data-dest-btn="module/voice/call:hidden"]')).not.toBeNull();
 
-    // Click "输入框左下" -> PATCHes core/composer.trailing-actions with slot: in-composer-left and moves on canvas.
+    // Click "输入框左下" -> PATCHes core/composer.trailing-actions with slot: in-composer-left and moves immediately in 1:1 preview.
     await act(async () => {
       callRow.querySelector<HTMLButtonElement>('[data-dest-btn="module/voice/call:in-composer-left"]')!.click();
     });
@@ -325,12 +331,23 @@ describe("Composer left/right free arrangement & dynamic module/extension gating
       },
     ]);
     expect(
-      host.querySelector('[data-composer-slot="in-composer-left"] [data-ui-placement="module/voice/call"]'),
+      host.querySelector('[data-preview-slot="in-composer-left"] [data-preview-item="module/voice/call"]'),
+    ).not.toBeNull();
+
+    // Enter Fullscreen Visual Canvas and verify canvas left/right drag & drop.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+    const fsRoot = document.body.querySelector<HTMLElement>('[data-uil-fullscreen="true"]')!;
+    expect(
+      fsRoot.querySelector('[data-composer-slot="in-composer-left"] [data-ui-placement="module/voice/call"]'),
     ).not.toBeNull();
 
     // Drag core/composer.model across from in-composer-right -> in-composer-left on the canvas.
-    const leftSlot = host.querySelector<HTMLElement>('[data-composer-drop-zone="in-composer-left"]')!;
-    const rightSlot = host.querySelector<HTMLElement>('[data-composer-drop-zone="in-composer-right"]')!;
+    const leftSlot = fsRoot.querySelector<HTMLElement>('[data-composer-drop-zone="in-composer-left"]')!;
+    const rightSlot = fsRoot.querySelector<HTMLElement>('[data-composer-drop-zone="in-composer-right"]')!;
     const modelItem = rightSlot.querySelector<HTMLElement>('[data-composer-drop-item="core/composer.model"]')!;
     mockRect(leftSlot, 100, 620, 220, 36);
     mockRect(rightSlot, 500, 620, 260, 36);
@@ -387,13 +404,19 @@ describe("Composer left/right free arrangement & dynamic module/extension gating
     await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
 
-    // 1. Voice controls are absent from canvas preview, editor rows, and module-only regions stay hidden.
-    expect(host.querySelector('[data-ui-placement="module/voice/call"]')).toBeNull();
-    expect(host.querySelector('[data-ui-placement="module/voice/dictation"]')).toBeNull();
+    // Select Composer Actions in the two-pane directory.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>(`[data-dir-region="${ACTIONS_REGION}"]`)!.click();
+    });
+    await flush();
+
+    // 1. Voice controls are absent from 1:1 preview, editor rows, and module-only regions stay hidden from directory.
+    expect(host.querySelector('[data-preview-item="module/voice/call"]')).toBeNull();
+    expect(host.querySelector('[data-preview-item="module/voice/dictation"]')).toBeNull();
     expect(host.querySelector('[data-deck-row="module/voice/call"]')).toBeNull();
     expect(host.querySelector('[data-deck-row="module/voice/dictation"]')).toBeNull();
-    expect(host.querySelector(`[data-feed-slot="${ONLINE_MEETINGS_REGION}"]`)).toBeNull();
-    expect(host.querySelector(`[data-feed-slot="${HEALTH_STARTER_REGION}"]`)).toBeNull();
+    expect(host.querySelector(`[data-dir-region="${ONLINE_MEETINGS_REGION}"]`)).toBeNull();
+    expect(host.querySelector(`[data-dir-region="${HEALTH_STARTER_REGION}"]`)).toBeNull();
 
     // 2. Modified count ignores overrides belonging to disabled modules, and scope reset plan preserves them!
     const composerFeedCard = host.querySelector<HTMLElement>(`[data-feed-slot="${ACTIONS_REGION}"]`)!;
