@@ -806,6 +806,12 @@ from colliding with its buttons.
 - **MarkdownUI draws every font at a whole point.** It sizes a run as `round(size × scale)`, so inline code at 0.88 em of 17 is 15, not
   14.96, and the first heading at 1.3 em is 22. A text view laid out to match it at the unrounded size ended a line of code most of a
   point short. Size em values with `ReplyMetrics.points`.
+- **A table is measured in the faces its cells are drawn in** (#39801). `FittedTable` plans "fits" or "scrolls" from
+  `MarkdownTableText.measure`; it measured inline code with its backticks dropped, in the body font, while the cells draw it
+  monospaced at 0.94 em. A column of code came out narrower than drawn, the table was planned to fit, and the Grid ran past
+  the reply's right edge, clipped, with no fade and nothing to scroll. Style the measured text run by run as the theme draws
+  it (`CellFonts`); never add a margin instead. `TableWidthTests` checks a table's drawn bounds (a lifted copy reports them,
+  `LiftTables`) against the reply's width in a plain reply, a quote, a list and Persona's box.
 - **A `Markdown` inside another's block loses the em around it and in its theme's `text`.** Its root reads the size its text style
   arrives at, scales that with the text size, and sets it in points (scale back to 1), after its theme's `text`. A reply's
   translation under each block (#20951) set `FontSize(.em(0.94))` in `text` and drew at the reply's full size, a table cell's

@@ -131,23 +131,45 @@ nonisolated enum MarkdownTableText {
         text.replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
     }
 
-    /// The reply theme draws strong inline text and headers semibold. Use the same weight on their measured glyphs.
-    private static func styledCell(_ source: String, font: UIFont, strong: UIFont) -> NSAttributedString {
-        // Most cells need only the plain-text conversion. Parse possible strong runs with Markdown's escape and
+    /// The faces a cell's runs are drawn in, as the reply theme draws them: its words (semibold in the header), strong
+    /// words semibold, inline code monospaced at `ReplyMetrics.inlineCode` of the cell's size (the theme's `.code`),
+    /// semibold where its words are.
+    struct CellFonts {
+        var body: UIFont
+        var strong: UIFont
+        var code: UIFont
+        var strongCode: UIFont
+
+        init(size: CGFloat, header: Bool) {
+            let codeSize = ReplyMetrics.points(ReplyMetrics.inlineCode, of: size) // MarkdownUI draws each run at a whole point
+            body = UIFont.monospacedDigitSystemFont(ofSize: size, weight: header ? .semibold : .regular)
+            strong = UIFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold)
+            code = UIFont.monospacedSystemFont(ofSize: codeSize, weight: header ? .semibold : .regular)
+            strongCode = UIFont.monospacedSystemFont(ofSize: codeSize, weight: .semibold)
+        }
+    }
+
+    /// A cell's words styled as the cell draws them (`CellFonts`), so they are measured as wide as they are drawn: inline
+    /// code measured in the body font made a column of code narrower than drawn, and a table planned to fit ran past
+    /// the reply's right edge (#39801).
+    private static func styledCell(_ source: String, fonts: CellFonts) -> NSAttributedString {
+        // Most cells need only the plain-text conversion. Parse possible strong and code runs with Markdown's escape and
         // nesting rules, including strong text inside links and literal asterisks inside code spans.
-        if source.contains("**") || source.contains("__") || source.contains("\\"),
+        if source.contains("**") || source.contains("__") || source.contains("`") || source.contains("\\"),
            let inline = try? AttributedString(
                markdown: replacingLineBreaks(in: source),
                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
            ) {
             let text = NSMutableAttributedString(string: "")
             for run in inline.runs {
-                let weight = run.inlinePresentationIntent?.contains(.stronglyEmphasized) == true ? strong : font
-                text.append(NSAttributedString(string: String(inline[run.range].characters), attributes: [.font: weight]))
+                let intent = run.inlinePresentationIntent ?? []
+                let strong = intent.contains(.stronglyEmphasized)
+                let font = intent.contains(.code) ? (strong ? fonts.strongCode : fonts.code) : (strong ? fonts.strong : fonts.body)
+                text.append(NSAttributedString(string: String(inline[run.range].characters), attributes: [.font: font]))
             }
             return text
         }
-        return NSAttributedString(string: plain(source), attributes: [.font: font])
+        return NSAttributedString(string: plain(source), attributes: [.font: fonts.body])
     }
 
     /// Natural and minimum widths per column at the cell font (`fontSize`, the header semibold, digits tabular as the
@@ -157,13 +179,12 @@ nonisolated enum MarkdownTableText {
         return memo("\(fontSize)\n" + markdown) { _ in
             let rows = rows(markdown, preservingInline: true)
             let n = rows.map(\.count).max() ?? 0
-            let body = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .regular)
-            let strong = UIFont.monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)
+            let cells = CellFonts(size: fontSize, header: false), headers = CellFonts(size: fontSize, header: true)
             func width(_ text: NSAttributedString) -> CGFloat { ceil(text.size().width) + 2 }
             var natural = Array(repeating: CGFloat(0), count: n), minimum = natural, whole = natural
             for (r, row) in rows.enumerated() {
                 for (c, source) in row.enumerated() {
-                    let styled = styledCell(source, font: r == 0 ? strong : body, strong: strong)
+                    let styled = styledCell(source, fonts: r == 0 ? headers : cells)
                     let cell = styled.string
                     func rangeWidth(_ range: Range<String.Index>) -> CGFloat {
                         width(styled.attributedSubstring(from: NSRange(range, in: cell)))

@@ -120,14 +120,14 @@ struct TableWidthTests {
         let size = fontSize.rounded()
         let word = "retry_after_ms"
         let m = MarkdownTableText.measure("| 列 |\n| --- |\n| `\(word)` |", fontSize: fontSize)
-        let code = UIFont.monospacedSystemFont(ofSize: (size * ReplyMetrics.inlineCode).rounded(), weight: .regular)
+        let code = UIFont.monospacedSystemFont(ofSize: ReplyMetrics.points(ReplyMetrics.inlineCode, of: size), weight: .regular)
         let drawn = ceil((word as NSString).size(withAttributes: [.font: code]).width)
         #expect(m.natural[0] >= drawn, "measured \(m.natural[0]) pt, drawn \(drawn) pt")
         #expect(m.minimum[0] >= drawn, "its narrowest \(m.minimum[0]) pt is narrower than the word drawn, \(drawn) pt")
 
         // In the header row the code is semibold too.
         let header = MarkdownTableText.measure("| `\(word)` |\n| --- |\n| x |", fontSize: fontSize)
-        let strongCode = UIFont.monospacedSystemFont(ofSize: (size * ReplyMetrics.inlineCode).rounded(), weight: .semibold)
+        let strongCode = UIFont.monospacedSystemFont(ofSize: ReplyMetrics.points(ReplyMetrics.inlineCode, of: size), weight: .semibold)
         #expect(header.natural[0] >= ceil((word as NSString).size(withAttributes: [.font: strongCode]).width))
     }
 }
