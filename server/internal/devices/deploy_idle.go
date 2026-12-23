@@ -48,13 +48,14 @@ func (m *Machine) nodeUpdateBusy(ctx context.Context, handoff bool) (bool, error
 // So does a start or Resume the node has yet to answer: the restart would cut the call, and a resumed session's row
 // still reads as stopped meanwhile.
 func (m *Machine) stdioRestartHolders(ctx context.Context) (updateHolders, error) {
-	begun := m.startsBegun.Load()
+	begun, out := m.startsBegun.Load(), m.startsOut.Load()
 	list, err := m.listForUpdate(ctx, false)
 	if err != nil {
 		return updateHolders{}, err
 	}
-	// One begun while the node made its list counts even if answered by now: that list may be too old to show it.
-	h := updateHolders{unread: list.unread, starts: int(max(m.startsOut.Load(), m.startsBegun.Load()-begun))}
+	// Whatever was out when this look began, or began during it, counts even if answered by now: the list may be too old
+	// to show it. The next look settles it.
+	h := updateHolders{unread: list.unread, starts: int(out + m.startsBegun.Load() - begun)}
 	if list.unread {
 		return h, nil // its rows are not evidence of anything
 	}
@@ -73,7 +74,8 @@ func (m *Machine) stdioRestartHolders(ctx context.Context) (updateHolders, error
 	return h, nil
 }
 
-// putsAgentUp: method has the node start an Agent, or bring a stopped session back, before it answers.
+// putsAgentUp: method can have the node start an Agent, or bring a stopped session back, before it answers. A branch's
+// first message, which starts its Agent too, is a plain session.send and not among them.
 func putsAgentUp(method string) bool {
 	switch method {
 	case "session.a2a.wake", "session.fork", "panes.agent", codexTakeover.commitMethod, proto.ClaudeTakeoverCommit:
