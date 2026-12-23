@@ -13,6 +13,7 @@ import { isChunkError } from "../../PageBoundary";
 import { isBotmux } from "../../../lib/agent-filter";
 import { useBotmuxHidden } from "../../../lib/agents-display";
 import { agentKey } from "../../../lib/pins";
+import { sessionRowKey } from "../../../lib/child-sessions";
 import { machineWithHub } from "../../../lib/mesh";
 import { activityOf, baseName, sessionTitle } from "../../../lib/format";
 import { cardState } from "../../../lib/card-focus";
@@ -692,7 +693,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
       return chatRow(d.conversation, false, { label: directionName(d), leading, noNativeDrag: canReorderDirections });
     }
     const { machine_id: mid, session_id: sid } = d.external ?? {};
-    const key = mid && sid ? `s:${mid}/${sid}` : `j:${d.id}`;
+    const key = mid && sid ? sessionRowKey(mid, sid) : `j:${d.id}`;
     const label = directionName(d);
     const s: Session = {
       machine_id: mid ?? assistant?.machine_id ?? "",

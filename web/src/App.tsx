@@ -72,6 +72,7 @@ import { useSidebarTransition, type MacContourDriver, type SidebarMode, preloadS
 import { MacBayTools, MacMainContour } from "./views/shell/overlays/MacChrome";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
 import { Sidebar, SidebarRail } from "./views/shell/navigation/Sidebar";
+import { startConversationWaitObserver } from "./views/use-conversation-subtask-status";
 import { ShellLive } from "./core/ShellSlots";
 import { IncomingCallHost } from "./views/shell/overlays/IncomingCallHost";
 import { NodePrompt } from "./views/shell/overlays/NodePrompt";
@@ -329,6 +330,7 @@ export function App() {
 
   useEffect(() => {
     if (!authed || isArtifactSignIn || isFileOpen) return;
+    startConversationWaitObserver();
     connect();
     // the managers' roster from the start (docs/assistant/managers.md "Clients"): what goes by the default waits for it
     watchRoster();
