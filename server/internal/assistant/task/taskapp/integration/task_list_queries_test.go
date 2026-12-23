@@ -158,6 +158,8 @@ func mixedTasks(t *testing.T, n int, count *statements) func(method, target, bod
 	must("profile in use", d.PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "example"}))
 	must("agent.new", d.PutSetting(ctx, models.ModelRecordKey("agent.new"), models.ModelRecord{Revision: 1, Binding: w.ModelBinding{Provider: "launcher.claude", PermissionMode: proto.ModeBypass}}))
 
+	must("provider", d.PutSetting(ctx, models.LaunchersManagedKey, json.RawMessage(`[{"name":"work","kind":"api","base_url":"https://api.example.com","model":"x","models":[{"id":"x"},{"id":"y"}],"share":"all"}]`)))
+
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	must("request", d.CreateTodo(ctx, db.TodoRow{ID: "todo_request", Title: "A request in pieces", ItemType: db.ItemTypeTask, RequireAcceptedAfter: true, CreatedAt: now, UpdatedAt: now}))
 	var sessions []proto.Session
@@ -222,7 +224,7 @@ func mixedTasks(t *testing.T, n int, count *statements) func(method, target, bod
 				{"label": "Look", "leads_to": "Keep reading"}}}
 	}
 	must("decisions", d.PutSetting(ctx, "assistant.acceptance", asks))
-	hub := newPermTestHub()
+	hub := newPermTestHub(proto.Launcher{Name: "claude", Agent: "claude"}, proto.Launcher{Name: "codex", Agent: "codex"}, proto.Launcher{Name: "work", Agent: "claude"})
 	hub.setSessions("box", sessions...)
 	hub.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/server"},
 		proto.Session{SessionID: "lead1", MachineID: "server", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/server"})

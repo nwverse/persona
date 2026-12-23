@@ -119,7 +119,7 @@ func bindingForTierCandidate(candidate TierCandidate) assistantwire.ModelBinding
 func (c *Component) readLiveRoleSettings(ctx context.Context) (modelRoleSettings, error) {
 	var stored modelRoleSettings
 	if st := c.host.Store(); st != nil {
-		_, err := st.Setting(ctx, modelRolesKey, &stored)
+		_, err := previewSetting(ctx, st, modelRolesKey, &stored)
 		return stored, err
 	}
 	return stored, nil

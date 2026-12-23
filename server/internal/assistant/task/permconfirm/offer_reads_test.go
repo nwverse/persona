@@ -8,14 +8,21 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 // offerRecords is a store of what offers look up; it counts the reads of one record and the reads of several.
 type offerRecords struct {
-	single, batch int
-	fail          error
+	platform.Store
+	single, batch, settings int
+	fail                    error
+}
+
+func (s *offerRecords) Setting(context.Context, string, any) (bool, error) {
+	s.settings++
+	return false, nil
 }
 
 func (s *offerRecords) deletions(machine, session string) (json.RawMessage, bool) {
@@ -183,14 +190,22 @@ func TestReadOffersAfterAFailure(t *testing.T) {
 // offers, before and after they were worded, and no setting either.
 func TestOnlyTheWordingReadsWhatOffersShare(t *testing.T) {
 	st, request := &offerRecords{}, permconfirm.ShareOffers(t.Context())
-	for range 2 {
-		st.reads(t, "beside the wording", 0, alone, func() { lookUp(t, request, st) })
-		if request.Value(models.SettingsMemoKey{}) != nil {
-			t.Error("the request reads its settings from a memo")
+	settings := func(ctx context.Context) (reads int) {
+		before := st.settings
+		for range 3 {
+			if _, err := models.MemoSetting(ctx, st, models.LaunchersHiddenKey, new([]string)); err != nil {
+				t.Error(err)
+			}
 		}
-		wording := permconfirm.ReadOffers(request, st, twoOffers)
-		if wording.Value(models.SettingsMemoKey{}) == nil {
-			t.Error("the wording reads every setting anew")
+		return st.settings - before
+	}
+	for i := range 2 {
+		st.reads(t, "beside the wording", 0, alone, func() { lookUp(t, request, st) })
+		if n := settings(request); n != 3 {
+			t.Errorf("the request read a setting %d times of 3 from the store", n)
+		}
+		if n := settings(permconfirm.ReadOffers(request, st, twoOffers)); n != 1-i {
+			t.Errorf("wording %d of the request read a setting %d times", i+1, n)
 		}
 	}
 }

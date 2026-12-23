@@ -503,7 +503,7 @@ func (c *Component) RuntimeCaps(ctx context.Context) map[string]proto.RuntimeCap
 		return caps
 	}
 	b.Mu.Unlock()
-	caps := MergeRuntimeCaps(BuiltinRuntimeCaps(), c.executionSettings(ctx).Runtimes)
+	caps := MergeRuntimeCaps(BuiltinRuntimeCaps(), c.executionSettings(outsidePreview(ctx)).Runtimes)
 	b.Mu.Lock()
 	b.caps, b.capsAt = caps, time.Now()
 	b.gen++

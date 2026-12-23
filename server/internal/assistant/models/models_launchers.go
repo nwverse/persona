@@ -261,8 +261,6 @@ type settingsMemo struct {
 	mu      sync.Mutex
 	vals    map[string]memoVal
 	managed *managedLaunchersSnapshot
-	// preview: it is a PreviewReads'; primed: its first read brought previewKeys.
-	preview, primed bool
 }
 
 type memoVal struct {
@@ -284,17 +282,14 @@ func WithSettingsMemo(ctx context.Context) context.Context {
 func MemoSetting(ctx context.Context, st platform.Store, key string, out any) (bool, error) {
 	m, ok := ctx.Value(SettingsMemoKey{}).(*settingsMemo)
 	if !ok {
-		return st.Setting(ctx, key, out)
+		return previewSetting(ctx, st, key, out)
 	}
 	m.mu.Lock()
 	v, hit := m.vals[key]
 	m.mu.Unlock()
 	if !hit {
-		v, hit = m.prime(ctx, st, key)
-	}
-	if !hit {
 		var raw json.RawMessage
-		found, err := st.Setting(ctx, key, &raw)
+		found, err := previewSetting(ctx, st, key, &raw)
 		if err != nil {
 			return false, err
 		}

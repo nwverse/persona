@@ -67,9 +67,9 @@ func (c *Component) readDirectionPins(ctx context.Context) (map[string]assistant
 
 // shownDirectionPins are the pins for a caller that writes none; a preview reads them once (PreviewReads).
 func (c *Component) shownDirectionPins(ctx context.Context) (map[string]assistantwire.ModelDirectionPin, error) {
-	if st := c.host.Store(); st != nil && previewing(ctx) {
+	if st := c.host.Store(); st != nil && previewOf(ctx) != nil {
 		var pins map[string]assistantwire.ModelDirectionPin
-		_, err := MemoSetting(ctx, st, DirectionPinsKey, &pins)
+		_, err := previewSetting(ctx, st, DirectionPinsKey, &pins)
 		return pins, err
 	}
 	pins, _, err := c.readDirectionPins(ctx)

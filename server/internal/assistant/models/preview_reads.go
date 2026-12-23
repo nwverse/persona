@@ -3,6 +3,7 @@ package models
 import (
 	"context"
 	"encoding/json"
+	"sync"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 )
@@ -11,72 +12,111 @@ import (
 // is still read once, in a statement of its own.
 var previewKeys = []string{
 	executionSettingsKey, discoveredOptInKey, LaunchersHiddenKey, LaunchersMachineKeysKey, LaunchersZshrcKey,
-	ModelProfilesKey, ModelProfileStateKey, DirectionPinsKey, ModelRecordKey("agent.new"),
+	ModelProfilesKey, ModelProfileStateKey, modelRolesKey, DirectionPinsKey, ModelRecordKey("agent.new"),
 }
 
-// PreviewReads are the settings read to show what one or more starts would use: each is read once for all of them, the
-// model profiles' and the direction leads' pins too, and the first read brings previewKeys in one statement. Only for
-// working out what is shown: what starts an Agent or edits a setting reads the store itself.
-type PreviewReads struct{ memo *settingsMemo }
+// PreviewReads are the settings as read to show what one or more starts would use: each is read once for all of them,
+// and the first read brings previewKeys in one statement. What the process keeps for everybody (launcher and model
+// lists, quotas, health, runtime declarations) works as in any other ctx, and what fills or stores such things leaves
+// the preview first (outsidePreview): a value read here is never kept for a start.
+type PreviewReads struct {
+	mu     sync.Mutex
+	primed bool
+	vals   map[string]memoVal
+	other  map[string]any // what previewOnce read, by name
+}
 
 func NewPreviewReads() *PreviewReads {
-	return &PreviewReads{&settingsMemo{vals: map[string]memoVal{}, preview: true}}
+	return &PreviewReads{vals: map[string]memoVal{}, other: map[string]any{}}
 }
+
+type previewReadsKey struct{}
 
 // In is ctx reading the settings through p.
 func (p *PreviewReads) In(ctx context.Context) context.Context {
-	return context.WithValue(ctx, SettingsMemoKey{}, p.memo)
+	return context.WithValue(ctx, previewReadsKey{}, p)
 }
 
-// previewing says ctx reads the settings through a PreviewReads.
-func previewing(ctx context.Context) bool {
-	m, ok := ctx.Value(SettingsMemoKey{}).(*settingsMemo)
-	return ok && m.preview
+func previewOf(ctx context.Context) *PreviewReads {
+	p, _ := ctx.Value(previewReadsKey{}).(*PreviewReads)
+	return p
 }
 
-// withoutSettingsMemo is ctx for work that outlasts what ctx has read: a refresh that goes on after the request, a
-// setting made from others.
-func withoutSettingsMemo(ctx context.Context) context.Context {
-	if _, ok := ctx.Value(SettingsMemoKey{}).(*settingsMemo); !ok {
+// outsidePreview is ctx reading the settings from the store: for what outlasts the preview it was called in.
+func outsidePreview(ctx context.Context) context.Context {
+	if previewOf(ctx) == nil {
 		return ctx
 	}
-	return context.WithValue(ctx, SettingsMemoKey{}, nil)
+	return (*PreviewReads)(nil).In(ctx)
 }
 
-// previewSetting is MemoSetting in a preview, and st.Setting in every other ctx: an edit reads a setting before it
-// writes it, also in a request that keeps its other settings (WithSettingsMemo).
+// previewSetting is st.Setting, which a preview answers from what it has read. Every call decodes into out anew.
 func previewSetting(ctx context.Context, st platform.Store, key string, out any) (bool, error) {
-	if previewing(ctx) {
-		return MemoSetting(ctx, st, key, out)
+	p := previewOf(ctx)
+	if p == nil {
+		return st.Setting(ctx, key, out)
 	}
-	return st.Setting(ctx, key, out)
+	v, err := p.read(ctx, st, key)
+	if err != nil || !v.found {
+		return false, err
+	}
+	return true, json.Unmarshal(v.raw, out)
 }
 
-// prime reads previewKeys in one statement, once, for a preview's memo; it answers key when that is one of them. After
-// a failed read each key is read, and fails, on its own.
-func (m *settingsMemo) prime(ctx context.Context, st platform.Store, key string) (memoVal, bool) {
+// previewOnce is read, which a preview calls once for name unless it fails. Its callers share the answer and only read it.
+func previewOnce[T any](ctx context.Context, name string, read func() (T, error)) (T, error) {
+	p := previewOf(ctx)
+	if p == nil {
+		return read()
+	}
+	p.mu.Lock()
+	kept, ok := p.other[name].(T)
+	p.mu.Unlock()
+	if ok {
+		return kept, nil
+	}
+	v, err := read()
+	if err == nil {
+		p.mu.Lock()
+		p.other[name] = v
+		p.mu.Unlock()
+	}
+	return v, err
+}
+
+// read is key's value. A failed read is not kept: after a failed batch, each key is read, and fails, on its own.
+func (p *PreviewReads) read(ctx context.Context, st platform.Store, key string) (memoVal, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	batch, ok := st.(interface {
 		Settings(ctx context.Context, keys []string) (map[string]json.RawMessage, error)
 	})
-	m.mu.Lock()
-	first := ok && m.preview && !m.primed
-	m.primed = m.primed || first
-	m.mu.Unlock()
-	if !first {
-		return memoVal{}, false
-	}
-	rows, err := batch.Settings(ctx, previewKeys)
-	if err != nil {
-		return memoVal{}, false
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for _, k := range previewKeys {
-		if _, read := m.vals[k]; !read {
-			raw, found := rows[k]
-			m.vals[k] = memoVal{raw: raw, found: found}
+	if ok && !p.primed {
+		p.primed = true
+		if rows, err := batch.Settings(ctx, previewKeys); err == nil {
+			for _, k := range previewKeys {
+				raw, found := rows[k]
+				p.vals[k] = memoVal{raw: raw, found: found}
+			}
 		}
 	}
-	v, hit := m.vals[key]
-	return v, hit
+	if v, read := p.vals[key]; read {
+		return v, nil
+	}
+	var raw json.RawMessage
+	found, err := st.Setting(ctx, key, &raw)
+	if err != nil {
+		return memoVal{}, err
+	}
+	p.vals[key] = memoVal{raw: raw, found: found}
+	return p.vals[key], nil
+}
+
+// forget lets the next read of key ask the store: it was written meanwhile. The nil p is no preview.
+func (p *PreviewReads) forget(key string) {
+	if p != nil {
+		p.mu.Lock()
+		delete(p.vals, key)
+		p.mu.Unlock()
+	}
 }

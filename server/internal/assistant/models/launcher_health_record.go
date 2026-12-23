@@ -785,7 +785,7 @@ func (c *Component) recordStartFailure(ctx context.Context, machine, launcher, t
 	}
 	// Reserve before launching the goroutine: a task's immediate detour must join this check, even before it runs.
 	if rc, run, observed := c.claimHealthRecheck(ctx, machine, launcher, HealthRecheckThrottle, nil); run {
-		go c.runHealthRecheck(context.WithoutCancel(withoutSettingsMemo(ctx)), machine, launcher, rc, true, observed)
+		go c.runHealthRecheck(context.WithoutCancel(outsidePreview(ctx)), machine, launcher, rc, true, observed)
 	}
 }
 

@@ -357,13 +357,15 @@ transaction reads is not kept, since it may not be committed. Each restart moves
 the older tasks.
 
 **What a list looks up for its open decisions (#39863).** An option that grants execution shows the permission a start
-would get now, so a list works it out again at each read, for each decision that waits. That takes the launch settings,
-the deletion and custody records of the task's Agent, the task's latest dispatch, the started plans that name it and its
-own plan. `permconfirm.ReadOffers` reads all of that at once for every decision of the list: one statement for each kind
-of record, for deletions one for each id the Agents' computers have had. A request that checks the answer it kept and
-then builds a new one reads it once (`ShareOffers`), and nothing is kept for the next request. Only the wording of the
-decisions sees these values: what a list read sets off besides, such as the next stage of a pipeline whose time is up,
-reads the database itself. The saved prerequisites of a request's pieces are read together too.
+would get now, so a list works it out again at each read, for each decision that waits. That takes the deletion and
+custody records of the task's Agent, the task's latest dispatch, the started plans that name it, its own plan and the
+launch settings. `permconfirm.ReadOffers` reads the records for every decision of the list at once: one statement for
+each kind, for deletions one for each id the Agents' computers have had. Each setting is read once for all of them
+(`models.PreviewReads`). A request that checks the answer it kept and then builds a new one reads all this once
+(`ShareOffers`); the next request reads it again. Only the wording of the decisions gets these values. What a list read
+sets off besides, such as the next stage of a pipeline whose time is up, reads the database itself, and so does what
+fills the lists and records the manager keeps for everybody. The saved prerequisites of a request's pieces are read
+together too.
 
 **Which to-dos are tasks.** A to-do is listed when it has task work: Agents, a plan, done-when criteria, pieces or a
 `part_of` request, prerequisites (`after`), a structured wait (`waiting_kind`), a task origin, repositories, an

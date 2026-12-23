@@ -318,7 +318,7 @@ func (c *Component) startLauncherRefreshLocked(ctx context.Context, timeout time
 	st.ZshrcRefreshing = true
 	go func() {
 		live, _ := devicelist.LiveContext(ctx)
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(withoutSettingsMemo(c.host.WithoutRequestDeviceMemo(live))), timeout)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(outsidePreview(c.host.WithoutRequestDeviceMemo(live))), timeout)
 		defer cancel()
 		defer func() {
 			st.ZshrcMu.Lock()

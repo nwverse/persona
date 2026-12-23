@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"net/http"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // batchStore is a store that also reads several settings at once; it counts both kinds of read.
@@ -52,8 +55,8 @@ func newBatchStore() *batchStore {
 func TestPreviewReadsAreOneStatement(t *testing.T) {
 	st := newBatchStore()
 	reads := NewPreviewReads()
-	for range 3 { // a request's own memo does not stand in the way, and one started below it is this one
-		ctx := WithSettingsMemo(reads.In(WithSettingsMemo(t.Context())))
+	for range 3 { // also under the memos other code starts within the preview
+		ctx := WithSettingsMemo(reads.In(t.Context()))
 		var hidden, other, missing []string
 		var state ModelProfileState
 		for key, out := range map[string]any{LaunchersHiddenKey: &hidden, "other": &other, LaunchersMachineKeysKey: &missing} {
@@ -81,25 +84,97 @@ func TestPreviewReadsAreOneStatement(t *testing.T) {
 	}
 }
 
-// A refresh that goes on after the view it began in reads the store, not what that view had read.
-func TestDetachedWorkReadsTheStore(t *testing.T) {
+// What outlasts a preview reads the store, not what the preview had read; an answer other than a setting is read once.
+func TestOutsideAPreview(t *testing.T) {
 	st := newBatchStore()
 	ctx := NewPreviewReads().In(t.Context())
-	var hidden []string
-	if _, err := MemoSetting(ctx, st, LaunchersHiddenKey, &hidden); err != nil {
-		t.Fatal(err)
+	hidden := func(ctx context.Context) (names []string) {
+		t.Helper()
+		if _, err := MemoSetting(ctx, st, LaunchersHiddenKey, &names); err != nil {
+			t.Fatal(err)
+		}
+		return names
 	}
+	hidden(ctx)
 	st.values[LaunchersHiddenKey] = `["home"]`
-	detached := withoutSettingsMemo(ctx)
+	outside := outsidePreview(ctx)
+	if got := hidden(outside); !slices.Equal(got, []string{"home"}) || outsidePreview(outside) != outside || outsidePreview(t.Context()) != t.Context() {
+		t.Errorf("outside the preview: %v", got)
+	}
+	if got := hidden(ctx); !slices.Equal(got, []string{"work"}) {
+		t.Errorf("in the preview: %v", got)
+	}
+	calls, fail := 0, errors.New("unavailable")
+	read := func(ctx context.Context) (int, error) {
+		return previewOnce(ctx, "example", func() (int, error) {
+			calls++
+			if calls == 1 {
+				return 0, fail
+			}
+			return calls, nil
+		})
+	}
+	if _, err := read(ctx); err == nil {
+		t.Error("the failure was not returned")
+	}
 	for range 2 {
-		hidden = nil
-		if _, err := MemoSetting(detached, st, LaunchersHiddenKey, &hidden); err != nil || !slices.Equal(hidden, []string{"home"}) {
-			t.Fatalf("%v %v", hidden, err)
+		if got, err := read(ctx); err != nil || got != 2 {
+			t.Errorf("read %d %v, want the first good answer", got, err)
 		}
 	}
-	if st.single[LaunchersHiddenKey] != 2 || withoutSettingsMemo(detached) != detached || WithSettingsMemo(detached) == detached {
-		t.Fatalf("single reads %v", st.single)
+	if got, _ := read(outside); got != 3 {
+		t.Errorf("outside the preview: %d", got)
 	}
+}
+
+// A preview calls code that stores settings and fills what the process keeps for everybody. What these get is stored
+// now, not what the preview read before the owner changed it.
+func TestNothingReadInAPreviewIsKept(t *testing.T) {
+	put := func(t *testing.T, s *Component, key string, v any) {
+		t.Helper()
+		if err := s.host.Store().PutSetting(t.Context(), key, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("the first list of allowed launchers", func(t *testing.T) {
+		s, _ := discoveredTestService(t)
+		ctx := NewPreviewReads().In(t.Context())
+		if _, _, err := s.ReadModelProfiles(ctx); err != nil {
+			t.Fatal(err)
+		}
+		put(t, s, ModelProfilesKey, ModelProfiles{Profiles: []ModelProfile{{ID: "mixed", Name: "Mixed", Tiers: map[string]ModelTier{"dev": {Launcher: "pi-web"}}}}})
+		for _, ctx := range []context.Context{ctx, ctx, t.Context()} { // it is stored once, and the preview sees it too
+			if cfg := s.discoveredOptIn(ctx); !slices.ContainsFunc(cfg.Enabled, func(e discoveredOptInEntry) bool { return e.Launcher == "pi-web" && e.Enabled }) {
+				t.Fatalf("the launcher the owner's roles name is not allowed: %+v", cfg)
+			}
+		}
+	})
+	t.Run("health records", func(t *testing.T) {
+		s, _ := discoveredTestService(t)
+		put(t, s, LaunchersHealthKey, HealthStore{Records: []LauncherHealth{{Machine: "box-b", Launcher: "pi", Agent: "pi", State: HealthFailing, Kind: ErrKindAuth, Error: "missing key", CheckedAt: time.Now()}}})
+		ctx := NewPreviewReads().In(t.Context())
+		s.discoveredOptIn(ctx) // pi is not allowed yet
+		if r := request(s, http.MethodPut, "/api/v1/execution/discovered", `{"machine":"box-b","source":"zshrc","launcher":"pi","enabled":true}`); r.Code != http.StatusOK {
+			t.Fatalf("allow pi: %d %s", r.Code, r.Body)
+		}
+		s.HealthRecords(ctx, "", "")
+		if recs := s.HealthRecords(t.Context(), "", ""); len(recs) != 1 || recs[0].Launcher != "pi" {
+			t.Fatalf("the preview removed the record of a launcher that is allowed now: %+v", recs)
+		}
+	})
+	t.Run("runtime declarations", func(t *testing.T) {
+		s, _ := discoveredTestService(t)
+		ctx := NewPreviewReads().In(t.Context())
+		s.executionSettings(ctx)
+		put(t, s, executionSettingsKey, executionSettings{Runtimes: []proto.RuntimeCapability{{Runtime: "example"}}})
+		s.execChannels.Mu.Lock()
+		s.execChannels.caps = nil
+		s.execChannels.Mu.Unlock()
+		s.RuntimeCaps(ctx)
+		if _, declared := s.RuntimeCaps(t.Context())["example"]; !declared {
+			t.Fatal("everybody got the declarations as they were before the change")
+		}
+	})
 }
 
 // A batch that fails is not the answer: the keys are read, and fail or not, on their own.

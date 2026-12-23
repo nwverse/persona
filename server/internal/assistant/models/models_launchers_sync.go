@@ -102,7 +102,7 @@ func (c *Component) startGatewayModelRefresh(ctx context.Context, l StoredLaunch
 	r := &gatewayModelRefresh{created: l.Created, updated: l.Updated, done: make(chan struct{}), state: gatewaySyncing}
 	b.byName[l.Name] = r
 	b.inFlight++
-	go c.refreshGatewayModels(context.WithoutCancel(withoutSettingsMemo(c.host.WithoutRequestDeviceMemo(ctx))), l, r)
+	go c.refreshGatewayModels(context.WithoutCancel(outsidePreview(c.host.WithoutRequestDeviceMemo(ctx))), l, r)
 	return gatewaySyncing, r
 }
 
@@ -207,7 +207,7 @@ func (c *Component) collectGatewayModelBindings(ctx context.Context, includeExte
 	}
 	records := map[string]ModelRecord{}
 	if store, ok := c.host.Store().(SettingsPrefixStore); ok {
-		raw, err := store.SettingsPrefix(ctx, ModelKeyPrefix)
+		raw, err := previewOnce(ctx, ModelKeyPrefix, func() (map[string]json.RawMessage, error) { return store.SettingsPrefix(ctx, ModelKeyPrefix) })
 		if err != nil {
 			return nil
 		}

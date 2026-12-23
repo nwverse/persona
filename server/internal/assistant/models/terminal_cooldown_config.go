@@ -83,7 +83,7 @@ func (c *Component) terminalCooldownSnapshot(ctx context.Context) terminalCooldo
 		cfg = defaultTerminalCooldownConfig()
 		if st := c.host.Store(); st != nil {
 			var saved terminalCooldownSetting
-			found, err := MemoSetting(ctx, st, ModelTerminalCooldownKey, &saved)
+			found, err := MemoSetting(outsidePreview(ctx), st, ModelTerminalCooldownKey, &saved)
 			switch {
 			case err != nil:
 				// A database blip must not flip the owner's switches (e.g. re-enable a disabled cooldown): keep
