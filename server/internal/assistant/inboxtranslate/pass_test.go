@@ -1,10 +1,52 @@
 package inboxtranslate
 
 import (
+	"context"
+	"errors"
+	"slices"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+func TestBackgroundTargetsReuseReads(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const reuseFor = 30 * time.Second
+		c := New(fakeHost{platformtest.NewBase(t)})
+		languages := []string{"ja", "zh-Hans"}
+		calls := 0
+		var readErr error
+		fetch := func(_ context.Context, params assistantwire.InboxConfigParams) (assistantwire.InboxConfig, error) {
+			calls++
+			if !params.Cached || !params.Translate {
+				t.Errorf("background config params = %+v; want cached settings and translation targets", params)
+			}
+			return assistantwire.InboxConfig{Translate: languages}, readErr
+		}
+		check := func(enabled bool, want []string, wantCalls int) {
+			t.Helper()
+			if got := c.BackgroundTargets(t.Context(), enabled, reuseFor, fetch); !slices.Equal(got, want) || calls != wantCalls {
+				t.Fatalf("enabled=%v: languages=%v, reads=%d; want %v, %d", enabled, got, calls, want, wantCalls)
+			}
+		}
+		check(false, nil, 0)
+		check(true, languages, 1)
+		check(false, nil, 1)
+		readErr = errors.New("configuration unavailable")
+		time.Sleep(reuseFor - time.Millisecond) // sleep-ok: advance the synctest clock to just before expiry
+		check(true, languages, 1)
+		time.Sleep(time.Millisecond) // sleep-ok: advance the synctest clock to expiry
+		check(true, nil, 2)
+		readErr = nil
+		time.Sleep(reuseFor - time.Millisecond) // sleep-ok: advance the synctest clock to just before retry
+		check(true, nil, 2)
+		time.Sleep(time.Millisecond) // sleep-ok: advance the synctest clock to retry
+		check(true, languages, 3)
+	})
+}
 
 // The background pass selects a mail and target with one pure rule. These table cases pin every branch of
 // MailPassCandidate so the root pass stays a thin book-owner around it; the end-to-end pass behaviour is covered by

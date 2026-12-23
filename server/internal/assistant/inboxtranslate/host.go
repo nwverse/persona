@@ -47,6 +47,7 @@ type Component struct {
 	replyTranslations replyTranslations
 	// translations are the translations made, by model, text or mail and language (inbox_translate.go).
 	translations translateCache
+	mailTargets  mailTargetCache
 }
 
 // New is translation on h, with nothing translated yet, as the Service's fields were.

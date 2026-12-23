@@ -96,7 +96,7 @@ func TestNewMailIsTranslatedBeforeItIsOpened(t *testing.T) {
 		t.Fatalf("not translated for the new model: %d", translated())
 	}
 	// No device wants it: nothing to do.
-	h.setConfig(func(c *assistantwire.InboxConfig) { c.Translate = nil })
+	h.setConfig(func(c *assistantwire.InboxConfig) { c.Translate = nil; h.Service.inbox.translation.Store(nil) }) // and nothing held
 	en.Translations = nil
 	h.translateNow(ctx)
 	if translated() != 3 {
@@ -245,7 +245,7 @@ func TestInboxTranslationRechecksVersionAndVisibility(t *testing.T) {
 		{"closed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.DoneAt = new(time.Time) }) }}, {"deleted", false, false, func(h *inboxHub, en *InboxItem) { forget(h, en, false) }},
 		{"exclude before model", true, false, exclude}, {"exclude before commit", false, false, exclude},
 		{"forgotten during visibility read", true, false, func(h *inboxHub, en *InboxItem) {
-			h.Service.inboxConfig(context.Background()) // cache the pass's target read; the next is visibility's fresh read
+			h.Service.inboxtranslate().BackgroundTargets(context.Background(), true, inboxConfigFor, h.Service.fetchInboxConfig) // cache the pass's target read; the next is visibility's fresh read
 			h.in.configHook = func() { forget(h, en, true) }
 		}}, {"configuration before model", true, true, config}, {"configuration before commit", false, true, config},
 	}

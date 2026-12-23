@@ -64,10 +64,8 @@ func (s *Service) translateJobAllowed(ctx context.Context, j translateJob) (bool
 func (s *Service) translateInbox(ctx context.Context) {
 	// Like triageInbox: the pass outlives the caller, since a pull to refresh answers before it is done.
 	ctx = context.WithoutCancel(ctx)
-	if v, _ := s.settingsLastGood(ctx); !inboxTranslateEnabledOf(v) {
-		return
-	}
-	targets := s.inboxConfig(ctx).Translate
+	v, _ := s.settingsLastGood(ctx)
+	targets := s.inboxtranslate().BackgroundTargets(ctx, inboxTranslateEnabledOf(v), inboxConfigFor, s.fetchInboxConfig)
 	if len(targets) == 0 {
 		return
 	}
