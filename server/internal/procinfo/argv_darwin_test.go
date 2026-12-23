@@ -40,3 +40,15 @@ func TestUserArgvRetry(t *testing.T) {
 		}
 	}
 }
+
+func TestDarwinProcessLiveness(t *testing.T) {
+	rows := make([]unix.KinfoProc, 1)
+	rows[0].Proc.P_stat = 2
+	if !mayBeLive(rows, nil) || !mayBeLive(nil, unix.EPERM) || !mayBeLive(nil, unix.EIO) {
+		t.Fatal("a live or unreadable process was treated as gone")
+	}
+	rows[0].Proc.P_stat = szomb
+	if mayBeLive(rows, nil) || mayBeLive(nil, nil) || mayBeLive(nil, unix.ESRCH) {
+		t.Fatal("a zombie or departed process blocked the walk")
+	}
+}

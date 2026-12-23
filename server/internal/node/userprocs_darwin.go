@@ -24,7 +24,7 @@ func readProcArgv(root string, uid uint32) map[int][]string {
 // complete knowledge; any other process whose arguments cannot be read makes the walk incomplete. The map is nil when
 // the process table cannot be listed at all: the scans then ask ps, as they did before.
 func readProcArgvChecked(_ string, uid uint32) (map[int][]string, bool) {
-	return procinfo.UserArgv(uid, updateProcessArgv, processLive)
+	return procinfo.UserArgv(uid, updateProcessArgv)
 }
 
 // readProcEnviron is pid's environment, NAME=value strings each ending in a NUL as Linux's /proc/<pid>/environ holds
@@ -33,17 +33,10 @@ func readProcArgvChecked(_ string, uid uint32) (map[int][]string, bool) {
 func readProcEnviron(pid int) (string, error) {
 	data, err := unix.SysctlRaw("kern.procargs2", pid)
 	if err != nil {
-		if !processLive(pid) {
+		if !procinfo.MayBeLive(pid) {
 			return "", fs.ErrNotExist
 		}
 		return "", &fs.PathError{Op: "read environment", Path: "pid " + strconv.Itoa(pid), Err: err}
 	}
 	return procargsEnviron(data)
-}
-
-// An unreadable process table cannot prove exit. The slice form distinguishes
-// an empty result from a failed sysctl (both surface as errors on a fixed buffer).
-func processLive(pid int) bool {
-	rows, err := unix.SysctlKinfoProcSlice("kern.proc.pid", pid)
-	return err != nil || len(rows) > 0 && rows[0].Proc.P_stat != darwinZombie
 }

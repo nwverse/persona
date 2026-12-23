@@ -1,6 +1,7 @@
 package procinfo
 
 import (
+	"errors"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -8,12 +9,12 @@ import (
 
 // UserArgv returns a nil map only when the caller must fall back to listing
 // processes another way. A partial walk still carries every observed writer.
-func UserArgv(uid uint32, read func(int) ([]string, error), live func(int) bool) (map[int][]string, bool) {
+func UserArgv(uid uint32, read func(int) ([]string, error)) (map[int][]string, bool) {
 	procs, err := unix.SysctlKinfoProcSlice("kern.proc.uid", int(uid))
 	if err != nil {
 		return nil, false
 	}
-	return collectArgv(procs, read, live)
+	return collectArgv(procs, read, MayBeLive)
 }
 
 func collectArgv(procs []unix.KinfoProc, read func(int) ([]string, error), live func(int) bool) (map[int][]string, bool) {
@@ -45,4 +46,17 @@ func collectArgv(procs []unix.KinfoProc, read func(int) ([]string, error), live 
 		}
 	}
 	return out, complete
+}
+
+// MayBeLive keeps a failed process lookup distinct from a confirmed exit.
+// The slice form of kern.proc.pid can report an empty result for a departed PID.
+func MayBeLive(pid int) bool {
+	return mayBeLive(unix.SysctlKinfoProcSlice("kern.proc.pid", pid))
+}
+
+func mayBeLive(rows []unix.KinfoProc, err error) bool {
+	if err != nil {
+		return !errors.Is(err, unix.ESRCH)
+	}
+	return len(rows) > 0 && rows[0].Proc.P_stat != szomb
 }
