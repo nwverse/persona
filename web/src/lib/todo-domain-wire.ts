@@ -49,7 +49,7 @@ export interface WaitingCard {
 
 /** The rich rows the cards give, by task: what a detail read gives, less the long parts. `card_version` tells a card on
  *  screen when its own detail is worth another read. */
-export function cardRows(summaries: readonly TaskSummary[], cards: readonly WaitingCard[]): Map<string, Todo> {
+export function waitingCardRows(summaries: readonly TaskSummary[], cards: readonly WaitingCard[]): Map<string, Todo> {
   const byTask = new Map(cards.map((card) => [`${card.manager ?? ""}/${card.id}`, card]));
   const rows = new Map<string, Todo>();
   for (const summary of summaries) {

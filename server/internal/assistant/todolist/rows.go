@@ -6,7 +6,7 @@ import (
 )
 
 // The parts of a to-do's row as fields=list and a task's card in the list cut them (the assistant root's todoListRow and
-// taskCardRow).
+// waitingCardRow).
 
 // Keep brief presence for task classification and request time and words for grouping and quoting requests.
 type RowBrief struct {

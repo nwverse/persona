@@ -46,7 +46,7 @@ import { nextLaunchExpiry, registerLaunchRowObserver, settledLaunches } from "./
 import type { AgentLaunch } from "./new-agent";
 import { isClosedForHistory, isSpacesSupported, makeSessionLookup, TODO_LIST_CLOSED_LIMIT, type SessionLookup, type Todo } from "./todos";
 import {
-  cardRows,
+  waitingCardRows,
   enrichDomainTaskRows,
   mergeDomainTodoRows,
   moduleFeatureEnabled,
@@ -2430,7 +2430,7 @@ async function enrichDomainWaitingRows(
   cards: readonly WaitingCard[],
   owner: string,
 ): Promise<Map<string, Todo>> {
-  const details = cardRows(summaries, cards);
+  const details = waitingCardRows(summaries, cards);
   const candidates = summaries.filter((s) => taskDetailEnrichmentNeeded(s) && !details.has(s.id)).slice(0, DOMAIN_DETAIL_ENRICH_MAX);
   if (!candidates.length) return details;
   const cache = domainDetailOwnerCache(owner);

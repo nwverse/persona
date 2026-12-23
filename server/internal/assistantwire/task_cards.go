@@ -17,8 +17,8 @@ type WaitingCardVersion string
 // WaitingCard is what the owner's "Needs you" and "To verify" cards show of one task beside its summary. Only the owner's
 // own apps are given cards, never an extension's token.
 type WaitingCard struct {
-	ID      TaskID          `json:"id"`
-	Manager TaskManagerID   `json:"manager"`
+	ID      TaskID             `json:"id"`
+	Manager TaskManagerID      `json:"manager"`
 	Version WaitingCardVersion `json:"version"`
 	// Task is the detail's `task` with the long parts cut as GET /api/v1/todos?fields=list cuts them.
 	Task json.RawMessage `json:"task"`
