@@ -1,9 +1,11 @@
 // One conversation: an agent in herdr on one of your computers, or a Persona assistant conversation.
+import { tagGroupCapsuleStyle } from "../../../lib/extension-ui-colors";
+import { useHeaderConversationGroups } from "../../chat/use-header-conversation-groups";
 import { useAssistantIdentity } from "../../../lib/assistant-identity";
 import { useRpgRoleIcons, type RpgRole } from "../../../ui/RpgRoleIcon";
 import { useAssistantTitle, useManagerOffline } from "../../manager-hooks";
 import { SessionDetailNotice } from "../../../ui/SessionDetailNotice";
-import { defaultManager, sameManager, LinkManager, MANAGER_HEADER, useShownManager } from "../../../lib/manager-choice";
+import { defaultManager, sameManager, LinkManager, MANAGER_HEADER, shownManager, useShownManager } from "../../../lib/manager-choice";
 import { ReviewSourceContext } from "../../../ui/review-source-context";
 import { supervisorHeld, userCards } from "../../../lib/supervisor-held";
 import { taskInConversation } from "../../../lib/task-cards";
@@ -142,6 +144,7 @@ import {
   CONVERSATION_FILES,
   CONVERSATION_FIND,
   CONVERSATION_GIT,
+  CONVERSATION_GROUP,
   CONVERSATION_KNOWLEDGE,
   CONVERSATION_LOCATE_IN_SIDEBAR,
   CONVERSATION_MOVE_DIRECTION,
@@ -213,7 +216,7 @@ import { stoppedClaudeModes } from "../../../lib/model-switch";
 import { permissionsCommand } from "../../../lib/permissions-command";
 import { agentMenuLayout, isSpatialUi, openAgentSpatial } from "../../AgentMenus";
 import { ChatSidebarButton } from "../../ShellSwitch";
-import { appArchiveDeps, archiveAgent, archiveOffers, offerSessionDelete, useArchived } from "../../../lib/agent-archives";
+import { appArchiveDeps, archiveAgent, archiveOffers, archivedNow, offerSessionDelete, useArchived } from "../../../lib/agent-archives";
 import { isUltracodeQueued, lostShown, ultracodeQueueDone } from "../../../lib/ultracode-reads";
 import { ChatActionsContext, liveValue, registerChatActions, type ChatActions } from "../../chat/chat-actions";
 import { preloadQueuePanel, QueueStrip } from "./QueueStrip";
@@ -250,6 +253,7 @@ import { ViewLayer } from "../../session/ViewLayer";
 import { conversationTitle } from "../../assistant/conversations";
 import { useDirectionName } from "../../../lib/direction-names";
 import { canFileSessionToDirection } from "../../../lib/direction-sessions-gate";
+import { canPinConversation, isConversationPinned } from "../../../lib/assistant-conversation-pins";
 import { canHandoffDirection } from "../../../lib/direction-handoff-gate";
 import { CHAT_PLACE_BOTTOM_GAP, chatPlaceIn, dropChatPlace, firstLineInView, handoffFrom, openTask, type HandoffFrom } from "../../../lib/handoff";
 import { mainChatReturnPosition } from "../../../lib/main-chat-return";
@@ -301,6 +305,7 @@ const renderSimplifiedFeedLine = (item: FeedItem) => <FeedLineView item={item} s
 const ChatSearch = lazyDialog(() => import("../../chat/ChatSearch").then((m) => m.ChatSearch));
 const DecisionSourceDialog = lazyDialog(() => import("../../chat/DecisionSourceDialog").then((m) => m.DecisionSourceDialog));
 const LinkTodoDialog = lazyDialog(() => import("../../LinkTodoDialog").then((m) => m.LinkTodoDialog));
+const ConversationGroupDialog = lazyOverlay(() => import("../../ConversationGroupEditor").then((m) => m.default));
 const MoveToDirectionDialog = lazyDialog(() => import("../../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
 const DirectionHandoffDialog = lazyDialog(() => import("../../assistant/DirectionHandoffDialog").then((m) => m.DirectionHandoffDialog));
 const SharingDialog = lazyOverlay(() => import("../../../sharing/SharingDialog").then((m) => m.default));
@@ -6353,6 +6358,13 @@ export const Header = memo(function Header({
   const [sharingOpen, setSharingOpen] = useState(false);
   const assistantInfo = useStore((s) => s.assistant);
   const readOnlySession = useStore((s) => s.readOnlySession);
+  const groupPlacement = projected?.entries.find(entry => entry.id === CONVERSATION_GROUP);
+  const groups = useHeaderConversationGroups(
+    assistantInfo,
+    assistant && !main && !builtIn && !archived && !readOnlySession ? session : undefined,
+    groupPlacement && groupPlacement.visibility !== "hidden" ? menu.anchor : null,
+    menu.close,
+  );
   const allowed = session ? sessionMenuActions(session) : [];
   // Live link loads with the click (lib/attach-live.ts), off the first screen
   const attach = () => session && import("../../../lib/attach-live").then((m) => m.attachLive(session));
@@ -6728,15 +6740,62 @@ export const Header = memo(function Header({
       onSelect: assistantNewMainItem.onSelect,
     });
   }
-  if (session && !assistant) {
+  if (groups.available) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_GROUP,
+      buttonRef: groups.buttonRef,
+      children: groups.children ?? [],
+      active: groups.pinned,
+      disabled: !!menu.anchor && !groups.children,
+      onSelect: () => menu.openAt(groups.pinned ? null : groups.buttonRef.current),
+    });
+  }
+  const isAssistantLeader = session && assistantInfo?.leaders?.includes(session.session_id);
+  const canPinAssistant = session && assistant && !archived && canPinConversation(session, {
+    assistant: assistantInfo, main, leader: isAssistantLeader, builtIn, readOnly: readOnlySession,
+  });
+  // A menu callback can outlive its header, including while the write module loads.
+  const pinTarget = useRef<Session | undefined>(undefined);
+  useLayoutEffect(() => {
+    pinTarget.current = canPinAssistant ? session : undefined;
+    return () => { pinTarget.current = undefined; };
+  }, [canPinAssistant, session]);
+  if (session && (!assistant || canPinAssistant)) {
+    const wasPinned = assistant ? isConversationPinned(assistantInfo, session.session_id) : pinned;
+    const manager = assistantInfo?.manager || shownManager();
+    const current = () => {
+      const { machine_id: mid, session_id: sid } = session;
+      const target = pinTarget.current;
+      if (target?.machine_id !== mid || target.session_id !== sid || target.manager !== session.manager) return false;
+      const state = getState();
+      const live = getSession(mid, sid);
+      return live && manager === shownManager() && state.assistant?.manager === assistantInfo?.manager
+        && (!live.manager || live.manager === manager) && !archivedNow(mid, sid)
+        && canPinConversation(live, { assistant: state.assistant, main, builtIn, readOnly: state.readOnlySession });
+    };
     offeredHeaderActions.push({
       id: CONVERSATION_PIN,
       menuKey: "pin",
-      label: pinned ? t("chat-chatview.unpin") : t("chat-chatview.pin"),
+      label: wasPinned ? t("chat-chatview.unpin") : t("chat-chatview.pin"),
       icon: "pin",
-      pressed: pinned,
-      onSelect: () => { void flipPin(session); },
+      pressed: wasPinned,
+      onSelect: async () => {
+        if (!assistant) return flipPin(session);
+        if (!current()) return;
+        try {
+          const { setConversationPinned } = await import("../../../lib/assistant-conversation-pin-actions");
+          if (!current()) return;
+          await setConversationPinned(session, !wasPinned);
+          const title = sessionTitle(session);
+          toast(wasPinned ? t("conversation-menu.unpinned", { title }) : t("conversation-menu.pinned", { title }), "ok");
+        } catch (e) {
+          toast(t("conversation-menu.pin_failed", { error: errorText(e) }), "error");
+        }
+        void refreshAssistant().catch(() => {});
+      },
     });
+  }
+  if (session && !assistant) {
     offeredHeaderActions.push({
       id: CONVERSATION_MUTE,
       menuKey: "mute",
@@ -6837,6 +6896,7 @@ export const Header = memo(function Header({
       disabled: action.disabled,
       danger: action.danger,
       detail: action.detail,
+      children: action.children,
       onSelect: action.onSelect,
     }];
   });
@@ -6962,7 +7022,7 @@ export const Header = memo(function Header({
               : undefined,
           )
         : menuItems;
-  const items = menuLayout && taskAgentMenu
+  let items = menuLayout && taskAgentMenu
     ? menuLayout.listAgentMenu(menuItems, panelItems)
     : panelItems.length && sessionItems.length
       ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
@@ -6989,6 +7049,7 @@ export const Header = memo(function Header({
     });
   }
   const showMore = items.length > 0 || Boolean(foldLogToggle);
+  if (groups.pinned) items = groups.children ?? [];
   const showTakeoverButton = Boolean(
     fixed.controls.has("takeover-button") && !assistant && !hideTakeoverButtons && session &&
       (session.agent === "codex" || session.source_kind === "codex_history" || session.source_kind === "codex_app_server"),
@@ -7056,6 +7117,12 @@ export const Header = memo(function Header({
           >
             {chrome?.title || (naming ? t("chat-chatview.auto_renaming") : title)}
           </h1>
+        )}
+        {!editing && groups.group && (
+          <span data-chat-title-group title={groups.group.tag} style={tagGroupCapsuleStyle(groups.group.color)}
+            className="ml-1 max-w-36 shrink-0 truncate rounded-full px-2 py-0.5 text-meta font-medium text-ink @max-sm:max-w-20">
+            <span className="sr-only">{t("chat-chatview.tag_group")} </span>{groups.group.tag}
+          </span>
         )}
         {!editing && fixed.controls.has("panel-beside") && chrome?.beside}
         {!editing && switchedMachine && session && (
@@ -7174,7 +7241,7 @@ export const Header = memo(function Header({
       )}
       {showMore && (
         <span className="relative flex shrink-0" title={othersNeed ? t("chat-chatview.more_actions_needs_you") : undefined}>
-          <IconButton icon="more" label={t("chat-chatview.more_actions")} aria-haspopup="menu" onClick={menu.open} active={Boolean(menu.anchor)} className="text-ink-3" />
+          <IconButton icon="more" label={t("chat-chatview.more_actions")} aria-haspopup="menu" onClick={menu.open} active={Boolean(menu.anchor) && !groups.pinned} className="text-ink-3" />
           {othersNeed && <span aria-hidden className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-status-needs shadow-[0_0_0_2px_var(--page)]" />}
         </span>
       )}
@@ -7194,6 +7261,7 @@ export const Header = memo(function Header({
           items={spaceRows}
         />
       )}
+      {groups.editor && <ConversationGroupDialog source={groups.editor} conversations={groups.conversations} onClose={groups.closeEditor} />}
       {session && <SessionInfoDialog open={dialog === "info"} onClose={() => setDialog(null)} session={session} machineName={machineName} />}
       {session && <RenameDialog open={dialog === "rename"} onClose={() => setDialog(null)} session={session} />}
       {session && <RenameSpaceDialog open={dialog === "space"} onClose={() => setDialog(null)} session={session} />}
