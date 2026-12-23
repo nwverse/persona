@@ -1,14 +1,110 @@
 package kb
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+type searchPurgeStore struct{ raw json.RawMessage }
+
+func (s *searchPurgeStore) Setting(_ context.Context, _ string, out any) (bool, error) {
+	if s.raw == nil {
+		return false, nil
+	}
+	return true, json.Unmarshal(s.raw, out)
+}
+
+func (s *searchPurgeStore) UpdateSetting(_ context.Context, _ string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	next, err := edit(s.raw)
+	if err == nil && next != nil {
+		s.raw = next
+	}
+	return s.raw, err
+}
+
+func TestPurgeFencesForegroundSearch(t *testing.T) {
+	ctx := t.Context()
+	for _, scenario := range []struct {
+		name       string
+		returnsErr bool
+		search     func(*Engine) (bool, error)
+	}{
+		{"find", false, func(e *Engine) (bool, error) {
+			return len(e.FindContext(ctx, "needle", 10)) != 0, nil
+		}},
+		{"ranked", false, func(e *Engine) (bool, error) {
+			return len(e.SearchRankedFiltered("needle", false, 10, nil)) != 0, nil
+		}},
+		{"filtered", true, func(e *Engine) (bool, error) {
+			hits, err := e.SearchFilteredContext(ctx, "needle", false, 10, nil)
+			return len(hits) != 0, err
+		}},
+		{"kind", true, func(e *Engine) (bool, error) {
+			hits, err := e.SearchKindFilteredContext(ctx, "needle", KindChat, false, 10, nil)
+			return len(hits) != 0, err
+		}},
+		{"tiered results", false, func(e *Engine) (bool, error) {
+			return len(e.SearchTieredResultsContext(ctx, "needle", KindChat, false, 10, nil)) != 0, nil
+		}},
+		{"tiered text", false, func(e *Engine) (bool, error) {
+			return e.SearchTieredText("needle", false, 10, nil) != "", nil
+		}},
+		{"kind text", false, func(e *Engine) (bool, error) {
+			return e.SearchKindText("needle", KindChat, false, 10, nil) != "", nil
+		}},
+		{"coverage", true, func(e *Engine) (bool, error) {
+			text, total, ids, _, _, _, err := e.SearchCoverageContext(ctx, "needle", KindChat, false, 10, nil)
+			return text != "" || total != 0 || len(ids) != 0, err
+		}},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			e := testEngine(t, nil)
+			if err := e.Store.PutChat(&Chat{ID: "erase-chat", Source: "erase", Kind: "dm", Name: "Example chat"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Store.PutSummary(KindChat, "erase-chat", "A confidential needle"); err != nil {
+				t.Fatal(err)
+			}
+			if found, err := scenario.search(e); !found || err != nil {
+				t.Fatalf("fixture was not searchable: %v, %v", found, err)
+			}
+			var once sync.Once
+			var accepted bool
+			var acceptErr error
+			oldHook := findReadHook
+			findReadHook = func(path string) {
+				if filepath.Base(path) == "summary.md" {
+					once.Do(func() {
+						_, acceptErr = memorypurge.Accept(ctx, &searchPurgeStore{}, "purge-search", assistantwire.PurgeSelector{Source: "erase"}, nil)
+						accepted = true
+					})
+				}
+			}
+			t.Cleanup(func() { findReadHook = oldHook })
+			late := &Engine{Store: e.Store}
+			found, err := scenario.search(late)
+			if !accepted || acceptErr != nil {
+				t.Fatalf("purge did not fence the in-flight search: %v", acceptErr)
+			}
+			if found || scenario.returnsErr && !errors.Is(err, memorypurge.ErrRevoked) || !scenario.returnsErr && err != nil {
+				t.Fatalf("old-generation search returned data or the wrong error: %v, %v", found, err)
+			}
+			if late.SearchActive() {
+				t.Fatal("revoked search leaked a foreground slot")
+			}
+		})
+	}
+}
 
 func TestPurgeMixedPersonProfileRecomputedAfterRetry(t *testing.T) {
 	e := testEngine(t, nil)

@@ -62,6 +62,28 @@ func TestMemoryRetainBindsOptionalProviders(t *testing.T) {
 	}
 }
 
+func TestMemoryRetainLaneRemainsIndependentUnderHeavyCap(t *testing.T) {
+	c := &Component{}
+	c.BindExtensions(&retainTestProvider{configured: true})
+	lanes := c.LaneSet(&Rounds{})
+	lanes.startDueAdmitted(func() bool { return true }, func(*Lane, int) bool { return false }, func(*Lane) {})
+	for _, name := range []string{"source-events", "memory-retain"} {
+		if !slices.ContainsFunc(lanes.lanes, func(l *Lane) bool {
+			return l.name == name && !l.heavy && l.running
+		}) {
+			t.Errorf("%s did not start independently of the heavy lane cap", name)
+		}
+	}
+	if !slices.ContainsFunc(lanes.lanes, func(l *Lane) bool {
+		return l.name == "archive" && l.heavy && l.due && !l.running
+	}) {
+		t.Error("deferred archive work was not retained")
+	}
+	for countRunning(lanes) > 0 {
+		waitEnded(t, lanes)
+	}
+}
+
 func TestMemoryRetainDisabledHasNoLaneOrCheckpoint(t *testing.T) {
 	c, e, store, _ := newSourceEventHarness(t)
 	p := &retainTestProvider{consumer: "writer", write: func(kbwire.DurableEvent, kbwire.RetainMaterial) error {
