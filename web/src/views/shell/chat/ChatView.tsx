@@ -1490,12 +1490,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       retrySendLabel: reCtl?.retrySendLabel,
       parent: parentChat,
       promoteSideQuestion: parentChat ? promoteSelectionSide : undefined,
-      publishReview: externalReviewOn
-        ? ({ markdown, itemId }: { markdown: string; itemId?: string }) =>
-            setReviewShare({ open: true, draft: { markdown, itemId, mid, sid, cwd: session?.cwd, defaultTitle: title } })
-        : undefined,
+      publishReview: ({ markdown, itemId }: { markdown: string; itemId?: string }) =>
+        setReviewShare({ open: true, draft: { markdown, itemId, mid, sid, cwd: session?.cwd, defaultTitle: title } }),
     }),
-    [parentChat, draftKey, title, session?.manager, session?.cwd, canSideQuestion, openSelectionSide, promoteSelectionSide, mainCache?.manager, canCompose, canFork, canRewind, detached, viewingHistory, rewindCode, editInPlaceCap, rewindLive, inPlaceEditActions, reCtl?.branchSwitchers, reCtl?.retrySendLabel, dispatchReIntent, mid, sid, assistant, isAssistantChat, persona.name, forwardFrom, picker, externalReviewOn],
+    [parentChat, draftKey, title, session?.manager, session?.cwd, canSideQuestion, openSelectionSide, promoteSelectionSide, mainCache?.manager, canCompose, canFork, canRewind, detached, viewingHistory, rewindCode, editInPlaceCap, rewindLive, inPlaceEditActions, reCtl?.branchSwitchers, reCtl?.retrySendLabel, dispatchReIntent, mid, sid, assistant, isAssistantChat, persona.name, forwardFrom, picker],
   );
   // the assistant works on any computer, so its @ menu offers workspaces too
   const skillLauncher = usePickedLauncher(conversationKey(mid, sid));

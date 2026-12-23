@@ -91,7 +91,7 @@ import { conversationRoute, spacePage } from "./lib/conversation-page";
 import { useTrackTitle } from "./lib/tracks-store";
 import { homeSession } from "./lib/space-name";
 import { healthModuleOff, healthReadOnly } from "./lib/health-archive";
-import { connectModuleHub, moduleExtensionAt, moduleOn, moduleTitle, useModuleStates } from "./core/module-host";
+import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } from "./core/module-host";
 import { ModuleExtensionPage, ModulePage } from "./core/ModulePage";
 
 connectModuleHub(getState, subscribe, {
@@ -869,9 +869,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       main = <PublishedPages initialDraftId={route.draft} onToggleSidebar={toggle} />;
       break;
     case "review-center":
-      main = moduleOn("external-review")
-        ? <ReviewsPage selectedId={route.id} onToggleSidebar={toggle} />
-        : <NotFound onToggleSidebar={toggle} />;
+      main = <ReviewsPage selectedId={route.id} onToggleSidebar={toggle} />;
       break;
     case "routines":
       main = <Routines onToggleSidebar={toggle} />;

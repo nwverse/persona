@@ -112,12 +112,17 @@ export struct RemoteDocumentPage {
   }
 
   private matchedReview(): ReviewSnapshotSummary | undefined {
+    if (!this.model.isExternalReviewModuleAllowed()) return undefined;
     return matchReviewSnapshotForFile(
       this.reviewStore.reviews,
       this.row.path || '',
       this.row.machine || '',
       this.row.session || ''
     );
+  }
+
+  private shareVisibility(): Visibility {
+    return this.model.isExternalReviewModuleAllowed() ? Visibility.Visible : Visibility.None;
   }
 
   private shareDraft(): ReviewShareDraft {
@@ -330,7 +335,7 @@ export struct RemoteDocumentPage {
           .onClick(() => { void this.preview(); })
           .id('document.preview')
 
-          if (isShareableReviewDocument(this.document) && this.model.isExternalReviewModuleAllowed()) {
+          if (isShareableReviewDocument(this.document) && !this.model.demo) {
             Button({ type: ButtonType.Capsule }) {
               Row({ space: Tokens.spaceXs }) {
                 SymbolGlyph($r('sys.symbol.share')).fontSize('15vp').fontColor([Colors.onAction]).accessibilityLevel('no')
@@ -347,13 +352,14 @@ export struct RemoteDocumentPage {
             .backgroundColor(Colors.action)
             .margin({ right: Tokens.spaceS, bottom: Tokens.spaceXs })
             .accessibilityText(tr('review_center_action_share'))
+            .visibility(this.shareVisibility())
             .onClick(() => {
               this.shareSheetOpen = true;
             })
             .id('document.share_review')
           }
 
-          if (this.model.isExternalReviewModuleAllowed() && this.matchedReview()) {
+          if (this.matchedReview()) {
             Button({ type: ButtonType.Capsule }) {
               Row({ space: Tokens.spaceXs }) {
                 SymbolGlyph($r('sys.symbol.text_bubble_left_2')).fontSize('15vp').fontColor([Colors.link]).accessibilityLevel('no')
