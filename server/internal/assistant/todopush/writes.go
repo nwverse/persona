@@ -1,7 +1,9 @@
 package todopush
 
 import (
+	"cmp"
 	"fmt"
+	"maps"
 	"path"
 	"runtime"
 	"slices"
@@ -66,37 +68,33 @@ func writer(through []string) string {
 // code and their counts, the most frequent first, and nothing of what was written. At every other call it logs nothing.
 func (w *Writes) LogWriters(now time.Time, logf func(string, ...any)) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.since.IsZero() {
+	places, since := w.places, w.since
+	due := !since.IsZero() && now.Sub(since) >= writersEvery && len(places) > 0
+	if since.IsZero() || due {
 		w.since = now
 	}
-	if now.Sub(w.since) < writersEvery || len(w.places) == 0 {
-		return
+	if due {
+		w.places = nil
 	}
-	type place struct {
-		at string
-		n  int
+	w.mu.Unlock()
+	if due {
+		logf("INFO to-do list writes: %s", writersLine(places, now.Sub(since)))
 	}
-	var places []place
-	total := 0
-	for at, n := range w.places {
-		places = append(places, place{at, n})
+}
+
+// writersLine is how many writes came in took, and from where.
+func writersLine(places map[string]int, took time.Duration) string {
+	total, at := 0, slices.Collect(maps.Keys(places))
+	for _, n := range places {
 		total += n
 	}
-	slices.SortFunc(places, func(a, b place) int {
-		if a.n != b.n {
-			return b.n - a.n
-		}
-		return strings.Compare(a.at, b.at)
-	})
-	line := fmt.Sprintf("to-do list writes: %d in %s", total, now.Sub(w.since).Round(time.Second))
-	for i, p := range places {
+	slices.SortFunc(at, func(a, b string) int { return cmp.Or(places[b]-places[a], strings.Compare(a, b)) })
+	line := fmt.Sprintf("%d in %s", total, took.Round(time.Second))
+	for i, place := range at {
 		if i == writersNamed {
-			line += fmt.Sprintf(" and %d other places", len(places)-i)
-			break
+			return line + fmt.Sprintf(" and %d other places", len(at)-i)
 		}
-		line += fmt.Sprintf(" %s=%d", p.at, p.n)
+		line += fmt.Sprintf(" %s=%d", place, places[place])
 	}
-	w.since, w.places = now, nil
-	logf("%s", line)
+	return line
 }

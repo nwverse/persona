@@ -2,7 +2,7 @@ package todopush_test
 
 import (
 	"fmt"
-	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -17,8 +17,22 @@ func changedAll(w *todopush.Writes) {
 	func() { changed(w) }()
 }
 
-func closeTask(w *todopush.Writes)  { changedAll(w) }
-func renameTask(w *todopush.Writes) { changed(w) }
+func here() int {
+	_, _, line, _ := runtime.Caller(1)
+	return line
+}
+
+func closeTask(w *todopush.Writes) (line int) {
+	line = here() + 1
+	changedAll(w)
+	return line
+}
+
+func renameTask(w *todopush.Writes) (line int) {
+	line = here() + 1
+	changed(w)
+	return line
+}
 
 // Every ten minutes one line says how often each place in the code wrote: the one before the functions every write goes
 // by, and its caller.
@@ -31,17 +45,16 @@ func TestWritersAreCountedByPlace(t *testing.T) {
 		t.Fatalf("a number before the first write: %d", w.Load())
 	}
 	w.LogWriters(at, logf)
-	before := uint64(0)
-	for i := range 3 {
-		closeTask(&w)
-		if now := w.Load(); now <= before || i > 0 && now != before+1 {
-			t.Fatalf("write %d has the number %d after %d", i, now, before)
-		}
-		before = w.Load()
-		if i == 0 {
-			renameTask(&w)
-			before++
-		}
+	renamedBy := here() + 1
+	renamed := renameTask(&w)
+	first := w.Load()
+	closed, closedBy := 0, 0
+	for range 3 {
+		closedBy = here() + 1
+		closed = closeTask(&w)
+	}
+	if n := w.Load() - first; n != 3 {
+		t.Fatalf("three writes moved the number by %d", n)
 	}
 	w.LogWriters(at.Add(10*time.Minute-time.Second), logf)
 	if len(lines) != 0 {
@@ -49,9 +62,9 @@ func TestWritersAreCountedByPlace(t *testing.T) {
 	}
 	w.LogWriters(at.Add(10*time.Minute), logf)
 	w.LogWriters(at.Add(time.Hour), logf) // nothing was written since
-	want := regexp.MustCompile(`^to-do list writes: 4 in 10m0s writes_test\.go:\d+<writes_test\.go:\d+=3 writes_test\.go:\d+<writes_test\.go:\d+=1$`)
-	if len(lines) != 1 || !want.MatchString(lines[0]) {
-		t.Errorf("lines %q, want one like %s", lines, want)
+	want := fmt.Sprintf("INFO to-do list writes: 4 in 10m0s writes_test.go:%d<writes_test.go:%d=3 writes_test.go:%d<writes_test.go:%d=1", closed, closedBy, renamed, renamedBy)
+	if len(lines) != 1 || lines[0] != want {
+		t.Errorf("lines %q, want one: %s", lines, want)
 	}
 }
 
@@ -90,7 +103,7 @@ func TestWritersLineIsBounded(t *testing.T) {
 	renameTask(&w)
 	var line string
 	w.LogWriters(at.Add(time.Hour), func(format string, args ...any) { line = fmt.Sprintf(format, args...) })
-	if strings.Count(line, "<") != 20 || !strings.HasSuffix(line, " and 4 other places") || !strings.HasPrefix(line, "to-do list writes: 24 in 1h0m0s ") {
+	if strings.Count(line, "<") != 20 || !strings.HasSuffix(line, " and 4 other places") || !strings.HasPrefix(line, "INFO to-do list writes: 24 in 1h0m0s ") {
 		t.Errorf("line %q", line)
 	}
 }
@@ -112,5 +125,10 @@ func TestWritesAtOnce(t *testing.T) {
 	all.Wait()
 	if n := w.Load() - first; n != 50 {
 		t.Errorf("%d writes were counted, want 50", n)
+	}
+	var line string
+	w.LogWriters(at.Add(time.Hour), func(format string, args ...any) { line = fmt.Sprintf(format, args...) })
+	if !strings.HasPrefix(line, "INFO to-do list writes: 51 in ") || !strings.Contains(line, "=50") {
+		t.Errorf("the places of 51 writes: %q", line)
 	}
 }
