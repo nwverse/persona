@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -243,43 +244,42 @@ func TestNativeClaudeAuthSingleFlightConcurrencyAndTimeoutFailOpen(t *testing.T)
 	}
 
 	// 1. Concurrent callers for the same profile share one single-flight probe.
-	s, f := launcherHealthHubL2(t)
-	var probes atomic.Int32
-	started := make(chan struct{}, 1)
-	release := make(chan struct{})
-	f.answerNode(assistantwire.DeviceClaudeAuthStatus, func(string, json.RawMessage) (any, error) {
-		probes.Add(1)
-		select {
-		case started <- struct{}{}:
-		default:
-		}
-		<-release
-		return proto.ClaudeAuthStatus{State: proto.ClaudeNotLoggedIn}, nil
-	})
+	synctest.Test(t, func(t *testing.T) {
+		s, f := launcherHealthHubL2(t)
+		var probes atomic.Int32
+		release := make(chan struct{})
+		f.answerNode(assistantwire.DeviceClaudeAuthStatus, func(string, json.RawMessage) (any, error) {
+			probes.Add(1)
+			<-release
+			return proto.ClaudeAuthStatus{State: proto.ClaudeNotLoggedIn}, nil
+		})
 
-	const workers = 8
-	var wg sync.WaitGroup
-	leftCounts := make([]int, workers)
-	for i := range workers {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			_, left := s.WithHealthForPurpose(ctx, dev, "assistant", list, "", false)
-			leftCounts[idx] = len(left)
-		}(i)
-	}
-	<-started
-	time.Sleep(15 * time.Millisecond)
-	close(release)
-	wg.Wait()
-	if probes.Load() != 1 {
-		t.Fatalf("single-flight probes = %d, want 1", probes.Load())
-	}
-	for i, n := range leftCounts {
-		if n != 1 {
-			t.Fatalf("worker %d left count = %d, want 1", i, n)
+		const workers = 8
+		var wg sync.WaitGroup
+		leftCounts := make([]int, workers)
+		for i := range workers {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, left := s.WithHealthForPurpose(ctx, dev, "assistant", list, "", false)
+				leftCounts[idx] = len(left)
+			}(i)
 		}
-	}
+		synctest.Wait()
+		if probes.Load() != 1 {
+			t.Fatalf("single-flight probes while blocked = %d, want 1", probes.Load())
+		}
+		close(release)
+		wg.Wait()
+		if probes.Load() != 1 {
+			t.Fatalf("single-flight probes = %d, want 1", probes.Load())
+		}
+		for i, n := range leftCounts {
+			if n != 1 {
+				t.Fatalf("worker %d left count = %d, want 1", i, n)
+			}
+		}
+	})
 
 	// 2. A slow probe exceeding nativeAuthWait fails open without blocking the picker.
 	origWait := nativeAuthWait
