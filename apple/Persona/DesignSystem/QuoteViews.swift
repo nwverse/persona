@@ -55,7 +55,7 @@ nonisolated extension ContextRef {
 
     /// What the user picked to go with a message (a message, a page's text, a workspace, a session, a recording…),
     /// shown as a quote.
-    var isQuote: Bool { ["quote", "context", "edit", "workspace", skillKind, ForwardMessage.kind].contains(kind) }
+    var isQuote: Bool { ["quote", "context", "edit", "workspace", Self.skillKind, ForwardMessage.kind].contains(kind) }
 
     var isForward: Bool { kind == ForwardMessage.kind }
 
