@@ -26,16 +26,17 @@ const KINDS: [FileKind, string[]][] = [
   [{ icon: "audio-lines", color: hue("pink") }, ["mp3", "wav", "flac", "m4a", "aac", "ogg", "oga", "opus", "caf", "aiff", "aif", "amr"]],
   [{ icon: "archive" }, ["zip", "gz", "tgz", "tar", "bz2", "xz", "zst", "7z", "rar", "jar", "whl", "dmg", "pkg", "msi", "iso", "deb", "rpm", "apk", "ipa"]],
   [{ icon: "type" }, ["woff", "woff2", "ttf", "otf"]],
-  [{ icon: "globe" }, ["html", "htm"]],
+  [{ icon: "globe" }, ["html", "htm", "xhtml"]],
   [{ icon: "terminal" }, ["sh", "bash", "zsh", "fish", "ksh"]],
   [{ icon: "braces" }, ["json", "jsonl", "jsonc", "json5", "ndjson", "geojson", "webmanifest", "yml", "yaml", "toml", "plist", "xml", "ini", "cfg", "conf", "properties", "env", "lock"]],
   [{ icon: "database" }, ["sql", "sqlite", "sqlite3", "db"]],
-  // the code viewer's languages (lib/files-syntax.ts BY_EXT) that no row above has, and a few it draws as plain text
+  // the extensions of the code viewer's languages (lib/files-syntax.ts BY_EXT) that no row above has, and a few more
   [{ icon: "file-code" }, [
     ...["swift", "go", "js", "mjs", "cjs", "jsx", "ts", "tsx", "mts", "cts", "rs", "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "m", "mm"],
     ...["java", "kt", "kts", "scala", "sc", "groovy", "gradle", "cs", "dart", "php", "css", "scss", "less", "sass", "proto", "py", "pyi", "rb"],
     ...["dockerfile", "mk", "cmake", "tf", "tfvars", "hcl", "r", "pl", "pm", "ex", "exs", "lua", "hs", "graphql", "gql", "vue", "svelte"],
     ...["storyboard", "xib", "xcscheme", "diff", "patch", "ipynb", "astro", "zig", "nim", "clj", "erl", "fs", "vb", "jl", "asm", "bat", "cmd", "ps1"],
+    ...["mod", "sol", "nix", "csproj", "sln", "xcconfig", "pbxproj"],
   ]],
 ];
 const BY_EXT = new Map(KINDS.flatMap(([kind, exts]) => exts.map((ext) => [ext, kind] as const)));

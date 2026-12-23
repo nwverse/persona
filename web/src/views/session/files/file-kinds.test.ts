@@ -15,12 +15,12 @@ const TABLE: [icon: string, color: string, exts: string][] = [
   ["audio-lines", "pink", "mp3 wav flac m4a aac ogg oga opus caf aiff aif amr"],
   ["archive", "", "zip gz tgz tar bz2 xz zst 7z rar jar whl dmg pkg msi iso deb rpm apk ipa"],
   ["type", "", "woff woff2 ttf otf"],
-  ["globe", "", "html htm"],
+  ["globe", "", "html htm xhtml"],
   ["terminal", "", "sh bash zsh fish ksh"],
   ["braces", "", "json jsonl jsonc json5 ndjson geojson webmanifest yml yaml toml plist xml ini cfg conf properties env lock"],
   ["database", "", "sql sqlite sqlite3 db"],
   ["file", "", "exe bin dll so dylib a o class wasm dat"],
-  ["file-code", "", "py go ts tsx js jsx swift rs kt java c cpp css ipynb diff vue dockerfile bat ps1"],
+  ["file-code", "", "py go ts tsx js jsx swift rs kt java c cpp css ipynb diff vue dockerfile bat ps1 mod sol nix csproj xcconfig"],
 ];
 
 describe("fileKind", () => {
@@ -46,7 +46,7 @@ describe("fileKind", () => {
     expect(new Set(colored.map((kind) => kind.icon)).size).toBe(7);
   });
 
-  it("knows every file the viewer opens by its extension", () => {
+  it("knows the viewer's documents, videos, sounds and languages by their extensions", () => {
     const icon = (ext: string) => fileKind(`a.${ext}`).icon;
     for (const ext of [...OFFICE_RENDERED, ...OFFICE_CONVERTED].filter((ext) => !["key", "dot"].includes(ext))) expect(["file-text", "gallery-vertical-end"], ext).toContain(icon(ext));
     for (const ext of VIDEO_EXTS) expect(icon(ext), ext).toBe("video");

@@ -9,6 +9,7 @@ import { AttachmentTray } from "../../../ui/AttachmentTray";
 import { TurnChangesFileFace } from "../../chat/ChatVisualAtoms";
 import { FileCards } from "../../chat/FileCards";
 import { ReferenceIcon } from "../../chat/reference-icon";
+import { TurnChanges } from "../../chat/TurnChanges";
 import { ContextChipList } from "../../link/ContextChipList";
 import { ReviewFileTree } from "../ReviewFileTree";
 import { FileGlyph, fileKinds } from "./file-glyph";
@@ -31,7 +32,8 @@ const places: [string, (path: string) => ReactNode][] = [
   ["an attachment", (path) => <AttachmentTray attachments={[{ id: "1", name: name(path) }]} onRemove={() => {}} />],
   ["an @ reference in the words", (path) => <ReferenceIcon of={file(path, name(path))} />],
   ["a quoted file's chip", (path) => <ContextChipList refs={[file(path, name(path))]} onRemove={() => {}} />],
-  ["a changed file in the chat", (path) => <TurnChangesFileFace shown={path} />],
+  ["a changed file in the chat", (path) => <TurnChanges mid="m" sid="s" changes={{ files: [{ path, shown: name(path), add: 1, del: 0, exact: true }], add: 1, del: 0, exact: true }} />],
+  ["a changed file in the settings preview", (path) => <TurnChangesFileFace shown={path} />],
   ["a changed file in the review panel", (path) => <ReviewFileTree files={[{ path: name(path), status: "modified", added: 1, deleted: 0 }]} query="" onQueryChange={() => {}} viewed={() => false} onSelect={() => {}} onToggleViewed={() => {}} />],
 ];
 
