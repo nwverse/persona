@@ -1576,6 +1576,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	// process is still answering or waiting for approval. Keep its controls
 	// and authorization unchanged; the manager keeps the next model pick.
 	keepSettings := p != nil && p.alive() && (p.agent == "claude" || p.agent == "codex") && !restartForRecovery && n.conversationEditBlocked(id, p)
+	askedMode, askedEffort := mode, effort // what this send asked for, if a role change restarts the process after all
 	if keepSettings {
 		mode, effort = "", ""
 	} else if p != nil && p.launcher == launcher && p.alive() && p.fixedEffort != "" {
@@ -1709,9 +1710,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if roleChanged && p.cx != nil && !p.busy && !p.compacting && !p.manual && !turnRunning && !pendingAsks && !slices.ContainsFunc(p.written, p.holdsLocked) && !(otherTools && joins) {
 			// Codex background terminals never wake the conversation, which is reported idle once its turn ends: refusing a role
 			// change for them, or for settings kept (#38984) only for them (stale before the refresh above too), deadlocks it for
-			// good (HTTP 409, no Stop). It restarts and cleans the terminals left, a long one the user left running too.
+			// good (HTTP 409, no Stop). It restarts and cleans the terminals left, a long one the user left running too; the new
+			// process takes the mode and effort this send asked for, as an unblocked send's does (Codex has no fixed effort).
 			active = active && len(p.tasks) == 0
 			keepSettings = keepSettings && (editHeldElsewhere || p.releaseCompaction || len(p.controls) > 0)
+			if !keepSettings {
+				mode, effort = askedMode, askedEffort
+			}
 		}
 		active = active || keepSettings && (executionChanged || p.needsRestartForLocked(want)) || mcpSchemaStale && (p.workingLocked() || p.releaseCompaction) || roleChanged && (pendingAsks || turnRunning)
 		cleanCodexTasks := p.cx != nil && len(p.tasks) > 0
