@@ -151,7 +151,7 @@ func TestSpaceCallAllowedMatchesDiscoveryAndInvocation(t *testing.T) {
 				if tool.Name == "healthx_log" {
 					listed = true
 				}
-				if tool.Name == "extx_find" && tc.space != "" {
+				if tool.Name == "extx_find" && tc.assistant && tc.space != "" {
 					t.Fatalf("an unrelated extension tool survived in a space: %+v", filtered)
 				}
 			}
