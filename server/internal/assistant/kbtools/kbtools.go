@@ -57,7 +57,20 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		if a.Kind != "" && !knowledge.RPCKind(a.Kind) {
 			return "", fmt.Errorf("kind %q: one of projects, chats, people, docs, meetings, events, recordings, topics", a.Kind)
 		}
-		out, total, ids, truncated, aliasExpanded := e.SearchCoverage(a.Query, a.Kind, messages, limit, skipPath, c.profileSkip(ctx)...)
+		searchCtx, cancelSearch := context.WithTimeout(ctx, kb.ForegroundSearchBudget)
+		out, total, ids, truncated, aliasExpanded, partial, err := e.SearchCoverageContext(searchCtx, a.Query, a.Kind, messages, limit, skipPath, c.profileSkip(ctx)...)
+		parentErr := ctx.Err()
+		budgetErr := searchCtx.Err()
+		cancelSearch()
+		if err != nil { // ended while waiting for a scan slot
+			return "", err
+		}
+		if parentErr != nil {
+			return "", parentErr
+		}
+		if budgetErr != nil {
+			partial = true
+		}
 		if out == "" {
 			l := c.host.Lang(ctx)
 			if strings.TrimSpace(a.Query) == "" {
@@ -66,7 +79,13 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 				out = i18n.T(l, "assistant-kb_tools.search_empty", i18n.Args{"query": a.Query})
 			}
 		}
-		headerFields := map[string]any{"total_candidates": total, "matched_bodyless": ids, "truncated_by_limit": truncated, "index_ready": kb.SearchIndexed && e.Store.SearchIndexReady(), "sync_warnings": c.warnings(ctx)}
+		if partial {
+			out += "\n[partial] The search stopped at its read budget under host load. The matches already found are shown; missing results are possible. Retry with a narrower query or a kind filter."
+		}
+		headerFields := map[string]any{"total_candidates": total, "matched_bodyless": ids, "truncated_by_limit": truncated, "index_ready": kb.SearchIndexed && e.Store.SearchIndexReadyCached(), "sync_warnings": c.warnings(ctx)}
+		if partial {
+			headerFields["partial"] = true
+		}
 		if aliasExpanded {
 			headerFields["alias_expanded"] = true
 		}
@@ -156,6 +175,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		var a struct {
 			Kind        string `json:"kind"`
 			ID          string `json:"id"`
+			Path        string `json:"path"` // not in the schema: a kb_search path the model sent (#36517)
 			Section     string `json:"section"`
 			From        string `json:"from"`
 			To          string `json:"to"`
@@ -164,7 +184,16 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			MaxBytes    int    `json:"max_bytes"`
 			Offset      int    `json:"offset"`
 		}
-		_ = json.Unmarshal(args, &a)
+		const params = "kind*, id*, section, from, to, recent_chars, limit, max_bytes, offset"
+		if err := knowledge.DecodeParams(name, args, &a); err != nil {
+			return "", fmt.Errorf("%w\nparams: %s", err, params)
+		}
+		if a.Kind, a.ID, a.Section, err = kbGetRef(a.Kind, a.ID, a.Path, a.Section); err != nil {
+			return "", fmt.Errorf("%w\nparams: %s", err, params)
+		}
+		if a.ID == "" {
+			return "", fmt.Errorf("kb_get requires id\nparams: %s", params)
+		}
 		outward := c.host.OutwardReader(ctx) || meetingtools.IsRoomScope(ctx)
 		allowEntity := meetingtools.KBEntityAllow(ctx, e, a.Kind, outward, knowledge.DocSensitive)
 		keyPeople, selfPeople := relationGetPeople(ctx, e, a.Kind, a.ID, outward, allowEntity)

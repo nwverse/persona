@@ -47,9 +47,7 @@ import persona.core.contracts.TodoDecisionBatchItem
 import persona.core.contracts.TodoDecisionBatchResponse
 import persona.core.contracts.TodoDecisionBatchResult
 import persona.core.contracts.TODO_IMAGES_FEATURE
-import persona.core.contracts.TodoCausalTraceResponse
 import persona.core.contracts.generated.TodoBoardProjection
-import persona.core.contracts.generated.TodoBoardRead
 import persona.core.contracts.TodoDue
 import persona.core.contracts.TodoImageUpload
 import persona.core.contracts.TodoAsk
@@ -73,6 +71,7 @@ import persona.core.contracts.api.TaskRepositorySet
 import persona.core.contracts.api.TodoAnswerDeliveryRecord
 import persona.core.contracts.api.TodoAnswerDeliveryStatus
 import persona.core.contracts.api.TodoHistoryCursor
+import persona.core.contracts.api.TodoReportContent
 import persona.core.contracts.api.TodoSendReceiptSource
 import persona.core.contracts.api.hubCodedFailure
 import persona.core.contracts.api.TasksApi
@@ -194,7 +193,7 @@ class TasksStore(
      * `TodoSendStateEvent` WS subscription and feeds settled records here without double-processing events.
      */
     private val externalTodoSendSettlements: kotlinx.coroutines.flow.SharedFlow<TodoAnswerDeliveryRecord>? = null,
-) : TodoDecisionsSource, TodoImagesSource, TodoCausalTraceSource, TodoRepositoriesSource, TodoSendReceiptSource {
+) : TodoDecisionsSource, TodoImagesSource, TodoRepositoriesSource, TodoSendReceiptSource {
     override val todoAnswerDeliveries: StateFlow<Map<String, TodoAnswerDeliveryRecord>> =
         answerDeliveryTracker.todoAnswerDeliveries
 
@@ -720,25 +719,8 @@ class TasksStore(
     override suspend fun todoImageBytes(todoId: String, imageId: String, manager: String?): ByteArray =
         api.todoImageBytes(todoId, imageId, manager)
 
-    override suspend fun causalTrace(todoId: String, manager: String?): TodoCausalTraceResponse? = try {
-        api.todoCausalTrace(todoId, manager)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        if (isLegacySpacesRoute(e)) null else throw e
-    }
-
-    /**
-     * Reads the server-owned v2 to-do board projection (`GET /api/v1/todos?closed_limit=50`).
-     * Returns null on older hubs, disabled `todos_v2`, or transient read errors so Board view degrades gracefully.
-     */
-    suspend fun readTodoBoard(manager: String? = null): TodoBoardRead? = try {
-        api.todoBoard(manager)
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        null
-    }
+    suspend fun todoReport(todoId: String, reportId: String, manager: String?): TodoReportContent =
+        api.todoReport(todoId, reportId, manager)
 
     suspend fun setTodoDone(todo: Todo, done: Boolean): Todo {
         val before = _todos.value.firstOrNull { it.id == todo.id } ?: todo
@@ -1478,6 +1460,13 @@ class TasksStore(
         _todos.update { list -> list.map { if (it.id == t.id) t else it } }
         reloadTodos()
     }
+
+    /** Hot-swaps the active role of a running role-orchestration pipeline and reloads todos. */
+    fun hotSwapRolePipeline(todo: Todo, role: String, reason: String? = null, onError: (Throwable) -> Unit) =
+        act("pipeline-swap:${todo.id}", onError) {
+            withManager(todo.manager) { api.hotSwapRolePipeline(todo.id, todo.manager, role, reason) }
+            reloadTodos()
+        }
 
     /** The current plan/feature-backed launcher suggestion, including a taken-over to-do without `plan_id`. */
     fun launcherForRetry(todo: Todo): String? =

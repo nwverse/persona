@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { ErrorEvent } from "@sentry/react";
 import { pathPattern, scrubText } from "../error-reports";
 import { regionOf, testidOp } from "../rum/names";
-import { frameFile, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubProfile, scrubRecordingEvent, scrubReplayEvent, scrubSpan, scrubUrls, urlTemplate, type Scrubbers, type StreamedSpan } from "./scrub";
+import { FOREIGN_USER_TIMING, frameFile, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubProfile, scrubRecordingEvent, scrubReplayEvent, scrubSpan, scrubUrls, urlTemplate, type Scrubbers, type StreamedSpan } from "./scrub";
 
 const s: Scrubbers = {
   pathPattern,
@@ -65,6 +65,7 @@ describe("scrubEvent", () => {
       message: "failed for me@example.com",
       user: { id: "u1", ip_address: "{{auto}}" },
       server_name: "laptop",
+      transaction: "/sessions/laptop/w1%3At1/aba8a6bb-5315-4fe1-88d3-2876c7300000",
       extra: { draft: "hello" },
       request: { url: "https://hub.example.com/sessions/m/s?draft=hi", headers: { "User-Agent": "UA" } },
       exception: {
@@ -82,6 +83,7 @@ describe("scrubEvent", () => {
     const out = scrubEvent(event, s);
     expect(out.user).toBeUndefined();
     expect(out.server_name).toBeUndefined();
+    expect(out.transaction).toBe("session.chat");
     expect(out.extra).toBeUndefined();
     expect(out.request).toEqual({ url: "/sessions/:id/:id" });
     expect(out.message).toBe("failed for <email>");
@@ -230,5 +232,19 @@ describe("session replay", () => {
     expect(out.user).toBeUndefined();
     expect(out.request).toBeUndefined();
     expect(scrubUrls("a 192.0.2.7:443 b", s)).toBe("a <host> b");
+    // the host is worked out once for the origin asked last: another one in between is not taken for it
+    const other = { ...s, origin: "https://other.example.org:8443" };
+    for (let i = 0; i < 2; i++) {
+      expect(scrubUrls("at hub.example.com and other.example.org:8443", s)).toBe("at <host> and other.example.org:8443");
+      expect(scrubUrls("at hub.example.com and other.example.org:8443", other)).toBe("at hub.example.com and <host>");
+      expect(scrubUrls("at hub.example.com", { ...s, origin: "not an origin" })).toBe("at hub.example.com");
+    }
+  });
+});
+
+describe("FOREIGN_USER_TIMING", () => {
+  it("leaves out every mark and measure but the app's own", () => {
+    for (const name of ["Wappalyzer: getDom", "ext:content-script", "persona", "personal.x", ""]) expect(FOREIGN_USER_TIMING.test(name)).toBe(true);
+    for (const name of ["persona.inbox.rows", "persona.inbox.complete"]) expect(FOREIGN_USER_TIMING.test(name)).toBe(false);
   });
 });

@@ -252,6 +252,7 @@ type Recording struct {
 	ImportedMeeting *MeetingRef  `json:"imported_meeting,omitempty"`
 	Items           []string     `json:"items,omitempty"`
 	MatchedRev      int64        `json:"matched_rev,omitempty"`
+	MatchVersion    int          `json:"match_version,omitempty"`
 	MinutesState    MinutesState `json:"minutes_state,omitempty"`
 	MinutesAsked    bool         `json:"minutes_asked,omitempty"` // the user asked for minutes: a meeting whatever its kind
 	// MinutesRev is the revision minutes.json was made from (0: none, or asked to be made again); MinutesVersion counts
@@ -312,9 +313,9 @@ type Recording struct {
 	// The day's one push (day_recap_write.go "The push"), across its parts: RecapWait, its recap time came with no
 	// recap ready, so the day's first recap pushes; RecapPush, the push is due from this recording's recap (set in the
 	// same write as that recap, or as its recap time, RecapPushSince) and DayRecapWritten has not taken it yet
-	// (RecapPushTries calls failed, the next not before RecapPushAt; RecapPushTook the destinations that took it so
-	// far, which it is not sent to again); RecapPushed, it has, or was given up on (RecapPushFailed: dayPushGiveUp
-	// after it became due, some destination never took it).
+	// (RecapPushTries calls failed, the next not before RecapPushAt; RecapPushTook keeps the destinations already
+	// served and the receipt that permits retrying copies); RecapPushed means the attempt is complete (including a
+	// suppression), or it was given up on (RecapPushFailed: some destination still failed at dayPushGiveUp).
 	RecapWait       bool      `json:"recap_wait,omitempty"`
 	RecapPush       bool      `json:"recap_push,omitempty"`
 	RecapPushed     bool      `json:"recap_pushed,omitempty"`

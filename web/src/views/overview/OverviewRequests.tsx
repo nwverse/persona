@@ -3,7 +3,7 @@ import { cardState, requestRoute } from "../../lib/card-focus";
 import { conversationRoute } from "../../lib/conversation-page";
 import { decisionSource } from "../../lib/decision-details";
 import { feedCacheScope, readMemoryPage } from "../../lib/feed-cache";
-import { interactionCanAnswer, sessionCan } from "../../lib/format";
+import { attentionReason, interactionCanAnswer, sessionCan } from "../../lib/format";
 import { interactionTitle } from "../../lib/inbox";
 import { interactionTitleSources, realInteractionTitle, resolveInteractionFallbackTitle } from "../../lib/interaction-title";
 import { requestHome, requestHomeMachine } from "../../lib/child-sessions";
@@ -125,7 +125,7 @@ export default function OverviewRequests({ overview, showFollowAll, children }: 
   showFollowAll: boolean;
   children: React.ReactNode;
 }) {
-  const { cards, dialogs, todos, current, count, loading, error, retry } = overview;
+  const { cards, dialogs, todos, count, loading, error, retry } = overview;
   // Bump on mutable card-row hints as well as immutable state. This selector changes whenever an
   // exact/off-page lookup resolves privacy metadata that the pending-work projection did not carry.
   useStore((s) => s.cardRowVersion);
@@ -137,10 +137,11 @@ export default function OverviewRequests({ overview, showFollowAll, children }: 
   return (
     <section data-overview-needs-you>
       <Rule
-        title={t("lib-state-labels.needs_you")}
+        title={t("overview-morning.act_now")}
         count={count || undefined}
         tone="text-status-needs-ink"
-        link={current.length && showFollowAll ? { to: { name: "todos" }, label: t("overview-morning.follow_all"), placementId: OVERVIEW_FOLLOW_ALL } : undefined}
+        // Follow all is the Overview's way to every to-do, kept whether or not a decision waits now.
+        link={showFollowAll ? { to: { name: "todos" }, label: t("overview-morning.follow_all"), placementId: OVERVIEW_FOLLOW_ALL } : undefined}
       />
       <div className="flex flex-col gap-1.5">
         {cards.map((ix) => {
@@ -161,15 +162,20 @@ export default function OverviewRequests({ overview, showFollowAll, children }: 
               card={ix} to={cardDestination(ix, assistant, standalone, overview.actionSessions)} />
           );
         })}
-        {dialogs.map((s) => (
-          <RequestLine
-            key={agentKey(s)}
-            title={(!interactionTitleSources(s, { ...sources, session: s }).isolated && preview(s.title)) || t("home.session")}
-            detail={t("lib-state-labels.terminal_dialog")}
-            action={sessionCan(s, "terminal") ? t("overview-morning.open_terminal") : t("overview-morning.open_session")}
-            to={{ name: "session", mid: s.machine_id, sid: s.session_id, view: sessionCan(s, "terminal") ? "term" : "chat" }}
-          />
-        ))}
+        {dialogs.map((s) => {
+          const terminal = sessionCan(s, "terminal");
+          const { isolated } = interactionTitleSources(s, { ...sources, session: s });
+          const reason = !isolated && preview(attentionReason(s));
+          return (
+            <RequestLine
+              key={agentKey(s)}
+              title={(!isolated && preview(s.title)) || t("home.session")}
+              detail={reason || (terminal ? t("lib-state-labels.terminal_dialog") : t("lib-state-labels.needs_you"))}
+              action={terminal ? t("overview-morning.open_terminal") : t("overview-morning.open_session")}
+              to={{ name: "session", mid: s.machine_id, sid: s.session_id, view: terminal ? "term" : "chat" }}
+            />
+          );
+        })}
         {children}
         {error ? <ListError text={t("sidebar.agents_read_failed")} onRetry={retry} /> : loading && <ListLoading />}
       </div>

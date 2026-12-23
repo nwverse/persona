@@ -9,7 +9,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -102,7 +101,7 @@ func TestClosedSessionArchivesItself(t *testing.T) {
 	open.Status, open.State, open.PaneID = proto.StatusIdle, proto.StateIdle, "w1:p1"
 	asked := row("asked", old)
 	asked.Queued = []string{"next"} // input waits to go in
-	cut := row("cut-off", old)      // closed, as a node restart leaves it: interrupted, which the list reads as unknown
+	cut := row("cut-off", old)      // a restart interrupted the closed session
 	cut.Status, cut.State = proto.StatusInterrupted, ""
 	list := []proto.Session{row("closed-old", old), row("closed-new", time.Now().Add(-time.Hour).UTC()), open, asked, cut}
 	ft.d.setSessions("mac", slices.Clone(list))
@@ -114,8 +113,8 @@ func TestClosedSessionArchivesItself(t *testing.T) {
 	}
 	setSettings(t, ft.s, func(v *Settings) { v.ArchiveClosedDays = &days })
 	for _, c := range ft.s.decorated("mac") {
-		if c.SessionID == "cut-off" && c.State != proto.StateUnknown {
-			t.Fatalf("an interrupted row reads %q in the list, not unknown: the case this test is for", c.State)
+		if c.SessionID == "cut-off" && (c.State != proto.StateUnknown || c.Status != proto.StatusInterrupted) {
+			t.Fatalf("lost legacy restart fields in list: status %q, state %q", c.Status, c.State)
 		}
 	}
 	if n := ft.s.archiveClosedSessions(ctx, time.Now()); n != 2 {
@@ -221,18 +220,4 @@ func TestAutomaticArchiveCloseLeavesTheToolAlone(t *testing.T) {
 			t.Fatalf("the automatic close asked the tool: %v", c)
 		}
 	})
-}
-
-// An agy conversation an open to-do or a filing names by its pane's row is known by that id as an alias: the pass
-// reads the links of every id the row has (agyaliases.go).
-func TestAutoArchiveReadsTheRowsAliases(t *testing.T) {
-	row := proto.Session{MachineID: "mac", SessionID: "agy-conversation", Agent: "agy", SourceKind: proto.SourceRuntime}
-	row.SetAliases([]string{"agy-ws-pane"})
-	done := time.Now().Add(-time.Hour)
-	l := archiveread.SessionLinks{Open: map[[2]string]bool{{"mac", "agy-ws-pane"}: true}, Done: map[[2]string]time.Time{{"mac", "agy-ws-pane"}: done},
-		Reviewers: map[[2]string]bool{}}
-	open, filed, onTodo, _, lastDone := l.Row("mac", "mac", row, map[[2]string]bool{{"mac", "agy-ws-pane"}: true})
-	if !open || !filed || !onTodo || !lastDone.Equal(done) {
-		t.Fatalf("links through the alias: open %v filed %v on a to-do %v done %v", open, filed, onTodo, lastDone)
-	}
 }

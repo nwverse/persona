@@ -20,6 +20,7 @@ type deliveryFixture struct {
 	call            func(string, any, any) error
 	links, releases int
 	linkErr         error
+	recoveryErr     error
 	off             bool
 }
 
@@ -30,6 +31,9 @@ func (h *deliveryFixture) Save(_ context.Context, p *assistantwire.RolePipeline,
 }
 func (h *deliveryFixture) Call(_ context.Context, _, method string, params, out any) error {
 	return h.call(method, params, out)
+}
+func (h *deliveryFixture) CheckRecovered(context.Context, assistantwire.RolePipelineStageSession) error {
+	return h.recoveryErr
 }
 func (h *deliveryFixture) Link(context.Context, assistantwire.RolePipelineStageSession) error {
 	h.links++
@@ -296,7 +300,7 @@ func TestStageWithdrawalSettlesBlockedTask(t *testing.T) {
 	if _, err := Decide(p, assistantwire.RolePipelineReceipt{Kind: assistantwire.RoleReceiptBlocked, Summary: "missing input"}, now); err != nil {
 		t.Fatal(err)
 	}
-	if changed, dispatch := SyncTaskReview(p, "accepted", "", now); !changed || dispatch || p.State != assistantwire.RolePipelineCompleted || p.Attempts[0].Accepted {
+	if changed, dispatch := SyncTaskReview(p, "accepted", "", now); !changed || dispatch || p.State != assistantwire.RolePipelineCancelled || p.ClosedReason != assistantwire.RolePipelineClosedTaskAccepted || FinalPassed(p) || p.Attempts[0].Accepted {
 		t.Fatalf("withdrawal: %+v", p)
 	}
 	p = testPipeline(t, 2)
@@ -314,7 +318,28 @@ func TestStageWithdrawalSettlesBlockedTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := h.load()
-	if got.State != assistantwire.RolePipelineCompleted || got.Delivery != nil || h.links != 0 || h.releases != 1 {
+	if got.State != assistantwire.RolePipelineCancelled || got.ClosedReason != assistantwire.RolePipelineClosedTaskAccepted || FinalPassed(got) || got.Delivery != nil || h.links != 0 || h.releases != 1 {
 		t.Fatalf("late receipt reopened accepted task: %+v", got)
+	}
+}
+
+func TestStageRecoveryRejectsMismatchedReceipt(t *testing.T) {
+	ctx, now := t.Context(), time.Now()
+	p := testPipeline(t, 2)
+	h := &deliveryFixture{testCASStore: newTestCASStore(p), recoveryErr: errors.New("permission changed")}
+	h.call = func(method string, params, out any) error {
+		*out.(*proto.StartStatus) = proto.StartStatus{State: proto.StartStatusStarted, SessionID: "unexpected"}
+		return nil
+	}
+	claimed, err := ClaimDelivery(ctx, h, p, assistantwire.RolePipelineStageSession{MachineID: "box", Cwd: "/work"}, "prior", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = ReconcileDelivery(ctx, h, claimed, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := h.load()
+	if err != nil || got.Delivery != nil || got.State != assistantwire.RolePipelineNeedsUser || h.links != 0 || h.releases != 0 {
+		t.Fatalf("contradictory receipt: %+v, %v", got, err)
 	}
 }

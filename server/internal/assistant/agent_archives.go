@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
+	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -135,6 +136,9 @@ func (svc *Service) archivedListed(ctx context.Context, machine string, list []p
 // applyArchives applies the archive to list (archivedSessions); rest: the keys of the archive's rows list does not
 // have are wanted too.
 func (svc *Service) applyArchives(ctx context.Context, machine string, list []proto.Session, mark uint64, rest bool) (archiveread.Applied, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return archiveread.Applied{List: list}, false, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, agentArchiveTimeout)
 	defer cancel()
 	b := &svc.agentArchives
@@ -261,6 +265,9 @@ func (svc *Service) archiveInventory(ctx context.Context, machine string, list [
 // its archive record's, found by its key instead of by building the list with every record of the machine. Its fold
 // is the caller's (foldSubset).
 func (svc *Service) archivedRow(ctx context.Context, machine, sid string) (proto.Session, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return proto.Session{}, false, err
+	}
 	ctx, cancel := context.WithTimeout(ctx, agentArchiveTimeout)
 	defer cancel()
 	b := &svc.agentArchives
@@ -349,11 +356,17 @@ func (svc *Service) listArchivedSessions(w http.ResponseWriter, r *http.Request)
 	out := []proto.Session{}
 	ext := r.Header.Get(RoleHeader) == roleExtension // never a conversation of a space hidden from extensions (docs/extensions/extensions.md)
 	for _, m := range svc.strictFleetMachines() {
+		if ctx.Err() != nil {
+			return
+		}
 		if mid != "" && mid != m.ID {
 			continue
 		}
 		list, changed, err := svc.archivedInventory(ctx, m.ID)
 		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			apierr.Write(w, http.StatusInternalServerError, i18n.Err("hub-agent_archives.storage"))
 			return
 		}
@@ -361,6 +374,9 @@ func (svc *Service) listArchivedSessions(w http.ResponseWriter, r *http.Request)
 			svc.publishList(m.ID)
 		}
 		for _, row := range list {
+			if ctx.Err() != nil {
+				return
+			}
 			if row.Archived && !row.Assistant && (!row.HiddenByDirectory() || r.URL.Query().Get("include_hidden") == "1") && !(ext && svc.extensionHides(ctx, runSpace(row))) {
 				row.Manager = svc.id
 				row.NativeArchive = svc.nativeArchiveView(m.ID, archiveread.SessionIDOf(row))
@@ -417,6 +433,15 @@ func (svc *Service) agentArchiveTarget(ctx context.Context, mid, sid string) (pr
 			return proto.Session{}, archiveRefusal(http.StatusBadRequest, "", i18n.Err("hub-agent_archives.unsupported"))
 		}
 		row.MachineID = m.ID
+		if screencard.Ended(row) {
+			row.PendingInteractions = max(0, row.PendingInteractions-svc.withdrawScreenCards(row, func(ix proto.Interaction) bool {
+				latest, found := svc.logicalHistory().NodeSessionNoDB(row.MachineID, ix.SessionID)
+				return !found || screencard.Ended(latest) || svc.agentArchives.snapshot.Archived(row.MachineID, latest)
+			}))
+			if row.State == proto.StateNeedsYou && row.PendingInteractions == 0 {
+				row.State, row.BackgroundWorking = stateWithBackground(agentState(row, row.SeenAt), row)
+			}
+		}
 		return row, nil
 	}
 	return proto.Session{}, archiveRefusal(http.StatusNotFound, "", i18n.Err("hub-deleted_sessions.unknown"))
@@ -433,7 +458,7 @@ func (svc *Service) setAgentArchive(ctx context.Context, mid, sid string, archiv
 		return row, err
 	}
 	if archived && archiveread.ArchiveBusy(row) {
-		return row, archiveBusyRefusal(row, false)
+		return row, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives."+archiveread.BusyRefusalKey(row, false)))
 	}
 	changedAt, err := svc.noteAgentArchiveAt(ctx, row, archived)
 	if err != nil {
@@ -541,6 +566,7 @@ func (svc *Service) noteAgentArchiveAt(ctx context.Context, s proto.Session, arc
 	}
 	b.unlock()
 	if archived {
+		svc.withdrawScreenCards(s, func(proto.Interaction) bool { return svc.agentArchives.snapshot.Archived(s.MachineID, s) })
 		markArchivedSessionRead(svc, ctx, s)
 	}
 	return changedAt, nil

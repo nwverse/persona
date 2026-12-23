@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -40,7 +41,6 @@ type taskDetailRow struct {
 	DoneReason      string                           `json:"done_reason,omitempty"`
 	CancelledReason string                           `json:"cancelled_reason,omitempty"`
 	ReopenedAt      *time.Time                       `json:"reopened_at,omitempty"`
-	SeenAt          *time.Time                       `json:"seen_at,omitempty"`
 	StartError      string                           `json:"start_error,omitempty"`
 	StartFailure    *startfailure.Failure            `json:"start_failure,omitempty"`
 	RetryWith       []string                         `json:"retry_with,omitempty"`
@@ -150,7 +150,7 @@ func taskDetailOf(t listedTodo, ext bool) taskDetailRow {
 	row := taskDetailRow{
 		TaskSummary: *t.taskSummary, Notes: t.Notes, Origin: t.Origin, PlanID: t.PlanID,
 		DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledReason: t.CancelledReason,
-		ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, StartError: t.StartError, Quiet: t.Quiet,
+		ReopenedAt: t.ReopenedAt, StartError: t.StartError, Quiet: t.Quiet,
 		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision,
 		Stage: t.Stage, StageKind: t.StageKind, RuntimePhase: t.Phase, WaitState: t.WaitState,
 		Ask: t.Ask, DecisionReview: t.DecisionReview, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
@@ -190,11 +190,11 @@ func (s *Service) readTaskGates(ctx context.Context, id string) ([]assistantwire
 	if err != nil {
 		return nil, err
 	}
-	gates := make([]assistantwire.TaskGateRecord, 0, len(rows))
+	records := make([]assistantwire.TaskGateRecord, 0, len(rows))
 	for _, row := range rows {
-		gates = append(gates, taskGateRecord(row))
+		records = append(records, gates.Record(row))
 	}
-	return taskview.NameGateTargets(gates, s.resolveBlockerTodos(ctx, taskview.TodoDoneTargets(len(rows), func(i int) (string, string, string, string) {
+	return taskview.NameGateTargets(records, s.resolveBlockerTodos(ctx, taskview.TodoDoneTargets(len(rows), func(i int) (string, string, string, string) {
 		return rows[i].TodoID, rows[i].Kind, rows[i].TargetRef, rows[i].State
 	}))), nil
 }
@@ -213,16 +213,4 @@ func (s *Service) readTaskBlocks(ctx context.Context, id string) []assistantwire
 		t, ok := s.todoNow(id)
 		return t.Title, ok && t.DoneAt == nil
 	})
-}
-
-func taskGateRecord(g db.TodoBlockerRow) assistantwire.TaskGateRecord {
-	gate := assistantwire.TaskGateRecord{
-		ID: assistantwire.TodoBlockerID(g.ID), Kind: assistantwire.TaskGateKind(g.Kind), Target: g.TargetRef,
-		Condition: assistantwire.TaskGateCondition(g.ConditionJSON), State: assistantwire.TaskGateState(g.State), EdgeEpoch: g.EdgeEpoch,
-		CreatedAt: g.CreatedAt, UpdatedAt: g.UpdatedAt,
-	}
-	if g.ResolvedAt != nil {
-		gate.ResolvedAt = *g.ResolvedAt
-	}
-	return gate
 }

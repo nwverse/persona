@@ -247,6 +247,7 @@ type Item struct {
 	Title    string    `json:"title"`
 	URL      string    `json:"url,omitempty"`
 	At       time.Time `json:"at,omitempty"`
+	EndAt    time.Time `json:"end_at,omitzero"`
 	Where    string    `json:"where,omitempty"` // where it came from (a chat id, "calendar"…)
 	Projects []string  `json:"projects,omitempty"`
 	Note     string    `json:"note,omitempty"`
@@ -275,6 +276,11 @@ type Item struct {
 	contentOmitted  bool
 	contentNonBlank bool   // decoded Content has a non-whitespace character; valid with contentOmitted
 	contentSum      uint64 // FNV-1a of the decoded Content bytes, for change detection without retaining it
+	// Derived event metadata parsed from a bounded content prefix (events only; never serialized).
+	derivedEndAt  time.Time
+	derivedEndRaw string
+	derivedURL    string
+	derivedWhere  string
 }
 
 // Store reads and writes the data dir. Writes of one entity are serialized; files are replaced atomically.
@@ -300,12 +306,26 @@ type Store struct {
 	// The order of the six: recMu, meetMu, liveMu, audio mutex, recFilesMu, metaMu.
 	// recordings is the recording module's write side once it hooked a knowledge base on this store (recording_port.go:
 	// the audio touch points of delete, retention and the trim); nil without the module.
-	recordings        atomic.Pointer[recordingwire.Provider]
+	recordings atomic.Pointer[recordingwire.Provider]
+	// audioRanges is the Core-owned in-place PCM range store (Wave C2b, Tracking #36339): one state per logical
+	// recording id for the extension bridge's sample-offset reads and writes. It shares the same attachments/audio
+	// layout and recFilesMu as the module writers; its dropped/final state is independent of the module's audioRec.
+	audioRangeMapMu sync.Mutex
+	audioRanges     map[string]*audioRangeRec
+	// audioRangeSyncPCM / audioRangeSyncDir are test-only durability fault seams; nil uses the real fsync. They let
+	// tests prove a failed PCM or directory sync is returned instead of a false persistent confirmation.
+	audioRangeSyncPCM func(*os.File) error
+	audioRangeSyncDir func(string) error
 	recordingWrite    func(string, []byte) error // per-store candidate fault injection
 	recordingReadWait func()                     // per-store read-entry observation for concurrency tests
 	itemMetaReadDone  func()                     // per-store metadata-miss observation for cancellation tests
 	itemFullReads     atomic.Int64               // full-body Item reads, for N+1 regression assertions
 	recordingRemove   func(string) error         // per-store commit fault injection
+	// kbdocRollbackWrite overrides the durable restore primitive used by a
+	// failed KBDoc group rollback. It is a test-only fault seam (nil means the
+	// normal archiveWrite); forward writes keep bypassing it so recovery and
+	// rollback stay independent of candidate-write injection.
+	kbdocRollbackWrite func(string, []byte) error
 
 	dedupeMu sync.Mutex // projects/.dedupe.json's read-modify-write (dedupe.go)
 	// agentPlaced: which projects each placed Agent session works for (agent_projects.go), with its own mutex.
@@ -349,6 +369,9 @@ type Store struct {
 	archiveClosed bool                       // under mu, after the manager starts releasing the data directory
 	// search is the search index over the files (search_index.go): its own locks, leaves.
 	search searchIndex
+	// searchGate bounds concurrent foreground scans across every Engine over this Store (settings changes build a
+	// new Engine), and records the latest search for background yielding. Allocated on first use.
+	searchGate atomic.Pointer[searchGate]
 	// commStyle caches chat and person IDs that hold a non-empty communication_style (communication_style.go): leaf locks.
 	commStyle commStyleIndex
 	// indexMu serializes atomic updates to INDEX.md (catalog_index.go): leaf lock.
@@ -652,6 +675,9 @@ func (s *Store) Item(kind, id string) (*Item, bool) {
 	it.Persisted = true
 	it.contentNonBlank = strings.TrimSpace(it.Content) != ""
 	it.contentSum = contentFingerprint(it.Content)
+	if kind == KindEvent || it.Kind == KindEvent {
+		it.applyDerivedEventMeta(prefixUTF8(it.Content, eventMetaMaxScanBytes))
+	}
 	return &it, true
 }
 
@@ -670,6 +696,9 @@ func (s *Store) ItemStrict(kind, id string) (*Item, bool, error) {
 	it.Persisted = true
 	it.contentNonBlank = strings.TrimSpace(it.Content) != ""
 	it.contentSum = contentFingerprint(it.Content)
+	if kind == KindEvent || it.Kind == KindEvent {
+		it.applyDerivedEventMeta(prefixUTF8(it.Content, eventMetaMaxScanBytes))
+	}
 	return &it, true, nil
 }
 
@@ -754,7 +783,7 @@ func (s *Store) appendProjectLog(slug string, at time.Time, source, line, opID s
 		changed = true
 		return appendFile(path, logHeader(zone), fmt.Sprintf("- %s · %s · %s\n", timestamp, source, oneLine(line)))
 	}
-	record := fmt.Sprintf(" · %s · %s%s%s -->", oneLine(source), oneLine(line), replayLogMarker, opIDReceiptSum(opID))
+	record := keyedProjectLogRecord(source, line, opID)
 	changed, err = appendKeyedProjectLog(path, logHeader(zone), timestamp, record)
 	return err
 }

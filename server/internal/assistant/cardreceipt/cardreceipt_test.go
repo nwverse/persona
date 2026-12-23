@@ -159,6 +159,18 @@ func TestStampDenyResolution(t *testing.T) {
 	}
 }
 
+func TestPolicyDenyResolutionCarriesReason(t *testing.T) {
+	for _, tc := range []struct{ kind, reason string }{
+		{KindPlan, "readonly_plan_exit"},
+		{KindPermission, "readonly_write"},
+	} {
+		got := PolicyDenyResolution(i18n.En, tc.kind, tc.reason)
+		if got.Reason != tc.reason || got.ReceiptMessage == "" || got.Feedback == "" && got.Message == "" {
+			t.Errorf("%s policy denial = %+v", tc.kind, got)
+		}
+	}
+}
+
 func TestAttributionCoversEveryDecisionAndLocale(t *testing.T) {
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		for _, kind := range []string{KindPlan, KindPermission, KindQuestion} {
@@ -291,5 +303,32 @@ func TestDeliveryEchoAfterRelease(t *testing.T) {
 				t.Fatalf("sent=%v probes=%d err=%v", sent, probes, err)
 			}
 		})
+	}
+}
+
+func TestPlanApprovalForModePreservesBypass(t *testing.T) {
+	r := ApprovalForMode(i18n.En, true, proto.AnsweredByAssistant, true, proto.ModeBypass, "ok", "")
+	if r.Approve == nil || !*r.Approve || r.Mode != proto.ModeBypass || r.AnsweredBy != proto.AnsweredByAssistant {
+		t.Fatalf("bypass plan approval = %+v", r)
+	}
+	msg := ApprovalResultForMode(true, true, true, proto.ModeBypass, "t1")
+	if strings.Contains(msg, "Writes may still require separate permission.") {
+		t.Fatalf("bypass plan approval message unexpectedly warned about writes: %q", msg)
+	}
+
+	rEdits := ApprovalForMode(i18n.En, true, proto.AnsweredByAssistant, true, "acceptEdits", "ok", "")
+	if rEdits.Mode != "acceptEdits" {
+		t.Fatalf("acceptEdits plan approval = %+v", rEdits)
+	}
+	msgEdits := ApprovalResultForMode(true, true, true, "acceptEdits", "t1")
+	if !strings.Contains(msgEdits, "Writes may still require separate permission.") {
+		t.Fatalf("non-bypass plan approval omitted write note: %q", msgEdits)
+	}
+
+	if def := ApprovalForMode(i18n.ZhHans, true, proto.AnsweredByAssistant, true, "", "ok", ""); def.Mode != proto.ModeDefault {
+		t.Fatalf("empty planMode fell back to %q, want %q", def.Mode, proto.ModeDefault)
+	}
+	if legacy := Approval(i18n.En, true, proto.AnsweredByAssistant, true, "ok", ""); legacy.Mode != proto.ModeDefault {
+		t.Fatalf("Approval() changed default mode to %q", legacy.Mode)
 	}
 }

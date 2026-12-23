@@ -86,19 +86,27 @@ func pastRetention(start, now time.Time, days int) bool {
 }
 
 func (s *Store) Recording(id string) (*Recording, bool) {
-	var r Recording
-	raw, err := s.recordingRead(id, "meta.json")
-	if err != nil || raw == nil || json.Unmarshal(raw, &r) != nil {
+	if s.recordingReadWait != nil {
+		s.recordingReadWait()
+	}
+	s.recFilesMu.RLock()
+	raw, err := s.recordingReadLocked(id, "meta.json")
+	if err != nil || raw == nil {
+		s.recFilesMu.RUnlock()
 		return nil, false
 	}
+	var r Recording
+	if json.Unmarshal(raw, &r) != nil {
+		s.recFilesMu.RUnlock()
+		return nil, false
+	}
+	m, merr := s.readMeetingViewLocked(id)
+	s.recFilesMu.RUnlock()
 	if r.Kind == RecordingDay && r.Chars > 0 && r.TextRev == 0 {
 		r.TextRev = 1 // a day recording's text stored without its count: what no recap or note read yet
 	}
 	r.Persisted = true
-	s.recFilesMu.RLock()
-	m, err := s.readMeeting(id)
-	s.recFilesMu.RUnlock()
-	if err != nil {
+	if merr != nil {
 		// Unreadable: as a room meeting whose role is off (it feeds nothing, takes no question), and private.
 		m = &Meeting{Room: &MeetingRoom{State: RoomNone}}
 	}
@@ -134,6 +142,32 @@ func (s *Store) RecordingsContext(ctx context.Context) ([]*Recording, error) {
 		}
 	}
 	return out, nil
+}
+
+// RecordingStates is the complete phone reconcile projection: every recording
+// kept (trimmed ones too), newest StartedAt first, and every tombstone sorted
+// by id. Both result slices are non-nil when there is nothing to report.
+func (e *Engine) RecordingSyncStates() (kept []recordingwire.RecordingState, deleted []recordingwire.ID) {
+	kept, deleted = []recordingwire.RecordingState{}, []recordingwire.ID{}
+	for _, r := range e.Store.Recordings() {
+		s := recordingwire.RecordingState{ID: r.ID, Revision: r.Revision, Complete: r.Complete, StartedAt: r.StartedAt,
+			MinutesState: r.MinutesState, TrimmedAt: r.TrimmedAt}
+		if s.NameSource = r.NameSource(); s.NameSource != "" {
+			s.Name = r.Name
+		}
+		if r.Kind == RecordingDay {
+			next, base := r.Next, r.Base
+			s.Kind, s.Day, s.Part, s.Next, s.Base = r.Kind, r.Day, r.Part, &next, &base
+			s.RecapState, s.RecapFinal, s.RecapFinalAt = r.RecapState, r.RecapFinal, r.RecapFinalAt
+		}
+		kept = append(kept, s)
+	}
+	sort.Slice(kept, func(i, j int) bool { return kept[i].StartedAt.After(kept[j].StartedAt) })
+	for id := range e.Store.tombstones() {
+		deleted = append(deleted, recordingwire.ID(id))
+	}
+	sort.Slice(deleted, func(i, j int) bool { return deleted[i] < deleted[j] })
+	return kept, deleted
 }
 
 // RecordingSegments reads a recording's transcript of record (TranscriptOfRecord): its upload's segments, in hub mode

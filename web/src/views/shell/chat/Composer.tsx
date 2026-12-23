@@ -161,6 +161,14 @@ export const Composer = memo(function Composer(props: React.ComponentProps<typeo
   return plan ? body : <StandaloneLayout>{body}</StandaloneLayout>;
 });
 
+
+/** The height of the last empty composer box of each kind (compact or not, an image's preview open or not). */
+const emptyBoxHeight = new Map<string, number>();
+/** A fresh page for the tests: every empty box is measured again. */
+export function resetEmptyBoxHeightsForTests() {
+  emptyBoxHeight.clear();
+}
+
 function ComposerBody({
   draftKey,
   commentImagesRef,
@@ -801,6 +809,17 @@ function ComposerBody({
       sizedFor.current = { ...was, draft };
       return;
     }
+    // An empty box (a switch to a chat with no draft, a message just sent) is as tall as the last empty box of its kind:
+    // written, not measured. Measuring after a switch read the new page, collapsed the box and read it again, two of the
+    // switch's layouts (#37046). The first empty box of a kind is measured below and kept.
+    const emptyKey = `${compact}|${imageExpanded}`;
+    const empty = draft === "" ? emptyBoxHeight.get(emptyKey) : undefined;
+    if (empty !== undefined) {
+      sizedFor.current = { draft, compact, imageExpanded, el, key: draftKey };
+      if (el.style.height !== `${empty}px`) el.style.height = `${empty}px`;
+      setGrow((g) => (g.over ? { cap: g.cap, over: false } : g));
+      return;
+    }
     // Measuring collapses the box to 0 for one layout: its parent holds its height meanwhile. Otherwise the chat above
     // grows by the box's height for that layout, the browser clamps the chat's scroll offset to the taller view, and
     // with the box back the chat sits that much above its newest line (#5375). Under the cap the chat's own
@@ -822,6 +841,7 @@ function ComposerBody({
     // Both widths use the measured six-line cap before paint; CSS leaves room for Send in very short viewports.
     // Longer drafts scroll inside the same native textarea.
     el.style.height = `${Math.max(h, 24)}px`;
+    if (draft === "") emptyBoxHeight.set(emptyKey, Math.max(h, 24));
     // writing a scroll offset lays the page out: a box at its top keeps it without one
     if (top) el.scrollTop = top;
     if (holder) holder.style.minHeight = held;
@@ -1798,7 +1818,7 @@ function ComposerBody({
                 title={`/${item.name}`}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => fillSavedPromptDraft(item)}
-                className="inline-flex h-6 max-w-44 shrink-0 items-center gap-1 rounded-full border border-line bg-inset/80 px-2.5 text-xs font-medium whitespace-nowrap text-ink-2 transition-colors duration-150 hover:border-line-strong hover:bg-hover hover:text-ink active:scale-[0.98] disabled:opacity-50"
+                className={COMPOSER_SAVED_PROMPT_CHIP_CLASS}
               >
                 <Icon name="spark" size={11} stroke={2} className="shrink-0 text-ink-3" />
                 <span className="truncate">{item.name}</span>
@@ -2031,8 +2051,9 @@ function ComposerBody({
 }
 
 // The toolbar uses bare tools and a solid primary action (#5324).
+import { COMPOSER_ROUND_CLASS, COMPOSER_SAVED_PROMPT_CHIP_CLASS } from "../../chat/ChatControlAtoms";
 const TOOL = "touch-hit flex size-[30px] shrink-0 items-center justify-center rounded-full border border-transparent transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover";
-const ROUND = "button-press touch-hit flex size-7 shrink-0 items-center justify-center rounded-full bg-ink text-surface enabled:hover:opacity-90 enabled:active:scale-[0.94] disabled:opacity-40";
+const ROUND = COMPOSER_ROUND_CLASS;
 
 /** A quiet interrupt control that keeps Send visually primary. */
 export function StopButton({ stopping, onStop }: { stopping?: boolean; onStop: () => void }) {

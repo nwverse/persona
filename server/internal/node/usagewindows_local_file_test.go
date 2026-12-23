@@ -1,4 +1,4 @@
-//go:build darwin || linux
+//go:build (darwin || linux) && (!node_shard || node_launcher)
 
 package node
 
@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/usagequota/orchestrator"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 

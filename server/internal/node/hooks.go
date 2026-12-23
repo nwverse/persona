@@ -13,12 +13,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/hooks"
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -171,6 +172,9 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if reason, deny := n.answerOnly.Deny(sid, in.ToolName, time.Now()); deny { // answer-again is reply-only (#33624 R2-Q5)
 			return preToolDecision("deny", reason), nil
 		}
+		if in.ToolName == "EnterPlanMode" {
+			n.preserveSessionPlanThen(sid, in.PermissionMode, proto.ModePlan)
+		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok {
 			session := n.canonicalAssistantSession(sid)
 			if !n.localToolVisibleThrough(ctx, session, name, toolfold.SOTAAuthority(name)) {
@@ -183,7 +187,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	// looked up (a re-read of the transcript's tail) and its claude is watched (#2474). Never take this fast path
 	// before hub state finishes loading or for any guest/revoked-guest session.
 	isGuestEarly, _, _, _, _ := n.guestSessionInfoFast(sid, in.Cwd)
-	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) {
+	if in.HookEventName == "PreToolUse" && in.ToolName == "Bash" && !bashNamesCua(toolInput) && !bashNamesOp(toolInput) && n.recordsLoaded() && !isGuestEarly && !n.isVisitorSession(sid) && !n.isAssistantSession(sid) && !req.WriteBoundary && !n.hasSessionContentTaint(sid) {
 		return nil, nil // not a conversation started with the write boundary or content taint either: checked below
 	}
 
@@ -249,6 +253,12 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		}
 		return elicitationOutput(ix, res), nil
 
+	case (in.HookEventName == "PreToolUse" || in.HookEventName == "PermissionRequest") && !nodekit.VisitorHookAllowsTool(in.ToolName) && n.isVisitorSession(sid):
+		if in.HookEventName == "PreToolUse" {
+			return preToolDecision("deny", nodekit.VisitorToolDeniedMessage), nil
+		}
+		return permissionDecision(map[string]any{"behavior": "deny", "message": nodekit.VisitorToolDeniedMessage}), nil
+
 	case in.HookEventName == "PreToolUse" && cuaToolOf(in.ToolName) != "":
 		// An Agent's own Cua Driver: never System Settings or a permission prompt (cua_gate.go, #4349).
 		if why := cuaVerdict(ctx, cuaToolOf(in.ToolName), toolInput); why != "" {
@@ -258,21 +268,11 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		return nil, nil
 
 	case in.HookEventName == "PreToolUse" && (writeboundary.ToolKind(in.ToolName) == "file" || in.ToolName == "PowerShell"):
-		// A conversation started with the write boundary is checked as the main conversation even when the session
-		// state does not say so (writeBoundaryTarget). It waits for that state as Bash does: the state says where its
-		// own directories are; without it they are not writable.
 		if req.WriteBoundary {
 			_ = n.awaitStateLoaded(ctx)
 		}
-		decision := n.fileBoundaryDecision(ctx, sid, in.Cwd, in.ToolName, toolInput, nil)
-		if res, handled, _ := n.resolveWriteBoundary(ctx, ix, decision); handled {
-			if res.Allow != nil && *res.Allow && in.PermissionMode != proto.ModePlan {
-				return preToolDecision("allow", ""), nil
-			}
-			return preToolDecision("deny", res.Message), nil
-		}
-		if decision.Action() == writeboundary.Allow && in.PermissionMode != proto.ModePlan {
-			return preToolDecision("allow", ""), nil
+		if out, handled, _ := n.hookWriteBoundary(ctx, in, ix, toolInput); handled {
+			return out, nil
 		}
 		if in.ToolName == "PowerShell" {
 			return map[string]any{"continue": true}, nil
@@ -307,14 +307,13 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 				if out.decision == "deny" || (out.decision != "" && !req.WriteBoundary) {
 					return preToolDecision(out.decision, out.reason), nil
 				}
-				if out.decision == "" {
-					return nil, nil
+			}
+			if req.WriteBoundary {
+				if out, handled, err := n.hookWriteBoundary(ctx, in, ix, toolInput); handled || err != nil {
+					return out, err
 				}
 			}
-			if !req.WriteBoundary {
-				return nil, nil
-			}
-			return n.writeBoundaryBashOnly(ctx, in, ix) // a protected conversation is checked all the same
+			return nil, nil
 		}
 		return n.larkGateWithEdit(ctx, in, ix)
 
@@ -341,7 +340,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			Plan string `json:"plan"`
 		}
 		_ = json.Unmarshal(in.ToolInput, &p)
-		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.planThen(sid)
+		ix.Kind, ix.Plan, ix.PlanThen = proto.IxPlan, p.Plan, n.exitPlanThen(sid)
 		// The terminal's own dialog may decide the plan while the card still waits (the card is not always
 		// withdrawn then): the footer is watched from now, until the card is answered.
 		ctx, answered, stop := n.decided.Watch(ctx, in)
@@ -373,7 +372,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return permissionDecision(map[string]any{"behavior": "deny", "message": msg}), nil
 		}
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
-		mode := cmp.Or(proto.PlanAfterMode(ix.PlanThen), res.Mode, proto.ModeBypass)
+		mode := secgate.ResolvedPlanAfterMode(ix.PlanThen, res.Mode, proto.ModeBypass, n.isDispatchReadonly(sid))
 		if n.peer != nil && res.ModeActor != nil {
 			_ = n.peer.Notify(proto.EventModeSet, proto.ModeSetEvent{SessionID: sid, From: in.PermissionMode, To: mode, Actor: res.ModeActor})
 		}
@@ -473,7 +472,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		// Inbox handling conversations process untrusted external input, so never offer a whole-tool
 		// Bash session grant that would auto-approve arbitrary later shell mutations (#15267).
 		// Guests never receive hub-remembered Always allow grants.
-		if assistant && !isGuest && !n.taintEnforcesSession(sid) && !(in.ToolName == "Bash" && n.assistantOrigin(sid) == originInbox) {
+		if assistant && !isGuest && !n.isVisitorSession(sid) && !n.taintEnforcesSession(sid) && !(in.ToolName == "Bash" && n.assistantOrigin(sid) == originInbox) {
 			alwaysKey := "tool:" + in.ToolName
 			if scope := fileRuleScope(in.ToolName, toolInput); scope != "" {
 				// Claude Code matches path rules on Read and Edit only; Edit(path) covers every file-editing tool,
@@ -745,7 +744,7 @@ func (n *Node) enterActiveAsk(ctx context.Context, ix proto.Interaction) func() 
 	}
 }
 
-// fileRuleScope delegates the pure path-scope rule to internal/hooks.
+// fileRuleScope delegates the pure path-scope rule to internal/node/hooks.
 func fileRuleScope(name string, input json.RawMessage) string {
 	return hooks.FileRuleScope(name, input)
 }

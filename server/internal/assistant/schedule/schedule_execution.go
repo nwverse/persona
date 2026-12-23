@@ -360,7 +360,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 	// execution-aware clients. Preserve an equal effective binding rather than creating new pins.
 	if changed && raw["model_revision"] == nil && raw["model"] == nil && raw["cwd"] == nil && raw["execution_machine_id"] == nil && string(patch.Provider) != "null" && string(patch.Effort) != "null" {
 		if b != old.Binding {
-			base, err := c.TaskModelBaseline(ctx, c.TaskMachine(ctx, *t))
+			base, err := c.TaskModelBaseline(ctx, t.ID, c.TaskMachine(ctx, *t))
 			if err != nil {
 				return nil, err
 			}
@@ -388,7 +388,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 			return nil, nil
 		}
 		t.StartGrant = nil // a conversation-backed task cannot use a schedule start grant
-		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b}, nil
+		return &models.ModelRecord{Revision: old.Revision + 1, Binding: b, Fallbacks: old.Fallbacks}, nil
 	}
 	p := models.TaskModelPurpose(t.ID, c.TaskMachine(ctx, *t))
 	base, _, err := c.host.Models().ModelBaseline(ctx, p)
@@ -459,7 +459,7 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 			t.StartGrant = nil
 		}
 	}
-	return &models.ModelRecord{Revision: old.Revision + 1, Binding: b}, nil
+	return &models.ModelRecord{Revision: old.Revision + 1, Binding: b, Fallbacks: old.Fallbacks}, nil
 }
 
 func (c *Component) validateTaskExecutionModel(ctx context.Context, p models.ModelPurpose, b assistantwire.ModelBinding, catalogKnown bool) error {
@@ -712,8 +712,17 @@ func compatibleTaskExecution(old, next TaskExecution) bool {
 }
 
 type taskRunModel struct {
-	effective assistantwire.ModelBinding
-	override  assistantwire.ModelBinding
+	effective      assistantwire.ModelBinding
+	override       assistantwire.ModelBinding
+	defaultBinding assistantwire.ModelBinding
+}
+
+func (m taskRunModel) hasDefaultOverride() bool {
+	return m.defaultBinding != (assistantwire.ModelBinding{})
+}
+
+func (m taskRunModel) hasDefaultRouteOverride() bool {
+	return m.defaultBinding.Provider != "" || m.defaultBinding.Model != ""
 }
 
 // taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order. A task
@@ -758,12 +767,16 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 		t.RunGrantBasis = t.GrantBasis() // a grant given under the tier, which grantBasis names
 		return t, taskRunModel{}, nil
 	}
+	def, err := c.host.Models().ModelRecord(ctx, models.TaskDefaultPurpose(t.ID))
+	if err != nil {
+		return t, taskRunModel{}, err
+	}
 	b, err := c.host.Models().ResolveModelRecord(ctx, "task."+t.ID, &r)
 	t.RunGrantBasis = t.GrantBasis()
 	if r.Binding != (assistantwire.ModelBinding{}) {
 		t.RunGrantBasis = t.GrantBasis(b)
 	}
-	return t, taskRunModel{effective: b, override: r.Binding}, err
+	return t, taskRunModel{effective: b, override: r.Binding, defaultBinding: def.Binding}, err
 }
 
 // Only explicit pre-delivery refusals permit starting a replacement conversation.
