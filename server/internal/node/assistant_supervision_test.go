@@ -1314,48 +1314,60 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 		}
 	})
 
-	// The background terminal holds the conversation's settings (#38984), so the send's own mode was set aside: the
-	// restart the role change makes after all must still run on the mode the same send asked for (assistant.send carries
-	// it; session.send drops a generic mode for an assistant conversation).
-	t.Run("role_change_restart_takes_the_sends_permission_mode", func(t *testing.T) {
-		node, _, cwd, policy, _, _ := setup(t, `[{"command":"find /tmp/stalled"}]`)
-		raw, err := nodeCall(t, node, "assistant.send", map[string]any{"launcher": "codex", "cwd": cwd, "text": "initial ordinary turn"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var res struct {
-			ID string `json:"session_id"`
-		}
-		if err := json.Unmarshal(raw, &res); err != nil || res.ID == "" {
-			t.Fatalf("send result: %s (%v)", raw, err)
-		}
-		id := res.ID
-		t.Cleanup(func() { node.stopAssistant(id) })
-		cliWait(t, "idle turn with lingering background terminal", func() bool {
-			proc := procOf(node, id)
-			if proc == nil {
-				return false
-			}
-			proc.mu.Lock()
-			defer proc.mu.Unlock()
-			return !proc.busy && len(proc.tasks) == 1
-		})
-		first := procOf(node, id)
-		writeOfflineAssistantHeader(t, node.home, id, cwd, nil)
-		if !node.conversationEditBlocked(id, first) {
-			t.Fatal("the background terminal does not hold the conversation's settings")
-		}
-		if _, err := nodeCall(t, node, "assistant.send", map[string]any{
-			"session_id": id, "launcher": "codex", "cwd": cwd, "text": "promoted, read only",
-			"supervision_instructions": policy, "permission_mode": proto.ModePlan,
-		}); err != nil {
-			t.Fatalf("role change with a permission mode: %v", err)
-		}
-		node.mu.Lock()
-		mode := node.modes[id].Mode
-		node.mu.Unlock()
-		if procOf(node, id) == first || mode != proto.ModePlan {
-			t.Fatalf("after the role change: restarted=%v mode=%q, want a new process on %q", procOf(node, id) != first, mode, proto.ModePlan)
+	// The background terminal holds the conversation's settings (#38984). With no edit queued meanwhile, the restart runs on
+	// the mode the send asked for (assistant.send carries it, session.send does not); a queued edit keeps the refusal and
+	// leaves the process (on bypassPermissions) and the queue as they were; an edit refused before is not replayed.
+	t.Run("role_change_restart_and_the_settings_edit_queue", func(t *testing.T) {
+		for _, c := range []struct {
+			name, queued, want string
+			failed, refused    bool
+			send               map[string]any
+		}{
+			{name: "nothing_queued_restarts_on_the_sends_mode", want: proto.ModePlan, send: map[string]any{"permission_mode": proto.ModePlan}},
+			{name: "a_queued_edit_keeps_the_refusal", queued: proto.ModePlan, want: proto.ModeBypass, refused: true},
+			{name: "a_refused_edit_is_not_replayed", queued: proto.ModePlan, want: proto.ModeBypass, failed: true},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				node, _, cwd, policy, record, _ := setup(t, `[{"command":"find /tmp/stalled"}]`)
+				raw, err := nodeCall(t, node, "assistant.send", map[string]any{"launcher": "codex", "cwd": cwd, "text": "initial ordinary turn"})
+				var res struct {
+					ID string `json:"session_id"`
+				}
+				if err != nil || json.Unmarshal(raw, &res) != nil || res.ID == "" {
+					t.Fatalf("send result: %s (%v)", raw, err)
+				}
+				id := res.ID
+				t.Cleanup(func() { node.stopAssistant(id) })
+				cliWait(t, "idle turn with lingering background terminal", func() bool {
+					proc := procOf(node, id)
+					if proc == nil {
+						return false
+					}
+					proc.mu.Lock()
+					defer proc.mu.Unlock()
+					return !proc.busy && len(proc.tasks) == 1
+				})
+				first := procOf(node, id)
+				writeOfflineAssistantHeader(t, node.home, id, cwd, nil)
+				node.assistantExec().RememberModes(id, c.queued, "", c.failed) // as a blocked (or refused) edit leaves it
+				modeNow := func() string {
+					node.mu.Lock()
+					defer node.mu.Unlock()
+					return node.modes[id].Mode
+				}
+				params := map[string]any{"session_id": id, "launcher": "codex", "cwd": cwd, "text": "promoted", "supervision_instructions": policy}
+				maps.Copy(params, c.send)
+				_, err = nodeCall(t, node, "assistant.send", params)
+				qMode, _, qFailed := node.assistantExec().PendingModes(id)
+				restarted := procOf(node, id) != first
+				var rpcErr *rpc.Error
+				busy := errors.As(err, &rpcErr) && rpcErr.Code == "busy"
+				if busy != c.refused || (err != nil) != c.refused || restarted == c.refused || c.refused && first.stopped.Load() || modeNow() != c.want ||
+					qMode != c.queued || qFailed != c.failed || c.refused && countMethod(t, record, "thread/backgroundTerminals/clean") != 0 {
+					t.Fatalf("err=%v restarted=%v mode %q queue=(%q, failed %v), want refused=%v mode %q and the queue as it was",
+						err, restarted, modeNow(), qMode, qFailed, c.refused, c.want)
+				}
+			})
 		}
 	})
 }

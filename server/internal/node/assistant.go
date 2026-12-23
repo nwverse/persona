@@ -1663,7 +1663,9 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			return "", err
 		}
 		runningSubagent := p.agent == "claude" && p.alive() && n.hasRunningSubagent(id)
-		editHeldElsewhere := keepSettings && n.conversationEditBlocked(id, nil)
+		// A settings edit still queued (not refused) also holds them: a restart would run without it (#39586).
+		queuedMode, queuedEffort, queuedFailed := n.assistantExec().PendingModes(id)
+		editHeldElsewhere := keepSettings && (n.conversationEditBlocked(id, nil) || !queuedFailed && queuedMode+queuedEffort != "")
 		p.mu.Lock()
 		var turnRunning, pendingAsks bool
 		if p.cx != nil {
@@ -1711,7 +1713,8 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			// Codex background terminals never wake the conversation, which is reported idle once its turn ends: refusing a role
 			// change for them, or for settings kept (#38984) only for them (stale before the refresh above too), deadlocks it for
 			// good (HTTP 409, no Stop). It restarts and cleans the terminals left, a long one the user left running too; the new
-			// process takes the mode and effort this send asked for, as an unblocked send's does (Codex has no fixed effort).
+			// process takes the mode and effort this send asked for, as an unblocked send's does (Codex has no fixed effort). An
+			// edit queued meanwhile keeps the refusal, as before: the restart would not apply it.
 			active = active && len(p.tasks) == 0
 			keepSettings = keepSettings && (editHeldElsewhere || p.releaseCompaction || len(p.controls) > 0)
 			if !keepSettings {
