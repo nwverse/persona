@@ -529,8 +529,7 @@ func TestRuntimeUsageWindowsPreservesAccountKeyAndEnrichesLegacyAgy(t *testing.T
 			return bob, true
 		}
 		send(n, conn, generic, now, 20)
-		timer := time.NewTimer(agyStatusTimeout)
-		<-timer.C
+		<-time.NewTimer(agyStatusTimeout).C
 		synctest.Wait()
 		if got := n.usageSnapshot().Accounts; len(got) != 1 || got[0].AccountKey != "" || got[0].AccountLabel != "" {
 			t.Fatalf("expired lookup changed anonymous reading: %+v", got)
