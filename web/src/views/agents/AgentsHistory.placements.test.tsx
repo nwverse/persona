@@ -48,7 +48,7 @@ vi.mock("../../lib/agent-archives", async (importOriginal) => {
   };
 });
 
-import { initI18n } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import { AGENT_ARCHIVES_FEATURE } from "../../lib/agent-archives";
 import { getState, reset as resetStore } from "../../lib/store";
 import type { PublicPlacements } from "../../lib/ui-placements-client";
@@ -76,13 +76,18 @@ import {
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function makeSnapshot(overrides: UIPlacementBucket[] = []): PublicPlacements {
+function makeSnapshot(overrides: UIPlacementBucket[] = [], limit?: number): PublicPlacements {
   const entries: UIPlacementEntry[] = AGENTS_HISTORY_ENTRY_IDS.map((id) => ({
     id: uIPlacementID(id),
     visibility: AGENTS_HISTORY_DEFAULTS[id],
     binding: { hosts: ["web"] },
   }));
-  const baseline: UIPlacementBucket[] = [{ region_id: AGENTS_HISTORY_REGION, scope: uIPlacementScope("global"), entries }];
+  const baseline: UIPlacementBucket[] = [{
+    region_id: AGENTS_HISTORY_REGION,
+    scope: uIPlacementScope("global"),
+    entries,
+    ...(limit === undefined ? {} : { limit }),
+  }];
   return {
     layout: {
       owner: { kind: "hub_public", hub_scope: "hub-test", manager_id: uIPlacementManagerID("m1") },
@@ -150,6 +155,28 @@ describe("core/agents.history-actions projection and views", () => {
     expect(hidden.showCompareRuns).toBe(false);
   });
 
+  it("spills excess pinned history actions under finite and zero limits", () => {
+    const finite = projectAgentsHistory(makeSnapshot([], 2), "regular");
+    expect(finite.showFilter).toBe(true);
+    expect(finite.showResume).toBe(true);
+    expect(finite.showRefresh).toBe(true);
+    expect(finite.showRestore).toBe(true);
+    expect(finite.visibility[AGENTS_HISTORY_FILTER]).toBe("pinned");
+    expect(finite.visibility[AGENTS_HISTORY_RESUME]).toBe("pinned");
+    expect(finite.visibility[AGENTS_HISTORY_REFRESH]).toBe("more");
+    expect(finite.visibility[AGENTS_HISTORY_RESTORE]).toBe("more");
+
+    const zero = projectAgentsHistory(makeSnapshot([], 0), "regular");
+    expect(zero.showFilter).toBe(true);
+    expect(zero.showResume).toBe(true);
+    expect(zero.showRefresh).toBe(true);
+    expect(zero.showRestore).toBe(true);
+    expect(zero.visibility[AGENTS_HISTORY_FILTER]).toBe("more");
+    expect(zero.visibility[AGENTS_HISTORY_RESUME]).toBe("more");
+    expect(zero.visibility[AGENTS_HISTORY_REFRESH]).toBe("more");
+    expect(zero.visibility[AGENTS_HISTORY_RESTORE]).toBe("more");
+  });
+
   it("governs filter, refresh, and restore in AgentArchives while keeping back navigation host-protected", async () => {
     placementsState.set(makeSnapshot());
     await act(async () => {
@@ -183,6 +210,33 @@ describe("core/agents.history-actions projection and views", () => {
     // Host-protected Back button and archived row link stay reachable.
     expect(host.querySelectorAll("header button").length).toBeGreaterThanOrEqual(2);
     expect(host.querySelector('[data-agent-archives] a')).not.toBeNull();
+  });
+
+  it("tucks archived filter, refresh, and restore into native disclosures at limit 0", async () => {
+    placementsState.set(makeSnapshot([], 0));
+    await act(async () => {
+      root.render(<AgentArchives onToggleSidebar={() => {}} />);
+    });
+    await act(async () => { await Promise.resolve(); });
+
+    for (const id of [AGENTS_HISTORY_FILTER, AGENTS_HISTORY_REFRESH, AGENTS_HISTORY_RESTORE]) {
+      const control = host.querySelector<HTMLElement>(`[data-ui-placement="${id}"]`)!;
+      expect(control, id).not.toBeNull();
+      expect(control.closest("details")?.open, id).toBe(false);
+    }
+
+    const moreLabel = t("settings-ui-layout.item_header_more");
+    const headerDisclosure = host.querySelector<HTMLDetailsElement>("header details")!;
+    const headerSummary = headerDisclosure.querySelector<HTMLElement>(`summary[aria-label="${moreLabel}"]`)!;
+    expect(headerSummary).not.toBeNull();
+    await act(async () => { headerSummary.click(); });
+    expect(headerDisclosure.open).toBe(true);
+
+    const rowDisclosure = host.querySelector<HTMLDetailsElement>("[data-agent-archives] details")!;
+    expect(rowDisclosure.querySelector(`[data-ui-placement="${AGENTS_HISTORY_RESTORE}"]`)).not.toBeNull();
+    const rowSummary = rowDisclosure.querySelector<HTMLElement>(`summary[aria-label="${moreLabel}"]`)!;
+    await act(async () => { rowSummary.click(); });
+    expect(rowDisclosure.open).toBe(true);
   });
 
   it("governs refresh and compare review in CompareRuns while keeping Open host-protected", async () => {
@@ -220,7 +274,9 @@ describe("core/agents.history-actions projection and views", () => {
     });
 
     expect(host.querySelector(`[data-ui-placement="${AGENTS_HISTORY_REFRESH}"]`)).not.toBeNull();
-    expect(host.querySelector(`[data-ui-placement="${AGENTS_HISTORY_COMPARE_RUNS}"]`)).not.toBeNull();
+    const review = host.querySelector<HTMLElement>(`[data-run="1"] [data-ui-placement="${AGENTS_HISTORY_COMPARE_RUNS}"]`)!;
+    expect(review).not.toBeNull();
+    expect(review.closest("details")?.open).toBe(false);
 
     await act(async () => {
       placementsState.set(

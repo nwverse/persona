@@ -57,13 +57,18 @@ import {
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-function makeSnapshot(overrides: UIPlacementBucket[] = []): PublicPlacements {
+function makeSnapshot(overrides: UIPlacementBucket[] = [], limit?: number): PublicPlacements {
   const entries: UIPlacementEntry[] = WORKSPACE_BOARD_ENTRY_IDS.map((id) => ({
     id: uIPlacementID(id),
     visibility: WORKSPACE_BOARD_DEFAULTS[id],
     binding: { hosts: ["web"] },
   }));
-  const baseline: UIPlacementBucket[] = [{ region_id: WORKSPACE_BOARD_TOOLBAR_REGION, scope: uIPlacementScope("global"), entries }];
+  const baseline: UIPlacementBucket[] = [{
+    region_id: WORKSPACE_BOARD_TOOLBAR_REGION,
+    scope: uIPlacementScope("global"),
+    entries,
+    ...(limit === undefined ? {} : { limit }),
+  }];
   return {
     layout: {
       owner: { kind: "hub_public", hub_scope: "hub-test", manager_id: uIPlacementManagerID("m1") },
@@ -144,6 +149,34 @@ describe("core/agents.workspace-board-toolbar projection and BulkControls", () =
     expect(customized.columnMenuOrder).toEqual([BOARD_RENAME]);
   });
 
+  it("spills excess pinned bulk actions under finite and zero limits", () => {
+    const pinnedBulk = [{
+      region_id: WORKSPACE_BOARD_TOOLBAR_REGION,
+      scope: uIPlacementScope("web:regular"),
+      entries: [BOARD_SELECT, BOARD_MOVE, BOARD_PIN].map((id) => ({
+        id: uIPlacementID(id), visibility: "pinned" as const,
+      })),
+    }];
+    const finite = projectWorkspaceBoard(makeSnapshot(pinnedBulk, 1), "regular");
+    expect(finite.showSelect).toBe(true);
+    expect(finite.showMove).toBe(true);
+    expect(finite.showPin).toBe(true);
+    expect(finite.visibility[BOARD_SELECT]).toBe("pinned");
+    expect(finite.visibility[BOARD_MOVE]).toBe("more");
+    expect(finite.visibility[BOARD_PIN]).toBe("more");
+
+    const zero = projectWorkspaceBoard(makeSnapshot(pinnedBulk, 0), "regular");
+    expect(zero.showSelect).toBe(true);
+    expect(zero.showMove).toBe(true);
+    expect(zero.showPin).toBe(true);
+    expect(zero.visibility[BOARD_SELECT]).toBe("more");
+    expect(zero.visibility[BOARD_MOVE]).toBe("more");
+    expect(zero.visibility[BOARD_PIN]).toBe("more");
+    expect(zero.visibility[BOARD_SELECT]).toBe("more");
+    expect(zero.visibility[BOARD_MOVE]).toBe("more");
+    expect(zero.visibility[BOARD_PIN]).toBe("more");
+  });
+
   it("governs Select cards, Bulk Move, and Bulk Pin in BulkControls while keeping Archive/Done host-protected", async () => {
     const inactiveSelection = {
       active: false,
@@ -209,5 +242,52 @@ describe("core/agents.workspace-board-toolbar projection and BulkControls", () =
     const buttons = [...host.querySelectorAll("button")].map((b) => b.textContent?.trim() ?? "");
     expect(buttons.some((label) => /done/i.test(label))).toBe(true);
     expect(buttons.some((label) => /archive/i.test(label))).toBe(true);
+  });
+
+  it("puts limit-zero Select, Move, and Pin behind native disclosures and reuses their actions", async () => {
+    const selection = {
+      active: false,
+      containerRef: () => {},
+      selectedIDs: new Set<string>(),
+      visibleIDs: new Set(["card-1"]),
+      toggle: vi.fn(),
+      clear: vi.fn(),
+      start: vi.fn(),
+      finish: vi.fn(),
+      selectAll: vi.fn(),
+      cards: [],
+    };
+    const pinnedBulk = [{
+      region_id: WORKSPACE_BOARD_TOOLBAR_REGION,
+      scope: uIPlacementScope("web:regular"),
+      entries: [BOARD_SELECT, BOARD_MOVE, BOARD_PIN].map((id) => ({
+        id: uIPlacementID(id), visibility: "pinned" as const,
+      })),
+    }];
+    placementsState.set(makeSnapshot(pinnedBulk, 0));
+    const onApply = vi.fn(async () => true);
+    await act(async () => {
+      root.render(<BulkControls board={sampleBoard} selection={selection} busy={false} archived={false} onApply={onApply} />);
+    });
+    const select = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${BOARD_SELECT}"]`)!;
+    expect(select).not.toBeNull();
+    expect(select.closest("details")?.open).toBe(false);
+    await act(async () => { select.click(); });
+    expect(selection.start).toHaveBeenCalledOnce();
+
+    await act(async () => {
+      root.render(<BulkControls board={sampleBoard} selection={{
+        ...selection,
+        active: true,
+        selectedIDs: new Set(["card-1"]),
+        cards: [sampleCard],
+      }} busy={false} archived={false} onApply={onApply} />);
+    });
+    const move = host.querySelector<HTMLElement>(`[data-ui-placement="${BOARD_MOVE}"]`)!;
+    const pin = host.querySelector<HTMLButtonElement>(`[data-ui-placement="${BOARD_PIN}"]`)!;
+    expect(move.closest("details")?.open).toBe(false);
+    expect(pin.closest("details")?.open).toBe(false);
+    await act(async () => { pin.click(); await Promise.resolve(); });
+    expect(onApply).toHaveBeenCalledWith({ action: "batch_cards", changes: [{ id: "card-1", pinned: true }] });
   });
 });

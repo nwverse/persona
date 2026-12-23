@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { t } from "../../i18n";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { PHONE, useMedia } from "../../lib/viewport";
@@ -90,6 +90,21 @@ export function useBoardSelection({ board, shown, activeColumn, enabled, busy }:
 
 type Selection = ReturnType<typeof useBoardSelection>;
 
+function ActionDisclosure({ spilled, label, children }: {
+  spilled: boolean; label: string; children: ReactNode;
+}) {
+  if (!spilled) return children;
+  return <details className="relative inline-flex shrink-0">
+    <summary aria-label={label} title={label}
+      className="touch-hit inline-flex size-7 cursor-pointer list-none items-center justify-center rounded-[8px] text-base leading-none text-ink-3 hover:bg-hover hover:text-ink">
+      <span aria-hidden="true">⋯</span>
+    </summary>
+    <div className="absolute right-0 z-40 mt-1 min-w-44 rounded-card border border-line bg-surface p-1.5 shadow-overlay">
+      {children}
+    </div>
+  </details>;
+}
+
 /** Reversible metadata only. Selecting a workspace never opens it, starts an Agent, or sends one a message. */
 export function BulkControls({ board, selection, busy, archived, onApply }: {
   board: BoardState;
@@ -106,6 +121,9 @@ export function BulkControls({ board, selection, busy, archived, onApply }: {
   const boardPlacements = useMemo(() => projectWorkspaceBoard(publicPlacements, formFactor), [publicPlacements, formFactor]);
   const count = selection.cards.length;
   const allPinned = count > 0 && selection.cards.every((card) => card.pinned);
+  const selectMore = boardPlacements.visibility[BOARD_SELECT] === "more";
+  const moveMore = boardPlacements.visibility[BOARD_MOVE] === "more";
+  const pinMore = boardPlacements.visibility[BOARD_PIN] === "more";
   const apply = async (fields: Omit<BoardCardChange, "id">) => {
     if (busy || pending.current || !count) return;
     pending.current = true;
@@ -118,8 +136,10 @@ export function BulkControls({ board, selection, busy, archived, onApply }: {
   };
   if (!boardPlacements.showSelect && !selection.active) return null;
   if (!selection.active) return <div className="shrink-0 border-b border-line bg-surface px-4 py-2">
-    {/* projected core/agents.board-select button */}
-    <Button testId="board-select-cards" data-ui-placement={BOARD_SELECT} icon="check" disabled={busy || selection.visibleIDs.size === 0} expanded={false} onClick={selection.start}>{t("workspaceboard.select_cards")}</Button>
+    <ActionDisclosure spilled={selectMore} label={t("settings-ui-layout.item_header_more")}>
+      {/* projected core/agents.board-select button */}
+      <Button testId="board-select-cards" data-ui-placement={BOARD_SELECT} icon="check" disabled={busy || selection.visibleIDs.size === 0} expanded={false} onClick={selection.start}>{t("workspaceboard.select_cards")}</Button>
+    </ActionDisclosure>
   </div>;
   return <div role="group" aria-label={t("workspaceboard.selection_actions")} className="shrink-0 space-y-2 border-b border-line bg-surface px-4 py-3">
     <div className="flex flex-wrap items-center gap-2">
@@ -133,18 +153,22 @@ export function BulkControls({ board, selection, busy, archived, onApply }: {
     </div>
     <div className="flex flex-wrap items-center gap-2">
       {boardPlacements.showMove && (
-        <>
-          <select aria-label={t("workspaceboard.bulk_move_to")} className="min-w-0 max-w-full basis-full flex-1 rounded-control @lg:basis-0 bg-field px-3 py-2 text-sm text-ink outline-none focus:ring-2 focus:ring-accent" disabled={busy || !count} value={validTarget} onChange={(event) => setTarget(event.target.value)}>
-            <option value="">{t("workspaceboard.bulk_move_placeholder")}</option>
-            {board.columns.map((column) => <option key={column.id} value={column.id}>{column.title}</option>)}
-          </select>
-          {/* projected core/agents.board-move bulk action */}
-          <Button icon="layers" data-ui-placement={BOARD_MOVE} disabled={busy || !count || !validTarget} onClick={() => void apply({ column_id: validTarget })}>{t("workspaceboard.bulk_move")}</Button>
-        </>
+        <ActionDisclosure spilled={moveMore} label={t("settings-ui-layout.item_header_more")}>
+          <>
+            <select aria-label={t("workspaceboard.bulk_move_to")} className="min-w-0 max-w-full basis-full flex-1 rounded-control @lg:basis-0 bg-field px-3 py-2 text-sm text-ink outline-none focus:ring-2 focus:ring-accent" disabled={busy || !count} value={validTarget} onChange={(event) => setTarget(event.target.value)}>
+              <option value="">{t("workspaceboard.bulk_move_placeholder")}</option>
+              {board.columns.map((column) => <option key={column.id} value={column.id}>{column.title}</option>)}
+            </select>
+            {/* projected core/agents.board-move bulk action */}
+            <Button icon="layers" data-ui-placement={BOARD_MOVE} disabled={busy || !count || !validTarget} onClick={() => void apply({ column_id: validTarget })}>{t("workspaceboard.bulk_move")}</Button>
+          </>
+        </ActionDisclosure>
       )}
       {boardPlacements.showPin && (
-        /* projected core/agents.board-pin bulk action */
-        <Button icon="pin" data-ui-placement={BOARD_PIN} disabled={busy || !count} onClick={() => void apply({ pinned: !allPinned })}>{allPinned ? t("workspaceboard.unpin") : t("workspaceboard.pin")}</Button>
+        <ActionDisclosure spilled={pinMore} label={t("settings-ui-layout.item_header_more")}>
+          {/* projected core/agents.board-pin bulk action */}
+          <Button icon="pin" data-ui-placement={BOARD_PIN} disabled={busy || !count} onClick={() => void apply({ pinned: !allPinned })}>{allPinned ? t("workspaceboard.unpin") : t("workspaceboard.pin")}</Button>
+        </ActionDisclosure>
       )}
       {/* host-protected bulk archive/restore action */}
       <Button icon={archived ? "undo" : "check"} disabled={busy || !count} onClick={() => void apply({ archived: !archived })}>{archived ? t("workspaceboard.restore_card") : t("workspaceboard.bulk_archive")}</Button>

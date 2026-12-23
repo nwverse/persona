@@ -1695,7 +1695,9 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     ],
     limitConfig: {
       labelKey: "settings-ui-layout.adopt_field_limit",
-      options: actionLimitOptions(9),
+      // Only the six preview toolbar entries in HEADER_ENTRIES spend this budget; preview-port and archive
+      // download/filter stay outside it, so larger values would be identical to 6.
+      options: actionLimitOptions(6),
     },
     items: [
       { id: "core/files.view-mode", titleKey: "settings-ui-layout.item_file_view_mode", descKey: "settings-ui-layout.item_file_view_mode_desc", icon: "code", defaultVisibility: "pinned" },
