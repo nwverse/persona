@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -95,7 +96,7 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	relayed := context.WithValue(withoutCompositeOneShot(ctx), relayedDecisionContextKey{}, SessionRef{MachineID: machine, SessionID: self})
 	switch {
 	case a.ToldAgent:
-		result.taken, err = s.decisionTold(ctx, t.ID, a.Option, machine, self, a.Said)
+		result, err = s.decisionToldResult(ctx, t.ID, a.Option, machine, self, a.Said)
 	case a.Option == "":
 		result, err = s.answerDecisionWords(relayed, t.ID, a.Said)
 	default:
@@ -114,6 +115,9 @@ func (s *Service) toolTaskDecided(ctx context.Context, machine, self string, arg
 	}
 	if !result.taken {
 		return "", fmt.Errorf("task %s has no decision waiting for the owner (answered, re-asked or closed meanwhile): nothing recorded", t.ID)
+	}
+	if result.delivery == decisionAnswerPending {
+		return "Delivery of this answer is pending confirmation. Do not send it again.", nil
 	}
 	recorded := fmt.Sprintf("Recorded: the owner chose %q for task %s's decision.", cmp.Or(a.Option, a.Said), t.ID)
 	switch {
@@ -180,33 +184,42 @@ func (s *Service) toolTaskDecidedUserCheck(ctx context.Context, machine, self, i
 // redrawn) but sends nothing. A recurring check's decision still goes to the supervisor, which hears that the Agent
 // already has the answer (checkDecided). False: no decision waits; errDecisionOption: no such option.
 func (s *Service) decisionTold(ctx context.Context, id, label, machine, session, said string) (bool, error) {
+	result, err := s.decisionToldResult(ctx, id, label, machine, session, said)
+	return result.taken && result.delivery != decisionAnswerPending, err
+}
+
+func (s *Service) decisionToldResult(ctx context.Context, id, label, machine, session, said string) (acceptResult, error) {
 	s.reviewDismissals.actions.acquire(id)
 	defer s.reviewDismissals.actions.release(id)
-	return s.decisionToldLocked(ctx, id, label, machine, session, said)
+	return s.decisionToldLocked(ctx, id, label, machine, session, said, decisionNow())
 }
 
 // decisionToldLocked also serves exact owner replies observed under the task's action lock; label "" is said (#33302).
-func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, session, said string) (bool, error) {
+func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, session, said string, at time.Time) (acceptResult, error) {
 	a, err := s.askRound(ctx, id, "")
 	if err != nil || a == nil {
-		return false, err
+		return acceptResult{}, err
 	}
 	if findingDropCard(a.Reason, a.Options) {
-		return false, errFindingDropOwnerRequired
+		return acceptResult{}, errFindingDropOwnerRequired
 	}
 	label = strings.TrimSpace(label)
 	if label != "" && !slices.ContainsFunc(a.Options, func(o DecisionOption) bool { return o.Label == label }) {
-		return false, errDecisionOption
+		return acceptResult{}, errDecisionOption
 	}
 	t, _ := s.todoNow(id)
 	completeDismissal, err := s.prepareDismissalForAnswer(ctx, t)
 	if err != nil {
-		return false, err
+		return acceptResult{}, err
 	}
 	s.deadlineAnswered(ctx, id, a.AskedAt)
 	row := s.toldDecisionRow(ctx, id, a, cmp.Or(label, said), machine, session, said)
 	if a.Check == "" {
-		_, err = s.observeDecision(ctx, t, a, row, label, decisionText(said), false)
+		row.CreatedAt = at.UTC()
+		result, err := s.observeDecision(ctx, t, a, row, label, decisionText(said), false)
+		if err != nil || result.delivery == decisionAnswerPending {
+			return result, err
+		}
 	} else if err = s.recordToldDecision(ctx, id, a, row.Choice, machine, session, said); err == nil {
 		if err = s.checkDecided(ctx, t, a, row.Choice, true); err == nil {
 			delivery := decisionTextDelivery("")
@@ -217,10 +230,10 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 		}
 	}
 	if err != nil {
-		return false, err
+		return acceptResult{}, err
 	}
 	completeDismissal()
-	return true, nil
+	return acceptSucceeded(), nil
 }
 
 // answerDecisionWords takes the owner's own words, said, for task id's waiting decision as their words on the card are

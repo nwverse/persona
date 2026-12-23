@@ -27,7 +27,6 @@ type routeHostAdapter struct {
 	SaveFn               func(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
 	ReleaseSeatsFn       func(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat) error
 	ApplyReceiptFn       func(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
-	HotSwapFn            func(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error)
 	ResumeFn             func(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error)
 	CollaborationRolesFn func(ctx context.Context) []assistantwire.CollaborationRole
 	PersonalAgentsFn     func(ctx context.Context) []assistantwire.RolePersonalAgent
@@ -101,9 +100,6 @@ func (h *routeHostAdapter) ReleaseSeats(ctx context.Context, todoID string, seat
 }
 func (h *routeHostAdapter) ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
 	return h.ApplyReceiptFn(ctx, todoID, in, expected, now)
-}
-func (h *routeHostAdapter) HotSwap(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error) {
-	return h.HotSwapFn(ctx, todoID, in, now)
 }
 func (h *routeHostAdapter) Resume(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
 	return h.ResumeFn(ctx, todoID, now)

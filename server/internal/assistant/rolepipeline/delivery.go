@@ -2,6 +2,7 @@ package rolepipeline
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"time"
 
@@ -26,7 +27,7 @@ func ownsDelivery(p *assistantwire.RolePipeline, op *assistantwire.RoleStageDeli
 	}
 	target := p.Delivery.Target
 	return p.Delivery.HotSwapKey == op.HotSwapKey && p.Delivery.StartKey == op.StartKey &&
-		p.Delivery.DecisionSendPending == op.DecisionSendPending &&
+		p.Delivery.DecisionSendPending == op.DecisionSendPending && p.Delivery.WorkspaceKey == op.WorkspaceKey &&
 		p.Delivery.WorkspaceLeaseUntil.Equal(op.WorkspaceLeaseUntil) && p.Delivery.WorkspaceReadyAt.Equal(op.WorkspaceReadyAt) &&
 		p.Delivery.StartAttemptedAt.Equal(op.StartAttemptedAt) &&
 		target.MachineID == op.Target.MachineID && target.SessionID == op.Target.SessionID &&
@@ -119,6 +120,10 @@ func claimStartStep(ctx context.Context, h DeliveryHost, p *assistantwire.RolePi
 	}
 	saved, err := updateStageStart(ctx, h, p, now, func(cur *assistantwire.RolePipeline) {
 		if prepare {
+			// Keep this identity across lease takeovers and worker transport rotations.
+			if cur.Delivery.WorkspaceKey == "" {
+				cur.Delivery.WorkspaceKey = rand.Text()
+			}
 			cur.Delivery.WorkspaceLeaseUntil = now.Add(recoveryClaimLease)
 		} else {
 			cur.Delivery.StartAttemptedAt = now
@@ -450,13 +455,17 @@ func authorizeDecisionSend(ctx context.Context, h DeliveryHost, op *assistantwir
 	if !h.On(ctx) || !ownsDelivery(p, op) || !delivering(p) {
 		return nil, ErrConflict
 	}
+	bound, ok := StageSessionFor(p, p.Current)
+	if !ok || bound.MachineID != op.Target.MachineID || bound.SessionID != op.Target.SessionID {
+		return nil, errors.Join(ErrConflict, resetUnsubmittedDecisionSend(ctx, h, p, now))
+	}
 	source, ok := h.(SessionSource)
 	if !ok {
 		return nil, ErrTaskFactsUnavailable
 	}
 	facts := taskFactsOf(h, ctx)
 	sessions, known := source.StageSessions(ctx, p)
-	if !known || factsBlockAuto(facts) || ObserveSessions(p, sessions, now) != assistantwire.RolePipelineEffectiveStateReceiptMissing {
+	if !known || factsBlockAuto(facts) || observeBoundSessions(p, sessions, now) != assistantwire.RolePipelineEffectiveStateReceiptMissing {
 		err := resetUnsubmittedDecisionSend(ctx, h, p, now)
 		if !known || facts.ReadFailed {
 			return nil, errors.Join(ErrTaskFactsUnavailable, err)
@@ -499,9 +508,6 @@ func PrepareWorkspace(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 		var err error
 		cwd, err = create()
 		if err != nil {
-			if saveErr := FinishDelivery(ctx, h, p.Delivery, "", "", err, time.Now()); saveErr != nil {
-				return "", saveErr
-			}
 			return "", err
 		}
 	}
@@ -522,7 +528,9 @@ func PrepareWorkspace(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 				return assistantwire.RolePipelineDecision{}, true, nil
 			})
 		if err != nil {
-			return "", err
+			// A checkout exists. Keep the claim so a retry can recover the
+			// node receipt even when this write never committed.
+			return cwd, err
 		}
 		*p.Delivery = *saved.Delivery
 	}

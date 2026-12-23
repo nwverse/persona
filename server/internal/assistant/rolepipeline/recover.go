@@ -289,6 +289,9 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 	if strings.IndexByte(key, 0) >= 0 {
 		return RecoveryResult{}, ErrInvalid
 	}
+	if found, err := compactedRecovery(p, key, in.Action, lang); found {
+		return RecoveryResult{Replayed: err == nil}, err
+	}
 	if key != "" {
 		for i := len(p.RecoveryOps) - 1; i >= 0; i-- {
 			op := p.RecoveryOps[i]
@@ -319,7 +322,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		if parallelStageOf(p) {
 			p.State = activeStateOf(p)
 			clearBlocked(p)
-			EnterParallelStage(p, p.Current)
+			reserveParallelStage(p, p.Current, now)
 			result.ParallelReset = true
 		} else {
 			p.State = activeStateOf(p)
@@ -333,7 +336,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		clearBlocked(p)
 		p.ClosedReason, p.ClosedAt = "", time.Time{}
 		if parallelStageOf(p) {
-			EnterParallelStage(p, p.Current)
+			reserveParallelStage(p, p.Current, now)
 			result.ParallelReset = true
 		}
 		p.UpdatedAt = now
@@ -346,7 +349,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		if parallelStageOf(p) {
 			p.State = activeStateOf(p)
 			clearBlocked(p)
-			EnterParallelStage(p, p.Current)
+			reserveParallelStage(p, p.Current, now)
 			result.ParallelReset = true
 		} else {
 			p.State = activeStateOf(p)
@@ -412,6 +415,20 @@ func findRecoveryOp(p *assistantwire.RolePipeline, key string) int {
 	return -1
 }
 
+func compactedRecovery(p *assistantwire.RolePipeline, key string, action assistantwire.RolePipelineRecoveryAction, lang string) (bool, error) {
+	receipt, found := p.RecoveryReceipts[key]
+	if !found {
+		return false, nil
+	}
+	if receipt.Action != action {
+		return true, actionNotAllowedErr(lang)
+	}
+	if receipt.Stale {
+		return true, recoveryStaleErr(lang)
+	}
+	return true, nil
+}
+
 // HasPendingRecovery reports whether p carries an unresolved recovery operation.
 func HasPendingRecovery(p *assistantwire.RolePipeline) bool { return hasPendingRecovery(p) }
 
@@ -470,6 +487,13 @@ func recordPendingRecovery(p *assistantwire.RolePipeline, op assistantwire.RoleP
 		}
 		if drop < 0 {
 			break // never drop an unresolved pending operation
+		}
+		expired := p.RecoveryOps[drop]
+		if p.RecoveryReceipts == nil {
+			p.RecoveryReceipts = make(map[string]assistantwire.RolePipelineRecoveryReceipt)
+		}
+		p.RecoveryReceipts[expired.Key] = assistantwire.RolePipelineRecoveryReceipt{
+			Action: expired.Action, Stale: expired.Stale || stageDeliveryOutcome(p, expired, "") != nil,
 		}
 		p.RecoveryOps = append(p.RecoveryOps[:drop], p.RecoveryOps[drop+1:]...)
 	}
@@ -657,7 +681,7 @@ func releaseRecoveryClaim(ctx context.Context, host RecoverHost, todoID string, 
 	_, _ = updateRecoveryOp(ctx, host, todoID, expected, now, func(_ *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
 		op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
 		if op.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt && op.DeliveredAt.IsZero() {
-			stale = stale || op.NudgeAttempts >= receiptNudgeAttemptsMax
+			stale = stale || !op.NudgeSubmitted && op.NudgeChecks >= receiptNudgeAttemptsMax
 			if stale {
 				op.NudgeRetryAt = time.Time{}
 			}
@@ -723,14 +747,20 @@ func waitRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expect
 		if cur == nil {
 			return nil, false, recoveryNotFoundErr(lang)
 		}
+		if !cur.CreatedAt.Equal(expected.DocCreatedAt) {
+			return nil, false, recoveryStaleErr(lang)
+		}
+		if !cur.ArchivedAt.IsZero() && expected.Action != assistantwire.RolePipelineRecoveryActionArchive {
+			return nil, false, actionNotAllowedErr(lang)
+		}
+		if found, err := compactedRecovery(cur, expected.Key, expected.Action, lang); found {
+			return cur, err == nil, err
+		}
 		idx := recoveryOpIndex(cur, expected)
 		if idx < 0 {
 			return nil, false, recoveryStaleErr(lang)
 		}
 		op := cur.RecoveryOps[idx]
-		if !cur.ArchivedAt.IsZero() && op.Action != assistantwire.RolePipelineRecoveryActionArchive {
-			return nil, false, actionNotAllowedErr(lang)
-		}
 		if !op.Pending {
 			if op.Stale {
 				return cur, false, recoveryStaleErr(lang)
@@ -954,11 +984,17 @@ func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantw
 			original = p.CreatedAt
 			dispatchTarget = observedRecoveryDispatch(p)
 		}
-		if !p.CreatedAt.Equal(original) || observed != nil && recoveryOpIndex(p, *observed) < 0 {
+		if !p.CreatedAt.Equal(original) {
 			return nil, false, recoveryStaleErr(lang)
 		}
 		if !p.ArchivedAt.IsZero() && in.Action != assistantwire.RolePipelineRecoveryActionArchive {
 			return nil, false, actionNotAllowedErr(lang)
+		}
+		if found, err := compactedRecovery(p, key, in.Action, lang); found {
+			return p, err == nil, err
+		}
+		if observed != nil && recoveryOpIndex(p, *observed) < 0 {
+			return nil, false, recoveryStaleErr(lang)
 		}
 		if idx := findRecoveryOp(p, key); idx >= 0 {
 			op := p.RecoveryOps[idx]

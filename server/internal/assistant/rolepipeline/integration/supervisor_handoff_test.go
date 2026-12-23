@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -84,7 +85,7 @@ func TestPipelineSupervisorHandoffIdentifiesTaskAndStageWithoutNote(t *testing.T
 	}
 }
 
-func TestPipelineSupervisorHandoffPreservesExactRequestKeys(t *testing.T) {
+func TestPipelineSupervisorHandoffPreservesExactRequestKeysAfterCompaction(t *testing.T) {
 	const id = "task_handoff"
 	now := time.Now().UTC()
 	doc, err := json.Marshal(blockedPipeline(t, id, now))
@@ -108,6 +109,9 @@ func TestPipelineSupervisorHandoffPreservesExactRequestKeys(t *testing.T) {
 		{prefix + "a", "Compare train fares"},
 		{prefix + "b", "Verify museum hours"},
 	}
+	for i := range 21 {
+		cases = append(cases, struct{ key, note string }{fmt.Sprintf("handoff-%d", i), fmt.Sprintf("Recheck itinerary %d", i)})
+	}
 	seen := make(map[string]bool)
 	for i, tc := range cases {
 		raw, err := json.Marshal(assistantwire.RolePipelineRecoverRequest{
@@ -119,10 +123,10 @@ func TestPipelineSupervisorHandoffPreservesExactRequestKeys(t *testing.T) {
 		for _, replay := range []bool{false, true} {
 			rec := recoverPost(t, svc, id, string(raw))
 			var out assistantwire.RolePipelineResponse
-			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK || out.Replayed != replay || out.Pipeline == nil || len(out.Pipeline.RecoveryOps) != i+1 {
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK || out.Replayed != replay || out.Pipeline == nil || len(out.Pipeline.RecoveryOps) != min(i+1, 20) {
 				t.Fatalf("request %d replay=%v: %d %s", i, replay, rec.Code, rec.Body)
 			}
-			op := out.Pipeline.RecoveryOps[i]
+			op := out.Pipeline.RecoveryOps[len(out.Pipeline.RecoveryOps)-1]
 			if op.Key != tc.key || op.Note != tc.note || op.Pending || op.DeliveredSession != "conv1" || op.DeliveredAt.IsZero() {
 				t.Fatalf("wrong persisted receipt: %+v", op)
 			}
@@ -137,5 +141,23 @@ func TestPipelineSupervisorHandoffPreservesExactRequestKeys(t *testing.T) {
 			}
 			seen[msg.OnceID] = true
 		}
+	}
+	svc = assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}, Modules: kernel.Builtin(), ID: "assistant"})
+	first := `{"action":"handoff_supervisor","idempotency_key":"take over","note":"Check departure times"}`
+	before, err := st.TodoRolePipeline(t.Context(), id)
+	if err != nil || before == nil {
+		t.Fatalf("load before replay: %v", err)
+	}
+	rec := recoverPost(t, svc, id, first)
+	var out assistantwire.RolePipelineResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK || !out.Replayed {
+		t.Fatalf("replay of compacted key after restart: %d %s", rec.Code, rec.Body)
+	}
+	after, err := st.TodoRolePipeline(t.Context(), id)
+	if err != nil || after == nil {
+		t.Fatalf("load after replay: %v", err)
+	}
+	if got := len(hub.sentToSupervisor()); got != len(cases) || after.Revision != before.Revision || string(after.Pipeline) != string(before.Pipeline) {
+		t.Fatalf("compacted replay changed the document or delivered again: %d sends for %d requests", got, len(cases))
 	}
 }

@@ -832,7 +832,7 @@ func (s *Service) newTaskWorktree(ctx context.Context, t *PlanTask) (proto.Workt
 		return proto.WorktreeCreateResult{}, false, taskworkspace.Failure("resource_conflict", "admission", "", "", t.WorkspaceResolved.Path)
 	}
 	kind := s.taskWorktreeKind(ctx, t)
-	wt, err := s.newWorktreeOn(ctx, t.Machine, t.Cwd, t.WorkspaceResolved.Branch, kind, s.taskCheckoutOnly(ctx, t, kind))
+	wt, err := s.newWorktreeOn(ctx, t.Machine, t.Cwd, t.WorkspaceResolved.Branch, kind, s.taskCheckoutOnly(ctx, t, kind), "")
 	if t.Workspace.Branch == "" && err != nil {
 		err = managedworkspace.CreationError(err)
 	}

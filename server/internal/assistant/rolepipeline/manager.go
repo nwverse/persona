@@ -30,7 +30,7 @@ type ManagerHost interface {
 	ObservedMode(machine, session string) string
 	CheckWorkerMode(machine, session, mode, planCap string) error
 	ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
-	NewWorktree(ctx context.Context, todoID string, stageIndex int, machine, cwd string) (string, error)
+	NewWorktree(ctx context.Context, todoID string, stageIndex int, machine, cwd, workspaceKey string) (string, error)
 	StartWorker(ctx context.Context, todoID string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error)
 	Delivery(todoID string) DeliveryHost
 	Dispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error
@@ -337,10 +337,13 @@ func startWorkerAt(ctx context.Context, h ManagerHost, todoID string, p *assista
 			}
 			var prepErr error
 			cwd, prepErr = PrepareWorkspace(ctx, h.Delivery(todoID), cur, prev, func() (string, error) {
-				return h.NewWorktree(ctx, todoID, stageIndex, string(prev.MachineID), cwd)
+				return h.NewWorktree(ctx, todoID, stageIndex, string(prev.MachineID), cwd, op.WorkspaceKey)
 			})
 			if prepErr != nil {
 				h.Logf("task %s: stage %d prepare handoff workspace: %v", todoID, stageIndex+1, prepErr)
+				if op.WorkspaceKey != "" && (cwd != "" || h.Unknown(prepErr) || errors.Is(prepErr, context.DeadlineExceeded) || errors.Is(prepErr, context.Canceled)) {
+					return // reconcile the same workspace after this lease expires
+				}
 				if finishErr := FinishDelivery(ctx, h.Delivery(todoID), op, "", "", prepErr, time.Now()); finishErr != nil && !errors.Is(finishErr, ErrConflict) {
 					h.Logf("task %s: stage %d record handoff workspace failure: %v", todoID, stageIndex+1, finishErr)
 					if latest, loadErr := h.Load(ctx, todoID); loadErr != nil {
@@ -508,8 +511,11 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 	if !ValidRoleSlug(string(in.Role)) {
 		return nil, fmt.Errorf("%w: role must be @name", ErrInvalid)
 	}
-	key := textfmt.Clip(textfmt.OneLine(in.IdempotencyKey), 200)
+	key := in.IdempotencyKey
 	lang := host.Lang(ctx)
+	if strings.IndexByte(key, 0) >= 0 {
+		return nil, localizeRecoveryError(ErrInvalid, lang)
+	}
 	var original time.Time
 	var originalStage int
 	for attempt := 0; attempt < 4; attempt++ {
@@ -944,8 +950,17 @@ func ProducerStage(ctx context.Context, h ManagerHost, todoID string, p *assista
 // StartSeatWorker starts one parallel verification seat on the locked upstream commit.
 func StartSeatWorker(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage, ref assistantwire.RolePipelineStageSession, head string) (proto.Session, error) {
 	seat := findSeat(p, p.Current, stage.Role)
-	if seat == nil || seat.StartKey == "" || seat.MachineID != ref.MachineID {
+	if seat == nil || seat.StartKey == "" || seat.MachineID == "" || seat.MachineID != ref.MachineID ||
+		seat.State != assistantwire.RolePipelineSeatStatePending || seat.SessionID != "" {
 		return proto.Session{}, ErrConflict
+	}
+	host := h.Delivery(todoID)
+	observed, err := resolveSeatStart(ctx, host, *seat)
+	if err != nil {
+		return proto.Session{}, errSeatStartPending
+	}
+	if observed.SessionID != "" {
+		return proto.Session{SessionID: string(observed.SessionID)}, nil
 	}
 	prompt := VerifySeatMessage(p, p.Current, string(stage.Kind), stage.Role, head, h.Lang(ctx))
 	resolved, pick, err := h.ResolveLaunch(ctx, todoID, WorkerDraft(p, stage, string(ref.MachineID), ref.Cwd), nil)
@@ -956,14 +971,18 @@ func StartSeatWorker(ctx context.Context, h ManagerHost, todoID string, p *assis
 	if readErr != nil || !sameParallelSeat(p, current, stage.Role) || !h.On(ctx) {
 		return proto.Session{}, errSeatStartPending
 	}
-	if parallelStartGuard(ctx, h.Delivery(todoID)) != nil {
-		return proto.Session{}, errSeatStartHeld
-	}
 	if err != nil {
+		if parallelStartGuard(ctx, host) != nil {
+			return proto.Session{}, errSeatStartHeld
+		}
 		return proto.Session{}, err
 	}
-	c, err := h.StartWorker(ctx, todoID, resolved, pick, nil, prompt, h.Title(todoID)+" · "+string(stage.Role), seat.StartKey)
-	if h.Unknown(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	title := h.Title(todoID) + " · " + string(stage.Role)
+	if err := submitSeatStart(ctx, host, p, stage.Role, time.Now()); err != nil {
+		return proto.Session{}, err
+	}
+	c, err := h.StartWorker(ctx, todoID, resolved, pick, nil, prompt, title, seat.StartRPCKey)
+	if h.Unknown(err) || seatStartUncertain(err) {
 		return proto.Session{}, errSeatStartPending
 	}
 	c.Agent = cmpOr(c.Agent, resolved.Runtime)

@@ -287,7 +287,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		})
 		p.Current = to
 		p.State = assistantwire.RolePipelineStateRework
-		EnterParallelStage(p, to)
+		reserveParallelStage(p, to, now)
 		p.Attempts = appendAttempt(p.Attempts, attempt)
 		p.UpdatedAt = now
 		decision.Accepted, decision.Rework, decision.NextStage = true, true, to
@@ -310,7 +310,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 	}
 	p.Current++
 	p.State = assistantwire.RolePipelineRunning
-	EnterParallelStage(p, p.Current)
+	reserveParallelStage(p, p.Current, now)
 	decision.NextStage, decision.State = p.Current, p.State
 	return decision, nil
 }

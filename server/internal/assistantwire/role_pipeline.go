@@ -157,9 +157,12 @@ type RolePersonalTurn struct {
 // RolePipelineVerifySeat is one read-only seat of a parallel verification stage. The stage locks the exact upstream
 // commit in Head; State is the closed set generated from schema/wire/task-core.schema.json.
 type RolePipelineVerifySeat struct {
-	// StartKey belongs to this seat in one document, round and generation. All
-	// retries on the same computer reuse it, including after a manager restart.
-	StartKey proto.StartIdempotencyKey `json:"start_key,omitempty"`
+	// StartKey identifies the logical seat for receipts across task waits.
+	// With StartReservedAt set, an empty StartRPCKey means no device call
+	// has been submitted. Older assigned seats used StartKey for both.
+	StartKey        proto.StartIdempotencyKey `json:"start_key,omitempty"`
+	StartReservedAt time.Time                 `json:"start_reserved_at,omitzero"`
+	StartRPCKey     proto.StartIdempotencyKey `json:"start_rpc_key,omitempty"`
 	// PendingAgent is kept with a started session until its task link commits.
 	PendingAgent string                `json:"pending_agent,omitempty"`
 	Role         CollaborationRoleSlug `json:"role"`
@@ -280,6 +283,7 @@ type RoleStageDelivery struct {
 	// StartFrom pins the checkout and authority source from which to rebuild a
 	// worker launch. A legacy claim without this input is observation-only.
 	StartFrom           *RolePipelineStageSession `json:"start_from,omitempty"`
+	WorkspaceKey        string                    `json:"workspace_key,omitempty"`
 	WorkspaceLeaseUntil time.Time                 `json:"workspace_lease_until,omitzero"`
 	WorkspaceReadyAt    time.Time                 `json:"workspace_ready_at,omitzero"`
 	// Key is the stable operation identity. StartKey overrides the node
@@ -322,6 +326,7 @@ type RolePipelineRecoveryOp struct {
 	Pending        bool      `json:"pending,omitempty"`
 	DecisionResume bool      `json:"decision_resume,omitempty"`
 	NudgeAttempts  int       `json:"nudge_attempts,omitempty"`
+	NudgeChecks    int       `json:"nudge_checks,omitempty"`
 	NudgeRetryAt   time.Time `json:"nudge_retry_at,omitzero"`
 	NudgeSubmitted bool      `json:"nudge_submitted,omitempty"`
 	// Target binding: the document identity and stage the operation was applied to, so a pending operation is never
@@ -357,6 +362,12 @@ type RolePipelineRecoveryOp struct {
 	Stale       bool      `json:"stale,omitempty"`
 }
 
+// RolePipelineRecoveryReceipt retains the result of a compacted recovery.
+type RolePipelineRecoveryReceipt struct {
+	Action RolePipelineRecoveryAction `json:"action"`
+	Stale  bool                       `json:"stale,omitempty"`
+}
+
 type RolePipeline struct {
 	// BlockedAt identifies the current blocked occurrence independently of later writes.
 	BlockedAt       time.Time             `json:"blocked_at,omitzero"`
@@ -385,6 +396,8 @@ type RolePipeline struct {
 	ReceiptNudge *RolePipelineReceiptNudge `json:"receipt_nudge,omitempty"`
 	// RecoveryOps keeps the last applied recovery requests by idempotency key.
 	RecoveryOps []RolePipelineRecoveryOp `json:"recovery_ops,omitempty"`
+	// RecoveryReceipts preserves older settled keys for this document's lifetime.
+	RecoveryReceipts map[string]RolePipelineRecoveryReceipt `json:"recovery_receipts,omitempty"`
 	// HandedOffToSupervisor stops automatic stage dispatch until the supervisor or the owner resumes the pipeline.
 	HandedOffToSupervisor bool              `json:"handed_off_to_supervisor,omitempty"`
 	HandoffPriorState     RolePipelineState `json:"handoff_prior_state,omitempty"`

@@ -94,16 +94,25 @@ func TestManualNudgeDeferredNodeReplyKeepsBudgetUntilEcho(t *testing.T) {
 				t.Fatalf("echo check bypassed backoff: %v", err)
 			}
 			dev.sessions[0].State = proto.StateWorking
-			if err := ReconcileRecovery(t.Context(), h, "t1", op.NudgeRetryAt); !errors.Is(err, ErrConflict) {
-				t.Fatalf("an unknown echo should remain pending: %v", err)
+			const unknownChecks = 5
+			for range unknownChecks {
+				if err := ReconcileRecovery(t.Context(), h, "t1", cur.RecoveryOps[0].NudgeRetryAt); !errors.Is(err, ErrConflict) {
+					t.Fatalf("an unknown echo should remain pending: %v", err)
+				}
+				cur, _ = dev.load()
+				current := cur.RecoveryOps[0]
+				if !current.Pending || current.Stale || current.EffectKey != node.key || current.NudgeAttempts != 1 ||
+					node.sends != 1 || !reflect.DeepEqual(cur.ReceiptNudge, p.ReceiptNudge) {
+					t.Fatalf("echo probe consumed the send budget or changed its key: %+v", current)
+				}
 			}
-			cur, _ = dev.load()
 			node.seen = true
-			if err := ReconcileRecovery(t.Context(), h, "t1", cur.RecoveryOps[0].NudgeRetryAt); err != nil {
+			restarted := *h
+			if err := ReconcileRecovery(t.Context(), &restarted, "t1", cur.RecoveryOps[0].NudgeRetryAt); err != nil {
 				t.Fatal(err)
 			}
 			cur, _ = dev.load()
-			if node.sends != 1 || node.checks != 2 || cur.RecoveryOps[0].Pending || cur.ReceiptNudge.Escalated ||
+			if node.sends != 1 || node.checks != unknownChecks+1 || cur.RecoveryOps[0].Pending || cur.ReceiptNudge.Escalated ||
 				cur.ReceiptNudge.LastKey != node.key || cur.ReceiptNudge.SentAt.IsZero() {
 				t.Fatalf("confirmed echo did not settle exactly one send: sends=%d checks=%d document=%+v", node.sends, node.checks, cur)
 			}
@@ -190,7 +199,7 @@ func TestManualNudgeBackoffSurvivesRestartAndExpires(t *testing.T) {
 	for attempt := 1; attempt <= receiptNudgeAttemptsMax; attempt++ {
 		cur, _ := dev.load()
 		op := cur.RecoveryOps[0]
-		if op.NudgeAttempts != attempt || !op.ClaimedAt.IsZero() || dev.sendCount() != 0 ||
+		if op.NudgeChecks != attempt || op.NudgeAttempts != 0 || !op.ClaimedAt.IsZero() || dev.sendCount() != 0 ||
 			cur.State != p.State || !reflect.DeepEqual(cur.ReceiptNudge, p.ReceiptNudge) {
 			t.Fatalf("attempt %d modified budget: %+v", attempt, cur)
 		}

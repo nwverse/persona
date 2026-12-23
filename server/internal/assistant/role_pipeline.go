@@ -244,7 +244,7 @@ func (s *Service) resumeRolePipeline(ctx context.Context, id string, trigger rol
 func (s *Service) resumeRolePipelineForDecisionReceipt(ctx context.Context, id string, a acceptAsk) {
 	if a.Answer != nil && a.Answer.Delivery == decisionAnswerSent && a.Answer.Attestation == nil && !a.AcceptedAt.IsZero() {
 		ctx = context.WithoutCancel(ctx)
-		if s.resumeRolePipeline(ctx, id, rolepipeline.ResumeOnDecision(), a.AcceptedAt) && a.Answer.PipelineResumePending {
+		if s.resumeRolePipeline(ctx, id, rolepipeline.ResumeForDecision(a.Answer.DecisionBlock), a.AcceptedAt) && a.Answer.PipelineResumePending {
 			s.settleDecisionPipelineResume(ctx, id, a.AskedAt)
 		}
 	}
@@ -548,7 +548,6 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 		})
 	}
 	h.ApplyReceiptFn = rolepipeline.GuardedReceiptWriter(s.rolePipelineManagerHost)
-	h.HotSwapFn = s.hotSwapRole
 	h.ResumeFn = func(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
 		return rolepipeline.Resume(ctx, s.rolePipelineManagerHost(), todoID, now)
 	}
@@ -688,8 +687,8 @@ func (s *Service) rolePipelineManagerHost() rolepipeline.ManagerHost {
 	h.ApplyReceiptFn = func(ctx context.Context, id string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
 		return rolepipeline.ApplyPipelineReceipt(ctx, h, id, in, expected, now)
 	}
-	h.NewWorktreeFn = func(ctx context.Context, id string, stageIndex int, machine, cwd string) (string, error) {
-		wt, err := s.newWorktree(ctx, machine, cwd, fmt.Sprintf("role-%s-%d", short(id), stageIndex+1))
+	h.NewWorktreeFn = func(ctx context.Context, id string, stageIndex int, machine, cwd, workspaceKey string) (string, error) {
+		wt, err := s.newWorktreeOn(ctx, machine, cwd, fmt.Sprintf("role-%s-%d", short(id), stageIndex+1), "", false, workspaceKey)
 		return wt.Path, err
 	}
 	h.StartWorkerFn = func(ctx context.Context, id string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
@@ -780,11 +779,6 @@ func (s *Service) roleLinks(todoID string) *roleLinkHost {
 		t = Todo{ID: todoID}
 	}
 	return &roleLinkHost{personalHost: personalHost{s, t}}
-}
-
-// hotSwapRole changes the current stage's role in place, keeping its workspace and permission ceiling.
-func (s *Service) hotSwapRole(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error) {
-	return rolepipeline.HotSwap(ctx, s.rolePipelineRouteHost(), todoID, in, now)
 }
 
 // personalHost runs one to-do's personal stage through the rolepipeline component.

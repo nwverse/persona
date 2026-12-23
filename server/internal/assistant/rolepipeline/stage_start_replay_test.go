@@ -3,6 +3,7 @@ package rolepipeline
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"runtime"
 	"sync/atomic"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/node/startreceipt"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -30,8 +32,28 @@ func (s *interruptedStartStore) Save(ctx context.Context, p *assistantwire.RoleP
 	return saved, err
 }
 
+type checkoutNodeHost struct{ localws.Host }
+
+func (checkoutNodeHost) RealPath(path string) (string, error) {
+	return filepath.EvalSymlinks(path)
+}
+
+func stageCheckoutRepo(t *testing.T) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"-c", "user.name=Example", "-c", "user.email=me@example.com", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "Initial"},
+	} {
+		if _, err := localws.Git(t.Context(), dir, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir, filepath.Join(t.TempDir(), "checkout")
+}
+
 func TestStageStartCrashReplaysOneNodeExecution(t *testing.T) {
-	for _, point := range []string{"workspace-lease", "workspace-ready", "start-attempt"} {
+	for _, point := range []string{"workspace-lease", "git-created", "workspace-created", "workspace-ready", "start-attempt"} {
 		t.Run(point, func(t *testing.T) {
 			ctx, now, dir := t.Context(), time.Now().UTC(), t.TempDir()
 			issued := now
@@ -41,7 +63,12 @@ func TestStageStartCrashReplaysOneNodeExecution(t *testing.T) {
 			}
 			p := stoppedStagePipeline(t, issued)
 			p.State, p.Current = assistantwire.RolePipelineNeedsUser, 1
-			p.StageSessions[0].Cwd = "/source"
+			source, checkout := "/source", "/checkout"
+			physical := point == "git-created" || point == "workspace-created"
+			if physical {
+				source, checkout = stageCheckoutRepo(t)
+			}
+			p.StageSessions[0].Cwd = source
 			p.Stages[1].Worktree = true
 			pendingAction(t, p, assistantwire.RolePipelineRecoveryActionRetryStage, TaskFacts{}, issued)
 			key := proto.StartIdempotencyKey(p.RecoveryOps[0].EffectKey)
@@ -49,7 +76,7 @@ func TestStageStartCrashReplaysOneNodeExecution(t *testing.T) {
 			submitted := make(chan proto.StartIdempotencyKey, 1)
 			manager := func(h DeliveryHost) *dispatchTestHost {
 				return &dispatchTestHost{
-					resolved: assistantwire.ResolvedLaunchWire{Machine: "box", Runtime: "codex", Workdir: "/source", Capability: "workspace"},
+					resolved: assistantwire.ResolvedLaunchWire{Machine: "box", Runtime: "codex", Workdir: source, Capability: "workspace"},
 					ManagerHost: &managerHostAdapter{
 						OnFn:       func(context.Context) bool { return true },
 						LangFn:     func(context.Context) string { return "en" },
@@ -58,15 +85,44 @@ func TestStageStartCrashReplaysOneNodeExecution(t *testing.T) {
 						UnknownFn:  func(error) bool { return false },
 						LogfFn:     t.Logf,
 						DeliveryFn: func(string) DeliveryHost { return h },
-						NewWorktreeFn: func(context.Context, string, int, string, string) (string, error) {
-							worktrees.Add(1)
-							return "/checkout", nil
+						NewWorktreeFn: func(ctx context.Context, _ string, _ int, _, cwd, workspaceKey string) (string, error) {
+							if !physical {
+								worktrees.Add(1)
+								return checkout, nil
+							}
+							doc, err := h.Load(ctx)
+							if err != nil || workspaceKey == "" || workspaceKey == string(key) || doc.Delivery.WorkspaceKey != workspaceKey || cwd != source {
+								t.Error("checkout escaped its durable workspace key")
+							}
+							crash := func(where string) {
+								if first, ok := h.(*interruptedStartStore); ok && point == where {
+									first.snapshot <- doc
+									runtime.Goexit()
+								}
+							}
+							// Each request gets a fresh node with only the on-disk journal.
+							node := localws.New(&localws.State{}, dir, dir, nil, false, checkoutNodeHost{})
+							in := localws.WorktreeCreateParams{WorkspaceKey: workspaceKey, ForAgent: true, Cwd: cwd, Branch: "role-task-2", Path: checkout}
+							result, err := node.CreateWorktreeOnce(ctx, in, true, func() (proto.WorktreeCreateResult, error) {
+								worktrees.Add(1)
+								if _, err := localws.Git(ctx, cwd, "worktree", "add", "-b", in.Branch, "--", checkout); err != nil {
+									return proto.WorktreeCreateResult{}, err
+								}
+								crash("git-created")
+								return proto.WorktreeCreateResult{Path: checkout, Branch: in.Branch}, nil
+							})
+							if err != nil {
+								t.Errorf("checkout: %v", err)
+								return "", err
+							}
+							crash("workspace-created")
+							return result.Path, nil
 						},
 						StartWorkerFn: func(ctx context.Context, _ string, launch assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, transport proto.StartIdempotencyKey) (proto.Session, error) {
 							requests.Add(1)
 							snapshot, err := h.Load(ctx)
 							if err != nil || snapshot.Delivery == nil || snapshot.Delivery.Key != key || startTransportKey(snapshot.Delivery) != transport ||
-								snapshot.Delivery.StartAttemptedAt.IsZero() || snapshot.Delivery.WorkspaceReadyAt.IsZero() || launch.Workdir != "/checkout" {
+								snapshot.Delivery.StartAttemptedAt.IsZero() || snapshot.Delivery.WorkspaceReadyAt.IsZero() || launch.Workdir != checkout {
 								t.Error("RPC escaped its persisted checkout and attempt")
 							}
 							_, finish, err := (&startreceipt.Store{}).Begin(ctx, dir, transport)
@@ -101,7 +157,7 @@ func TestStageStartCrashReplaysOneNodeExecution(t *testing.T) {
 			var snapshot *assistantwire.RolePipeline
 			select {
 			case snapshot = <-first.snapshot:
-			case <-time.After(3 * time.Second):
+			case <-time.After(12 * time.Second):
 				t.Fatal("did not reach crash point")
 			}
 			if requests.Load() != 0 || !snapshot.RecoveryOps[0].Pending || snapshot.Delivery.StartAttemptedAt.IsZero() != (point != "start-attempt") {
@@ -120,8 +176,11 @@ func TestStageStartCrashReplaysOneNodeExecution(t *testing.T) {
 			}
 			next := &deliveryFixture{testCASStore: newTestCASStore(snapshot), call: probe}
 			pending, _ := next.load()
-			if point == "workspace-lease" {
-				if err := ReconcileDelivery(ctx, next, pending, now, manager(next)); err != nil || len(probed) != 0 || worktrees.Load() != 0 {
+			if point == "workspace-lease" || physical {
+				if physical && (worktrees.Load() != 1 || !snapshot.Delivery.WorkspaceReadyAt.IsZero() || snapshot.Delivery.Target.Cwd != source) {
+					t.Fatalf("crash missed the physical checkout gap: %+v", snapshot.Delivery)
+				}
+				if err := ReconcileDelivery(ctx, next, pending, now, manager(next)); err != nil || len(probed) != 0 || !physical && worktrees.Load() != 0 {
 					t.Fatalf("active preparation lease stolen: %v", err)
 				}
 				now = pending.Delivery.WorkspaceLeaseUntil.Add(time.Second)
@@ -132,13 +191,16 @@ func TestStageStartCrashReplaysOneNodeExecution(t *testing.T) {
 			var transport proto.StartIdempotencyKey
 			select {
 			case transport = <-submitted:
-			case <-time.After(3 * time.Second):
+			case <-time.After(12 * time.Second):
 				t.Fatal("no worker submitted after restart")
 			}
 			if (transport != key) != (point == "start-attempt") {
 				t.Fatalf("wrong transport key after %s", point)
 			}
 			mid, _ := next.load()
+			if physical && (mid.Delivery.WorkspaceKey != snapshot.Delivery.WorkspaceKey || mid.Delivery.Target.Cwd != checkout) {
+				t.Fatalf("did not recover the exact checkout: %+v", mid.Delivery)
+			}
 			last := &deliveryFixture{testCASStore: newTestCASStore(mid), call: probe}
 			confirm, _ := last.load()
 			if err := ReconcileDelivery(ctx, last, confirm, now.Add(time.Minute), manager(last)); err != nil {

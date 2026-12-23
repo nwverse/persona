@@ -60,18 +60,17 @@ func manualNudgeAllowed(p *assistantwire.RolePipeline, facts TaskFacts) bool {
 	return manualNudgeStage(p) && !factsBlockAuto(facts) && !facts.SessionActive && facts.ReceiptMissing
 }
 
-// Charge each attempt before the RPC so a restart cannot bypass backoff.
-// Before submission a non-idle worker refuses the reminder. After submission,
-// the same key can still be checked while the worker is processing it.
+// Charge observations against their own backoff. Once the reminder may be
+// inside the device, an unavailable echo never exhausts the send budget.
 func prepareManualNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp, facts TaskFacts, now time.Time) error {
 	op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
-	if recoveryTargetMatches(p, *op) && op.NudgeAttempts < receiptNudgeAttemptsMax {
-		op.NudgeAttempts++
-		op.NudgeRetryAt = now.Add(ReceiptNudgeDelay * time.Duration(op.NudgeAttempts))
+	if recoveryTargetMatches(p, *op) && (op.NudgeSubmitted || op.NudgeChecks < receiptNudgeAttemptsMax) {
+		op.NudgeChecks = min(op.NudgeChecks+1, receiptNudgeAttemptsMax)
+		op.NudgeRetryAt = now.Add(ReceiptNudgeDelay * time.Duration(op.NudgeChecks))
 		if op.NudgeSubmitted || manualNudgeAllowed(p, facts) {
 			return nil
 		}
-		if (facts.ReadFailed || facts.receiptUnknown && !factsBlockAuto(facts)) && op.NudgeAttempts < receiptNudgeAttemptsMax {
+		if (facts.ReadFailed || facts.receiptUnknown && !factsBlockAuto(facts)) && op.NudgeChecks < receiptNudgeAttemptsMax {
 			return ErrTaskFactsUnavailable
 		}
 	}
@@ -136,6 +135,9 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 		case proto.EchoSeen:
 			return settleManualNudge(ctx, h, op, now)
 		case proto.EchoKnownUnseen:
+			if op.NudgeAttempts >= receiptNudgeAttemptsMax {
+				return errRecoveryStale
+			}
 			method = proto.MethodSessionSendUnseen
 		default:
 			return recoveryInProgressErr(lang)
@@ -165,12 +167,12 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 		return errRecoveryStale
 	}
 	ss, _ := StageSessionFor(p, p.Current)
-	if !op.NudgeSubmitted {
-		claim.NudgeSubmitted = true
-		p, err = h.Save(ctx, p, p.Revision, now)
-		if err != nil {
-			return err
-		}
+	claim.NudgeSubmitted = true
+	claim.NudgeAttempts++
+	op.NudgeAttempts = claim.NudgeAttempts
+	p, err = h.Save(ctx, p, p.Revision, now)
+	if err != nil {
+		return err
 	}
 	delivered, err := sendReceiptReminder(ctx, h, p, ss, manualReminder(op, now), lang, method)
 	if err != nil {

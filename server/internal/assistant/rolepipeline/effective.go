@@ -99,9 +99,15 @@ func ObservesLive(p *assistantwire.RolePipeline) bool {
 // bound session), leaving the stored running/rework state untouched. It never treats silence or a normal stop as a
 // passed stage: a session that ended without an error and without delivering a receipt is receipt_missing.
 func ObserveSessions(p *assistantwire.RolePipeline, sessions []proto.Session, now time.Time) assistantwire.RolePipelineEffectiveState {
-	if p == nil || !ObservesLive(p) || p.Current < 0 || p.Current >= len(p.Stages) {
+	if !ObservesLive(p) {
 		return ""
 	}
+	return observeBoundSessions(p, sessions, now)
+}
+
+// The state of a bound session does not depend on a delivery claim. Callers
+// that hold a claim still have to fence any transition with its original CAS.
+func observeBoundSessions(p *assistantwire.RolePipeline, sessions []proto.Session, now time.Time) assistantwire.RolePipelineEffectiveState {
 	matched := matchedStageSessions(p, sessions)
 	if len(matched) == 0 {
 		return ""

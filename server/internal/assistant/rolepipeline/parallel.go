@@ -86,16 +86,36 @@ func EnterParallelStage(p *assistantwire.RolePipeline, index int) bool {
 	return true
 }
 
+// Reserve the logical seats in the stage transition itself. A gate or a
+// restart before dispatch must leave the pending round visible to polling.
+func reserveParallelStage(p *assistantwire.RolePipeline, index int, now time.Time) {
+	if !EnterParallelStage(p, index) {
+		return
+	}
+	for i := range p.Stages[index].VerifySeats {
+		seat := &p.Stages[index].VerifySeats[i]
+		seat.StartKey, seat.StartReservedAt = proto.NewStartIdempotencyKey(now), now.UTC()
+	}
+}
+
+// Assigned legacy seats can already have a request in flight under StartKey.
+func seatTransportKey(seat assistantwire.RolePipelineVerifySeat) proto.StartIdempotencyKey {
+	if seat.StartRPCKey == "" && seat.StartReservedAt.IsZero() && seat.MachineID != "" {
+		return seat.StartKey
+	}
+	return seat.StartRPCKey
+}
+
 // Retiring the old assignments is part of the very write that ends the
 // round. An interrupted start keeps its key for start.status reconciliation.
 func retainSeats(p *assistantwire.RolePipeline, seats []assistantwire.RolePipelineVerifySeat) bool {
 	before := len(p.RetiredSeats)
 	for _, seat := range seats {
-		if seat.MachineID == "" || seat.SessionID == "" && (seat.StartKey == "" || seat.State != assistantwire.RolePipelineSeatStatePending) {
+		if seat.MachineID == "" || seat.SessionID == "" && (seatTransportKey(seat) == "" || seat.State != assistantwire.RolePipelineSeatStatePending) {
 			continue
 		}
 		if !slices.ContainsFunc(p.RetiredSeats, func(old assistantwire.RolePipelineVerifySeat) bool {
-			return old.MachineID == seat.MachineID && old.SessionID == seat.SessionID && old.StartKey == seat.StartKey &&
+			return old.MachineID == seat.MachineID && old.SessionID == seat.SessionID && old.StartKey == seat.StartKey && old.StartRPCKey == seat.StartRPCKey &&
 				old.StartedAt.Equal(seat.StartedAt)
 		}) {
 			p.RetiredSeats = append(p.RetiredSeats, seat)
@@ -112,10 +132,7 @@ func reopenParallel(p *assistantwire.RolePipeline, now time.Time) {
 	}
 	stage := &p.Stages[p.Current]
 	retainSeats(p, stage.VerifySeats)
-	EnterParallelStage(p, p.Current)
-	for i := range stage.VerifySeats {
-		stage.VerifySeats[i].StartKey = proto.NewStartIdempotencyKey(now)
-	}
+	reserveParallelStage(p, p.Current, now)
 }
 
 // LockParallelHead fills an empty seat head with head, the exact commit an already-entered parallel stage verifies.
@@ -290,7 +307,7 @@ func ExpireSeats(p *assistantwire.RolePipeline, now time.Time, timeout time.Dura
 		if seat.State != assistantwire.RolePipelineSeatStatePending && seat.State != assistantwire.RolePipelineSeatStateRunning {
 			continue
 		}
-		started := seatTimeoutStart(*seat, p.UpdatedAt)
+		started := seatTimeoutStart(p, *seat)
 		if started.IsZero() || now.Sub(started) < timeout {
 			continue
 		}
@@ -539,7 +556,7 @@ func settleParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelin
 		}
 		p.Current++
 		p.State = assistantwire.RolePipelineRunning
-		EnterParallelStage(p, p.Current)
+		reserveParallelStage(p, p.Current, now)
 		decision.NextStage, decision.State = p.Current, p.State
 		return decision, true
 	}
@@ -614,7 +631,8 @@ func sameSeatAssignment(p, current *assistantwire.RolePipeline, seat assistantwi
 		return false
 	}
 	live := findSeat(current, p.Current, seat.Role)
-	return live != nil && live.StartKey == seat.StartKey && live.MachineID == seat.MachineID &&
+	return live != nil && live.StartKey == seat.StartKey && live.StartRPCKey == seat.StartRPCKey &&
+		live.StartReservedAt.Equal(seat.StartReservedAt) && live.MachineID == seat.MachineID &&
 		live.SessionID == seat.SessionID && live.StartedAt.Equal(seat.StartedAt)
 }
 
@@ -627,7 +645,8 @@ func sameParallelSeat(p, current *assistantwire.RolePipeline, role assistantwire
 		return true
 	}
 	a, b := findSeat(p, p.Current, role), findSeat(current, p.Current, role)
-	return a != nil && b != nil && a.Head == b.Head && a.StartKey == b.StartKey && a.MachineID == b.MachineID && a.SessionID == b.SessionID && a.State == b.State
+	return a != nil && b != nil && a.Head == b.Head && a.StartKey == b.StartKey && a.StartRPCKey == b.StartRPCKey &&
+		a.StartReservedAt.Equal(b.StartReservedAt) && a.MachineID == b.MachineID && a.SessionID == b.SessionID && a.State == b.State
 }
 
 // A linked worker can report as soon as task membership is visible. Its
@@ -726,16 +745,17 @@ func Update(load func() (*assistantwire.RolePipeline, error),
 const casAttempts = 16
 
 // The key survives a task wait. A reserved seat does not spend its execution
-// timeout before it can launch. Legacy seats without keys use the last update.
-func seatTimeoutStart(seat assistantwire.RolePipelineVerifySeat, updated time.Time) time.Time {
-	if seat.State == assistantwire.RolePipelineSeatStatePending && seat.StartKey != "" && seat.SessionID == "" &&
-		(seat.MachineID == "" || seat.StartedAt.IsZero()) {
+// timeout before it can launch. Legacy assignments without timestamps
+// still use the last update unless they are waiting for an initial claim.
+func seatTimeoutStart(p *assistantwire.RolePipeline, seat assistantwire.RolePipelineVerifySeat) time.Time {
+	if seat.State == assistantwire.RolePipelineSeatStatePending && seat.SessionID == "" &&
+		(legacySeatReservation(p, seat) || seat.StartKey != "" && (seatTransportKey(seat) == "" || seat.StartedAt.IsZero())) {
 		return time.Time{}
 	}
 	if !seat.StartedAt.IsZero() {
 		return seat.StartedAt
 	}
-	return updated
+	return p.UpdatedAt
 }
 
 // NextSeatDeadline returns the earliest active deadline for an outstanding seat.
@@ -748,7 +768,7 @@ func NextSeatDeadline(p *assistantwire.RolePipeline, stageIndex int, timeout tim
 		if seat.State != assistantwire.RolePipelineSeatStatePending && seat.State != assistantwire.RolePipelineSeatStateRunning {
 			continue
 		}
-		started := seatTimeoutStart(seat, p.UpdatedAt)
+		started := seatTimeoutStart(p, seat)
 		if started.IsZero() {
 			continue
 		}

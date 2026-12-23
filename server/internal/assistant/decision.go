@@ -536,8 +536,9 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		}
 		return s.settleFindingDrop(ctx, t, a, label, fullOptionLeadsTo(a, i))
 	}
+	settlement, relay := ctx.Value(supervisorDecisionSettlementKey{}).(supervisorSettle)
 	switch {
-	case label == a.Recommend && label != "":
+	case label == a.Recommend && label != "" && (!relay || a.Check != ""):
 		return s.acceptTryAsDismissalLocked(ctx, id, "", a.AskedAt, false)
 	case i < 0:
 		return acceptResult{}, errDecisionOption
@@ -556,7 +557,11 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	if a.Check == "" {
 		var result acceptResult
 		decisionID := row.ID
-		if supervisorDecisionSettlement(ctx) {
+		if relay {
+			if label == a.Recommend {
+				msg = decisionformat.RelayRecommended(l, cmp.Or(a.Headline, a.Reason), label, a.WhyOwner, a.Options, a.OptionLeadsFull, false)
+			}
+			row.CreatedAt = settlement.at.UTC()
 			row = ownerDecisionProvenance(ctx, t, *a, a.Options[i], row)
 			result, err = s.observeDecision(ctx, t, a, row, label, msg, true)
 		} else {
@@ -754,9 +759,10 @@ func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked t
 		return errAskStale
 	}
 	cp := *a
-	cp.AcceptedAt, cp.Response, cp.Chosen, cp.TextDelivery = time.Now().UTC(), response, chosen, delivery
+	confirmed := time.Now().UTC()
+	cp.AcceptedAt, cp.Response, cp.Chosen, cp.TextDelivery = delivered.AnsweredAt(confirmed), response, chosen, delivery
 	cp.OptionTaken = delivery == "" && response == "" && chosen != ""
-	cp.Answer = delivered.Settled(cp.AcceptedAt)
+	cp.Answer = delivered.Settled(confirmed)
 	b.asks[id] = &cp
 	if err := s.saveAcceptErrLocked(ctx); err != nil {
 		b.asks[id] = a

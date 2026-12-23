@@ -3,12 +3,14 @@ package rolepipeline
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ParallelHost owns the live task binding and the device calls. The pipeline
@@ -24,7 +26,7 @@ type ParallelHost interface {
 	NextStage(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineDecision, time.Time)
 }
 
-func updateRound(ctx context.Context, h ParallelHost, now time.Time, mutate func(*assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error)) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
+func updateRound(ctx context.Context, h DeliveryHost, now time.Time, mutate func(*assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error)) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
 	return Update(
 		func() (*assistantwire.RolePipeline, error) { return h.Load(ctx) },
 		func(p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
@@ -97,6 +99,17 @@ func parallelStartGuard(ctx context.Context, h DeliveryHost) error {
 	return nil
 }
 
+// A previous manager could advance to verification and encounter a task
+// gate before reserving any keys. Recover only the unassigned, current round
+// with an upstream commit. Future stages are initialized with seats too.
+func legacySeatReservation(p *assistantwire.RolePipeline, seat assistantwire.RolePipelineVerifySeat) bool {
+	if seat.StartKey != "" || seat.MachineID != "" || seat.SessionID != "" || !seat.StartedAt.IsZero() {
+		return false
+	}
+	head := LastProducedHead(p)
+	return head != "" && (seat.Head == "" || seat.Head == head)
+}
+
 // PendingParallelStarts includes the window between committing the seat keys
 // and starting the first goroutine. The manager polls this after a restart.
 func PendingParallelStarts(p *assistantwire.RolePipeline) bool {
@@ -104,7 +117,7 @@ func PendingParallelStarts(p *assistantwire.RolePipeline) bool {
 		return false
 	}
 	for _, seat := range p.Stages[p.Current].VerifySeats {
-		if seat.State == assistantwire.RolePipelineSeatStatePending && seat.StartKey != "" {
+		if seat.State == assistantwire.RolePipelineSeatStatePending && (seat.StartKey != "" || legacySeatReservation(p, seat)) {
 			return true
 		}
 	}
@@ -114,13 +127,20 @@ func PendingParallelStarts(p *assistantwire.RolePipeline) bool {
 // ResolveRetiredSeat checks a start whose reply was lost before its round was
 // retired. A pending or unreadable result keeps the release in the ledger.
 func ResolveRetiredSeat(ctx context.Context, h DeliveryHost, seat assistantwire.RolePipelineVerifySeat) (assistantwire.RolePipelineVerifySeat, error) {
-	if seat.StartKey == "" || seat.MachineID == "" || seat.SessionID != "" || seat.State != assistantwire.RolePipelineSeatStatePending {
+	return resolveSeatStart(ctx, h, seat)
+}
+
+// A started session is authoritative even when its original reply was lost.
+// Only the device can establish that an attempted key is safe to abandon.
+func resolveSeatStart(ctx context.Context, h DeliveryHost, seat assistantwire.RolePipelineVerifySeat) (assistantwire.RolePipelineVerifySeat, error) {
+	key := seatTransportKey(seat)
+	if key == "" || seat.MachineID == "" || seat.SessionID != "" || seat.State != assistantwire.RolePipelineSeatStatePending {
 		return seat, nil
 	}
 	var status proto.StartStatus
 	read, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	err := h.Call(read, string(seat.MachineID), proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: seat.StartKey}, &status)
+	err := h.Call(read, string(seat.MachineID), proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: key}, &status)
 	if err != nil {
 		return seat, err
 	}
@@ -128,10 +148,89 @@ func ResolveRetiredSeat(ctx context.Context, h DeliveryHost, seat assistantwire.
 		seat.SessionID = assistantwire.RolePipelineSessionID(status.SessionID)
 		return seat, nil
 	}
-	if status.State == proto.StartStatusUnknown && status.RetrySafe {
+	if status.State == proto.StartStatusUnknown && status.SessionID == "" && status.RetrySafe {
 		return seat, nil
 	}
 	return seat, errSeatStartPending
+}
+
+// Commit a short-lived transport key after launch preparation, immediately
+// before the RPC. Only the writer that wins this CAS may submit the attempt.
+// A restart after the write uses start.status, including before reply storage.
+func submitSeatStart(ctx context.Context, h DeliveryHost, launch *assistantwire.RolePipeline, role assistantwire.CollaborationRoleSlug, now time.Time) error {
+	saved, _, err := updateRound(ctx, h, now, func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+		if !sameParallelSeat(launch, cur, role) || cur.Delivery != nil {
+			return assistantwire.RolePipelineDecision{}, false, errSeatStartPending
+		}
+		if parallelStartGuard(ctx, h) != nil {
+			return assistantwire.RolePipelineDecision{}, false, errSeatStartHeld
+		}
+		seat := findSeat(cur, cur.Current, role)
+		if seat.StartReservedAt.IsZero() {
+			seat.StartReservedAt = now.UTC()
+		}
+		seat.StartRPCKey = proto.NewStartIdempotencyKey(now)
+		seat.StartedAt = now.UTC().Truncate(time.Microsecond)
+		return assistantwire.RolePipelineDecision{}, true, nil
+	})
+	if errors.Is(err, errSeatStartHeld) {
+		return errSeatStartHeld
+	}
+	if err != nil {
+		return errSeatStartPending
+	}
+	// Saving a key can itself outlive a gate or cancellation. The CAS
+	// winner still knows it sent nothing, even if the seat was retired.
+	current, err := h.Load(ctx)
+	if err != nil || !sameParallelSeat(saved, current, role) || current.Delivery != nil ||
+		parallelStartGuard(ctx, h) != nil || ctx.Err() != nil {
+		return withdrawUnsentSeat(context.WithoutCancel(ctx), h, saved, *findSeat(saved, saved.Current, role))
+	}
+	// launch belongs to one worker. Fence its later receipt against this
+	// exact attempt even when a concurrent dispatch has rotated the key.
+	*findSeat(launch, launch.Current, role) = *findSeat(saved, saved.Current, role)
+	return nil
+}
+
+// Only the caller that committed this fresh device key may withdraw it,
+// and only before submitting its RPC. Keep all other retirements untouched.
+func withdrawUnsentSeat(ctx context.Context, h DeliveryHost, saved *assistantwire.RolePipeline, attempt assistantwire.RolePipelineVerifySeat) error {
+	exact := func(seat assistantwire.RolePipelineVerifySeat) bool {
+		return seat.Role == attempt.Role && seat.MachineID == attempt.MachineID && seat.SessionID == "" &&
+			seat.StartKey == attempt.StartKey && seat.StartRPCKey == attempt.StartRPCKey && seat.StartedAt.Equal(attempt.StartedAt)
+	}
+	_, _, err := updateRound(ctx, h, time.Now(), func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+		if cur.TodoID != saved.TodoID || !cur.CreatedAt.Equal(saved.CreatedAt) {
+			return assistantwire.RolePipelineDecision{}, false, nil
+		}
+		changed := false
+		if live := findSeat(cur, saved.Current, attempt.Role); live != nil && exact(*live) {
+			live.StartRPCKey, live.StartedAt = "", time.Time{}
+			changed = true
+		}
+		remove := func(seats []assistantwire.RolePipelineVerifySeat) []assistantwire.RolePipelineVerifySeat {
+			remaining := slices.DeleteFunc(seats, exact)
+			changed = changed || len(remaining) != len(seats)
+			return remaining
+		}
+		cur.RetiredSeats = remove(cur.RetiredSeats)
+		for i := range cur.RecoveryOps {
+			op := &cur.RecoveryOps[i]
+			op.RetiredSeats = remove(op.RetiredSeats)
+		}
+		return assistantwire.RolePipelineDecision{}, changed, nil
+	})
+	if err != nil {
+		// Without a durable withdrawal, the attempt remains unconfirmed.
+		return errSeatStartPending
+	}
+	return errSeatStartHeld
+}
+
+func seatStartUncertain(err error) bool {
+	node, ok := errors.AsType[*rpc.Error](err)
+	return ok && (node.Code == proto.CodeStartOutcomeUnknown || node.Code == proto.CodeStartIdempotencyExpired) ||
+		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // Reserve every launch before a caller can acknowledge the dispatch. The
@@ -162,7 +261,10 @@ func claimParallelStarts(ctx context.Context, h ParallelHost, requested *assista
 		return nil, assistantwire.RolePipelineStageSession{}, false, err
 	}
 	ref, linked := h.Producer(ctx, requested)
-	if prior, ok := PriorStageSession(requested); ok && (!linked || PendingParallelStarts(requested)) {
+	assigned := slices.ContainsFunc(requested.Stages[requested.Current].VerifySeats, func(seat assistantwire.RolePipelineVerifySeat) bool {
+		return seat.State == assistantwire.RolePipelineSeatStatePending && seat.MachineID != ""
+	})
+	if prior, ok := PriorStageSession(requested); ok && (!linked || assigned) {
 		linked = linked && ref.MachineID == prior.MachineID && ref.SessionID == prior.SessionID && ref.Cwd == prior.Cwd
 		ref = prior
 	}
@@ -196,20 +298,21 @@ func claimParallelStarts(ctx context.Context, h ParallelHost, requested *assista
 			if seat.State != assistantwire.RolePipelineSeatStatePending || seat.SessionID != "" {
 				continue
 			}
-			if seat.StartKey != "" {
-				if seat.MachineID != "" && seat.MachineID != ref.MachineID {
-					return assistantwire.RolePipelineDecision{}, false, ErrConflict
-				}
-				if seat.MachineID == "" || seat.StartedAt.IsZero() {
-					seat.MachineID = ref.MachineID
-					seat.StartedAt = now.UTC().Truncate(time.Microsecond)
-					changed = true
-				}
-				continue
+			if seat.MachineID != "" && seat.MachineID != ref.MachineID {
+				return assistantwire.RolePipelineDecision{}, false, ErrConflict
 			}
-			seat.MachineID, seat.StartKey = ref.MachineID, proto.NewStartIdempotencyKey(now)
-			seat.StartedAt = now.UTC().Truncate(time.Microsecond)
-			changed = true
+			if seat.StartKey == "" {
+				seat.StartKey, seat.StartReservedAt = proto.NewStartIdempotencyKey(now), now.UTC()
+				changed = true
+			}
+			if seat.MachineID == "" {
+				// Legacy, unassigned reservations never reached the device.
+				if seat.StartReservedAt.IsZero() {
+					seat.StartReservedAt = now.UTC()
+				}
+				seat.MachineID = ref.MachineID
+				changed = true
+			}
 		}
 		if changed && linked {
 			BindStageSession(p, ref, now)
@@ -262,15 +365,15 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 				linkPendingSeat(ctx, h, current, *existing, ref.Cwd)
 				return
 			}
+			launch := Clone(current)
 			var session proto.Session
 			if parallelStartGuard(ctx, h) != nil {
 				err = errSeatStartHeld
 			} else {
-				session, err = h.StartSeat(ctx, p, seat, ref, head)
+				session, err = h.StartSeat(ctx, launch, seat, ref, head)
 			}
 			if errors.Is(err, errSeatStartHeld) {
 				held.Store(true)
-				pauseSeatStart(ctx, h, current, role)
 				return
 			}
 			if errors.Is(err, errSeatStartPending) || err == nil && session.SessionID == "" {
@@ -281,7 +384,7 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 				result.Err = err.Error()
 			}
 			updated, dec, uerr := updateRound(ctx, h, time.Now(), func(current *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-				if !sameParallelSeat(p, current, role) {
+				if !sameParallelSeat(launch, current, role) {
 					return assistantwire.RolePipelineDecision{}, false, ErrConflict
 				}
 				if result.Err != "" {
@@ -302,9 +405,9 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 				if uerr == nil {
 					linkPendingSeat(ctx, h, updated, *findSeat(updated, stageIndex, role), ref.Cwd)
 				} else if errors.Is(uerr, ErrConflict) {
-					obsolete := *findSeat(p, stageIndex, role)
+					obsolete := *findSeat(launch, stageIndex, role)
 					obsolete.SessionID = result.SessionID
-					releaseLateSeat(ctx, h, p, obsolete)
+					releaseLateSeat(ctx, h, launch, obsolete)
 				}
 			}
 			if uerr == nil && updated != nil && dec.State != "" && !dec.Waiting {
@@ -336,22 +439,6 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 	}
 	if sameParallelSeat(p, reference, "") {
 		ScheduleSeatTimeout(ctx, h, stageIndex, reference)
-	}
-}
-
-// The wait appeared after reservation but before any RPC. Keep the same
-// key for polling and pause only this assignment's launch deadline.
-func pauseSeatStart(ctx context.Context, h ParallelHost, original *assistantwire.RolePipeline, role assistantwire.CollaborationRoleSlug) {
-	seat := *findSeat(original, original.Current, role)
-	_, _, err := updateRound(ctx, h, time.Now(), func(p *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-		if !sameSeatAssignment(original, p, seat) || !sameParallelSeat(original, p, role) {
-			return assistantwire.RolePipelineDecision{}, false, nil
-		}
-		findSeat(p, p.Current, role).StartedAt = time.Time{}
-		return assistantwire.RolePipelineDecision{}, true, nil
-	})
-	if err != nil {
-		h.Logf("task %s: pause verification seat %s: %v", original.TodoID, role, err)
 	}
 }
 

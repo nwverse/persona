@@ -30,6 +30,10 @@ func (s *Service) applyRolePipelineReceipt(ctx context.Context, todoID string, i
 	return rolepipeline.ApplyPipelineReceipt(ctx, s.rolePipelineManagerHost(), todoID, in, expected, now)
 }
 
+func (s *Service) hotSwapRole(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error) {
+	return rolepipeline.HotSwap(ctx, s.rolePipelineRouteHost(), todoID, in, now)
+}
+
 // testModelRoles are the live worker roles pipeline tests start from. They live in /model-roles, the one source
 // (docs/assistant/collaboration-roles.md), and carry real launchers rather than bare runtimes.
 func testModelRoles() map[string]assistantwire.ModelTier {
@@ -1351,7 +1355,7 @@ func TestParallelVerifyStartsReadOnlySeatsLinksImmediately(t *testing.T) {
 	seats := p.Stages[1].VerifySeats
 	require(t, !slices.ContainsFunc(startsOf(f), func(st map[string]any) bool {
 		key := proto.KeyOfStart(st)
-		return key == "" || key != seats[0].StartKey && key != seats[1].StartKey ||
+		return key == "" || key != seats[0].StartRPCKey && key != seats[1].StartRPCKey || key == seats[0].StartKey || key == seats[1].StartKey ||
 			st["readonly"] != true || st["enforce_readonly"] != true || st["permission_mode"] != "plan"
 	}), "seat start params = %+v", startsOf(f))
 	require(t, p.State == assistantwire.RolePipelineCancelled && len(p.Attempts) == 2 && p.Stages[1].VerifySeats[1].SessionID == "" && p.Stages[1].VerifySeats[1].State == assistantwire.RolePipelineSeatStatePending, "cancelled pipeline changed: %s %d %+v", p.State, len(p.Attempts), p.Stages[1].VerifySeats)

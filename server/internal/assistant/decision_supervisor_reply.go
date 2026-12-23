@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -179,7 +180,7 @@ func (s *Service) settleSupervisorChoice(ctx context.Context, key [3]string, p s
 	}
 	// Chat-typed settlement does not display the card's outbound preview; fail closed on composite grants. This is an
 	// internal delivery outcome, not a fresh owner press: a failed transport keeps the card waiting as before.
-	ctx = withSupervisorDecisionSettlement(ctx)
+	ctx = context.WithValue(ctx, supervisorDecisionSettlementKey{}, p)
 	if _, err := s.chooseOptionLocked(withoutCompositeOneShot(ctx), id, p.asked.UTC().Format(timeKeyLayout), label); err != nil {
 		s.logf("task %s: decision: deliver supervisor choice: %v", id, err)
 	}
@@ -291,6 +292,7 @@ const (
 )
 
 type supervisorSettle struct {
+	block   string // pipeline block observed when the owner spoke
 	todo    string
 	asked   time.Time // the round answered (its ask's AskedAt): it holds no other round's default and settles no other
 	at      time.Time // when the owner spoke: a round asked after it is not the one answered
@@ -391,6 +393,7 @@ func (s *Service) holdSupervisorChoice(ctx context.Context, r SessionRef, client
 // entry that the manager already keeps (the entry was lost, or the choice only matches now) waits on that kept
 // message from the start, not on a notice that will not come.
 func (s *Service) deferSupervisorSettle(ctx context.Context, r SessionRef, clientMsgID, todo string, asked, at time.Time, text string) {
+	block := rolepipeline.BindDecision(ctx, rolePipelineStoreHost{s}, todo)
 	key := supervisorSettleKey(r, clientMsgID)
 	// s.undelivered.mu stays held over the registration: the kept message cannot go in between the look and the entry
 	// (it claims the entry under this lock, claimKeptSupervisorSettleLocked).
@@ -410,7 +413,7 @@ func (s *Service) deferSupervisorSettle(ctx context.Context, r SessionRef, clien
 	}
 	now := b.now()
 	b.pruneLocked(now, 0)
-	p := supervisorSettle{todo: todo, asked: asked, at: at, text: text, expires: now.Add(supervisorSettleTTL), tries: 1}
+	p := supervisorSettle{todo: todo, asked: asked, at: at, block: block, text: text, expires: now.Add(supervisorSettleTTL), tries: 1}
 	if old, ok := b.pending[key]; ok {
 		switch {
 		case old.settling: // its message went in; its settler ends it

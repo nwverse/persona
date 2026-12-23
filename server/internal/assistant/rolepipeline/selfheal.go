@@ -483,15 +483,15 @@ func ResumePipelineWithTodo[T any](ctx context.Context, h ResumeHost, todoID str
 		return resumed
 	}
 	p, err := h.Load(ctx, todoID)
-	return err == nil && (decisionResumeSettled(p, decidedAt) || taskFactsClosed(facts()))
+	return err == nil && (trigger.decisionResumeSettled(p, decidedAt) || taskFactsClosed(facts()))
 }
 
-func decisionResumeSettled(p *assistantwire.RolePipeline, acceptedAt time.Time) bool {
+func (trigger ResumeTrigger) decisionResumeSettled(p *assistantwire.RolePipeline, acceptedAt time.Time) bool {
 	if p == nil || settled(p) || handoffClaimed(p) || p.CreatedAt.After(acceptedAt) {
 		return true
 	}
 	if p.State == assistantwire.RolePipelineNeedsUser {
-		return blockedOccurrence(p).After(acceptedAt)
+		return !trigger.matches(p) || blockedOccurrence(p).After(acceptedAt)
 	}
 	for _, op := range p.RecoveryOps {
 		if op.Pending && op.DecisionResume && op.DocCreatedAt.Equal(p.CreatedAt) && op.DecisionAcceptedAt.Equal(acceptedAt) {
@@ -520,7 +520,52 @@ func blockedOccurrence(p *assistantwire.RolePipeline) time.Time {
 }
 
 // ResumeTrigger distinguishes a working-session observation from an answered owner decision.
-type ResumeTrigger struct{ decisionDelivered bool }
+type ResumeTrigger struct {
+	decisionDelivered bool
+	block             string
+}
+
+// BindDecision captures the block at receipt of the owner's words. A missing
+// or unreadable pipeline cannot authorize a future block, even on the same task.
+func BindDecision(ctx context.Context, h PipelineStoreHost, id string) string {
+	if h.On(ctx) && h.Store() != nil {
+		h = seatStore{h} // read the current row even if this manager has an older cache entry
+	}
+	p, err := LoadReadOnly(ctx, h, id)
+	if err != nil {
+		return "unavailable"
+	}
+	if p == nil {
+		return "none"
+	}
+	if p.State != assistantwire.RolePipelineNeedsUser || settled(p) ||
+		p.Current < 0 || p.Current >= len(p.Stages) {
+		return fmt.Sprintf("inactive/%s/%d/%d", p.CreatedAt.UTC().Format(time.RFC3339Nano), p.ReworkRounds, p.Current)
+	}
+	return decisionBlock(p)
+}
+
+// CanRetryDecision requires a known, unchanged pipeline observation. An
+// unavailable read cannot stand in for a task with no pipeline.
+func CanRetryDecision(ctx context.Context, h PipelineStoreHost, id, original string) bool {
+	return original != "" && original != "unavailable" && original == BindDecision(ctx, h, id)
+}
+
+func decisionBlock(p *assistantwire.RolePipeline) string {
+	stage := p.Stages[p.Current]
+	return fmt.Sprintf("%s/%d/%d/%q/%d/%s", p.CreatedAt.UTC().Format(time.RFC3339Nano),
+		p.ReworkRounds, p.Current, stage.ID, stage.VerifyGeneration, blockedOccurrence(p).UTC().Format(time.RFC3339Nano))
+}
+
+func (trigger ResumeTrigger) matches(p *assistantwire.RolePipeline) bool {
+	// Historical receipts without a binding still have the answer-time fence.
+	return trigger.block == "" || p.Current >= 0 && p.Current < len(p.Stages) && trigger.block == decisionBlock(p)
+}
+
+// ResumeForDecision scopes an outbox delivery to its original block.
+func ResumeForDecision(block string) ResumeTrigger {
+	return ResumeTrigger{decisionDelivered: true, block: block}
+}
 
 // ResumeOnWorking requires the bound session to stay working through the write.
 func ResumeOnWorking() ResumeTrigger { return ResumeTrigger{} }
@@ -573,6 +618,9 @@ func resumeStage(ctx context.Context, h ResumeHost, todoID string, trigger Resum
 	}
 	var acceptedAt time.Time
 	blockedAt := blockedOccurrence(p)
+	if !trigger.matches(p) {
+		return false
+	}
 	if trigger.decisionDelivered && len(decidedAt) > 0 {
 		acceptedAt = decidedAt[0]
 		if !acceptedAt.IsZero() && (p.CreatedAt.After(acceptedAt) || blockedAt.After(acceptedAt)) {
@@ -609,7 +657,7 @@ func resumeStage(ctx context.Context, h ResumeHost, todoID string, trigger Resum
 			if curBound != hasBound || (hasBound && (curSS.MachineID != pss.MachineID || curSS.SessionID != pss.SessionID)) {
 				return assistantwire.RolePipelineDecision{}, false, nil
 			}
-			if !blockedOccurrence(cur).Equal(blockedAt) {
+			if !trigger.matches(cur) || !blockedOccurrence(cur).Equal(blockedAt) {
 				return assistantwire.RolePipelineDecision{}, false, nil
 			}
 			working := HasActiveSession(cur, sessions(cur), now)
@@ -676,6 +724,7 @@ func revertResumedStage(ctx context.Context, h ResumeHost, todoID string, saved,
 		next := Clone(cur)
 		next.State = before.State
 		next.ReceiptNudge, next.RecoveryOps = before.ReceiptNudge, before.RecoveryOps
+		next.RecoveryReceipts = before.RecoveryReceipts
 		if _, err := h.Save(ctx, next, cur.Revision, now); err == nil || errors.Is(err, ErrNotFound) {
 			return
 		}

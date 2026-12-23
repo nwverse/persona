@@ -30,6 +30,10 @@ func (h *roundHost) Load(context.Context) (*assistantwire.RolePipeline, error) {
 func TestRoundTimeoutAfterTemporaryFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := parallelPipeline(t, 2, "@qa", "@sec")
+		for i := range p.Stages[1].VerifySeats {
+			seat := &p.Stages[1].VerifySeats[i]
+			seat.MachineID, seat.StartedAt, seat.StartRPCKey = "box", time.Now(), proto.NewStartIdempotencyKey(time.Now())
+		}
 		h := &roundHost{deliveryFixture: &deliveryFixture{testCASStore: newTestCASStore(p)}, failLoad: true}
 		ScheduleSeatTimeout(t.Context(), h, 1, p)
 		<-time.After(SeatTimeout + time.Minute)
@@ -257,6 +261,9 @@ func TestParallelDispatchFencesDelayedJobsAndTimers(t *testing.T) {
 				current.Stages[1].ID = "replacement"
 			}
 			current.UpdatedAt = time.Now().Add(-SeatTimeout - time.Second)
+			for _, seat := range current.Stages[1].VerifySeats {
+				SeatStarted(current, 1, seat.Role, "box", assistantwire.RolePipelineSessionID(seat.Role), current.UpdatedAt)
+			}
 			h := &roundHost{deliveryFixture: &deliveryFixture{testCASStore: newTestCASStore(current)}}
 			h.start = func() (proto.Session, error) {
 				t.Error("stale dispatch started the replacement seats")
@@ -300,7 +307,7 @@ func TestParallelRedispatchPersistsKeysBeforeReturning(t *testing.T) {
 		t.Fatalf("unstarted seats not recoverable: %+v", restarted)
 	}
 	for i, seat := range restarted.Stages[1].VerifySeats {
-		if _, err := seat.StartKey.IssuedAt(); err != nil || seat.StartKey != queued.Stages[1].VerifySeats[i].StartKey || seat.MachineID != "box" || seat.StartedAt.IsZero() {
+		if _, err := seat.StartKey.IssuedAt(); err != nil || seat.StartKey != queued.Stages[1].VerifySeats[i].StartKey || seat.MachineID != "box" || seat.StartReservedAt.IsZero() || seat.StartRPCKey != "" || !seat.StartedAt.IsZero() {
 			t.Fatalf("seat was queued without a durable key: %+v", seat)
 		}
 	}

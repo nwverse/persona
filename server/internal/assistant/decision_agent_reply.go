@@ -351,8 +351,8 @@ func (s *Service) agentDecisionSpoke(ctx context.Context, r SessionRef, at time.
 		s.logf("task %s: decision: persist agent reply: %v", id, err)
 	}
 	if label != "" && err == nil {
-		taken, err := s.decisionToldLocked(ctx, id, label, r.MachineID, r.SessionID, text)
-		if err == nil && taken {
+		result, err := s.decisionToldLocked(ctx, id, label, r.MachineID, r.SessionID, text, at)
+		if err == nil && result.taken {
 			return
 		}
 		if err != nil {

@@ -104,6 +104,16 @@ func (h *continuationSessionsHub) DeviceCall(ctx context.Context, call assistant
 }
 
 func TestPipelineDecisionResumeWaitsForUnavailableBoundSession(t *testing.T) {
+	t.Run("working", func(t *testing.T) {
+		checkDecisionResumeAfterUnavailableSession(t, proto.Session{State: proto.StateWorking, Status: proto.StatusWorking}, 0)
+	})
+	t.Run("idle", func(t *testing.T) {
+		checkDecisionResumeAfterUnavailableSession(t, proto.Session{State: proto.StateIdle, Status: proto.StatusIdle}, 1)
+	})
+}
+
+func checkDecisionResumeAfterUnavailableSession(t *testing.T, finalSession proto.Session, wantSends int) {
+	t.Helper()
 	now := time.Now().UTC()
 	hub := &continuationSessionsHub{roleTestHub: &roleTestHub{}}
 	svc, _, store := newReviewService(t, hub)
@@ -131,10 +141,18 @@ func TestPipelineDecisionResumeWaitsForUnavailableBoundSession(t *testing.T) {
 		t.Fatalf("read failure should preserve the pending resume: %d %s, pending %t, sends %v", out.Code, out.Body, cur.RecoveryOps[0].Pending, hub.sent())
 	}
 	hub.unavailable.Store(false)
-	out = recoverPost(t, svc, id, request)
-	cur = store.pipelineDocument(t, id)
-	if out.Code != http.StatusOK || cur.RecoveryOps[0].Pending || len(hub.sent()) != 0 {
-		t.Fatalf("the working original session should settle with zero resends: %d %s, pending %t, sends %v", out.Code, out.Body, cur.RecoveryOps[0].Pending, hub.sent())
+	finalSession.MachineID, finalSession.SessionID = "server", session
+	hub.setSessions([]proto.Session{finalSession})
+	for range 2 {
+		out = recoverPost(t, svc, id, request)
+		cur = store.pipelineDocument(t, id)
+		sent := hub.sent()
+		if out.Code != http.StatusOK || cur.RecoveryOps[0].Pending || len(sent) != wantSends {
+			t.Fatalf("recovery should settle with %d sends: %d %s, pending %t, sends %v", wantSends, out.Code, out.Body, cur.RecoveryOps[0].Pending, sent)
+		}
+		if wantSends == 1 && (sent[0].SessionID != session || sent[0].ClientMsgID != "continuation") {
+			t.Fatalf("recovery changed the original recipient or key: %+v", sent[0])
+		}
 	}
 }
 

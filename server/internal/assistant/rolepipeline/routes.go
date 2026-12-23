@@ -34,7 +34,6 @@ type RouteHost interface {
 	MarkReview(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
 	ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
-	HotSwap(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error)
 	Resume(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error)
 	CollaborationRoles(ctx context.Context) []assistantwire.CollaborationRole
 	PersonalAgents(ctx context.Context) []assistantwire.RolePersonalAgent
@@ -255,7 +254,7 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 		}
 		id := r.PathValue("id")
 		now := time.Now()
-		p, err := s.HotSwap(ctx, id, in, now)
+		p, err := HotSwap(ctx, s, id, in, now)
 		if err != nil {
 			writeError(w, r, err)
 			return
