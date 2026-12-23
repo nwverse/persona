@@ -16,12 +16,15 @@ import type { IconName } from "../../ui/icons";
 export type WorkbenchDomainId = "navigation" | "chat" | "workspace" | "agents";
 export type WorkbenchScene =
   | "chat"
+  | "timeline"
   | "files"
   | "terminal"
   | "inbox"
   | "overview"
   | "tasks"
   | "agents"
+  | "new_agent"
+  | "workspace_board"
   | "messages"
   | "schedules"
   | "devices"
@@ -964,6 +967,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         defaultVisibility: "more",
       },
       {
+        id: "core/conversation.group",
+        titleKey: "settings-ui-layout.item_header_group",
+        descKey: "settings-ui-layout.item_header_group_desc",
+        icon: "tag",
+        defaultVisibility: "hidden",
+      },
+      {
         id: "core/conversation.mute",
         titleKey: "settings-ui-layout.item_header_mute",
         descKey: "settings-ui-layout.item_header_mute_desc",
@@ -1695,7 +1705,9 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     ],
     limitConfig: {
       labelKey: "settings-ui-layout.adopt_field_limit",
-      options: actionLimitOptions(9),
+      // Only the six preview toolbar entries in HEADER_ENTRIES spend this budget; preview-port and archive
+      // download/filter stay outside it, so larger values would be identical to 6.
+      options: actionLimitOptions(6),
     },
     items: [
       { id: "core/files.view-mode", titleKey: "settings-ui-layout.item_file_view_mode", descKey: "settings-ui-layout.item_file_view_mode_desc", icon: "code", defaultVisibility: "pinned" },
@@ -1895,6 +1907,33 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     items: [
       { id: "core/tasks.board-find", titleKey: "settings-ui-layout.item_tasks_board_find", descKey: "settings-ui-layout.item_tasks_board_find_desc", icon: "search", defaultVisibility: "pinned" },
       { id: "core/tasks.open-detail", titleKey: "settings-ui-layout.item_tasks_open_detail", descKey: "settings-ui-layout.item_tasks_open_detail_desc", icon: "external", defaultVisibility: "pinned" },
+    ],
+  },
+  {
+    id: "core/tasks.direction-okr",
+    domain: "workspace",
+    scene: "tasks",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_tasks_direction_okr",
+    descKey: "settings-ui-layout.slot_tasks_direction_okr_desc",
+    icon: "target",
+    clients: ["web"],
+    variants: [],
+    items: [
+      {
+        id: "module/task-workspace/direction-okr",
+        titleKey: "settings-ui-layout.item_tasks_direction_okr",
+        descKey: "settings-ui-layout.item_tasks_direction_okr_desc",
+        icon: "target",
+        defaultVisibility: "pinned",
+        management: {
+          labelKey: "settings-ui-layout.link_task_workspace_module",
+          targetNameKey: "settings-ui-layout.item_tasks_direction_okr",
+          route: { category: "integrations", integrationSub: "builtin_module:task-workspace" },
+          assistantScoped: true,
+        },
+      },
     ],
   },
   {
@@ -2249,7 +2288,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
   {
     id: "core/agents.worktree-actions",
     domain: "agents",
-    scene: "agents",
+    scene: "workspace_board",
     containerKind: "ordered_with_more",
     owner: "ui_placements",
     titleKey: "settings-ui-layout.slot_agents_worktree",
@@ -2285,10 +2324,6 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     variants: [
       { id: "default", titleKey: "settings-ui-layout.variant_agents_default", descKey: "settings-ui-layout.variant_agents_default_desc", thumb: "standard" },
     ],
-    limitConfig: {
-      labelKey: "settings-ui-layout.adopt_field_limit",
-      options: actionLimitOptions(5),
-    },
     items: [
       { id: "core/agents.history-filter", titleKey: "settings-ui-layout.item_agents_hist_filter", descKey: "settings-ui-layout.item_agents_hist_filter_desc", icon: "filter", defaultVisibility: "pinned" },
       { id: "core/agents.history-resume", titleKey: "settings-ui-layout.item_agents_hist_resume", descKey: "settings-ui-layout.item_agents_hist_resume_desc", icon: "terminal", defaultVisibility: "pinned" },
@@ -2300,7 +2335,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
   {
     id: "core/agents.workspace-board-toolbar",
     domain: "agents",
-    scene: "agents",
+    scene: "workspace_board",
     containerKind: "ordered_with_more",
     owner: "ui_placements",
     titleKey: "settings-ui-layout.slot_agents_board",
@@ -2310,10 +2345,6 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     variants: [
       { id: "default", titleKey: "settings-ui-layout.variant_agents_default", descKey: "settings-ui-layout.variant_agents_default_desc", thumb: "standard" },
     ],
-    limitConfig: {
-      labelKey: "settings-ui-layout.adopt_field_limit",
-      options: actionLimitOptions(5),
-    },
     items: [
       { id: "core/agents.board-select", titleKey: "settings-ui-layout.item_agents_board_select", descKey: "settings-ui-layout.item_agents_board_select_desc", icon: "check", defaultVisibility: "pinned" },
       { id: "core/agents.board-move", titleKey: "settings-ui-layout.item_agents_board_move", descKey: "settings-ui-layout.item_agents_board_move_desc", icon: "layers", defaultVisibility: "more" },
@@ -2325,7 +2356,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
   {
     id: "core/agents.launch-bar",
     domain: "agents",
-    scene: "agents",
+    scene: "new_agent",
     containerKind: "ordered_with_more",
     owner: "ui_placements",
     titleKey: "settings-ui-layout.slot_agents_launch_bar",

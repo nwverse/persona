@@ -35,12 +35,18 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
+	"github.com/nwverse/persona/server/internal/hub/files/servemime"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/lookupload"
+	"github.com/nwverse/persona/server/internal/hub/machineremove"
+	"github.com/nwverse/persona/server/internal/hub/personas"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/hub/startplan"
 	"github.com/nwverse/persona/server/internal/hub/transcripttext"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/hubhealth"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -103,7 +109,7 @@ func (h *Hub) routes() http.Handler {
 
 func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	if h.upd != nil {
-		h.upd.routes(api)
+		updateprogram.RegisterRoutes(api, h.upd.routesDeps())
 	}
 	api.HandleFunc("GET /api/v1/hub/errors/summary", h.hubErrorSummary)
 	api.HandleFunc("GET /api/v1/hub/traces", h.hubTraces)
@@ -121,7 +127,8 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 		},
 		Logf: h.logf,
 	})
-	register(h.changelogRoutes, h.machineRoutes, h.machineSSHRoutes, h.machineTrustRoutes, h.machineRenameRoutes, h.machineRemoveRoutes)
+	register(h.changelogRoutes, h.machineRoutes, h.machineSSHRoutes, h.machineTrustRoutes, h.machineRenameRoutes)
+	machineremove.RegisterRoutes(api, h.machineRemoveDeps())
 	sharing := h.sharing()
 	register(h.deviceRoutesRelayed, sharing.SharingRoutes, sharing.RegisterSiteRoutes)
 	reviewshares.RegisterOwnerRoutes(api, h.reviewOwnerDeps())
@@ -148,9 +155,13 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	})
 	api.HandleFunc("GET /api/v1/ops/{id}", h.getClientOp)
 	register(h.fleetRoutesRelayed, h.phoneWriteRoutes, h.phonePrimaryRoutes, h.deviceRoutes)
-	register(h.pushRoutes, h.webPushRoutes, h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
+	push.RegisterRoutes(api, h.pushDeviceDeps())
+	push.RegisterWebPushRoutes(api, h.webPushDeps())
+	register(h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
 	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes, h.fleetAutonomyRoutes)
-	register(h.personaRoutes, h.lookRoutes, h.lookUploadRoutes)
+	personas.RegisterRoutes(api, h.personaDeps())
+	register(h.lookRoutes)
+	lookupload.RegisterRoutes(api, h.lookUploadDeps())
 	register(h.usageRoutesRelayed, h.transferRoutesRelayed, h.inboxRoutesRelayed, h.extensionRoutesRelayed, h.contentSearchRouteRelayed)
 	api.HandleFunc("GET /api/v1/ws", h.serveWS)
 	register(h.tokenRoutes, h.readOnlySessionRoutes, h.portRoutes, h.previewRoutes, h.pairRoutes)
@@ -927,7 +938,7 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	var tag string
 	if preview != 0 {
 		var ok bool
-		if contentType, ok = safeThumbMime(img.Mime); !ok {
+		if contentType, ok = servemime.Thumb(img.Mime); !ok {
 			writeErr(w, http.StatusBadGateway, errors.New("invalid image preview"))
 			return
 		}
@@ -936,7 +947,7 @@ func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 			cache = "private, no-cache"
 		}
 	} else {
-		contentType = safeSessionImageMime(img.Mime)
+		contentType = servemime.SessionImage(img.Mime)
 		if contentType == "image/svg+xml" {
 			// Preserve inline <style> rendering inside <img> while forcing top-level navigation to download
 			// (preventing zero-JS meta-refresh/referrer exfiltration of ?token= URLs).
@@ -1726,10 +1737,7 @@ func (h *Hub) startEnded(owner string, results *busConn, report assistantwire.St
 }
 
 func startEngine(info proto.NodeInfo) string {
-	if info.EngineHosts != nil && info.EngineHosts.Default != "" {
-		return info.EngineHosts.Default
-	}
-	return info.Engine
+	return info.EngineDefault()
 }
 
 func configuredAgent(m *Machine, launcher string) string {

@@ -1,5 +1,11 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Check quota against the model the relay will actually run (#38746). A refusal before the node write
+  must preserve the reset time in both the relay queue and the pending signals that need revalidation.
+  Match family limits against the launcher's cached aliases in both the last turn and shared health.
+  A managed model ID can omit its tier name (#39409).
+  Test a busy process too. It can otherwise accept the message using its previous model.
+
 - Test the Codex policy before the approval callback as well as the callback itself (#38497).
   With a read-only sandbox and approvals disabled, Codex can reject an unannotated tool before the
   node sees it. Exercise a real app-server with a local fixture and check both a permitted report and
@@ -2037,3 +2043,14 @@ A real sign-in attempt through ego lite ran into four walls in a row:
   inherit the caller's environment. The value has to go in on the script's stdin (`docs/extensions/secret-providers.md`,
   "The hand-off to one Agent run"). `secret_env` also refuses values under 16 bytes, so an account name goes in the prompt
   (#30248, #30256).
+
+## A predicate over a whole tool list must not ask the manager per tool (2026-12-23, #39437)
+
+- `ExtensionAssistantTool`, `ToolAccess` and the other by-name questions to the extension manager look cheap, but each one
+  resolves every offer: it walks the registry and rebuilds the assistant's own tool list, which reads settings from the
+  database. Asked inside a loop over the listed tools, one discovery costs a full rebuild and a query per tool. A few
+  sessions listing at once then saturate the database pool, and tool discovery times out for every runtime.
+- A pass over a list takes one snapshot (`exttools.OfferSource`) and answers each name from it. By-name questions are for
+  a single call. A snapshot also decides the whole list on one installation, so a reinstall in the middle cannot mix two.
+- A fake that answers from a map hides this. `exttoolstest.RequireOneResolution` counts the resolutions; run it on the
+  real manager and add each new whole-list pass to it.

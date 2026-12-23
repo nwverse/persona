@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
@@ -18,17 +19,20 @@ import (
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/reportline"
+	"github.com/nwverse/persona/server/internal/assistant/rulebooks"
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/dispatchcatalog"
 	"github.com/nwverse/persona/server/internal/assistant/settings/doneclose"
 	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
 	"github.com/nwverse/persona/server/internal/assistant/spacereview"
+	"github.com/nwverse/persona/server/internal/assistant/tonecards"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistant/triagepace"
 	"github.com/nwverse/persona/server/internal/assistant/uiplacements/uiplacementshttp"
@@ -740,7 +744,7 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 	own = append(own, intOwnSettings(s, getSet, settings.BudgetIntNames, settings.BudgetCatalogKey, settings.BudgetIntRange, settings.BudgetIntKeys,
 		func(v Settings, name string) int { return settings.BudgetIntValue(v.ToolBudgets, name) },
 		func(v *Settings, name string) **int { return settings.BudgetIntField(&v.ToolBudgets, name) })...) // compact tool and pinned skill budgets
-	return append(own, communicationSetting)
+	return append(own, s.offByDefaultBoolSetting("assistant.code_mode", "assistant-settings_tool.change_code_mode", getSet, func(v *Settings) **bool { return &v.CodeMode }), communicationSetting)
 }
 
 // intOwnSettings binds a component's bounded whole-number settings by short name: their catalog key, the range they
@@ -1173,7 +1177,7 @@ func (s *Service) buildOwnSettingCardOp(ctx context.Context, call ToolCall, o ow
 	}
 	footer := settingcard.Text(ctx, l, title, o.Key, class, sensitive)
 	shown := settings.CardToolInput(toolName, o.Key, title, action, value, change.approvalPreview(l, title, footer, sensitive), sensitive)
-	card := proto.Interaction{ID: cardID, MachineID: call.MachineID, SessionID: call.SessionID, Kind: proto.IxPermission, ToolName: toolName, Summary: cardSummary + footer, ToolInput: shown, SessionTitle: "Persona", Private: s.justMeNow(call.MachineID, call.SessionID), DecisionClass: class, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
+	card := proto.Interaction{ID: cardID, MachineID: call.MachineID, SessionID: call.SessionID, Kind: proto.IxPermission, ToolName: toolName, Summary: cardSummary + footer, ToolInput: shown, SessionTitle: "Persona", Private: s.meetingHooks().JustMeNow(call.MachineID, call.SessionID), DecisionClass: class, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
 	replacement := call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + o.Key
 	deniedText := "The user declined the change: nothing changed."
 	unansweredText := prompts.RenderSettingUnanswered()
@@ -1213,7 +1217,7 @@ func (s *Service) eligibleInternalCaller(ctx context.Context, machine, session s
 		true, machine, session,
 		s.machineTrust(ctx, machine), s.schedule().IsUnattended(ctx, machine, session),
 		s.isGuest(ctx, machine, session), s.isInboxAgent(session) || s.isInboxModelCall(ctx, machine, session, ""),
-		s.isAsideModelCall(ctx, machine, session, ""), s.meetingTurnNow(machine, session), space,
+		s.isAsideModelCall(ctx, machine, session, ""), s.meetingHooks().TurnNow(machine, session), space,
 	))
 }
 
@@ -1229,7 +1233,7 @@ func (s *Service) auditFleetAutonomy(ctx context.Context, machine, session, tool
 		return fmt.Errorf("%w: this store cannot record a reversible decision and outcome", approvalops.ErrNotApplied)
 	}
 	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: session,
-		Private: s.justMeNow(machine, session), Summary: summary}
+		Private: s.meetingHooks().JustMeNow(machine, session), Summary: summary}
 	return settings.ApplyReversibleWith(ctx, writer, card, settings.NewReversibleAudit(
 		settings.InternalFleetAutonomyKey, toolName, op, setting, before, after, restoreTool, restoreArgs, class,
 	), s.logf, save)
@@ -1238,7 +1242,7 @@ func (s *Service) auditFleetAutonomy(ctx context.Context, machine, session, tool
 // applyAutomaticReversibleSetting records through the guarded history writer and saves under the settings owner's lock.
 func (s *Service) applyAutomaticReversibleSetting(ctx context.Context, call ToolCall, key, action, switchKey string, class proto.DecisionClass, proposal string, r *reversibleSetting) (string, error) {
 	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
-		Private: s.justMeNow(call.MachineID, call.SessionID), Summary: proposal}
+		Private: s.meetingHooks().JustMeNow(call.MachineID, call.SessionID), Summary: proposal}
 	return settings.AutoReversible(ctx, s.fleetStore(), s.logf,
 		settings.NewAutoReversibleSave(s.updateApprovedSetting, s.settingsChanged, s.autoApproveReversibleSettings),
 		card, key, action, switchKey, class,
@@ -2873,4 +2877,120 @@ func (s *Service) setDispatchMode(ctx context.Context, raw json.RawMessage) (*ow
 		return &ownChange{summary: "Dispatch policy unchanged"}, nil
 	}
 	return &ownChange{cardText: func(l i18n.Lang) string { return dc.ModeChangeCard(l, mc.Before(), mc.After()) }, preview: &settingChangePreview{before: mc.Before(), after: mc.After()}, apply: mc.Apply()}, nil
+}
+
+// The managed rulebooks' side of the root package (#7891, internal/assistant/rulebooks): the component and the
+// forwarders by which the settings tool and the rest of the root read it. rulebooksRef is the Service's
+// rulebooksComponent field: the rulebooks component and the tone cards (tonecards), each made at its first use.
+type rulebooksRef struct {
+	atomic.Pointer[rulebooks.Component]
+	tone atomic.Pointer[tonecards.Component]
+}
+
+// tonecards is the Service's tone cards component (internal/assistant/tonecards), made at its first use.
+func (s *Service) tonecards() *tonecards.Component {
+	if c := s.rulebooksComponent.tone.Load(); c != nil {
+		return c
+	}
+	c := assembly.NewTonecards(assembly.TonecardsPorts{
+		Store:         s.tonecardSets,
+		Now:           time.Now,
+		Owner:         func(ctx context.Context) string { return strings.TrimSpace(s.hello(ctx).Owner) },
+		AssistantName: func(ctx context.Context) string { return s.hello(ctx).AssistantName },
+		Lang:          func(ctx context.Context) assistantwire.ToneLang { return assistantwire.ToneLang(s.lang(ctx)) },
+		AskOwner:      s.askToneOwner,
+		Proposal:      s.toneProposal,
+		Changed:       func(context.Context, assistantwire.ToneRevision) {},
+		InternalSources: func(ctx context.Context) []string {
+			return tonecards.ExtensionSources(ctx, s.ext)
+		},
+		OwnerDays: func(ctx context.Context, sources []string, chat string, shape assistantwire.ToneChatShape) *int {
+			return s.ownerstyle().ChatDays(ctx, sources, chat, shape)
+		},
+	})
+	s.rulebooksComponent.tone.CompareAndSwap(nil, c)
+	return s.rulebooksComponent.tone.Load()
+}
+
+// rulebooks is the Service's rulebooks component (internal/assistant/rulebooks). A Service gets it at its first use,
+// a Service a test builds as a literal too, with the empty views the Service's own field had before the move (#7891).
+func (s *Service) rulebooks() *rulebooks.Component {
+	if c := s.rulebooksComponent.Load(); c != nil {
+		return c
+	}
+	books := assembly.NewRulebooks(s, assembly.RulebooksPorts{
+		NodeCall:       s.nodeCall,
+		Running:        func() bool { return s.running.Load() != nil },
+		StoreInstalled: s.storeInstalled,
+		SavedRulebooks: func(ctx context.Context) []assistantwire.RulebookConfig {
+			return s.settings(ctx).Rulebooks
+		},
+		SavedFactbooks: func(ctx context.Context) []assistantwire.FactbookConfig {
+			return s.settings(ctx).Factbooks
+		},
+		SaveRulebooks: func(ctx context.Context, books []assistantwire.RulebookConfig) error {
+			_, err := s.updateSettings(ctx, func(v *Settings) error { v.Rulebooks = books; return nil })
+			return err
+		},
+		SaveFactbooks: func(ctx context.Context, books []assistantwire.FactbookConfig) error {
+			_, err := s.updateSettings(ctx, func(v *Settings) error { v.Factbooks = books; return nil })
+			return err
+		},
+		SettingsChanged:  s.settingsChanged,
+		OwnMachine:       func(ctx context.Context) string { return s.settings(ctx).MachineID },
+		MainConversation: func(ctx context.Context) string { return s.settings(ctx).Main },
+		OwnerReader:      s.rulebookOwnerReader,
+		IsLeader: func(ctx context.Context, id string) bool {
+			return s.supervisionRoleOf(ctx, id).IsLeader()
+		},
+		DirectionProject:  s.rulebookDirectionProject,
+		EntriesReadAccess: func(id string) (bool, bool) { return s.entries().ReadAccess(id) },
+		EntriesChanged:    s.rulebookEntriesChanged,
+	}).WithAdvisor(s.models(), s.directionLeadIDs, s.directionMachineNow, s.outwardReader)
+	s.rulebooksComponent.CompareAndSwap(nil, books)
+	return s.rulebooksComponent.Load()
+}
+
+// LoadRulebooks are the rulebooks the owner set up (rulebooks.Component.LoadRulebooks).
+func (s *Service) LoadRulebooks(ctx context.Context) []assistantwire.RulebookConfig {
+	return s.rulebooks().LoadRulebooks(ctx)
+}
+
+// The settings assistant.rulebooks and assistant.factbooks, as the settings tool lists them.
+
+func (s *Service) setRulebooks(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	return bookChange(s.rulebooks().SetRulebooks(ctx, raw))
+}
+
+func (s *Service) setFactbooks(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	return bookChange(s.rulebooks().SetFactbooks(ctx, raw))
+}
+
+// bookChange is the settings tool's change for a change of the books' settings.
+func bookChange(c *rulebooks.Change, err error) (*ownChange, error) {
+	if err != nil {
+		return nil, err
+	}
+	summary, cardText, apply := c.Parts()
+	return &ownChange{summary: summary, cardText: cardText, apply: apply}, nil
+}
+
+func (s *Service) rulebookOwnerReader(ctx context.Context, machine string, session string) bool {
+	_, guest, err := s.guestOf(ctx, machine, session)
+	return err == nil && !guest && !isOutwardReader(ctx)
+}
+
+func (s *Service) rulebookDirectionProject(ctx context.Context, id string) (string, bool) {
+	if d, ok, _ := s.directionSnapshot(ctx, id); ok {
+		return d.Project, d.EndedAt == nil
+	}
+	return "", false
+}
+
+func (s *Service) rulebookEntriesChanged(ev assistantwire.AssistantEntriesChanged) error {
+	publisher, ok := s.hub.(entriesEventPublisher)
+	if !ok {
+		return nil
+	}
+	return publisher.EntriesEvent(assistantwire.EventAssistantEntriesChanged, ev)
 }

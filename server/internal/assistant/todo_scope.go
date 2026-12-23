@@ -7,10 +7,12 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -135,7 +137,18 @@ func (s *Service) todoVerdicts(ctx context.Context, ids []string, gone map[strin
 // history (todoFeedConversations): a store-wide failure, which leaves every to-do it would have read on todoUntold
 // rather than one to-do's (#12216).
 func (s *Service) todoVerdictsRead(ctx context.Context, ids []string, gone map[string]Todo, read map[[2]string]proto.Session) (map[string]todoVerdict, error) {
-	return s.todoVerdictsReadFor(ctx, ids, gone, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	v, err := s.todoVerdictsReadFor(ctx, ids, gone, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	judge(ctx, ids, v)
+	return v, err
+}
+
+// judge keeps the verdicts on ids for the answer to ctx's request (extensionNames).
+func judge(ctx context.Context, ids []string, verdicts map[string]todoVerdict) {
+	for _, id := range ids {
+		if v, decided := verdicts[id]; decided {
+			taskview.Judge(ctx, id, v == todoShown)
+		}
+	}
 }
 
 // todoVerdictsFor is todoVerdicts parameterized by the track-policy predicate blocked (HideFromExtensions for extension
@@ -387,7 +400,7 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 	for i := range list {
 		ids[i] = list[i].ID
 	}
-	verdicts, storeErr := s.todoVerdictsReadFor(ctx, ids, nil, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	verdicts, storeErr := s.todoVerdictsRead(ctx, ids, nil, read)
 	out := make([]listedTodo, 0, len(list))
 	for _, t := range list {
 		switch v, decided := verdicts[t.ID]; {
@@ -395,7 +408,7 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 		case v == todoUntold:
 			partial = true
 		default:
-			out = append(out, t.forExtension(func(id string) bool { v, decided := verdicts[id]; return decided && v == todoShown }))
+			out = append(out, t.forExtension())
 		}
 	}
 	if partial && storeErr != nil {
@@ -404,12 +417,10 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 	return out, partial, nil
 }
 
-// forExtension is row t as an extension's token is shown it: without the owner's deferral and direction topology, and
-// with part_of only for a parent shown says it is shown.
-func (t listedTodo) forExtension(shown func(string) bool) listedTodo {
-	t.DecisionLater = nil
-	taskview.KeepShown(shown, &t.PartOf)
-	t.EffectiveDirectionID, t.EffectiveDirectionName = "", ""
+// forExtension is row t as an extension's token is shown it: without the owner's deferral and direction topology. What it
+// names of other to-dos is left out of the finished answer (serveTold).
+func (t listedTodo) forExtension() listedTodo {
+	t.DecisionLater, t.EffectiveDirectionID, t.EffectiveDirectionName = nil, "", ""
 	if t.Ask != nil {
 		ask := *t.Ask            // copy: Ask is a pointer into the shared read snapshot
 		ask.AskConversation = "" // web-only home hint; extensions keep the ask itself, not the owner's session id
@@ -418,13 +429,40 @@ func (t listedTodo) forExtension(shown func(string) bool) listedTodo {
 	return t
 }
 
-// writtenTodo is to-do t as the reply of a write by r's caller carries it: an extension's token gets part_of only for a
-// parent it is shown.
-func (s *Service) writtenTodo(r *http.Request, t Todo) Todo {
-	if r.Header.Get(RoleHeader) == roleExtension {
-		taskview.KeepShown(func(id string) bool { return !s.todosHidden(r.Context(), []string{id}, nil)[id] }, &t.PartOf)
+// serveTold serves r with next. An answer to an extension's token, and a chat's feed to a read-only device, names no to-do
+// the reader is not shown (routes.Unnamed). The files the owner keeps are read as they are: a reader writes them back.
+func (s *Service) serveTold(w http.ResponseWriter, r *http.Request, next http.HandlerFunc) {
+	path, role := strings.TrimPrefix(r.URL.Path, "/api/v1/"), r.Header.Get(RoleHeader)
+	r = s.extensionReaderRequest(r)
+	if role != roleExtension && (role != "readonly" || !strings.HasSuffix(path, "/feed")) ||
+		strings.HasPrefix(path, "kb") || strings.HasPrefix(path, "assistant/tracks/") {
+		next(w, r)
+		return
 	}
-	return t
+	routes.Unnamed(w, r, next, func(ctx context.Context, subject, tokens []string) taskview.Names {
+		names := s.extensionNames(ctx, subject, tokens)
+		if strings.HasPrefix(path, "inbox") {
+			return names.Quoting()
+		}
+		return names
+	})
+}
+
+// toldEvent is params, those of an event about a to-do extensions are shown, without the name of one they are not.
+func (s *Service) toldEvent(params any) any {
+	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
+	defer cancel()
+	return taskview.Told(params, func(tokens []string) taskview.Names { return s.extensionNames(ctx, nil, tokens) })
+}
+
+// extensionNames are the Names of an extension's token for an answer about the to-dos subject, whose words tokens may
+// be ids of to-dos.
+func (s *Service) extensionNames(ctx context.Context, subject, tokens []string) taskview.Names {
+	_ = s.ensureTodosLoaded(ctx) // when they cannot be read, none is known to be shown
+	return taskview.NamesFor(ctx, subject, tokens, func(id string) (title string, record any, kept bool) {
+		t, kept := s.todoNow(id)
+		return t.Title, t, kept
+	}, func(ids []string) map[string]bool { return s.todosHidden(ctx, ids, nil) }, i18n.T(s.lang(ctx), "assistant-tasks.linked_task"))
 }
 
 // writeTodoScopeRefusal writes an extension's refusal for a non-shown to-do verdict and reports whether it wrote one.
@@ -477,6 +515,7 @@ func (s *Service) extensionTodoVerdict(ctx context.Context, id string, copied *T
 		copies = map[string]Todo{id: *copied}
 	}
 	verdicts, storeErr := s.todoVerdictsWithCopies(ctx, []string{id}, nil, copies, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	judge(ctx, []string{id}, verdicts)
 	v, decided := verdicts[id]
 	return v, decided, storeErr
 }
