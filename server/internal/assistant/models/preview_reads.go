@@ -42,12 +42,13 @@ func previewOf(ctx context.Context) *PreviewReads {
 	return p
 }
 
-// outsidePreview is ctx reading the settings from the store: for what outlasts the preview it was called in.
+// outsidePreview is ctx reading the settings from the store: for what outlasts the preview it was called in. It leaves
+// a settings memo behind too, since one started in the preview holds the preview's values.
 func outsidePreview(ctx context.Context) context.Context {
 	if previewOf(ctx) == nil {
 		return ctx
 	}
-	return (*PreviewReads)(nil).In(ctx)
+	return (*PreviewReads)(nil).In(context.WithValue(ctx, SettingsMemoKey{}, nil))
 }
 
 // previewSetting is st.Setting, which a preview answers from what it has read. Every call decodes into out anew.

@@ -61,7 +61,7 @@ func CheckModelID(model string) error {
 func (c *Component) readCustomModels(ctx context.Context) ([]CustomModel, error) {
 	var list []CustomModel
 	if st := c.host.Store(); st != nil {
-		if _, err := st.Setting(ctx, LaunchersCustomModelsKey, &list); err != nil {
+		if _, err := previewSetting(ctx, st, LaunchersCustomModelsKey, &list); err != nil {
 			return nil, err
 		}
 	}

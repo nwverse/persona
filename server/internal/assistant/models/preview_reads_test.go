@@ -153,7 +153,9 @@ func TestNothingReadInAPreviewIsKept(t *testing.T) {
 		s, _ := discoveredTestService(t)
 		put(t, s, LaunchersHealthKey, HealthStore{Records: []LauncherHealth{{Machine: "box-b", Launcher: "pi", Agent: "pi", State: HealthFailing, Kind: ErrKindAuth, Error: "missing key", CheckedAt: time.Now()}}})
 		ctx := NewPreviewReads().In(t.Context())
-		s.discoveredOptIn(ctx) // pi is not allowed yet
+		for range 2 { // pi is not allowed yet: the first read stores the list, the second is what the preview holds
+			s.discoveredOptIn(ctx)
+		}
 		if r := request(s, http.MethodPut, "/api/v1/execution/discovered", `{"machine":"box-b","source":"zshrc","launcher":"pi","enabled":true}`); r.Code != http.StatusOK {
 			t.Fatalf("allow pi: %d %s", r.Code, r.Body)
 		}
@@ -165,6 +167,7 @@ func TestNothingReadInAPreviewIsKept(t *testing.T) {
 	t.Run("runtime declarations", func(t *testing.T) {
 		s, _ := discoveredTestService(t)
 		ctx := NewPreviewReads().In(t.Context())
+		ctx = WithSettingsMemo(ctx) // as a declaration read in the preview does
 		s.executionSettings(ctx)
 		put(t, s, executionSettingsKey, executionSettings{Runtimes: []proto.RuntimeCapability{{Runtime: "example"}}})
 		s.execChannels.Mu.Lock()
