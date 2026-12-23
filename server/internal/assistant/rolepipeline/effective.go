@@ -153,9 +153,12 @@ func matchedStageSessions(p *assistantwire.RolePipeline, sessions []proto.Sessio
 	if ss, ok := StageSessionFor(p, p.Current); ok && ss.SessionID != "" {
 		refs[[2]string{string(ss.MachineID), string(ss.SessionID)}] = true
 	}
-	matched := make([]proto.Session, 0, len(sessions))
-	for _, c := range sessions {
-		if len(refs) == 0 || refs[[2]string{c.MachineID, c.SessionID}] {
+	if len(refs) == 0 {
+		return sessions
+	}
+	matched := make([]proto.Session, 0, len(refs))
+	for ref := range refs {
+		if c, found := proto.UniqueSessionNamed(sessions, ref[0], ref[1]); found && !c.IsDeleted() {
 			matched = append(matched, c)
 		}
 	}

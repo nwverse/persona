@@ -176,7 +176,7 @@ func Within(p, dir string) bool {
 // responsible for Git and opening a terminal, persist the checkout first.
 func (n *Service) CreateFixedWorktree(ctx context.Context, h host.Host, workspace string, repo Repo, in WorktreeCreateParams) (proto.WorktreeCreateResult, error) {
 	create := func() (proto.WorktreeCreateResult, error) {
-		return n.WorktreeCreate(ctx, h, workspace, repo, in.Branch, in.Path, in.ParentWorkspaceID, in.OpenWorkspace)
+		return n.WorktreeCreate(ctx, h, workspace, repo, in.Branch, in.Path, in.ParentWorkspaceID.String(), in.OpenWorkspace)
 	}
 	// Orca can add the Git checkout before it registers a folder project.
 	// A local Git receipt cannot prove that independent registration.

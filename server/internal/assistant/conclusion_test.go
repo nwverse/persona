@@ -538,8 +538,8 @@ func TestDecisionAnsweredInWordsStaysDecidedWhenTheSendFails(t *testing.T) {
 	// digestMu: a digest that took the signal out of pending has marked it sent by the time it lets go (#17838).
 	s.supervise.digestMu.Lock()
 	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	told := s.supervise.sent[todo.ID+"|"+sigIdle] == key
+	g, pending := s.supervise.pending[decisionHandbackSlot(todo.ID, key)]
+	told := s.supervise.sent[decisionHandbackSlot(todo.ID, key)] == key
 	s.supervise.mu.Unlock()
 	s.supervise.digestMu.Unlock()
 	if !(pending && g.Key == key && strings.Contains(g.Detail, "直接全量") && strings.Contains(g.Detail, "a dialog is open")) && !told {

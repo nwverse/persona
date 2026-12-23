@@ -2696,12 +2696,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if finish == nil {
 				return replay, nil
 			}
-			defer func() {
-				if err := finish(result, &resultErr); err != nil {
-					n.logf("could not finalize Agent start receipt: %v", err)
-					result, resultErr = nil, startreceipt.UnknownOutcome()
-				}
-			}()
+			defer startreceipt.Finish(finish, &result, &resultErr, n.logf)
 		}
 		var modelAliases *proto.ModelAliases
 		if err := p.ModelAliases.Validate(); err != nil {
@@ -3795,7 +3790,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		if in.Composer {
-			return n.worktreeCompose(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID, params)
+			return n.worktreeCompose(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID.String(), params)
 		}
 		if err := rejectComposerFields(ctx, params); err != nil {
 			return nil, err
@@ -3804,7 +3799,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if strings.TrimSpace(in.Branch) != "" || strings.TrimSpace(in.Path) != "" {
 				return nil, errors.New("Choose automatic naming or an explicit branch and path")
 			}
-			return n.worktreeCreateAutomatic(withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent), in.Kind, in.WorkspaceID, in.Cwd, in.ParentWorkspaceID)
+			return n.worktreeCreateAutomatic(withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent), in.Kind, in.WorkspaceID.String(), in.Cwd, in.ParentWorkspaceID.String())
 		}
 		ctx = withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent)
 		return n.worktreeCreateFixed(ctx, in)

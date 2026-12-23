@@ -314,8 +314,8 @@ func TestSessionListFailureRecordsDecisionForSupervisor(t *testing.T) {
 	}
 	s.supervise.dedupMu.Lock()
 	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	told := s.supervise.sent[todo.ID+"|"+sigIdle] == key
+	g, pending := s.supervise.pending[decisionHandbackSlot(todo.ID, key)]
+	told := s.supervise.sent[decisionHandbackSlot(todo.ID, key)] == key
 	s.supervise.mu.Unlock()
 	s.supervise.dedupMu.Unlock()
 	if (!pending || g.Key != key || !strings.Contains(g.Detail, "直接全量")) && !told {
@@ -398,8 +398,8 @@ func TestDefaultRecommendationWithStoppedAgentKeepsReminder(t *testing.T) {
 	}
 	key := "undelivered|" + a.AskedAt.UTC().Format(time.RFC3339Nano)
 	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-	told := s.supervise.sent[todo.ID+"|"+sigIdle] == key
+	g, pending := s.supervise.pending[decisionHandbackSlot(todo.ID, key)]
+	told := s.supervise.sent[decisionHandbackSlot(todo.ID, key)] == key
 	s.supervise.mu.Unlock()
 	if pending && g.Key == key || told {
 		t.Fatalf("the default became an owner decision: %+v", g)
@@ -712,8 +712,8 @@ func TestDecisionWithoutLiveAgentIsRecordedForSupervisor(t *testing.T) {
 				// outside that interval, after any in-flight digest has finished.
 				s.supervise.dedupMu.Lock()
 				s.supervise.mu.Lock()
-				g, pending := s.supervise.pending[todo.ID+"|"+sigIdle]
-				told := s.supervise.sent[todo.ID+"|"+sigIdle] == key
+				g, pending := s.supervise.pending[decisionHandbackSlot(todo.ID, key)]
+				told := s.supervise.sent[decisionHandbackSlot(todo.ID, key)] == key
 				s.supervise.mu.Unlock()
 				s.supervise.dedupMu.Unlock()
 				if tc.want == http.StatusAccepted {
@@ -995,7 +995,7 @@ func TestUndeliveredDecisionBypassesSupervisionBatchAndCooldown(t *testing.T) {
 		t.Fatalf("decision handoff = %+v", reply)
 	}
 	s.supervise.mu.Lock()
-	g := s.supervise.pending[todo.ID+"|"+sigIdle]
+	g := s.supervise.pending[decisionHandbackSlot(todo.ID, "undelivered|"+now.UTC().Format(time.RFC3339Nano))]
 	s.supervise.mu.Unlock()
 	if !g.Handoff || !strings.Contains(g.Detail, "Use the agreed option") {
 		t.Fatalf("decision was not routed to supervision: %+v", g)

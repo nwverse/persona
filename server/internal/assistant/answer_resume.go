@@ -27,7 +27,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	}
 	// The listed row may use a companion id while the task link keeps the pane/placeholder id. The node resolves
 	// that alias on session.start; keeping the stored id also makes supervision lookup and rollback exact.
-	c.SessionID = link.SessionID
+	c = agentdelivery.PinDecisionSession(c, link.SessionID)
 	answer.guard = func() error { return s.checkAnswerResumeGuard(t.ID, guard) }
 	if err := answer.guard(); err != nil {
 		return FeedItem{}, false, err
@@ -108,18 +108,7 @@ func ownerAnswerSendableAgents(ctx context.Context, live []proto.Session, last p
 	if _, ok := ownerAnswerContext(ctx); !ok || relay == "" && guard == nil {
 		return live, last
 	}
-	sendable := live[:0]
-	for _, c := range live {
-		if c.Status == proto.StatusOffline || c.Status == proto.StatusInterrupted ||
-			c.Capabilities != nil && !c.Capabilities.Send {
-			if last.SessionID == "" || c.UpdatedAt.After(last.UpdatedAt) {
-				last = c
-			}
-			continue
-		}
-		sendable = append(sendable, c)
-	}
-	return sendable, last
+	return agentdelivery.OwnerAnswerSendableAgents(live, last)
 }
 
 // ownerAnswerResumeCandidate resolves the latest non-dismissed task link even after the active link was released or
@@ -139,7 +128,8 @@ func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto
 		if !ok || c.IsSubagent {
 			continue
 		}
-		c.MachineID, c.SessionID = a.MachineID, a.SessionID
+		c = agentdelivery.PinDecisionSession(c, a.SessionID)
+		c.MachineID = a.MachineID
 		c.Cwd = cmp.Or(c.Cwd, a.Cwd)
 		c.Agent = cmp.Or(c.Agent, a.Agent)
 		return c, true
@@ -149,12 +139,17 @@ func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto
 
 // ownerAnswerLink finds the task link represented by c, including a listed companion/alias row.
 func ownerAnswerLink(t Todo, c proto.Session) (TodoAgent, bool) {
+	var alias TodoAgent
+	aliases := 0
 	for _, a := range t.Agents {
 		if a.DismissedAt == nil && a.MachineID == c.MachineID && sessionNamesID(c, a.SessionID) {
-			return a, true
+			if a.SessionID == c.SessionID {
+				return a, true
+			}
+			alias, aliases = a, aliases+1
 		}
 	}
-	return TodoAgent{}, false
+	return alias, aliases == 1
 }
 
 // otherRunningOwnerAnswerAgent returns another linked Agent that can actually receive a send. An unreleased link is

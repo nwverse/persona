@@ -328,7 +328,7 @@ func TestReceiptNudgeUnknownRequiresGuardedRetryAfterRestart(t *testing.T) {
 }
 
 // The initial observation always sees an idle worker. The second read runs
-// after the submission CAS and can discover a different live condition.
+// after the reservation CAS and can discover a different live condition.
 type lateReminderGate struct {
 	*reminderNode
 	mode  string
@@ -418,6 +418,97 @@ func TestReceiptNudgeLateGatesPreserveBudgetUntilPhysicalSend(t *testing.T) {
 			if n.Count != wantCount || n.Attempts != attempts+1 || n.DeferredChecks != 0 || n.Delivery != proto.SessionDeliveryDelivered || !n.SentAt.Equal(now) ||
 				n.Escalated || n.LastKey != firstKey || h.writes != 1 || !slices.Equal(h.keys, []string{firstKey}) || !slices.Equal(h.methods, []string{method}) {
 				t.Fatalf("after gates cleared: sends=%v methods=%v reminder=%+v", h.keys, h.methods, n)
+			}
+		})
+	}
+}
+
+// Live reads can disable roles or discover a hold after the prepared key
+// is durable. Match the real store's disabled read behavior and inject a
+// failure in the subsequent attempt to save a longer observation backoff.
+type interruptedReminderHost struct {
+	*reminderNode
+	disable, failBackoff bool
+	submissions, failed  int
+}
+
+func (h *interruptedReminderHost) StageSessions(ctx context.Context, p *assistantwire.RolePipeline) ([]proto.Session, bool) {
+	sessions, known := h.reminderNode.StageSessions(ctx, p)
+	if h.stageSessions == 2 {
+		if h.disable {
+			h.off = true
+		} else {
+			sessions[0].State = proto.StateWorking
+		}
+	}
+	return sessions, known
+}
+
+func (h *interruptedReminderHost) Load(ctx context.Context) (*assistantwire.RolePipeline, error) {
+	if !h.On(ctx) {
+		return nil, nil
+	}
+	return h.reminderNode.Load(ctx)
+}
+
+func (h *interruptedReminderHost) Save(ctx context.Context, p *assistantwire.RolePipeline, revision int64, now time.Time) (*assistantwire.RolePipeline, error) {
+	n := p.ReceiptNudge
+	if n.Delivery == proto.SessionDeliverySubmitted {
+		h.submissions++
+	}
+	if h.failBackoff && n.DeferredChecks != 0 {
+		h.failed++
+		return nil, errors.New("observation backoff write failed")
+	}
+	return h.reminderNode.Save(ctx, p, revision, now)
+}
+
+func TestReceiptNudgeRolesDisabledAfterReservation(t *testing.T) {
+	checkInterruptedReminder(t, true)
+}
+
+func TestReceiptNudgeBackoffWriteFailureAcrossRestart(t *testing.T) {
+	checkInterruptedReminder(t, false)
+}
+
+func checkInterruptedReminder(t *testing.T, disable bool) {
+	t.Helper()
+	for _, path := range []string{"automatic", "manual"} {
+		t.Run(path, func(t *testing.T) {
+			now := time.Now().UTC().Add(time.Hour)
+			_, node, route := manualNode(t, now)
+			p := stoppedStagePipeline(t, now)
+			node.testCASStore = newTestCASStore(p)
+			host := &interruptedReminderHost{reminderNode: node, disable: disable, failBackoff: !disable}
+			if err := SelfHealReceiptMissing(t.Context(), host, p, now); err != nil {
+				t.Fatal(err)
+			}
+			if host.stageSessions != 2 || host.submissions != 0 || host.off != disable || !disable && host.failed != 1 {
+				t.Fatalf("preflight: reads=%d submissions=%d off=%v write failures=%d", host.stageSessions, host.submissions, host.off, host.failed)
+			}
+			node.restart(t)
+			node.off = false
+			cur, _ := node.load()
+			n := cur.ReceiptNudge
+			if n == nil || n.LastKey == "" || n.Delivery != proto.SessionDeliveryPrepared || n.Count != 0 || n.Attempts != 0 ||
+				!n.LastAt.IsZero() || !n.SentAt.IsZero() || !n.NextAt.Equal(now.Add(ReceiptNudgeDelay)) || n.Escalated ||
+				pendingAutomaticNudge(cur) || len(node.keys) != 0 || node.writes != 0 || node.checks != 0 {
+				t.Fatalf("interrupted observation spent a send or blocked recovery: %+v calls=%v", n, node.keys)
+			}
+			wantKey := n.LastKey
+			if path == "manual" {
+				saved, replayed, err := Recover(t.Context(), route, "t1", manualNudgeRequest(), now.Add(time.Second))
+				if err != nil || replayed || HasPendingRecovery(saved) || len(saved.RecoveryOps) != 1 {
+					t.Fatalf("manual reminder unavailable: replayed=%v err=%v saved=%+v", replayed, err, saved)
+				}
+				wantKey = saved.RecoveryOps[0].EffectKey
+			}
+			// A manual send supersedes the reservation before its deadline.
+			cur = node.poll(t, n.NextAt)
+			got := cur.ReceiptNudge
+			if got == nil || got.Count != 1 || got.Attempts != 1 || got.SentAt.IsZero() || got.Delivery != proto.SessionDeliveryDelivered ||
+				got.LastKey != wantKey || node.checks != 0 || node.writes != 1 || !slices.Equal(node.keys, []string{wantKey}) {
+				t.Fatalf("expected one real reminder after restart: %+v calls=%v probes=%d", got, node.keys, node.checks)
 			}
 		})
 	}

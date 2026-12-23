@@ -12,11 +12,11 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkhost"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -509,14 +509,14 @@ func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt t
 // handUndeliveredDecision tells task id's supervisor to pass on the owner's decision choice on round askedAt, which
 // did not reach the Agent (reason: why).
 func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice, reason string) bool {
-	g := superviseSignal{Todo: id, Kind: sigIdle, Key: "undelivered|" + askedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
+	g := superviseSignal{Todo: id, Kind: sigIdle, Key: supervisequeue.DecisionHandoffKey(askedAt), Handoff: true,
 		Detail: i18n.T(s.botLang(ctx), "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200), "error": reason})}
 	// A prior digest may have acknowledged the outbox before the answer
 	// was saved. The in-memory sent map also includes in-flight digests.
 	st := s.store()
 	if st != nil {
 		var history map[string]superviseFingerprint
-		key, hash := digestFingerprint(prompts.SuperviseEntry{}, g)
+		key, hash := supervisequeue.HandoffFingerprint(g.Todo, g.Kind, g.Key)
 		if ok, err := st.Setting(ctx, superviseDedupKey, &history); err == nil && ok && history[key].Key == "" && history[key].Hash == hash {
 			return true
 		}

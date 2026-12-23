@@ -3,9 +3,14 @@ package agentdelivery
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/runtimebusy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -13,10 +18,46 @@ import (
 // A wake only makes the original recipient available. The answer uses the
 // existing delivery phase and must never be part of this start request.
 type decisionResume struct {
-	Required  bool `json:"required,omitempty"`
-	Submitted bool `json:"submitted,omitempty"`
-	Ready     bool `json:"ready,omitempty"`
-	Compact   bool `json:"compact,omitempty"`
+	Required  bool                       `json:"required,omitempty"`
+	Submitted bool                       `json:"submitted,omitempty"`
+	Ready     bool                       `json:"ready,omitempty"`
+	Compact   bool                       `json:"compact,omitempty"`
+	Key       proto.ResumeIdempotencyKey `json:"key,omitempty"`
+}
+
+func (r decisionResume) CanWake() bool {
+	return !r.Ready && (!r.Submitted || r.Key != "")
+}
+
+// PinDecisionSession keeps the address used for the existing message key
+// while retaining the listed UUID as evidence for matching its resume reply.
+func PinDecisionSession(row proto.Session, id string) proto.Session {
+	if row.SessionID != id && row.SessionID != "" {
+		row.SetAliases(slices.Concat(row.Aliases(), []string{row.SessionID}))
+		row.SessionID = id
+	}
+	return row
+}
+
+func MatchResumeReply(want, got proto.Session) bool {
+	return got.SessionID != "" && (got.MachineID == "" || got.MachineID == want.MachineID) &&
+		(proto.SessionNamesID(got, want.SessionID) || proto.SessionNamesID(want, got.SessionID))
+}
+
+func CanReceiveOwnerAnswer(row proto.Session) bool {
+	return row.Status != proto.StatusOffline && row.Status != proto.StatusInterrupted && (row.Capabilities == nil || row.Capabilities.Send)
+}
+
+func OwnerAnswerSendableAgents(live []proto.Session, last proto.Session) ([]proto.Session, proto.Session) {
+	sendable := live[:0]
+	for _, row := range live {
+		if CanReceiveOwnerAnswer(row) {
+			sendable = append(sendable, row)
+		} else if last.SessionID == "" || row.UpdatedAt.After(last.UpdatedAt) {
+			last = row
+		}
+	}
+	return sendable, last
 }
 
 func PrepareDecisionResume(ctx context.Context, machine, session, msgID string) error {
@@ -80,27 +121,61 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 		return errors.New("the decision resume target or request changed")
 	}
 	resume := p.receipt.Resume
-	if resume.Submitted || resume.Ready {
+	if !resume.CanWake() {
 		return afterWrite(method, errors.New("the original session resume awaits confirmation"))
 	}
-	resume.Submitted, resume.Compact = true, compact
-	if err := p.saveResume(resume); err != nil {
-		return err
+	first := !resume.Submitted
+	if first {
+		resume.Submitted, resume.Compact = true, resume.Compact || compact
+		resume.Key = proto.ResumeIdempotencyKey(proto.NewStartIdempotencyKey(time.Now()))
 	}
-	if err := call(ctx, machine, method, params, &reply); err != nil {
-		var refusal *rpc.Error
-		if uncertain(err) || !errors.Is(err, rpc.ErrNotSent) && !errors.Is(err, rpc.ErrNotWritten) &&
-			callerror.Delivered(err) != "none" && !(errors.As(err, &refusal) && refusal.Code == "resume_not_allowed") {
+	// A previous save may have committed without returning a receipt.
+	if err := p.saveResume(resume); err != nil {
+		return afterWrite(method, err)
+	}
+	keyed := maps.Clone(params)
+	keyed["resume_key"] = resume.Key
+	err := call(ctx, machine, devicewire.MethodResumeSessionOnce, keyed, &reply)
+	if first && resumeMethodMissing(err) {
+		// Old nodes positively refused the new RPC. Record the downgrade
+		// before the one unkeyed start. A later missing-method response cannot
+		// authorize a downgrade of an already submitted keyed operation.
+		resume.Key = ""
+		if err := p.saveResume(resume); err != nil {
 			return afterWrite(method, err)
 		}
-		resume.Submitted = false
-		if saveErr := p.saveResume(resume); saveErr != nil {
-			return afterWrite(method, errors.Join(err, saveErr))
+		err = call(ctx, machine, method, params, &reply)
+	}
+	if err != nil {
+		_, busy := runtimebusy.Refusal(err)
+		refusal, coded := errors.AsType[*rpc.Error](err)
+		if busy || coded && proto.ResumeRetrySafe(refusal.Code, refusal.Data) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
+			if resume.Key == "" {
+				resume.Submitted = false
+				err = errors.Join(err, p.saveResume(resume))
+			}
+			return afterWrite(method, err)
 		}
-		return err
+		if !uncertain(err) && !resumeMethodMissing(err) && (callerror.Delivered(err) == "none" ||
+			coded && (refusal.Code == "resume_not_allowed" || refusal.Code == proto.CodeAgentStopped)) {
+			return p.refuseResume(method, err, afterWrite)
+		}
+		return afterWrite(method, err)
 	}
 	if !matches(reply.Session) {
 		return afterWrite(method, errors.New("the resumed session was not confirmed"))
 	}
 	return afterWrite(method, ObserveDecisionResume(ctx))
+}
+
+func resumeMethodMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := "unknown method " + devicewire.MethodResumeSessionOnce
+	var reply *rpc.Error
+	if errors.As(err, &reply) {
+		return reply.Message == message && (reply.Code == "" || reply.Code == "unknown_method" || reply.Code == "method_not_found")
+	}
+	return err.Error() == message
 }

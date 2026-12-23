@@ -275,7 +275,7 @@ func TestTaskDecidedTakesTheOwnersOwnWords(t *testing.T) {
 				t.Fatalf("decisions %+v, %v", list, err)
 			}
 			s.supervise.mu.Lock()
-			g := s.supervise.pending[todo.ID+"|"+sigIdle]
+			g := s.supervise.pending[decisionHandbackSlot(todo.ID, "undelivered|"+asked.UTC().Format(time.RFC3339Nano))]
 			s.supervise.mu.Unlock()
 			got := sentToAgent(f)[sent:]
 			if a := askOf(s, todo.ID); a.AcceptedAt.IsZero() || listedAsk(t, s, todo.ID) != nil || via != "agent" && len(got) != 0 ||

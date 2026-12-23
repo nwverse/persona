@@ -325,7 +325,8 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 	}
 	startParams := taskapp.ResumeParams(c.SessionID, text)
 	durable := agentdelivery.DecisionUsesResume(ctx)
-	if full || goalBeforeText || durable {
+	compact := full || goalBeforeText || agentdelivery.DecisionResumeCompaction(ctx)
+	if compact || durable {
 		// Resumed without a first message, then the text sent with compact_if_full: the node compacts it with its own
 		// /compact first and sends once that is done (#11137). A managed Codex wake uses the second send too,
 		// because a cached row can lack goal metadata while the node still owns a paused guard goal.
@@ -348,8 +349,8 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		return "", task.sendFailed(sctx, s, err)
 	}
 	startParams["model_source"] = models.ResumeModelSource(s.conversationModelSource(sctx, am.ID, c.SessionID), resumeTodoID)
-	err = agentdelivery.StartDecisionSession(sctx, am.ID, startParams, full || goalBeforeText, s.call,
-		func(got proto.Session) bool { return sessionNamesID(got, c.SessionID) }, answerResumeUncertain, afterNodeWrite)
+	err = agentdelivery.StartDecisionSession(sctx, am.ID, startParams, compact, s.call,
+		func(got proto.Session) bool { return agentdelivery.MatchResumeReply(c, got) }, answerResumeUncertain, afterNodeWrite)
 	if err != nil {
 		if full && !durable && sendUnknown(err) {
 			// This start carried no prompt. Keep supervision of the possibly resumed agent, but no turn is
@@ -371,10 +372,10 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 	}
 	s.autonomyEngine().RecordSessionTaintFromParams(s.canonical(am.ID), c.SessionID, startParams, time.Now())
 	compacted := ""
-	if full || goalBeforeText || durable {
+	if compact || durable {
 		send := maps.Clone(params)
 		send["session_id"] = c.SessionID
-		if full || goalBeforeText {
+		if compact {
 			send["compact_if_full"] = true
 		}
 		var sent proto.SessionSendReceipt

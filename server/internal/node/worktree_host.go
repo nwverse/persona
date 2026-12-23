@@ -154,7 +154,7 @@ func (n *Node) worktreePrepareBranch(ctx context.Context, in worktreePreparePara
 	return n.localWorkspace().PrepareBranch(ctx, prep, in.Branch, in.AllowUntracked)
 }
 func (n *Node) worktreeCreate(ctx context.Context, kind, workspace, cwd, branch, path, parentWorkspace string, openWorkspace *bool) (proto.WorktreeCreateResult, error) {
-	return n.worktreeCreateFixed(ctx, worktreeCreateParams{Kind: kind, WorkspaceID: workspace, Cwd: cwd, Branch: branch, Path: path, ParentWorkspaceID: parentWorkspace, OpenWorkspace: openWorkspace})
+	return n.worktreeCreateFixed(ctx, worktreeCreateParams{Kind: kind, WorkspaceID: proto.PaneWorkspaceID(workspace), Cwd: cwd, Branch: branch, Path: path, ParentWorkspaceID: proto.PaneWorkspaceID(parentWorkspace), OpenWorkspace: openWorkspace})
 }
 
 func (n *Node) worktreeCreateFixed(ctx context.Context, in worktreeCreateParams) (proto.WorktreeCreateResult, error) {
@@ -168,10 +168,10 @@ func (n *Node) worktreeCreateFixed(ctx context.Context, in worktreeCreateParams)
 			return res, errors.New("open_workspace=false is supported only on classic herdr or Orca")
 		}
 		return n.localWorkspace().CreateWorktreeOnce(ctx, in, false, func() (proto.WorktreeCreateResult, error) {
-			return n.runtimeWorktreeCreate(ctx, rt, in.WorkspaceID, in.Cwd, in.Branch, in.Path, in.ParentWorkspaceID)
+			return n.runtimeWorktreeCreate(ctx, rt, in.WorkspaceID.String(), in.Cwd, in.Branch, in.Path, in.ParentWorkspaceID.String())
 		})
 	}
-	h, workspace, repo, err := n.repoOfWorkspace(ctx, in.Kind, in.WorkspaceID, in.Cwd)
+	h, workspace, repo, err := n.repoOfWorkspace(ctx, in.Kind, in.WorkspaceID.String(), in.Cwd)
 	if err != nil {
 		return res, err
 	}

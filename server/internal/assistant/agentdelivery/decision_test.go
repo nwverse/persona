@@ -12,6 +12,33 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+func TestDecisionResumeAliasMustNameOneSessionOnOriginalMachine(t *testing.T) {
+	r := agentdelivery.DecisionAnswerReceipt{ProbeMachine: "box", ProbeSession: "placeholder"}
+	r.Resume.Required = true
+	row := func(machine, session string) proto.Session {
+		s := proto.Session{MachineID: machine, SessionID: session}
+		s.SetAliases([]string{"placeholder"})
+		return s
+	}
+	for _, tc := range []struct {
+		name string
+		rows []proto.Session
+		want bool
+	}{
+		{"one", []proto.Session{row("box", "uuid")}, true},
+		{"ambiguous", []proto.Session{row("box", "uuid"), row("box", "another")}, false},
+		{"other computer", []proto.Session{row("other", "uuid")}, false},
+		{"same computer only", []proto.Session{row("box", "uuid"), row("other", "another")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := r.OriginalTarget(tc.rows)
+			if ok != tc.want || ok && (got.SessionID != r.ProbeSession || !proto.SessionNamesID(got, "uuid")) {
+				t.Fatalf("resolved %+v, %v", got, ok)
+			}
+		})
+	}
+}
+
 func TestObservedAnswerRequiresProofForEachSendPhase(t *testing.T) {
 	for _, tc := range []struct {
 		phase     proto.SessionDeliveryState

@@ -164,7 +164,9 @@ func TestTypedHandleParamsDecodeAsTheSharedStructDid(t *testing.T) {
 			}{},
 			typed: &worktreeCreateParams{},
 			same: func(l, n any) bool {
-				return reflect.DeepEqual(reflect.ValueOf(l).Elem().Convert(reflect.TypeOf(worktreeCreateParams{})).Interface(), *n.(*worktreeCreateParams))
+				old, oldErr := json.Marshal(l)
+				current, newErr := json.Marshal(n)
+				return oldErr == nil && newErr == nil && string(old) == string(current)
 			},
 		},
 		{

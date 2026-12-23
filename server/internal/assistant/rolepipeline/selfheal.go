@@ -175,25 +175,13 @@ func SendReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 	if !ok {
 		return ErrConflict
 	}
-	// Only the winner may write to the device. A crash after this CAS
-	// leaves an exact key for the poller to probe before any retry.
-	claim, err := updateAutomaticNudge(ctx, h, p, now, proto.SessionDeliverySubmitted, false)
+	claim, err := submitAutomaticNudge(ctx, h, source, p, now)
 	if err != nil {
 		return err
 	}
-	sessions, known := source.StageSessions(ctx, claim)
-	cur, err := h.Load(ctx)
-	if err != nil || ctx.Err() != nil || !h.On(ctx) || !nudgeSendable(cur) || !nudgeTargetMatches(cur, claim) ||
-		!known || ObserveSessions(cur, sessions, now) != assistantwire.RolePipelineEffectiveStateReceiptMissing || factsBlockAuto(taskFactsOf(h, ctx)) {
-		// No RPC was made. Only the original claim can return the budget.
-		if err := deferAutomaticNudge(context.WithoutCancel(ctx), h, claim, *p.ReceiptNudge, now); err != nil {
-			return err
-		}
-		return ErrConflict
-	}
-	ss, _ := StageSessionFor(cur, cur.Current)
-	status, sendErr := sendReceiptReminder(ctx, h, cur, ss, cur.ReceiptNudge, lang, cur.ReceiptNudge.RetryUnseen)
-	if _, err := updateAutomaticNudge(context.WithoutCancel(ctx), h, claim, now, status, false); err != nil {
+	ss, _ := StageSessionFor(claim, claim.Current)
+	status, sendErr := sendReceiptReminder(ctx, h, claim, ss, claim.ReceiptNudge, lang, claim.ReceiptNudge.RetryUnseen)
+	if _, err := recordAutomaticNudge(context.WithoutCancel(ctx), h, claim, now, status, false); err != nil {
 		return err
 	}
 	return reminderOutcome(status, sendErr, lang)

@@ -63,25 +63,47 @@ func nudgeScheduled(n *assistantwire.RolePipelineReceiptNudge) bool {
 	return n != nil && !n.Escalated && (n.Count > 0 || n.Delivery == proto.SessionDeliveryPrepared && n.LastKey != "")
 }
 
-// A late gate means that the RPC never happened. Restore the exact
-// reservation and back off observations without counting another send.
-func deferAutomaticNudge(ctx context.Context, h DeliveryHost, claim *assistantwire.RolePipeline, prepared assistantwire.RolePipelineReceiptNudge, now time.Time) error {
-	_, _, err := updateRound(ctx, h, now, func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-		if !nudgeSendable(cur) || !nudgeTargetMatches(cur, claim) {
-			return assistantwire.RolePipelineDecision{}, false, ErrConflict
-		}
-		n := prepared
+// The prepared key already has a retry deadline. Keep it uncharged until
+// every live check passes, including when the role is disabled or saving
+// the observation backoff fails. Only the winner of this exact revision
+// can submit. A conflict requires a new observation.
+func submitAutomaticNudge(ctx context.Context, h DeliveryHost, source SessionSource, prepared *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, error) {
+	sessions, known := source.StageSessions(ctx, prepared)
+	cur, err := h.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !nudgeSendable(cur) || cur.Revision != prepared.Revision || !nudgeTargetMatches(cur, prepared) {
+		return nil, ErrConflict
+	}
+	blocked := !known || ObserveSessions(cur, sessions, now) != assistantwire.RolePipelineEffectiveStateReceiptMissing || factsBlockAuto(taskFactsOf(h, ctx))
+	if !h.On(ctx) || ctx.Err() != nil {
+		return nil, ErrConflict
+	}
+	n := cur.ReceiptNudge
+	if blocked {
 		n.DeferredChecks = min(n.DeferredChecks+1, receiptNudgeCheckBackoffMax)
 		n.NextAt = now.Add(ReceiptNudgeDelay * time.Duration(n.DeferredChecks))
-		cur.ReceiptNudge, cur.UpdatedAt = &n, now
-		return assistantwire.RolePipelineDecision{}, true, nil
-	})
-	return err
+		if _, err := h.Save(ctx, cur, prepared.Revision, now); err != nil {
+			return nil, err
+		}
+		return nil, ErrConflict
+	}
+	ss, _ := StageSessionFor(cur, cur.Current)
+	n.MachineID, n.SessionID = ss.MachineID, ss.SessionID
+	n.Delivery = proto.SessionDeliverySubmitted
+	if n.Attempts == 0 {
+		n.Count++
+	}
+	n.Attempts++
+	n.DeferredChecks, n.LastAt = 0, now
+	n.NextAt = now.Add(ReceiptNudgeDelay * time.Duration(n.Attempts))
+	return h.Save(ctx, cur, prepared.Revision, now)
 }
 
 // Keep the attempt, session and delivery state in the CAS. An old timer
 // cannot mark a later retry delivered or send after another caller won.
-func updateAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assistantwire.RolePipeline, now time.Time, status proto.SessionDeliveryState, probe bool) (*assistantwire.RolePipeline, error) {
+func recordAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assistantwire.RolePipeline, now time.Time, status proto.SessionDeliveryState, probe bool) (*assistantwire.RolePipeline, error) {
 	saved, _, err := updateRound(ctx, h, now, func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
 		if !nudgeSendable(cur) || !nudgeTargetMatches(cur, expected) {
 			return assistantwire.RolePipelineDecision{}, false, ErrConflict
@@ -100,15 +122,6 @@ func updateAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assista
 			}
 		}
 		switch status {
-		case proto.SessionDeliverySubmitted:
-			if !probe {
-				if n.Attempts == 0 {
-					n.Count++
-				}
-				n.Attempts++
-				n.DeferredChecks, n.LastAt = 0, now
-				n.NextAt = now.Add(ReceiptNudgeDelay * time.Duration(n.Attempts))
-			}
 		case proto.SessionDeliveryDelivered:
 			n.SentAt, n.NextAt = now, now.Add(ReceiptNudgeDelay)
 		case proto.SessionDeliveryRejected:
@@ -135,7 +148,7 @@ func reconcileAutomaticNudge(ctx context.Context, h DeliveryHost, p *assistantwi
 		n.MachineID, n.SessionID = ss.MachineID, ss.SessionID
 	}
 	state, probeErr := probeReceiptReminder(ctx, h, &n, n.Delivery)
-	saved, err := updateAutomaticNudge(ctx, h, cur, now, state, true)
+	saved, err := recordAutomaticNudge(ctx, h, cur, now, state, true)
 	if err != nil {
 		return err
 	}

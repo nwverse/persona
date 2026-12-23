@@ -562,23 +562,23 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 	if r.ProbeID == "" {
 		item, err = s.routeToTaskAs(send, t.Origin, t.ID, r.RelayText, relay, r.Answer, guard)
 	} else if r.Resume.Required {
-		agents, reached := s.taskAgentsReached(ctx, t)
-		ownerCtx := withOwnerDecisionAnswer(send)
-		live, last := liveTaskAgents(agents)
-		live, _ = ownerAnswerSendableAgents(ownerCtx, live, last, relay, guard)
-		worker, available := r.OriginalTarget(live)
-		if !reached || !s.bindDecision(ctx, t.ID, a, &r, true) {
+		agents, _, complete, listErr := s.sessionsMutedWithCompleteness(ctx, r.ProbeMachine)
+		worker, found := r.OriginalTarget(s.deletionRows(ctx, r.ProbeMachine, agents, false))
+		link, linked := ownerAnswerLink(t, worker)
+		if listErr != nil || !complete || s.devs != nil && !s.machineFresh(r.ProbeMachine) || !found || !linked ||
+			link.SessionID != r.ProbeSession || !s.bindDecision(ctx, t.ID, a, &r, true) {
 			return decisionAnswerResult(a), nil
 		}
-		if available {
+		ownerCtx := withOwnerDecisionAnswer(send)
+		if link.ReleasedAt == nil && !stoppedAgent(worker) && agentdelivery.CanReceiveOwnerAnswer(worker) {
 			if err := agentdelivery.ObserveDecisionResume(ownerCtx); err != nil {
 				return acceptResult{}, err
 			}
 			item, err = s.sendToTaskAgent(ownerCtx, t.Origin, t.ID, worker, r.RelayText, relay, r.Answer, guard)
-		} else if original, ok := r.OriginalTarget(agents); ok && !r.Resume.Submitted {
+		} else if r.Resume.CanWake() {
 			owner, _ := ownerAnswerContext(ownerCtx)
 			owner.relay, owner.answer = relay, r.Answer
-			item, _, err = s.resumeForOwnerAnswer(ownerCtx, t, original, r.RelayText, guard, owner)
+			item, _, err = s.resumeForOwnerAnswer(ownerCtx, t, worker, r.RelayText, guard, owner)
 			if answerResumeCanTakeOver(err) {
 				err = agentUnavailable("assistant-tasks.route_agents_stopped")
 			}
@@ -603,6 +603,7 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 	if r.NotSent() && a.Answer != nil && a.Answer.ProbeID != "" {
 		return decisionAnswerResult(&acceptAsk{Answer: &r}), nil
 	}
+	err = cmp.Or(r.HandbackCause(s.botLang(ctx)), err)
 	if r.Observed == nil {
 		return s.recordedDeliveryFailure(ctx, t.ID, a.AskedAt, r, err)
 	}

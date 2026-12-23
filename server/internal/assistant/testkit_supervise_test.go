@@ -2443,3 +2443,7 @@ func installStaleTestTodo(s *Service, task Todo) {
 	s.todos.todos[task.ID] = &task
 	s.todos.loaded = true
 }
+
+func decisionHandbackSlot(todo, key string) string {
+	return (superviseSignal{Todo: todo, Kind: sigIdle, Key: key, Handoff: true}).id()
+}

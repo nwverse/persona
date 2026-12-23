@@ -571,7 +571,7 @@ func TestClarificationTurnEndOrderSurvivesDelayedTurnEnded(t *testing.T) {
 	release := make(chan struct{})
 	var calls atomic.Int32
 	st := newMemA2AStore()
-	st.onReady = func(ctx context.Context) {
+	st.OnReady = func(ctx context.Context) {
 		// Only block TurnEnded's A2AReady (which carries supervisionEndKey), not inOrder's a2aIdleRefs.
 		if ctx.Value(supervisionEndKey{}) == nil {
 			return
