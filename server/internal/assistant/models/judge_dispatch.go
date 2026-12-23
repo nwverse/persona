@@ -7,7 +7,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -52,36 +54,47 @@ func (d *dispatchAnswers) put(question string, a dispatchAnswer) {
 }
 
 // dispatchQuestion identifies an overlap check: the instructions, the proposal, the candidates (a task made meanwhile is
-// one more, so it is always asked about) and the models it runs on. "" when no answer may stand in for it: the check is
-// switched off, or its model cannot be told.
-func (s *Component) dispatchQuestion(ctx context.Context, system, proposed string, candidates []dispatchmatch.SimilarityCandidate) string {
+// one more, so it is always asked about) and the models it is set to run on, fallbacks included; binding is the first of
+// them. "" when no answer may stand in for it: the check is switched off, or its model cannot be told.
+func (s *Component) dispatchQuestion(ctx context.Context, system, proposed string, candidates []dispatchmatch.SimilarityCandidate) (question string, binding assistantwire.ModelBinding) {
 	if s.PurposeDisabled(ctx, judgePurpose) {
-		return ""
+		return "", binding
 	}
 	binding, record, err := s.resolveModelRecord(ctx, judgePurpose, nil)
 	if err != nil {
-		return ""
+		return "", binding
 	}
-	question := system + "\x00" + dispatchmatch.SimilarityKey(proposed, candidates) + "\x00" + s.ModelBindingFingerprint(ctx, binding)
+	runsOn := []assistantwire.ModelBinding{binding}
 	if record.Candidates != nil {
-		question += "\x00" + record.Candidates.Mode
-		for _, b := range record.Candidates.Custom {
-			question += "\x00" + s.ModelBindingFingerprint(ctx, b)
-		}
+		question = record.Candidates.Mode
+		runsOn = append(runsOn, record.Candidates.Custom...)
+	}
+	runsOn = append(runsOn, s.purposeFallbackBindings(ctx, judgePurpose)...)
+	question += "\x00" + system + "\x00" + dispatchmatch.SimilarityKey(proposed, candidates)
+	for _, b := range runsOn {
+		question += "\x00" + s.ModelBindingFingerprint(ctx, b)
 	}
 	sum := sha256.Sum256([]byte(question))
-	return hex.EncodeToString(sum[:])
+	return hex.EncodeToString(sum[:]), binding
+}
+
+// answersFor reports whether cfg, what a call was routed to, is binding's own model and not a fallback standing in for
+// it while it is held or failing: once it is back, it is asked itself.
+func (s *Component) answersFor(ctx context.Context, binding assistantwire.ModelBinding, cfg ai.Config) bool {
+	own, err := s.ApiConfig(ctx, binding)
+	return err == nil && own.Model == cfg.Model && own.API == cfg.API && own.BaseURL == cfg.BaseURL &&
+		own.RunLauncher == cfg.RunLauncher && own.ViaMachine == cfg.ViaMachine
 }
 
 // JudgeDispatch keeps resolution inside the existing end-to-end deadline. The same question within dispatchAnswerFor
-// takes the answer it had; a failed call, and an answer that names no candidate or whose quotes do not hold, is never
-// kept.
+// takes the answer it had. Never kept: a failed call, an answer that names no candidate or whose quotes do not hold, and
+// a fallback model's.
 func (s *Component) JudgeDispatch(ctx context.Context, proposed string, candidates []dispatchmatch.SimilarityCandidate, background bool, resolveTimeout time.Duration, budget func(bool, string) time.Duration, maxTokens int) (string, bool, error) {
 	start := time.Now()
 	system := prompts.RenderDispatchReuse()
 	resolveCtx, resolveCancel := context.WithTimeout(ctx, resolveTimeout)
 	defer resolveCancel()
-	question := s.dispatchQuestion(resolveCtx, system, proposed, candidates)
+	question, binding := s.dispatchQuestion(resolveCtx, system, proposed, candidates)
 	if question != "" {
 		if a, ok := s.dispatch.get(question, start); ok {
 			s.host.Logf("dispatch reuse: nothing changed since the check %s ago: its answer stands", start.Sub(a.at).Round(time.Second))
@@ -120,7 +133,7 @@ func (s *Component) JudgeDispatch(ctx context.Context, proposed string, candidat
 	}
 	matchedID, matched := dispatchmatch.VerifySimilarityMatch(proposed, candidates, choice, result.ProposedEvidence, result.ExistingEvidence)
 	j.Finish(nil, "judged", choice != 0 && !matched)
-	if question != "" && result.Candidate != nil && (choice == 0 || matched) {
+	if question != "" && result.Candidate != nil && (choice == 0 || matched) && s.answersFor(ctx, binding, cfg) {
 		s.dispatch.put(question, dispatchAnswer{todo: matchedID, matched: matched, at: time.Now()})
 	}
 	return matchedID, matched, nil

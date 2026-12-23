@@ -134,24 +134,24 @@ func TestSimilarDispatchUsesLauncherBudgetAndLogsFailureReason(t *testing.T) {
 	if r := modelRequest(s, "PATCH", "inbox.triage", fmt.Sprintf(`{"revision":%d,"provider":"launcher.anti","model":%q}`, purposeOf(t, s, "inbox.triage").Revision, fmt.Sprintf("gemini-4-sim-%d", time.Now().UnixNano()))); r.Code != 200 {
 		t.Fatalf("pick agy: %d %s", r.Code, r.Body.String())
 	}
-	if fg, bg := s.savePlan(ctx, &TaskPlan{ID: "plan-fg", Conversation: "conv1", State: planOpen, Tasks: []PlanTask{task(1), task(2)}}), s.savePlan(ctx, &TaskPlan{ID: "plan-bg", Conversation: "conv2", State: planOpen, Tasks: []PlanTask{task(3), task(4)}}); fg != nil || bg != nil {
-		t.Fatal(fg, bg)
+	if err := s.savePlan(ctx, &TaskPlan{ID: "plan-bg", Conversation: "conv1", State: planOpen, Tasks: []PlanTask{task(1), task(2)}}); err != nil {
+		t.Fatal(err)
 	} else if err := s.checkDispatchReuse(ctx, "conv1", task(0), nil); err == nil || !strings.Contains(err.Error(), existing.ID) {
 		t.Fatalf("foreground check err=%v, want overlap with %s", err, existing.ID)
-	} else if _, err := s.startPlan(ctx, "plan-fg", nil, false); err == nil || !strings.Contains(err.Error(), existing.ID) {
+	} else if _, err := s.startPlan(ctx, "plan-bg", nil, false); err == nil || !strings.Contains(err.Error(), existing.ID) {
 		t.Fatalf("foreground Start err=%v, want overlap with %s", err, existing.ID)
+	} else if err := s.savePlan(ctx, &TaskPlan{ID: "plan-bg", Conversation: "conv1", State: planOpen, Tasks: []PlanTask{task(3), task(4)}}); err != nil {
+		t.Fatal(err)
 	}
 	bgCtx, cancelBG := context.WithCancel(ctx)
 	devs.onRun = cancelBG
-	s.refreshOpenPlanSuspectedOverlaps(bgCtx, "conv2", s.currentTodoOverlapVersion())
+	s.refreshOpenPlanSuspectedOverlaps(bgCtx, "conv1", s.currentTodoOverlapVersion())
 	if cached := s.cachedPlanOverlaps("plan-bg"); len(cached) != 1 || cached[0].TaskIndex != 0 || string(cached[0].TodoID) != existing.ID {
 		t.Fatalf("background refresh partial cache after timeout = %+v, want task 0 -> %s", cached, existing.ID)
 	}
 	s.clearPlanOverlapCache("plan-bg")
-	ver := s.currentTodoOverlapVersion()
 	devs.onRun = func() { s.bumpTodoOverlapVersion() }
-	s.refreshOpenPlanSuspectedOverlaps(ctx, "conv2", ver)
-	devs.onRun = nil
+	s.refreshOpenPlanSuspectedOverlaps(ctx, "conv1", s.currentTodoOverlapVersion())
 	if len(s.tasks.overlapCache) != 0 {
 		t.Fatal("background refresh wrote stale cache after todo version changed")
 	}

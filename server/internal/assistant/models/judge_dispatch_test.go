@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The overlap check asks the model once about one question: the same proposal, candidates and model within
@@ -127,6 +129,45 @@ func TestJudgeDispatchAsksOnceForOneQuestion(t *testing.T) {
 		want(t, s, 2, "", false, id, ok, err)
 		if len(s.c.dispatch.kept) != 1 {
 			t.Errorf("%d answers kept, want the new one only", len(s.c.dispatch.kept))
+		}
+	})
+	t.Run("a fallback's answer", func(t *testing.T) { // the configured model is asked itself once it is back
+		s := start(t)
+		var mu sync.Mutex
+		asked := 0
+		backup := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			asked++
+			_, _ = io.WriteString(w, `{"model":"backup-m","stop_reason":"end_turn","content":[{"type":"text","text":"{\"candidate\":0}"}]}`)
+		}))
+		defer backup.Close()
+		sealed, err := s.c.SealKey("k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		putLaunchers(t, s.c, StoredLauncher{KeySealed: sealed, ManagedLauncher: proto.ManagedLauncher{Name: "backup", Kind: "api", BaseURL: backup.URL, Model: "backup-m"}})
+		if err := s.h.Store().PutSetting(t.Context(), PurposeFallbacksKey, map[string][]assistantwire.PurposeFallbackBinding{
+			judgePurpose: {{Provider: "launcher.backup", Model: "backup-m"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s.say(http.StatusTooManyRequests, none)
+		if _, _, err := s.ask(proposed, shed); err == nil {
+			t.Fatal("the held model answered")
+		}
+		before := s.calls()
+		for n := 1; n <= 2; n++ {
+			id, ok, err := s.ask(proposed, shed)
+			want(t, s, before, "", false, id, ok, err)
+			mu.Lock()
+			if asked != n {
+				t.Errorf("the fallback was asked %d time(s), want %d", asked, n)
+			}
+			mu.Unlock()
+		}
+		if len(s.c.dispatch.kept) != 0 {
+			t.Errorf("%d answers kept, want none", len(s.c.dispatch.kept))
 		}
 	})
 	for name, bad := range map[string]struct {
